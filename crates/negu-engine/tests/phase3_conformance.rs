@@ -82,6 +82,10 @@ fn differential_source_vs_nbc_covers_core_ecmascript() {
         "JSON.stringify(JSON.parse('{\"a\":[3,1,2]}').a.sort(function(x,y){ return x - y; }));",
         "[1,2,3]",
     );
+    eval_and_nbc_match(
+        "var a = 0; a ||= 5; a &&= 9; var b = null; b ??= 4; var o = { x: 0 }; o.x ||= 7; [a, b, o.x].join(',');",
+        "9,4,7",
+    );
 }
 
 #[cfg(feature = "compiler")]

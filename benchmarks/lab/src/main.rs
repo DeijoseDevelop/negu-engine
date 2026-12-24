@@ -404,7 +404,11 @@ fn compile_bytecode(
     source_file: &str,
     artifact: &Path,
 ) -> Option<(f64, u64)> {
-    let compile_bin = vendor.join(name).join(&engine.compile_bin);
+    let compile_bin = if engine.build == "cargo" {
+        engine_binary(name, engine)
+    } else {
+        vendor.join(name).join(&engine.compile_bin)
+    };
     if !compile_bin.exists() {
         log(&format!(
             "{name}: sin compilador de bytecode en {compile_bin:?}"
@@ -680,7 +684,7 @@ fn cmd_measure(engines: &BTreeMap<String, Engine>, selected: &[String]) -> io::R
                 None,
             );
 
-            if !engine.has_bytecode_pipeline() || engine.build == "cargo" {
+            if !engine.has_bytecode_pipeline() {
                 continue;
             }
             let artifact = bc_dir.join(format!("{name}-{workload}.{}", engine.bc_ext));

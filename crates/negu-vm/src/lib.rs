@@ -17,7 +17,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::Write;
 
-use negu_builtins::native;
+use negu_builtins::{BuiltinError, native};
 use negu_bytecode::{Constant, HandlerKind, VerifiedModule, op};
 use negu_gc::{FunctionTarget, HeapStats, NativeFnId, ObjectKind};
 use negu_runtime::{
@@ -128,6 +128,14 @@ macro_rules! vm_roots {
             iter_stack: &$s.iter_stack,
         }
     };
+}
+
+fn map_builtin_err(err: BuiltinError) -> VmError {
+    match err {
+        BuiltinError::Gc(g) => VmError::from(g),
+        BuiltinError::BudgetExceeded => VmError::BudgetExceeded,
+        BuiltinError::Throw(_, _) => VmError::TypeError,
+    }
 }
 
 impl<'a> Runner<'a> {
@@ -764,7 +772,7 @@ impl<'a> Runner<'a> {
                     &mut budget,
                     &vm_roots!(self),
                 )
-                .map_err(|_| VmError::OutOfMemory)?;
+                .map_err(map_builtin_err)?;
                 self.budget = budget;
                 Ok(Value::from_string(res))
             }
@@ -906,7 +914,7 @@ impl<'a> Runner<'a> {
                     &mut budget,
                     &vm_roots!(self),
                 )
-                .map_err(|_| VmError::TypeError)?;
+                .map_err(map_builtin_err)?;
                 self.budget = budget;
                 Ok(res)
             }
@@ -918,7 +926,7 @@ impl<'a> Runner<'a> {
                     arg0,
                     &mut budget,
                 )
-                .map_err(|_| VmError::TypeError)?;
+                .map_err(map_builtin_err)?;
                 self.budget = budget;
                 Ok(Value::from_string(
                     self.ctx.heap.alloc_str(&res, &vm_roots!(self))?,
@@ -1846,7 +1854,12 @@ impl<'a> Runner<'a> {
                 op::CALL => {
                     let base = read_reg(self.ctx, &mut pc)?;
                     let argc = read_u16w(self.ctx, &mut pc)? as usize;
-                    let args = self.regs[base..base + argc].to_vec();
+                    let end = base.checked_add(argc).ok_or(VmError::InvalidBytecode)?;
+                    let args = self
+                        .regs
+                        .get(base..end)
+                        .ok_or(VmError::InvalidBytecode)?
+                        .to_vec();
                     let callee = self.acc;
                     self.frames[top].pc = pc;
                     self.push_call(
@@ -1862,15 +1875,20 @@ impl<'a> Runner<'a> {
                     let r_callee = read_reg(self.ctx, &mut pc)?;
                     let r_recv = read_reg(self.ctx, &mut pc)?;
                     let argc = read_u16w(self.ctx, &mut pc)? as usize;
-                    let base = r_recv + 1;
-                    // Si el emisor alocó los args tras `r_callee`, leer en secuencia.
+                    let base = r_recv.checked_add(1).ok_or(VmError::InvalidBytecode)?;
                     let args_start = if base == r_callee {
-                        base + 1
+                        base.checked_add(1).ok_or(VmError::InvalidBytecode)?
                     } else {
-                        r_callee + 1
+                        r_callee.checked_add(1).ok_or(VmError::InvalidBytecode)?
                     };
-                    let _ = base;
-                    let args = self.regs[args_start..args_start + argc].to_vec();
+                    let end = args_start
+                        .checked_add(argc)
+                        .ok_or(VmError::InvalidBytecode)?;
+                    let args = self
+                        .regs
+                        .get(args_start..end)
+                        .ok_or(VmError::InvalidBytecode)?
+                        .to_vec();
                     let callee = self.regs[r_callee];
                     let recv = self.regs[r_recv];
                     self.frames[top].pc = pc;
@@ -1880,7 +1898,12 @@ impl<'a> Runner<'a> {
                 op::CONSTRUCT => {
                     let base = read_reg(self.ctx, &mut pc)?;
                     let argc = read_u16w(self.ctx, &mut pc)? as usize;
-                    let args = self.regs[base..base + argc].to_vec();
+                    let end = base.checked_add(argc).ok_or(VmError::InvalidBytecode)?;
+                    let args = self
+                        .regs
+                        .get(base..end)
+                        .ok_or(VmError::InvalidBytecode)?
+                        .to_vec();
                     let callee = self.acc;
                     self.frames[top].pc = pc;
                     self.push_call(callee, Value::UNDEFINED, &args, true, stop_depth)?;

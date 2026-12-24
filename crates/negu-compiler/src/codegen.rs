@@ -1832,37 +1832,62 @@ impl Compiler {
                     AssignOp::Ushr => Some(op::USHR),
                     AssignOp::And | AssignOp::Or | AssignOp::Nullish => None,
                 };
+                let log_jmp = match aop {
+                    AssignOp::And => Some(op::JMP_FALSE),
+                    AssignOp::Or => Some(op::JMP_TRUE),
+                    AssignOp::Nullish => Some(op::JMP_NULLISH),
+                    _ => None,
+                };
                 match &left.kind {
                     ExprKind::Ident(name) => {
-                        if let Some(code) = bop {
-                            let lhs_reg = self.fns[fn_idx].alloc_reg()?;
+                        if let Some(jmp_op) = log_jmp {
                             self.emit_load_binding(fn_idx, name)?;
-                            self.fns[fn_idx].emit_reg_op(op::STA, lhs_reg);
+                            let skip = self.fns[fn_idx].emit_jump(jmp_op);
                             self.emit_expr(fn_idx, right)?;
-                            self.fns[fn_idx].emit_reg_op(code, lhs_reg);
-                            self.fns[fn_idx].free_to(lhs_reg);
+                            self.emit_store_binding(fn_idx, name)?;
+                            let end = self.fns[fn_idx].pc();
+                            self.fns[fn_idx].patch_jump(skip, end);
                         } else {
-                            self.emit_expr(fn_idx, right)?;
+                            if let Some(code) = bop {
+                                let lhs_reg = self.fns[fn_idx].alloc_reg()?;
+                                self.emit_load_binding(fn_idx, name)?;
+                                self.fns[fn_idx].emit_reg_op(op::STA, lhs_reg);
+                                self.emit_expr(fn_idx, right)?;
+                                self.fns[fn_idx].emit_reg_op(code, lhs_reg);
+                                self.fns[fn_idx].free_to(lhs_reg);
+                            } else {
+                                self.emit_expr(fn_idx, right)?;
+                            }
+                            self.emit_store_binding(fn_idx, name)?;
                         }
-                        self.emit_store_binding(fn_idx, name)?;
                     }
                     ExprKind::Member { object, property } => {
                         let obj_reg = self.fns[fn_idx].alloc_reg()?;
                         let atom = self.atoms.intern_str(property)?;
                         self.emit_expr(fn_idx, object)?;
                         self.fns[fn_idx].emit_reg_op(op::STA, obj_reg);
-                        if let Some(code) = bop {
-                            let lhs_reg = self.fns[fn_idx].alloc_reg()?;
+                        if let Some(jmp_op) = log_jmp {
                             self.fns[fn_idx].emit_reg_op(op::LDA, obj_reg);
                             self.fns[fn_idx].emit_u16_idx_op(op::GET_PROP, atom);
-                            self.fns[fn_idx].emit_reg_op(op::STA, lhs_reg);
+                            let skip = self.fns[fn_idx].emit_jump(jmp_op);
                             self.emit_expr(fn_idx, right)?;
-                            self.fns[fn_idx].emit_reg_op(code, lhs_reg);
-                            self.fns[fn_idx].free_to(lhs_reg);
+                            self.fns[fn_idx].emit_reg_atom(op::SET_PROP, obj_reg, atom);
+                            let end = self.fns[fn_idx].pc();
+                            self.fns[fn_idx].patch_jump(skip, end);
                         } else {
-                            self.emit_expr(fn_idx, right)?;
+                            if let Some(code) = bop {
+                                let lhs_reg = self.fns[fn_idx].alloc_reg()?;
+                                self.fns[fn_idx].emit_reg_op(op::LDA, obj_reg);
+                                self.fns[fn_idx].emit_u16_idx_op(op::GET_PROP, atom);
+                                self.fns[fn_idx].emit_reg_op(op::STA, lhs_reg);
+                                self.emit_expr(fn_idx, right)?;
+                                self.fns[fn_idx].emit_reg_op(code, lhs_reg);
+                                self.fns[fn_idx].free_to(lhs_reg);
+                            } else {
+                                self.emit_expr(fn_idx, right)?;
+                            }
+                            self.fns[fn_idx].emit_reg_atom(op::SET_PROP, obj_reg, atom);
                         }
-                        self.fns[fn_idx].emit_reg_atom(op::SET_PROP, obj_reg, atom);
                         self.fns[fn_idx].free_to(obj_reg);
                     }
                     ExprKind::Index { object, index } => {
@@ -1872,18 +1897,28 @@ impl Compiler {
                         self.fns[fn_idx].emit_reg_op(op::STA, obj_reg);
                         self.emit_expr(fn_idx, index)?;
                         self.fns[fn_idx].emit_reg_op(op::STA, idx_reg);
-                        if let Some(code) = bop {
-                            let lhs_reg = self.fns[fn_idx].alloc_reg()?;
+                        if let Some(jmp_op) = log_jmp {
                             self.fns[fn_idx].emit_reg_op(op::LDA, idx_reg);
                             self.fns[fn_idx].emit_reg_op(op::GET_ELEM, obj_reg);
-                            self.fns[fn_idx].emit_reg_op(op::STA, lhs_reg);
+                            let skip = self.fns[fn_idx].emit_jump(jmp_op);
                             self.emit_expr(fn_idx, right)?;
-                            self.fns[fn_idx].emit_reg_op(code, lhs_reg);
-                            self.fns[fn_idx].free_to(lhs_reg);
+                            self.fns[fn_idx].emit_reg_reg(op::SET_ELEM, obj_reg, idx_reg);
+                            let end = self.fns[fn_idx].pc();
+                            self.fns[fn_idx].patch_jump(skip, end);
                         } else {
-                            self.emit_expr(fn_idx, right)?;
+                            if let Some(code) = bop {
+                                let lhs_reg = self.fns[fn_idx].alloc_reg()?;
+                                self.fns[fn_idx].emit_reg_op(op::LDA, idx_reg);
+                                self.fns[fn_idx].emit_reg_op(op::GET_ELEM, obj_reg);
+                                self.fns[fn_idx].emit_reg_op(op::STA, lhs_reg);
+                                self.emit_expr(fn_idx, right)?;
+                                self.fns[fn_idx].emit_reg_op(code, lhs_reg);
+                                self.fns[fn_idx].free_to(lhs_reg);
+                            } else {
+                                self.emit_expr(fn_idx, right)?;
+                            }
+                            self.fns[fn_idx].emit_reg_reg(op::SET_ELEM, obj_reg, idx_reg);
                         }
-                        self.fns[fn_idx].emit_reg_reg(op::SET_ELEM, obj_reg, idx_reg);
                         self.fns[fn_idx].free_to(obj_reg);
                     }
                     _ => {

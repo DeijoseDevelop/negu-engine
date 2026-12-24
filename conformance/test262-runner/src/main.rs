@@ -171,6 +171,46 @@ fn cmd_setup() -> Result<(), String> {
     Ok(())
 }
 
+fn load_toml_array(path: &Path, key: &str) -> Result<Vec<String>, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("{path:?}: {e}"))?;
+    let mut out = Vec::new();
+    let mut in_array = false;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if !in_array {
+            if let Some((k, rest)) = line.split_once('=')
+                && k.trim() == key
+            {
+                let v = rest.trim();
+                if let Some(after) = v.strip_prefix('[') {
+                    if let Some(inner) = after.strip_suffix(']') {
+                        for item in inner.split(',') {
+                            let s = item.trim().trim_matches(['"', '\'']);
+                            if !s.is_empty() {
+                                out.push(s.to_string());
+                            }
+                        }
+                        return Ok(out);
+                    }
+                    in_array = true;
+                }
+            }
+            continue;
+        }
+        if line.starts_with(']') {
+            break;
+        }
+        let s = line.trim_end_matches(',').trim().trim_matches(['"', '\'']);
+        if !s.is_empty() {
+            out.push(s.to_string());
+        }
+    }
+    Ok(out)
+}
+
 fn cmd_run(filter: Option<&str>, json_out: Option<&str>) -> Result<(), String> {
     let vendor = PathBuf::from("conformance/vendor/test262");
     if !vendor.join("test").exists() {
@@ -182,49 +222,9 @@ fn cmd_run(filter: Option<&str>, json_out: Option<&str>) -> Result<(), String> {
     let assert_js = fs::read_to_string(vendor.join("harness/assert.js")).unwrap_or_default();
     let base_harness = format!("{sta}\n{assert_js}\n");
 
-    let unsupported = [
-        "BigInt",
-        "Symbol",
-        "Proxy",
-        "Reflect",
-        "Map",
-        "Set",
-        "WeakMap",
-        "WeakSet",
-        "Promise",
-        "async-functions",
-        "async-iteration",
-        "generators",
-        "Intl",
-        "SharedArrayBuffer",
-        "Atomics",
-        "TypedArray",
-        "ArrayBuffer",
-        "DataView",
-        "class-fields-private",
-        "class-static-fields-private",
-        "class-methods-private",
-        "class-static-block",
-    ];
-    let dirs = [
-        "language/comments",
-        "language/identifiers",
-        "language/literals",
-        "language/types",
-        "language/expressions",
-        "language/statements",
-        "language/block-scope",
-        "language/function-code",
-        "built-ins/Object",
-        "built-ins/Function",
-        "built-ins/Array",
-        "built-ins/String",
-        "built-ins/Number",
-        "built-ins/Boolean",
-        "built-ins/Math",
-        "built-ins/Error",
-        "built-ins/JSON",
-    ];
+    let cfg_path = Path::new("conformance/test262.toml");
+    let dirs = load_toml_array(cfg_path, "dirs")?;
+    let unsupported = load_toml_array(cfg_path, "unsupported_features")?;
 
     let engine = Engine::builder()
         .instruction_budget(200_000)
@@ -242,9 +242,9 @@ fn cmd_run(filter: Option<&str>, json_out: Option<&str>) -> Result<(), String> {
             continue;
         }
         let mut files = Vec::new();
-        collect_js_files(&vendor.join("test").join(d), &mut files);
+        collect_js_files(&vendor.join("test").join(&d), &mut files);
         files.sort();
-        let st = by_dir.entry(d.to_string()).or_default();
+        let st = by_dir.entry(d).or_default();
         for path in files {
             let Ok(src) = fs::read_to_string(&path) else {
                 st.skipped += 1;
@@ -256,7 +256,7 @@ fn cmd_run(filter: Option<&str>, json_out: Option<&str>) -> Result<(), String> {
                 || fm
                     .features
                     .iter()
-                    .any(|f| unsupported.contains(&f.as_str()))
+                    .any(|f| unsupported.iter().any(|u| u == f))
             {
                 st.skipped += 1;
                 total.skipped += 1;
@@ -343,5 +343,20 @@ fn main() -> ExitCode {
             eprintln!("negu-test262: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loads_dirs_and_features_from_test262_toml() {
+        let path = Path::new("../test262.toml");
+        let dirs = load_toml_array(path, "dirs").unwrap();
+        let unsupported = load_toml_array(path, "unsupported_features").unwrap();
+        assert!(dirs.iter().any(|d| d == "built-ins/Array"));
+        assert!(unsupported.iter().any(|f| f == "BigInt"));
+        assert!(unsupported.iter().any(|f| f == "regexp-lookbehind"));
     }
 }

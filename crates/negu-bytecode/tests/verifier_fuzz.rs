@@ -206,3 +206,30 @@ fn rejects_bad_upvalues_and_section_overlap() {
         VerifyError::SectionOverlap
     );
 }
+
+#[test]
+fn rejects_call_argument_range_past_frame_size() {
+    let mut bad_call = sample_valid_module();
+    bad_call.code = vec![op::CALL, 0, 5, op::RET];
+    bad_call.functions[0].code_len = bad_call.code.len() as u32;
+    bad_call.functions[0].frame_size = 2;
+    bad_call.functions[0].exc_count = 0;
+    bad_call.exceptions.clear();
+    let bytes = encode(&bad_call).unwrap();
+    assert_eq!(
+        decode_and_verify(&bytes).unwrap_err(),
+        VerifyError::InvalidRegisterIndex
+    );
+
+    let mut bad_method = sample_valid_module();
+    bad_method.code = vec![op::CALL_METHOD, 1, 0, 2, op::RET];
+    bad_method.functions[0].code_len = bad_method.code.len() as u32;
+    bad_method.functions[0].frame_size = 3;
+    bad_method.functions[0].exc_count = 0;
+    bad_method.exceptions.clear();
+    let bytes = encode(&bad_method).unwrap();
+    assert_eq!(
+        decode_and_verify(&bytes).unwrap_err(),
+        VerifyError::InvalidRegisterIndex
+    );
+}

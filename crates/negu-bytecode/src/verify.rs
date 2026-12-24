@@ -641,6 +641,10 @@ fn verify_function_code(
             return Err(VerifyError::Truncated);
         }
 
+        let mut regs: [u16; 3] = [0; 3];
+        let mut reg_count = 0usize;
+        let mut count_val: Option<u16> = None;
+
         for &kind in s.operands {
             match kind {
                 OperandKind::ImmI8 | OperandKind::FlagsU8 => {
@@ -651,9 +655,13 @@ fn verify_function_code(
                     if r >= func.frame_size {
                         return Err(VerifyError::InvalidRegisterIndex);
                     }
+                    if reg_count < regs.len() {
+                        regs[reg_count] = r;
+                        reg_count += 1;
+                    }
                 }
                 OperandKind::Count => {
-                    let _ = read_widenable_u16(code, &mut pc, wide)?;
+                    count_val = Some(read_widenable_u16(code, &mut pc, wide)?);
                 }
                 OperandKind::UpvalIdx => {
                     let u = read_widenable_u16(code, &mut pc, wide)?;
@@ -685,6 +693,35 @@ fn verify_function_code(
                     pc += 4;
                     jumps.push(target);
                 }
+            }
+        }
+
+        // Validar que el rango contiguo de argumentos cabe en `frame_size`.
+        if let Some(argc) = count_val {
+            let args_start = match opcode {
+                op::CALL | op::CONSTRUCT => regs[0],
+                op::CALL_METHOD => {
+                    let r_callee = regs[0];
+                    let r_recv = regs[1];
+                    let base = r_recv
+                        .checked_add(1)
+                        .ok_or(VerifyError::InvalidRegisterIndex)?;
+                    if base == r_callee {
+                        base.checked_add(1)
+                            .ok_or(VerifyError::InvalidRegisterIndex)?
+                    } else {
+                        r_callee
+                            .checked_add(1)
+                            .ok_or(VerifyError::InvalidRegisterIndex)?
+                    }
+                }
+                _ => 0,
+            };
+            let args_end = args_start
+                .checked_add(argc)
+                .ok_or(VerifyError::InvalidRegisterIndex)?;
+            if args_end > func.frame_size {
+                return Err(VerifyError::InvalidRegisterIndex);
             }
         }
         last_opcode = opcode;
