@@ -1,0 +1,233 @@
+# AGENTS.md — Negu Engine
+
+Guía operativa para cualquier agente o persona que desarrolle en este
+repositorio. Su propósito es que el proyecto llegue a su objetivo final: un
+motor ECMAScript modular, verificable y embebible escrito en Rust, conforme a
+la especificación técnica de arquitectura v4.0 (PDF en la raíz del repo).
+
+**Regla de oro:** la especificación v4.0 es la fuente de verdad. Si este
+documento y la especificación divergen, gana la especificación y se corrige
+este archivo.
+
+---
+
+## 1. Identidad y criterio de éxito
+
+- Negu Engine es una biblioteca embebible y un motor ECMAScript independiente.
+  Lema arquitectónico: *Efficiency by architecture — Modular, Embeddable,
+  Portable*.
+- El éxito se demuestra con ventajas **reproducibles, estadísticamente
+  significativas y auditables** bajo el laboratorio comparativo. Está
+  prohibido declarar superioridad (rendimiento, memoria, arranque) sin
+  medición publicada.
+- El motor es independiente del host: sin DOM, sin APIs de Node.js, sin
+  sockets, sin sistema de archivos en el núcleo. Toda interacción externa
+  entra por capacidades explícitas inyectadas por el host.
+
+## 2. Estado actual (actualizar al cambiar)
+
+Versión 0.1.0 — esqueleto funcional del workspace.
+
+Existe: pipeline end-to-end mínimo (fuente → compilador provisional →
+representación en memoria → VM provisional → CLI), presupuesto de
+instrucciones por instancia, 3 pruebas unitarias.
+
+**No existe todavía** (no fingir que existe):
+
+- Parser real de ECMAScript (el "compilador" actual solo acepta sumas de
+  enteros; es un andamiaje, no un frontend).
+- Formato `.nbc` serializado, verificador ni loader.
+- Heap administrado, GC, shapes, strings, builtins.
+- ABI C (`negu.h` / `libnegu`), jobs/microtasks, capacidades.
+- AOT, JIT, conformidad Test262.
+
+## 3. Invariantes arquitectónicos (no negociables)
+
+1. **Flujo de dependencias unidireccional:**
+   `negu-compiler` → `negu-bytecode` → `negu-vm` → `negu-runtime`.
+   `negu-engine` es la única fachada pública. Ninguna capa inferior puede
+   depender de una superior. Los crates `negu-gc` y `negu-builtins` cuelgan
+   del runtime, nunca del compilador.
+2. **Núcleo `no_std` + `alloc`:** `negu-runtime`, `negu-vm`, `negu-bytecode`,
+   `negu-gc` y `negu-builtins` no usan `std`. Solo `negu-compiler`,
+   `negu-cli` y `negu-ffi` (en su frontera) pueden usar `std`. Verificar con
+   `cargo check -p negu-engine --no-default-features --target wasm32-unknown-unknown`.
+3. **El bytecode no depende del layout de structs de Rust.** Cuando exista
+   `.nbc`, su formato se define en bytes, no con `#[repr(Rust)]` serializado.
+4. **Compilador separable del runtime:** `negu-engine` compila sin
+   `negu-compiler` (feature `compiler` opcional).
+5. **Perfil semántico ≠ backend de ejecución:** Negu Nano/Core/Full/
+   Performance son configuraciones del mismo núcleo, no forks. Las features
+   de Cargo son aditivas; prohibidas las combinaciones implícitamente
+   excluyentes.
+6. **`unsafe` denegado por defecto** (`unsafe_code = "deny"` a nivel
+   workspace). Cuando GC/VM/FFI lo necesiten, se habilita por crate con
+   justificación en un ADR, aislamiento en módulos pequeños y revisión de
+   cada bloque.
+7. **Cero dependencias innecesarias.** El workspace actual tiene cero
+   dependencias externas. Cada dependencia nueva exige ADR con alternativas
+   evaluadas y coste de tamaño binario medido.
+8. **El host controla el bucle de eventos.** El motor mantiene la cola de
+   microtasks ECMAScript; el host decide cuándo drenarla (`poll_jobs`).
+
+## 4. Disciplina de ADR — obligatoria
+
+**Toda funcionalidad nueva, decisión arquitectónica, cambio de formato,
+dependencia nueva o desviación de la especificación requiere un ADR antes
+de fusionarse.** Los experimentos pueden vivir en ramas sin ADR, pero no
+entran a la rama principal sin él.
+
+### Ubicación y ciclo de vida
+
+- Archivos: `docs/adr/NNNN-titulo-kebab-case.md` (numeración correlativa,
+  nunca se reutiliza un número).
+- Plantilla obligatoria: `docs/adr/0000-plantilla.md`.
+- Estados: `propuesto` → `aceptado` | `rechazado`. Un ADR aceptado solo se
+  invalida mediante otro ADR que lo marque como `reemplazado por ADR-NNNN`.
+  Los ADRs no se borran ni se reescriben sustancialmente.
+
+### Commit de ADR — regla estricta
+
+Cada ADR se fusiona en **su propio commit dedicado** (puede incluir el código
+que lo implementa si forma parte de la misma unidad lógica, pero el mensaje
+es solo del ADR y su decisión). Ese commit va **sin marca de agua de ningún
+tipo**: prohibido `Generated with ...`, `Co-Authored-By`, referencias a
+herramientas de IA, pies de página automáticos o cualquier otra firma
+añadida. El mensaje sigue el formato:
+
+```
+ADR-NNNN: título de la decisión
+```
+
+Opcionalmente con un cuerpo en prosa que explique el *por qué*, escrito como
+parte del mensaje — nunca como firma.
+
+### Contenido mínimo exigido
+
+1. **Contexto** — qué fuerza la decisión, con referencias a la
+   especificación (sección) cuando aplique.
+2. **Opciones consideradas** — al menos dos, con compromisos explícitos.
+3. **Decisión** — qué se adopta y qué queda explícitamente descartado.
+4. **Evidencia** — para decisiones de rendimiento o memoria: mediciones
+   reproducibles (metodología de la sección 5 del laboratorio). Si la
+   decisión es provisional a falta de datos, decirlo y anotar qué
+   experimento la resolverá.
+5. **Consecuencias** — qué se vuelve más fácil, más difícil o imposible.
+
+### Decisiones abiertas que la especificación exige resolver por ADR
+
+(sección 24 del documento v4.0 — tachar aquí solo cuando exista el ADR)
+
+- [ ] ISA virtual definitiva (pila vs. registros vs. acumulador) — Fase 1.
+- [ ] Referencias de heap: handles indexados vs. punteros comprimidos.
+- [ ] Codificación interna de strings (UTF-8, UTF-16, ropes, compartición).
+- [ ] Backend AOT: Cranelift vs. LLVM — Fase 6.
+- [ ] Política de evolución del GC.
+- [ ] Alcance exacto de `Intl`.
+- [ ] Formato binario de `.nbc` y su política de versionado.
+- [ ] Versionado de la ABI C (`libnegu`).
+
+## 5. Roadmap y puertas de fase
+
+Fases de la especificación (sección 23). **No se inicia una fase sin cerrar
+la puerta de salida de la anterior:**
+
+| Fase | Entregable de salida |
+|------|----------------------|
+| 0 | Laboratorio comparativo reproducible (QuickJS-ng, Hermes, referencias fijadas) |
+| 1 | Tres prototipos de VM + Compact64; decisión de ISA basada en datos |
+| 2 | Heap, GC mark-and-sweep preciso, shapes, strings, builtins base, OOM |
+| 3 | Frontend completo, `.nbc` verificable, closures, excepciones, Test262 inicial |
+| 4 | ABI C estable, CLI completo, soporte P0 (Linux/Windows/macOS) |
+| 5+ | Conformidad moderna, T1 adaptativo, SDK multi-lenguaje |
+
+**Regla estricta de la especificación:** no iniciar T3 (optimizing JIT) sin
+semántica T0/T1 estable y evidencia empírica de necesidad. T0 (intérprete)
+es la semántica de referencia y oráculo de todas las pruebas diferenciales.
+
+## 6. Verificación obligatoria antes de cada commit
+
+Ejecutar desde la raíz y en este orden; todo debe pasar:
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo check -p negu-engine --no-default-features --target wasm32-unknown-unknown
+cargo build --workspace
+```
+
+Reglas adicionales:
+
+- Toda corrección de bug empieza con un test que falla y demuestra el bug.
+- Todo cambio que afecte a rendimiento o memoria incluye medición
+  antes/después en `benchmarks/results/` o justificación de por qué no aplica.
+- El núcleo `no_std` se verifica también para `wasm32-unknown-unknown`
+  porque es el target más restrictivo instalado; no implica soporte WASI.
+
+## 7. Disciplina de medición (laboratorio)
+
+Cuando el laboratorio exista, toda cifra publicable cumple el protocolo de la
+sección 21 de la especificación:
+
+- Commit exacto, versión de `rustc`/clang/msvc, flags de optimización, CPU,
+  SO y carga de trabajo, publicados junto al resultado.
+- Mediana, dispersión, p95/p99 y datos crudos; nunca una sola media.
+- Fuente contra fuente y precompilado contra precompilado; nunca mezclar
+  arquitecturas en una cifra agregada.
+- Tamaño de biblioteca estática/dinámica, binario CLI y artefactos de
+  bytecode se reportan por separado.
+
+## 8. Convenciones de código
+
+- **Idioma:** identificadores de código en inglés; documentación, mensajes
+  de usuario y ADRs en español (la especificación es en español).
+- **Errores:** un enum de error por crate, sin `unwrap`/`expect` en código
+  de biblioteca; `panic!` solo por invariantes internos imposibles. En la
+  frontera FFI, todo pánico se captura (`catch_unwind`) — nunca cruza la ABI.
+- **Comentarios:** solo para el *por qué* no evidente (invariantes de
+  memoria, semántica ECMA-262 concreta, compromisos de seguridad). Nunca
+  para narrar lo que el código ya dice.
+- **Nombres:** crates con prefijo `negu-`; símbolos de la futura ABI C con
+  prefijo `negu_`; punteros opacos `NeguEngine*`, `NeguContext*`, `NeguValue`.
+- **Compacto y sin ruido:** colapsar ramas duplicadas, evitar anidación
+  innecesaria, reutilizar abstracciones existentes antes de crear nuevas.
+
+## 9. Prohibiciones explícitas
+
+- Incorporar DOM, APIs de Node.js, fs, sockets o el reconciler de Elur al
+  motor. El acoplamiento a Elur Universal va en adaptadores externos.
+- Exponer direcciones físicas fijas de objetos del heap a través de FFI.
+- Serializar bytecode sin pasar por el verificador en el lado del cargador.
+- Compartir objetos JS mutables entre instancias sin protocolo explícito
+  de serialización o transferencia.
+- Afirmar conformidad ECMAScript citando pruebas unitarias: la conformidad
+  se mide exclusivamente con Test262 desglosado por característica.
+- Activar `negu-jit` o `negu-aot` en un perfil por defecto.
+- Modificar los archivos bajo `docs/adr/` ya aceptados, salvo para marcar
+  su estado como reemplazado.
+
+## 10. Definición de "terminado" para una funcionalidad
+
+Una funcionalidad solo se considera completa cuando cumple **todo**:
+
+1. ADR aceptado en `docs/adr/` (si introduce decisión, formato o feature).
+2. Implementación con pruebas que fallarían sin ella.
+3. Los cinco comandos de la sección 6 pasan.
+4. Si toca el núcleo: verificación `no_std` incluida.
+5. Si afecta a rendimiento/memoria/tamaño: medición documentada.
+6. README y sección 2 de este archivo actualizados si cambia lo visible.
+7. Ninguna afirmación sin evidencia añadida a la documentación.
+
+## 11. Git
+
+- Commits pequeños y atómicos; mensaje enfocado en el *por qué*, en español.
+- **Ningún commit lleva marca de agua**: prohibido `Generated with ...`,
+  `Co-Authored-By`, menciones a herramientas de IA o firmas automáticas.
+  La autoría técnica la registra el propio ADR, no el pie del commit.
+  (Ver sección 4 para el formato estricto de los commits de ADR.)
+- No hacer push salvo petición explícita del usuario.
+- No reescribir historia publicada ni usar force-push.
+- `target/` y `benchmarks/results/` están ignorados; los datos crudos de
+  mediciones citadas en ADRs se archivan fuera del repo o en artefactos,
+  nunca en git.
