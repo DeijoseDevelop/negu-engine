@@ -60,10 +60,3 @@ dependencies = [
  "negu-bytecode",
  "negu-runtime",
 ]
-
-[[package]]
-name = "negu-vm-bench"
-version = "0.1.0"
-dependencies = [
- "negu-vm",
-]

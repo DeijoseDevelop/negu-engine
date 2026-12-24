@@ -35,19 +35,21 @@ mod tests {
 
     use super::*;
     use alloc::boxed::Box;
+    use negu_bytecode::op;
 
     #[test]
     fn run_works_without_compiler_feature() {
         let program = Program {
-            first: 1.0,
-            additions: Box::new([2.0]),
+            code: Box::new([op::LDI8, 1, op::STA, 0, op::LDI8, 2, op::ADD, 0, op::RET]),
+            constants: Box::new([]),
+            frame_size: 1,
         };
         assert_eq!(
-            Engine::new(1).run(&program).err(),
+            Engine::new(4).run(&program).err(),
             Some(Error::BudgetExceeded)
         );
         assert_eq!(
-            Engine::new(2).run(&program).ok().and_then(Value::as_number),
+            Engine::new(5).run(&program).ok().and_then(Value::as_number),
             Some(3.0)
         );
     }
@@ -55,7 +57,7 @@ mod tests {
     #[cfg(feature = "compiler")]
     #[test]
     fn numeric_addition_uses_left_to_right_number_semantics() {
-        let engine = Engine::new(3);
+        let engine = Engine::new(16);
         assert_eq!(
             engine.eval(" 1 + 2;\n").ok().and_then(Value::as_number),
             Some(3.0)
@@ -85,11 +87,11 @@ mod tests {
     fn shared_program_respects_each_instance_budget() {
         let program = negu_compiler::compile("1 + 2").unwrap();
         assert_eq!(
-            Engine::new(1).run(&program).err(),
+            Engine::new(4).run(&program).err(),
             Some(Error::BudgetExceeded)
         );
         assert_eq!(
-            Engine::new(2).run(&program).ok().and_then(Value::as_number),
+            Engine::new(5).run(&program).ok().and_then(Value::as_number),
             Some(3.0)
         );
     }

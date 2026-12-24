@@ -25,11 +25,12 @@ limita las operaciones de la VM, no la lectura del archivo ni la compilación.
 
 - `negu-cli` gestiona archivos y salida. `negu-engine` ofrece `Engine::eval`
   para código fuente y `Engine::run` para programas en memoria.
-- `negu-compiler` produce la representación provisional de `negu-bytecode`.
-  No hay todavía lector, verificador ni archivos `.nbc`.
-- `negu-vm` ejecuta el programa con valores de `negu-runtime`. Para comprobar
-  el núcleo `no_std` con `alloc` sin compilador, usa
-  `cargo check -p negu-engine --no-default-features`.
+- `negu-compiler` emite bytecode de acumulador en memoria (`negu-bytecode`,
+  ADR-0007). No hay todavía lector, verificador ni archivos `.nbc`.
+- `negu-vm` ejecuta ese bytecode de acumulador sobre valores `Compact64` de
+  `negu-runtime` (ADR-0005). Para comprobar el núcleo `no_std` con `alloc`
+  sin compilador, usa
+  `cargo check -p negu-engine --no-default-features --target wasm32-unknown-unknown`.
 - `negu-gc`, `negu-builtins` y `negu-ffi` reservan los límites de módulos
   futuros. `backends/` queda fuera de la compilación.
 
@@ -51,6 +52,8 @@ el flujo de ejecución; no mide rendimiento.
 
 ## Siguiente hito
 
-Fase 1: prototipos de VM de pila, registros y acumulador más la
-representación Compact64, con decisión de ISA basada en datos medidos
-con el laboratorio (ADR pendiente).
+Fase 2: heap con handles indexados (`ADR-0006`), GC mark-and-sweep preciso
+(`negu-gc`), shapes, strings, builtins base (`negu-builtins`) y manejo
+controlado de OOM. Las decisiones de Fase 1 están registradas en
+`ADR-0005` (`Compact64`), `ADR-0006` (handles indexados) y `ADR-0007`
+(VM de acumulador).

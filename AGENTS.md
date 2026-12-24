@@ -26,23 +26,27 @@ este archivo.
 
 ## 2. Estado actual (actualizar al cambiar)
 
-Versión 0.1.0 — esqueleto funcional del workspace + laboratorio de Fase 0.
+Versión 0.1.0 — Fase 0 y Fase 1 cerradas (laboratorio + `Compact64` +
+handles indexados + VM de acumulador).
 
 Existe: pipeline end-to-end mínimo (fuente → compilador provisional →
-representación en memoria → VM provisional → CLI), presupuesto de
-instrucciones por instancia, pruebas unitarias (incluyendo verificación sin
-feature `compiler`), y el laboratorio comparativo reproducible `negu-lab`
-(ADR-0002, ADR-0003, ADR-0004) con QuickJS-ng, Static Hermes y MicroQuickJS
-fijados, cero dependencias externas y cero `unsafe` en Rust, medición de RSS
-vía `rss-run`, paridad `-O3 -DNDEBUG`, doble dimensión fuente/precompilado y
-validación cruzada estricta de salidas.
+bytecode de acumulador en memoria → VM de acumulador sobre `Compact64` →
+CLI), presupuesto de instrucciones por instancia, pruebas unitarias
+(incluyendo verificación sin feature `compiler`), el laboratorio comparativo
+reproducible `negu-lab` (ADR-0002, ADR-0003, ADR-0004) con QuickJS-ng,
+Static Hermes y MicroQuickJS fijados, cero dependencias externas y cero
+`unsafe` en Rust, medición de RSS vía `rss-run`, paridad `-O3 -DNDEBUG`,
+doble dimensión fuente/precompilado, validación cruzada estricta de salidas,
+y las decisiones de Fase 1 cerradas: `Compact64` (`ADR-0005`), handles
+indexados `handle_raw` (`ADR-0006`) e ISA de acumulador estilo V8 Ignition
+(`ADR-0007`).
 
 **No existe todavía** (no fingir que existe):
 
 - Parser real de ECMAScript (el "compilador" actual solo acepta sumas de
   enteros; es un andamiaje, no un frontend).
 - Formato `.nbc` serializado, verificador ni loader.
-- Heap administrado, GC, shapes, strings, builtins.
+- Heap administrado, GC mark-and-sweep, shapes, strings, builtins.
 - ABI C (`negu.h` / `libnegu`), jobs/microtasks, capacidades.
 - AOT, JIT, conformidad Test262.
 
