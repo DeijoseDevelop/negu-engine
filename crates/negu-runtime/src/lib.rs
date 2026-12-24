@@ -8,6 +8,38 @@
 //! canonicalizar cualquier NaN entrante. Cero `unsafe`: solo `to_bits`/`from_bits`.
 #![no_std]
 
+pub mod atom;
+pub mod shape;
+pub mod string;
+
+pub use atom::{AtomId, AtomTable};
+pub use shape::{
+    DICT_THRESHOLD, INLINE_SLOTS, PropertyAttrs, PropertyDescriptor, Shape, ShapeId, ShapeTable,
+};
+pub use string::{JsString, format_number_js};
+
+/// Clases estándar de error ECMAScript (capa 1, especificación §15).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JsErrorKind {
+    Error,
+    TypeError,
+    RangeError,
+    SyntaxError,
+    ReferenceError,
+}
+
+impl JsErrorKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Error => "Error",
+            Self::TypeError => "TypeError",
+            Self::RangeError => "RangeError",
+            Self::SyntaxError => "SyntaxError",
+            Self::ReferenceError => "ReferenceError",
+        }
+    }
+}
+
 pub const CANONICAL_NAN_BITS: u64 = 0x7ff8_0000_0000_0000;
 const TAG_BASE: u64 = 0xfff8_0000_0000_0000;
 const TAG_MASK: u64 = 0xffff_0000_0000_0000;

@@ -1,0 +1,183 @@
+//! Tabla de átomos internados (`AtomId(u32)`) para nombres de propiedades y
+//! símbolos estáticos (`ADR-0008`, especificación §15 y §19).
+
+extern crate alloc;
+
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::string::JsString;
+
+/// Identificador opaco de 32 bits de una cadena internada.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct AtomId(pub u32);
+
+/// Átomos predefinidos de capa 1 (los índices coinciden con el orden en
+/// `AtomTable::with_builtins`).
+pub mod well_known {
+    use super::AtomId;
+
+    pub const LENGTH: AtomId = AtomId(0);
+    pub const PROTOTYPE: AtomId = AtomId(1);
+    pub const CONSTRUCTOR: AtomId = AtomId(2);
+    pub const PROTO: AtomId = AtomId(3);
+    pub const MESSAGE: AtomId = AtomId(4);
+    pub const NAME: AtomId = AtomId(5);
+    pub const VALUE: AtomId = AtomId(6);
+    pub const TO_STRING: AtomId = AtomId(7);
+    pub const VALUE_OF: AtomId = AtomId(8);
+    pub const HAS_OWN_PROPERTY: AtomId = AtomId(9);
+    pub const CALL: AtomId = AtomId(10);
+    pub const APPLY: AtomId = AtomId(11);
+    pub const EMPTY: AtomId = AtomId(12);
+
+    pub const ALL: [&str; 13] = [
+        "length",
+        "prototype",
+        "constructor",
+        "__proto__",
+        "message",
+        "name",
+        "value",
+        "toString",
+        "valueOf",
+        "hasOwnProperty",
+        "call",
+        "apply",
+        "",
+    ];
+}
+
+#[inline]
+pub fn fnv1a_utf16(units: &[u16]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &u in units {
+        hash ^= u as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+#[inline]
+pub fn fnv1a_bytes(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+/// Tabla de átomos `no_std` sin dependencias externas.
+///
+/// Soporta internado por contenido exacto `JsString` (incluyendo *lone
+/// surrogates* UTF-16) y consulta por `&str`.
+#[derive(Debug, Default)]
+pub struct AtomTable {
+    entries: Vec<JsString>,
+    by_hash: BTreeMap<u64, Vec<AtomId>>,
+    static_count: usize,
+}
+
+impl AtomTable {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_builtins() -> Self {
+        let mut table = Self::new();
+        for name in well_known::ALL {
+            table.intern_str(name);
+        }
+        table.static_count = table.entries.len();
+        table
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    pub fn static_count(&self) -> usize {
+        self.static_count
+    }
+
+    #[inline]
+    pub fn get(&self, id: AtomId) -> Option<&JsString> {
+        self.entries.get(id.0 as usize)
+    }
+
+    pub fn get_utf8_lossy(&self, id: AtomId) -> Option<String> {
+        self.get(id).map(JsString::to_utf8_lossy)
+    }
+
+    pub fn intern_str(&mut self, text: &str) -> AtomId {
+        self.intern_js(JsString::from_utf8(text))
+    }
+
+    pub fn intern_js(&mut self, s: JsString) -> AtomId {
+        let hash = s.hash_fnv1a();
+        if let Some(bucket) = self.by_hash.get(&hash) {
+            for &id in bucket {
+                if self.entries[id.0 as usize] == s {
+                    return id;
+                }
+            }
+        }
+        let id = AtomId(self.entries.len() as u32);
+        self.entries.push(s);
+        self.by_hash.entry(hash).or_default().push(id);
+        id
+    }
+
+    pub fn lookup_str(&self, text: &str) -> Option<AtomId> {
+        let needle = JsString::from_utf8(text);
+        self.lookup_js(&needle)
+    }
+
+    pub fn lookup_js(&self, s: &JsString) -> Option<AtomId> {
+        let hash = s.hash_fnv1a();
+        let bucket = self.by_hash.get(&hash)?;
+        bucket
+            .iter()
+            .copied()
+            .find(|&id| self.entries[id.0 as usize] == *s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtins_match_well_known_ids_and_deduplicate() {
+        let mut atoms = AtomTable::with_builtins();
+        assert_eq!(atoms.intern_str("length"), well_known::LENGTH);
+        assert_eq!(atoms.intern_str("prototype"), well_known::PROTOTYPE);
+        assert_eq!(atoms.intern_str(""), well_known::EMPTY);
+        let before = atoms.len();
+        let a1 = atoms.intern_str("onClick");
+        let a2 = atoms.intern_str("onClick");
+        assert_eq!(a1, a2);
+        assert_eq!(atoms.len(), before + 1);
+        assert_eq!(atoms.lookup_str("onClick"), Some(a1));
+        assert_eq!(atoms.lookup_str("missing"), None);
+    }
+
+    #[test]
+    fn distinguishes_lone_surrogates_in_atom_table() {
+        let mut atoms = AtomTable::new();
+        let hi = atoms.intern_js(JsString::from_utf16(&[0xD800]));
+        let lo = atoms.intern_js(JsString::from_utf16(&[0xDC00]));
+        assert_ne!(hi, lo);
+        assert_eq!(atoms.intern_js(JsString::from_utf16(&[0xD800])), hi);
+    }
+}

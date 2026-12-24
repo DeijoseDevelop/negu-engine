@@ -36,3 +36,6 @@ ADRs existentes:
 - `0007-isa-virtual-definitiva.md` — elección de la VM de acumulador
   (estilo V8 Ignition) como ISA virtual definitiva tras comparar pila,
   registros y acumulador en `negu-vm-bench`, `rss-run` y ensamblador LLVM.
+- `0008-codificacion-strings-y-atomos.md` — codificación dual Latin-1 /
+  UTF-16 plana (`JsString`) y `AtomTable` (`AtomId(u32)`) basada en
+  `benchmarks/experiments/strings.rs`.

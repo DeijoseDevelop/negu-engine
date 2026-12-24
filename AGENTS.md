@@ -129,7 +129,7 @@ parte del mensaje — nunca como firma.
 
 - [x] ISA virtual definitiva (pila vs. registros vs. acumulador) — Fase 1 (`ADR-0007`).
 - [x] Referencias de heap: handles indexados vs. punteros comprimidos (`ADR-0006`).
-- [ ] Codificación interna de strings (UTF-8, UTF-16, ropes, compartición).
+- [x] Codificación interna de strings (UTF-8, UTF-16, ropes, compartición) (`ADR-0008`).
 - [ ] Backend AOT: Cranelift vs. LLVM — Fase 6.
 - [ ] Política de evolución del GC.
 - [ ] Alcance exacto de `Intl`.
