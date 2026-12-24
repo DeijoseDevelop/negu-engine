@@ -3,6 +3,12 @@
 La referencia normativa es la especificación técnica v4.0 en la raíz del
 proyecto. Las reglas operativas de desarrollo están en `AGENTS.md` (raíz).
 
+## Guías
+
+- `guia-metricas-fase-1.md` — explicación directa de las tres VMs, las seis
+  cargas, las métricas técnicas (bytecode, despachos, LLVM, `%rsp`, frame,
+  RSS) y los casos del estudio de referencias de heap.
+
 ## Decisiones de arquitectura
 
 Toda decisión se registra como ADR en `docs/adr/` usando
