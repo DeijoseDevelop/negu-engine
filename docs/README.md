@@ -45,3 +45,6 @@ ADRs existentes:
 - `0010-objetos-shapes-y-builtins-base.md` — `Shape` con transiciones y
   `INLINE_SLOTS = 4`, `ArrayStorage` (`UnboxedI32`/`Compact64`/`Sparse`) y
   builtins base de capa 1 en `negu-builtins`.
+- `0011-formato-bytecode-nbc-y-verificador.md` — contenedor binario `.nbc`
+  v1.0 (little-endian, CRC-64/XZ, prefijo `WIDE`), política de versionado y
+  verificador estructural obligatorio (`VerifiedModule`).

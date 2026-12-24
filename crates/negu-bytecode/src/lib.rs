@@ -1,39 +1,30 @@
-//! Representación en memoria del bytecode de acumulador (ADR-0007).
-//! No constituye todavía el contenedor binario serializado `.nbc` (Fase 3).
+//! ISA de acumulador (`ADR-0007`), contenedor binario `.nbc` v1.0,
+//! verificador estructural obligatorio y desensamblador (`ADR-0011`).
+//! Núcleo `#![no_std]` + `alloc`, cero dependencias externas y cero `unsafe`.
 #![no_std]
 
 extern crate alloc;
 
+pub mod checksum;
+pub mod disasm;
+pub mod format;
+pub mod opcodes;
+pub mod verify;
+
 use alloc::boxed::Box;
 
-/// Opcodes de la máquina virtual de acumulador (codificación de 1 byte).
-pub mod op {
-    pub const LDI8: u8 = 0x01;
-    pub const LDK: u8 = 0x02;
-    pub const LDA: u8 = 0x03;
-    pub const STA: u8 = 0x04;
-    pub const ADD: u8 = 0x10;
-    pub const SUB: u8 = 0x11;
-    pub const MUL: u8 = 0x12;
-    pub const DIV: u8 = 0x13;
-    pub const REM: u8 = 0x14;
-    pub const LT: u8 = 0x15;
-    pub const LE: u8 = 0x16;
-    pub const NEG: u8 = 0x17;
-    pub const STRICT_EQ: u8 = 0x18;
-    pub const JMP: u8 = 0x20;
-    pub const JMP_FALSE: u8 = 0x21;
-    pub const RET: u8 = 0x24;
-    pub const NEW_OBJ: u8 = 0x30;
-    pub const NEW_ARRAY: u8 = 0x31;
-    pub const GET_PROP: u8 = 0x32;
-    pub const SET_PROP: u8 = 0x33;
-    pub const GET_ELEM: u8 = 0x34;
-    pub const SET_ELEM: u8 = 0x35;
-}
+pub use disasm::disassemble;
+pub use format::{
+    AtomEntry, CHECKSUM_END, CHECKSUM_OFFSET, Constant, DebugEntry, EncodeError, ExceptionHandler,
+    FunctionDesc, HEADER_SIZE, HandlerKind, MAX_NBC_BYTES, MAX_SECTION_COUNT, Module, NBC_MAGIC,
+    NBC_MAJOR, NBC_MINOR, NO_ATOM, NO_PARENT_FN, SECTION_ENTRY_SIZE, SUPPORTED_FEATURES,
+    SectionKind, UpvalueDesc, encode, fn_flags,
+};
+pub use opcodes::{OpSpec, OperandKind, can_widen, is_terminator, op, operands_len, spec};
+pub use verify::{SectionSummary, VerifiedHeader, VerifiedModule, VerifyError, decode_and_verify};
 
-/// Programa de bytecode de acumulador en memoria (flujo de bytes independiente
-/// del layout de structs de Rust).
+/// Programa legacy en memoria (Fases 1 y 2); se mantiene temporalmente para
+/// transición ordenada hacia `VerifiedModule` en `ADR-0013`.
 #[derive(Debug, Clone)]
 pub struct Program {
     pub code: Box<[u8]>,

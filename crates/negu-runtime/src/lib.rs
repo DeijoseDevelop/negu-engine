@@ -55,6 +55,8 @@ const IMM_UNDEFINED: u64 = 0;
 const IMM_NULL: u64 = 1;
 const IMM_FALSE: u64 = 2;
 const IMM_TRUE: u64 = 3;
+const IMM_UNINITIALIZED: u64 = 4;
+const IMM_HOLE: u64 = 5;
 
 /// Referencia opaca de 32 bits a un objeto del heap (desacoplada del ancho de puntero).
 #[repr(transparent)]
@@ -92,6 +94,10 @@ impl Value {
     pub const NULL: Self = Self(TAG_IMM | IMM_NULL);
     pub const FALSE: Self = Self(TAG_IMM | IMM_FALSE);
     pub const TRUE: Self = Self(TAG_IMM | IMM_TRUE);
+    /// Sentinel interno para variables `let`/`const` en TDZ (Fase 3).
+    pub const UNINITIALIZED: Self = Self(TAG_IMM | IMM_UNINITIALIZED);
+    /// Sentinel interno para huecos de arrays dispersos/literales (`[1, , 3]`).
+    pub const HOLE: Self = Self(TAG_IMM | IMM_HOLE);
     pub const NAN: Self = Self(CANONICAL_NAN_BITS);
 
     #[inline]
@@ -161,6 +167,16 @@ impl Value {
     #[inline]
     pub const fn is_bool(self) -> bool {
         self.0 == Self::FALSE.0 || self.0 == Self::TRUE.0
+    }
+
+    #[inline]
+    pub const fn is_uninitialized(self) -> bool {
+        self.0 == Self::UNINITIALIZED.0
+    }
+
+    #[inline]
+    pub const fn is_hole(self) -> bool {
+        self.0 == Self::HOLE.0
     }
 
     #[inline]
@@ -296,10 +312,178 @@ impl Value {
     }
 }
 
+/// Conversión ECMA-262 `ToInt32` para operaciones de bits sobre `f64` en `#![no_std]`.
+#[inline]
+pub fn to_int32_bits(value: f64) -> i32 {
+    if !value.is_finite() || value == 0.0 {
+        return 0;
+    }
+    let abs = if value < 0.0 { -value } else { value };
+    let truncated = if value < 0.0 {
+        -floor_f64(abs)
+    } else {
+        floor_f64(abs)
+    };
+    const TWO_32: f64 = 4_294_967_296.0;
+    let rem = truncated % TWO_32;
+    let wrapped = if rem < 0.0 { rem + TWO_32 } else { rem };
+    (wrapped as u32) as i32
+}
+
+/// Conversión ECMA-262 `ToUint32`.
+#[inline]
+pub fn to_uint32_bits(value: f64) -> u32 {
+    to_int32_bits(value) as u32
+}
+
+#[inline]
+fn floor_f64(x: f64) -> f64 {
+    if !x.is_finite() {
+        return x;
+    }
+    if x >= 4_503_599_627_370_496.0 || x <= -4_503_599_627_370_496.0 {
+        return x;
+    }
+    let t = (x as i64) as f64;
+    if t > x { t - 1.0 } else { t }
+}
+
+/// Exponenciación `x ** y` en `#![no_std]` respetando casos especiales ECMA-262.
+pub fn pow_f64(base: f64, exp: f64) -> f64 {
+    if exp.is_nan() {
+        return f64::NAN;
+    }
+    if exp == 0.0 {
+        return 1.0;
+    }
+    if base.is_nan() {
+        return f64::NAN;
+    }
+    if exp.is_infinite() {
+        let abs = if base < 0.0 { -base } else { base };
+        if abs == 1.0 {
+            return f64::NAN;
+        }
+        return if (abs > 1.0) == exp.is_sign_positive() {
+            f64::INFINITY
+        } else {
+            0.0
+        };
+    }
+    if base == 0.0 {
+        let is_odd = exp.is_finite() && floor_f64(exp) == exp && (exp % 2.0 != 0.0);
+        let neg = base.is_sign_negative() && is_odd;
+        return if exp > 0.0 {
+            if neg { -0.0 } else { 0.0 }
+        } else if neg {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
+    }
+    if base.is_infinite() {
+        let is_odd = exp.is_finite() && floor_f64(exp) == exp && (exp % 2.0 != 0.0);
+        let neg = base.is_sign_negative() && is_odd;
+        return if exp > 0.0 {
+            if neg {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            }
+        } else if neg {
+            -0.0
+        } else {
+            0.0
+        };
+    }
+    if floor_f64(exp) == exp && exp >= i64::MIN as f64 && exp <= i64::MAX as f64 {
+        let mut n = exp as i64;
+        let neg_exp = n < 0;
+        let mut b = base;
+        let mut acc = 1.0f64;
+        if neg_exp {
+            n = n.saturating_neg();
+        }
+        let mut un = n as u64;
+        while un > 0 {
+            if un & 1 == 1 {
+                acc *= b;
+            }
+            un >>= 1;
+            if un > 0 {
+                b *= b;
+            }
+        }
+        return if neg_exp { 1.0 / acc } else { acc };
+    }
+    if base < 0.0 {
+        return f64::NAN;
+    }
+    exp_f64(exp * ln_f64(base))
+}
+
+fn ln_f64(x: f64) -> f64 {
+    if x <= 0.0 || !x.is_finite() {
+        return if x == 0.0 {
+            f64::NEG_INFINITY
+        } else {
+            f64::NAN
+        };
+    }
+    let mut v = x;
+    let mut k = 0i32;
+    while v >= 2.0 {
+        v *= 0.5;
+        k += 1;
+    }
+    while v < 1.0 {
+        v *= 2.0;
+        k -= 1;
+    }
+    let y = (v - 1.0) / (v + 1.0);
+    let y2 = y * y;
+    let mut term = y;
+    let mut sum = y;
+    for i in 1..24 {
+        term *= y2;
+        sum += term / (2 * i + 1) as f64;
+    }
+    2.0 * sum + (k as f64) * core::f64::consts::LN_2
+}
+
+fn exp_f64(x: f64) -> f64 {
+    if x > 709.78 {
+        return f64::INFINITY;
+    }
+    if x < -745.13 {
+        return 0.0;
+    }
+    let ln2 = core::f64::consts::LN_2;
+    let k = floor_f64(x / ln2 + 0.5) as i32;
+    let r = x - (k as f64) * ln2;
+    let mut term = 1.0f64;
+    let mut sum = 1.0f64;
+    for i in 1..25 {
+        term *= r / i as f64;
+        sum += term;
+    }
+    let mut result = sum;
+    if k > 0 {
+        for _ in 0..k {
+            result *= 2.0;
+        }
+    } else if k < 0 {
+        for _ in 0..(-k) {
+            result *= 0.5;
+        }
+    }
+    result
+}
+
 /// Operaciones numéricas y relacionales ECMAScript compartidas por todas las
 /// VMs de la Fase 1. Devuelven `None` cuando algún operando no es numérico.
 pub mod ops {
-    use super::Value;
+    use super::{Value, pow_f64, to_int32_bits, to_uint32_bits};
 
     #[inline]
     pub fn add(lhs: Value, rhs: Value) -> Option<Value> {
@@ -356,6 +540,58 @@ pub mod ops {
     }
 
     #[inline]
+    pub fn pow(lhs: Value, rhs: Value) -> Option<Value> {
+        Some(Value::from_f64(pow_f64(lhs.as_number()?, rhs.as_number()?)))
+    }
+
+    #[inline]
+    pub fn bit_and(lhs: Value, rhs: Value) -> Option<Value> {
+        Some(Value::from_int32(
+            to_int32_bits(lhs.as_number()?) & to_int32_bits(rhs.as_number()?),
+        ))
+    }
+
+    #[inline]
+    pub fn bit_or(lhs: Value, rhs: Value) -> Option<Value> {
+        Some(Value::from_int32(
+            to_int32_bits(lhs.as_number()?) | to_int32_bits(rhs.as_number()?),
+        ))
+    }
+
+    #[inline]
+    pub fn bit_xor(lhs: Value, rhs: Value) -> Option<Value> {
+        Some(Value::from_int32(
+            to_int32_bits(lhs.as_number()?) ^ to_int32_bits(rhs.as_number()?),
+        ))
+    }
+
+    #[inline]
+    pub fn shl(lhs: Value, rhs: Value) -> Option<Value> {
+        let l = to_int32_bits(lhs.as_number()?);
+        let r = to_uint32_bits(rhs.as_number()?) & 0x1f;
+        Some(Value::from_int32(l.wrapping_shl(r)))
+    }
+
+    #[inline]
+    pub fn shr(lhs: Value, rhs: Value) -> Option<Value> {
+        let l = to_int32_bits(lhs.as_number()?);
+        let r = to_uint32_bits(rhs.as_number()?) & 0x1f;
+        Some(Value::from_int32(l.wrapping_shr(r)))
+    }
+
+    #[inline]
+    pub fn ushr(lhs: Value, rhs: Value) -> Option<Value> {
+        let l = to_uint32_bits(lhs.as_number()?);
+        let r = to_uint32_bits(rhs.as_number()?) & 0x1f;
+        let v = l.wrapping_shr(r);
+        if let Ok(i) = i32::try_from(v) {
+            Some(Value::from_int32(i))
+        } else {
+            Some(Value::from_f64(v as f64))
+        }
+    }
+
+    #[inline]
     pub fn neg(value: Value) -> Option<Value> {
         if let Some(a) = value.as_int32()
             && a != 0
@@ -380,6 +616,22 @@ pub mod ops {
             return Some(a <= b);
         }
         Some(lhs.as_number()? <= rhs.as_number()?)
+    }
+
+    #[inline]
+    pub fn gt(lhs: Value, rhs: Value) -> Option<bool> {
+        if let (Some(a), Some(b)) = (lhs.as_int32(), rhs.as_int32()) {
+            return Some(a > b);
+        }
+        Some(lhs.as_number()? > rhs.as_number()?)
+    }
+
+    #[inline]
+    pub fn ge(lhs: Value, rhs: Value) -> Option<bool> {
+        if let (Some(a), Some(b)) = (lhs.as_int32(), rhs.as_int32()) {
+            return Some(a >= b);
+        }
+        Some(lhs.as_number()? >= rhs.as_number()?)
     }
 }
 

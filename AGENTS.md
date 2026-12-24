@@ -137,7 +137,7 @@ parte del mensaje — nunca como firma.
 - [ ] Backend AOT: Cranelift vs. LLVM — Fase 6.
 - [x] Política de evolución del GC (`ADR-0009`).
 - [ ] Alcance exacto de `Intl`.
-- [ ] Formato binario de `.nbc` y su política de versionado.
+- [x] Formato binario de `.nbc` y su política de versionado (`ADR-0011`).
 - [ ] Versionado de la ABI C (`libnegu`).
 
 ## 5. Roadmap y puertas de fase
