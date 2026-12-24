@@ -21,3 +21,6 @@ ADRs existentes:
   `rss-run` (cero dependencias y cero `unsafe` en Rust), paridad de banderas,
   `--memory-limit 64M` en MicroQuickJS, costes marginales sin truncado y
   validación cruzada estricta.
+- `0005-representacion-compact64.md` — representación `Compact64` (NaN-boxing
+  IEEE 754 en `u64`, cero `unsafe`), `ObjectHandle`/`StringHandle`/`SymbolId`
+  y operaciones numéricas compartidas en `negu-runtime`.

@@ -42,18 +42,30 @@ mod tests {
             first: 1.0,
             additions: Box::new([2.0]),
         };
-        assert_eq!(Engine::new(1).run(&program), Err(Error::BudgetExceeded));
-        assert_eq!(Engine::new(2).run(&program), Ok(Value::Number(3.0)));
+        assert_eq!(
+            Engine::new(1).run(&program).err(),
+            Some(Error::BudgetExceeded)
+        );
+        assert_eq!(
+            Engine::new(2).run(&program).ok().and_then(Value::as_number),
+            Some(3.0)
+        );
     }
 
     #[cfg(feature = "compiler")]
     #[test]
     fn numeric_addition_uses_left_to_right_number_semantics() {
         let engine = Engine::new(3);
-        assert_eq!(engine.eval(" 1 + 2;\n"), Ok(Value::Number(3.0)));
         assert_eq!(
-            engine.eval("9007199254740992 + 1 + 1"),
-            Ok(Value::Number(9007199254740992.0))
+            engine.eval(" 1 + 2;\n").ok().and_then(Value::as_number),
+            Some(3.0)
+        );
+        assert_eq!(
+            engine
+                .eval("9007199254740992 + 1 + 1")
+                .ok()
+                .and_then(Value::as_number),
+            Some(9_007_199_254_740_992.0)
         );
     }
 
@@ -61,7 +73,10 @@ mod tests {
     #[test]
     fn rejects_unsupported_input_instead_of_running_a_prefix() {
         for input in ["", "1+", "01", "1;2", "1++2", "1 + x", "1.5", "2 * 3"] {
-            assert_eq!(Engine::new(5).eval(input), Err(Error::UnsupportedSyntax));
+            assert_eq!(
+                Engine::new(5).eval(input).err(),
+                Some(Error::UnsupportedSyntax)
+            );
         }
     }
 
@@ -69,7 +84,13 @@ mod tests {
     #[test]
     fn shared_program_respects_each_instance_budget() {
         let program = negu_compiler::compile("1 + 2").unwrap();
-        assert_eq!(Engine::new(1).run(&program), Err(Error::BudgetExceeded));
-        assert_eq!(Engine::new(2).run(&program), Ok(Value::Number(3.0)));
+        assert_eq!(
+            Engine::new(1).run(&program).err(),
+            Some(Error::BudgetExceeded)
+        );
+        assert_eq!(
+            Engine::new(2).run(&program).ok().and_then(Value::as_number),
+            Some(3.0)
+        );
     }
 }
