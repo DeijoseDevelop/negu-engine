@@ -21,8 +21,13 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       - run: cargo test -p negu-engine --no-default-features
+      - run: cargo test -p negu-bytecode --test verifier_fuzz
       - run: cargo check -p negu-engine --no-default-features --target wasm32-unknown-unknown
       - run: cargo build --workspace
 
-      - name: Smoke test CLI
-        run: test "$(cargo run -q -- run benchmarks/smoke.js)" = "3"
+      - name: Smoke test CLI y roundtrip .nbc
+        run: |
+          test "$(cargo run -q -- run benchmarks/smoke.js)" = "3"
+          cargo run -q -- build benchmarks/workloads/closures.js --target bytecode -o /tmp/closures.nbc
+          cargo run -q -- inspect /tmp/closures.nbc > /dev/null
+          test "$(cargo run -q -- run /tmp/closures.nbc)" = "3001579"

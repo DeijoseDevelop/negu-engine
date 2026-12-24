@@ -63,6 +63,10 @@ ref = "workspace"
 ref_type = "local"
 build = "cargo"
 binary = "../../target/release/negu"
-capabilities = ["suma-enteros"]
-# Negu ejecuta únicamente la carga 'negu-suma' por ahora. Participa en
-# arranque en frío y tamaño binario; no en las cargas ECMAScript generales.
+capabilities = ["print", "json", "es6"]
+run_args = ["run"]
+compile_bin = "../../target/release/negu"
+compile_args = ["build", "{src}", "--target", "bytecode", "-o", "{out}"]
+run_bc_args = ["run"]
+bc_ext = "nbc"
+# Negu ejecuta la suite completa de cargas en T0 (fuente y .nbc verificado).

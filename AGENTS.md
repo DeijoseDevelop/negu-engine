@@ -26,33 +26,36 @@ este archivo.
 
 ## 2. Estado actual (actualizar al cambiar)
 
-Versión 0.1.0 — Fases 0, 1 y 2 cerradas (laboratorio + `Compact64` +
-handles indexados + VM de acumulador + heap/GC mark-and-sweep + shapes +
-strings + builtins base de capa 1).
+Versión 0.1.0 — Fases 0, 1, 2 y 3 implementadas (laboratorio + `Compact64` +
+handles indexados + VM de acumulador T0 + heap/GC mark-and-sweep + shapes +
+strings + builtins base de capa 1 + formato `.nbc` verificable + frontend
+ECMAScript + closures/excepciones + corredor `negu-test262`).
 
-Existe: pipeline end-to-end mínimo (fuente → compilador provisional →
-bytecode de acumulador en memoria → VM de acumulador sobre `Compact64` →
-CLI), presupuesto de instrucciones por instancia, pruebas unitarias e
-integración (incluyendo verificación sin feature `compiler` y estrés GC/OOM),
-laboratorio comparativo reproducible `negu-lab` (ADR-0002, ADR-0003,
-ADR-0004) con QuickJS-ng, Static Hermes y MicroQuickJS fijados, cero
-dependencias externas y cero `unsafe` en Rust, medición de RSS vía
-`rss-run`, paridad `-O3 -DNDEBUG`, doble dimensión fuente/precompilado,
-validación cruzada estricta de salidas, decisiones de Fase 1 (`ADR-0005`
-`Compact64`, `ADR-0006` `handle_raw`, `ADR-0007` VM de acumulador) y
-decisiones de Fase 2 (`ADR-0008` strings dual Latin-1/UTF-16 y `AtomTable`,
-`ADR-0009` heap/GC Mark-and-Sweep preciso y OOM controlado, `ADR-0010` shapes,
-`ArrayStorage` y builtins base `Object`/`Function`/`Array`/`String`/`Number`/
-`Math`/`Error`/`JSON`).
+Existe: pipeline end-to-end completo (`Lexer → Parser/AST → HIR → Codegen →
+.nbc v1.0 verificable → VM T0 de acumulador sobre Compact64/UpvalueCell → CLI
+run/build/inspect`), presupuesto de instrucciones/pila/heap por instancia,
+capacidades explícitas del host (`register_native`), pruebas unitarias,
+diferenciales (fuente vs. `.nbc` sobre las 8 cargas de `benchmarks/workloads/`
+coincidiendo con QuickJS-ng), estrés GC/OOM y fuzzing del verificador `.nbc`
+(incluyendo verificación sin feature `compiler` y target `wasm32-unknown-unknown`),
+laboratorio comparativo reproducible `negu-lab` (ADR-0002, ADR-0003, ADR-0004)
+con QuickJS-ng, Static Hermes y MicroQuickJS fijados, cero dependencias externas
+y cero `unsafe` en Rust, medición de RSS vía `rss-run`, decisiones de Fase 1
+(`ADR-0005`..`ADR-0007`), Fase 2 (`ADR-0008`..`ADR-0010`) y Fase 3
+(`ADR-0011` `.nbc` v1.0 y verificador obligatorio, `ADR-0012` frontend
+ECMAScript ES5 + núcleo ES6+, `ADR-0013` VM T0 con `CallFrame`s, closures,
+excepciones `try`/`catch`/`finally` y capacidades del host, `ADR-0014`
+corredor `negu-test262`, suite diferencial y habilitación de Negu en
+`negu-lab`).
 
 **No existe todavía** (no fingir que existe):
 
-- Parser real de ECMAScript (el "compilador" actual solo acepta sumas de
-  enteros; es un andamiaje, no un frontend).
-- Formato `.nbc` serializado, verificador ni loader.
-- ABI C (`negu.h` / `libnegu`), jobs/microtasks, capacidades del host.
-- `RegExp`, `Promise`, `Map`, `Set`, `BigInt`, `Proxy`, `Intl`.
-- AOT, JIT, conformidad Test262.
+- ABI C estable (`negu.h` / `libnegu`), jobs/microtasks ni matriz de
+  distribución P0 Windows/macOS (Fase 4).
+- `RegExp`, `Promise`, `Map`, `Set`, `BigInt`, `Proxy`, `Intl`, `async`/`await`,
+  generadores, módulos ES en runtime, `eval`/`new Function` (Fase 5+).
+- T1 adaptativo, AOT, JIT, corrida publicada de `tc39/test262` (infraestructura
+  `negu-test262` lista; corrida con red pendiente).
 
 ## 3. Invariantes arquitectónicos (no negociables)
 

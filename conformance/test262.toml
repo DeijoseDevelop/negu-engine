@@ -1,0 +1,66 @@
+# Configuración del corredor inicial Test262 de Negu Engine (Fase 3, ADR-0014).
+# REGLA: los directorios se ejecutan completos sin cherry-picking; solo se
+# omiten etiquetas `features:` explícitamente fuera del alcance de Fase 3.
+
+repo = "https://github.com/tc39/test262.git"
+commit = "HEAD"
+
+# Subconjuntos de lenguaje y builtins capa 1 (Fase 3)
+dirs = [
+    "language/comments",
+    "language/identifiers",
+    "language/literals",
+    "language/types",
+    "language/expressions",
+    "language/statements",
+    "language/block-scope",
+    "language/function-code",
+    "built-ins/Object",
+    "built-ins/Function",
+    "built-ins/Array",
+    "built-ins/String",
+    "built-ins/Number",
+    "built-ins/Boolean",
+    "built-ins/Math",
+    "built-ins/Error",
+    "built-ins/JSON",
+]
+
+# Características explícitamente diferidas a Fase 5+
+unsupported_features = [
+    "BigInt",
+    "Symbol",
+    "Proxy",
+    "Reflect",
+    "Map",
+    "Set",
+    "WeakMap",
+    "WeakSet",
+    "WeakRef",
+    "FinalizationRegistry",
+    "Promise",
+    "async-functions",
+    "async-iteration",
+    "generators",
+    "tail-call-optimization",
+    "class-fields-private",
+    "class-static-fields-private",
+    "class-methods-private",
+    "class-static-methods-private",
+    "class-static-block",
+    "Intl",
+    "SharedArrayBuffer",
+    "Atomics",
+    "TypedArray",
+    "ArrayBuffer",
+    "DataView",
+    "regexp-unicode-property-escapes",
+    "regexp-lookbehind",
+    "regexp-named-groups",
+    "regexp-match-indices",
+    "regexp-v-flag",
+    "dynamic-import",
+    "import-assertions",
+    "import-attributes",
+    "top-level-await",
+]

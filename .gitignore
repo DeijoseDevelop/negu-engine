@@ -1,3 +1,5 @@
 /target/
 /benchmarks/results/
 /benchmarks/vendor/
+/conformance/vendor/
+/conformance/results/

@@ -650,15 +650,11 @@ fn cmd_measure(engines: &BTreeMap<String, Engine>, selected: &[String]) -> io::R
             ));
             continue;
         }
-        let workloads: Vec<&str> = if name == "negu" {
-            vec!["negu-suma"]
-        } else {
-            WORKLOADS
-                .iter()
-                .copied()
-                .filter(|w| *w != "startup" || engine.capabilities.iter().any(|c| c == "print"))
-                .collect()
-        };
+        let workloads: Vec<&str> = WORKLOADS
+            .iter()
+            .copied()
+            .filter(|w| *w != "startup" || engine.capabilities.iter().any(|c| c == "print"))
+            .collect();
         for workload in workloads {
             let source_file = format!("{workload}.js");
             let source = workloads_dir.join(&source_file);

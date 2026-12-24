@@ -63,6 +63,13 @@ name = "negu-runtime"
 version = "0.1.0"
 
 [[package]]
+name = "negu-test262"
+version = "0.1.0"
+dependencies = [
+ "negu-engine",
+]
+
+[[package]]
 name = "negu-vm"
 version = "0.1.0"
 dependencies = [

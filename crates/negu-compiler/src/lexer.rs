@@ -208,10 +208,18 @@ impl<'a> Lexer<'a> {
                         if b == b'\n' || b == b'\r' {
                             break;
                         }
-                        if b >= 0x80 && matches!(self.peek_char(), Some('\u{2028}' | '\u{2029}')) {
-                            break;
+                        if b >= 0x80 {
+                            if let Some(ch) = self.peek_char() {
+                                if ch == '\u{2028}' || ch == '\u{2029}' {
+                                    break;
+                                }
+                                self.pos += ch.len_utf8();
+                            } else {
+                                break;
+                            }
+                        } else {
+                            self.pos += 1;
                         }
-                        self.pos += 1;
                     }
                 }
                 Some(b'/') if self.peek_at(1) == Some(b'*') => {
@@ -224,14 +232,21 @@ impl<'a> Lexer<'a> {
                             closed = true;
                             break;
                         }
-                        if b == b'\n'
-                            || b == b'\r'
-                            || (b >= 0x80
-                                && matches!(self.peek_char(), Some('\u{2028}' | '\u{2029}')))
-                        {
+                        if b == b'\n' || b == b'\r' {
                             self.had_newline = true;
+                            self.pos += 1;
+                        } else if b >= 0x80 {
+                            if let Some(ch) = self.peek_char() {
+                                if ch == '\u{2028}' || ch == '\u{2029}' {
+                                    self.had_newline = true;
+                                }
+                                self.pos += ch.len_utf8();
+                            } else {
+                                break;
+                            }
+                        } else {
+                            self.pos += 1;
                         }
-                        self.pos += 1;
                     }
                     if !closed {
                         return Err(CompileError::syntax(

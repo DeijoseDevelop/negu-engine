@@ -54,3 +54,6 @@ ADRs existentes:
 - `0013-vm-closures-excepciones-y-host.md` — VM T0 sobre `VerifiedModule` con
   `CallFrame`s, closures (`UpvalueCell`), excepciones `try`/`catch`/`finally`,
   builtins de capa 1 invocables, `register_native` y CLI `run`/`build`/`inspect`.
+- `0014-integracion-test262-y-linea-base-fase-3.md` — corredor
+  `negu-test262`, suite diferencial fuente vs. `.nbc` (`phase3_conformance.rs`),
+  habilitación de Negu en `negu-lab` y línea base de Fase 3.

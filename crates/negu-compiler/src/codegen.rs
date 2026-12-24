@@ -788,7 +788,6 @@ impl Compiler {
                 self.init_binding(fn_idx, name, b);
             }
             PatternKind::Array(elems) => {
-                let idx_reg = self.fns[fn_idx].alloc_reg()?;
                 for (i, el) in elems.iter().enumerate() {
                     let Some(elem) = el else {
                         continue;
@@ -824,7 +823,6 @@ impl Compiler {
                         let end = self.fns[fn_idx].pc();
                         self.fns[fn_idx].patch_jump(done, end);
                         self.emit_pattern_bind(fn_idx, &elem.pattern, rest_arr, kind)?;
-                        self.fns[fn_idx].free_to(rest_arr);
                     } else {
                         self.fns[fn_idx].emit_number(i as f64, &mut self.consts)?;
                         self.fns[fn_idx].emit_reg_op(op::GET_ELEM, src_reg);
@@ -834,10 +832,8 @@ impl Compiler {
                             self.emit_default_if_undef(fn_idx, val_reg, def)?;
                         }
                         self.emit_pattern_bind(fn_idx, &elem.pattern, val_reg, kind)?;
-                        self.fns[fn_idx].free_to(val_reg);
                     }
                 }
-                self.fns[fn_idx].free_to(idx_reg);
             }
             PatternKind::Object(props) => {
                 for p in props {
@@ -877,7 +873,6 @@ impl Compiler {
                         self.emit_default_if_undef(fn_idx, val_reg, def)?;
                     }
                     self.emit_pattern_bind(fn_idx, &p.value, val_reg, kind)?;
-                    self.fns[fn_idx].free_to(val_reg);
                 }
             }
         }
@@ -1599,7 +1594,12 @@ impl Compiler {
                             self.fns[fn_idx].emit_reg_op(op::STA, base + i as u16);
                         }
                         self.fns[fn_idx].emit_reg_op(op::LDA, callee_reg);
-                        self.fns[fn_idx].emit_reg_cnt(op::CALL, base, argc);
+                        let call_base = if argc == 0 {
+                            self.fns[fn_idx].alloc_reg()?
+                        } else {
+                            base
+                        };
+                        self.fns[fn_idx].emit_reg_cnt(op::CALL, call_base, argc);
                     }
                     self.fns[fn_idx].free_to(callee_reg);
                 }
