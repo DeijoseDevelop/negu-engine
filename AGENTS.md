@@ -26,28 +26,32 @@ este archivo.
 
 ## 2. Estado actual (actualizar al cambiar)
 
-Versión 0.1.0 — Fase 0 y Fase 1 cerradas (laboratorio + `Compact64` +
-handles indexados + VM de acumulador).
+Versión 0.1.0 — Fases 0, 1 y 2 cerradas (laboratorio + `Compact64` +
+handles indexados + VM de acumulador + heap/GC mark-and-sweep + shapes +
+strings + builtins base de capa 1).
 
 Existe: pipeline end-to-end mínimo (fuente → compilador provisional →
 bytecode de acumulador en memoria → VM de acumulador sobre `Compact64` →
-CLI), presupuesto de instrucciones por instancia, pruebas unitarias
-(incluyendo verificación sin feature `compiler`), el laboratorio comparativo
-reproducible `negu-lab` (ADR-0002, ADR-0003, ADR-0004) con QuickJS-ng,
-Static Hermes y MicroQuickJS fijados, cero dependencias externas y cero
-`unsafe` en Rust, medición de RSS vía `rss-run`, paridad `-O3 -DNDEBUG`,
-doble dimensión fuente/precompilado, validación cruzada estricta de salidas,
-y las decisiones de Fase 1 cerradas: `Compact64` (`ADR-0005`), handles
-indexados `handle_raw` (`ADR-0006`) e ISA de acumulador estilo V8 Ignition
-(`ADR-0007`).
+CLI), presupuesto de instrucciones por instancia, pruebas unitarias e
+integración (incluyendo verificación sin feature `compiler` y estrés GC/OOM),
+laboratorio comparativo reproducible `negu-lab` (ADR-0002, ADR-0003,
+ADR-0004) con QuickJS-ng, Static Hermes y MicroQuickJS fijados, cero
+dependencias externas y cero `unsafe` en Rust, medición de RSS vía
+`rss-run`, paridad `-O3 -DNDEBUG`, doble dimensión fuente/precompilado,
+validación cruzada estricta de salidas, decisiones de Fase 1 (`ADR-0005`
+`Compact64`, `ADR-0006` `handle_raw`, `ADR-0007` VM de acumulador) y
+decisiones de Fase 2 (`ADR-0008` strings dual Latin-1/UTF-16 y `AtomTable`,
+`ADR-0009` heap/GC Mark-and-Sweep preciso y OOM controlado, `ADR-0010` shapes,
+`ArrayStorage` y builtins base `Object`/`Function`/`Array`/`String`/`Number`/
+`Math`/`Error`/`JSON`).
 
 **No existe todavía** (no fingir que existe):
 
 - Parser real de ECMAScript (el "compilador" actual solo acepta sumas de
   enteros; es un andamiaje, no un frontend).
 - Formato `.nbc` serializado, verificador ni loader.
-- Heap administrado, GC mark-and-sweep, shapes, strings, builtins.
-- ABI C (`negu.h` / `libnegu`), jobs/microtasks, capacidades.
+- ABI C (`negu.h` / `libnegu`), jobs/microtasks, capacidades del host.
+- `RegExp`, `Promise`, `Map`, `Set`, `BigInt`, `Proxy`, `Intl`.
 - AOT, JIT, conformidad Test262.
 
 ## 3. Invariantes arquitectónicos (no negociables)

@@ -31,8 +31,14 @@ limita las operaciones de la VM, no la lectura del archivo ni la compilación.
   `negu-runtime` (ADR-0005). Para comprobar el núcleo `no_std` con `alloc`
   sin compilador, usa
   `cargo check -p negu-engine --no-default-features --target wasm32-unknown-unknown`.
-- `negu-gc`, `negu-builtins` y `negu-ffi` reservan los límites de módulos
-  futuros. `backends/` queda fuera de la compilación.
+- `negu-gc` implementa el heap administrado sobre handles indexados
+  (`ADR-0006`), el GC mark-and-sweep preciso iterativo y OOM controlado
+  (`ADR-0009`).
+- `negu-builtins` ofrece los builtins base de capa 1 (`Object`, `Function`,
+  `Array`, `String`, `Number`, `Math`, `Error`, `JSON`, `ADR-0010`) sobre
+  `JsString` dual Latin-1/UTF-16 (`ADR-0008`).
+- `negu-ffi` reserva la frontera C (`libnegu`, Fase 4). `backends/` queda
+  fuera de la compilación.
 
 ## Laboratorio comparativo (Fase 0)
 
@@ -52,8 +58,6 @@ el flujo de ejecución; no mide rendimiento.
 
 ## Siguiente hito
 
-Fase 2: heap con handles indexados (`ADR-0006`), GC mark-and-sweep preciso
-(`negu-gc`), shapes, strings, builtins base (`negu-builtins`) y manejo
-controlado de OOM. Las decisiones de Fase 1 están registradas en
-`ADR-0005` (`Compact64`), `ADR-0006` (handles indexados) y `ADR-0007`
-(VM de acumulador).
+Fase 3: frontend ECMAScript completo (`negu-compiler`), formato binario
+`.nbc` verificable (`negu-bytecode`), closures, excepciones y suite inicial
+de Test262. Las decisiones de Fase 1 y Fase 2 están en `ADR-0005`–`ADR-0010`.

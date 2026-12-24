@@ -20,9 +20,16 @@ pub mod op {
     pub const LT: u8 = 0x15;
     pub const LE: u8 = 0x16;
     pub const NEG: u8 = 0x17;
+    pub const STRICT_EQ: u8 = 0x18;
     pub const JMP: u8 = 0x20;
     pub const JMP_FALSE: u8 = 0x21;
     pub const RET: u8 = 0x24;
+    pub const NEW_OBJ: u8 = 0x30;
+    pub const NEW_ARRAY: u8 = 0x31;
+    pub const GET_PROP: u8 = 0x32;
+    pub const SET_PROP: u8 = 0x33;
+    pub const GET_ELEM: u8 = 0x34;
+    pub const SET_ELEM: u8 = 0x35;
 }
 
 /// Programa de bytecode de acumulador en memoria (flujo de bytes independiente

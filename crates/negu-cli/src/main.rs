@@ -32,6 +32,9 @@ fn run() -> Result<(), String> {
                     "Se esperaba un entero decimal sin signo o una suma de enteros sin signo."
                 }
                 Error::BudgetExceeded => "Presupuesto de instrucciones agotado.",
+                Error::TypeError => "Error de tipo en tiempo de ejecución.",
+                Error::InvalidBytecode => "Bytecode inválido.",
+                Error::OutOfMemory => "Memoria del heap agotada.",
             })?;
             let number = value
                 .as_number()

@@ -12,7 +12,9 @@ default = ["compiler"]
 compiler = ["dep:negu-compiler"]
 
 [dependencies]
+negu-builtins = { path = "../negu-builtins" }
 negu-bytecode = { path = "../negu-bytecode" }
 negu-compiler = { path = "../negu-compiler", optional = true }
+negu-gc = { path = "../negu-gc" }
 negu-runtime = { path = "../negu-runtime" }
 negu-vm = { path = "../negu-vm" }

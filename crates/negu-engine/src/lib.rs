@@ -1,21 +1,51 @@
 #![no_std]
 
+pub use negu_builtins as builtins;
 pub use negu_bytecode::Program;
+pub use negu_gc::{HeapConfig, HeapStats};
 pub use negu_runtime::Value;
+pub use negu_vm::VmContext;
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     UnsupportedSyntax,
     BudgetExceeded,
+    TypeError,
+    InvalidBytecode,
+    OutOfMemory,
+}
+
+impl From<negu_vm::VmError> for Error {
+    fn from(err: negu_vm::VmError) -> Self {
+        match err {
+            negu_vm::VmError::BudgetExceeded => Self::BudgetExceeded,
+            negu_vm::VmError::TypeError => Self::TypeError,
+            negu_vm::VmError::InvalidBytecode => Self::InvalidBytecode,
+            negu_vm::VmError::OutOfMemory => Self::OutOfMemory,
+        }
+    }
 }
 
 pub struct Engine {
     instruction_budget: usize,
+    heap_config: HeapConfig,
 }
 
 impl Engine {
     pub fn new(instruction_budget: usize) -> Self {
-        Self { instruction_budget }
+        Self {
+            instruction_budget,
+            heap_config: HeapConfig::default(),
+        }
+    }
+
+    pub fn with_heap_limit(mut self, heap_limit_bytes: usize) -> Self {
+        self.heap_config.heap_limit_bytes = heap_limit_bytes;
+        self
+    }
+
+    pub fn create_context(&self) -> Result<VmContext, Error> {
+        VmContext::new(self.heap_config).map_err(Error::from)
     }
 
     #[cfg(feature = "compiler")]
@@ -25,7 +55,11 @@ impl Engine {
     }
 
     pub fn run(&self, program: &Program) -> Result<Value, Error> {
-        negu_vm::execute(program, self.instruction_budget).map_err(|_| Error::BudgetExceeded)
+        negu_vm::execute(program, self.instruction_budget).map_err(Error::from)
+    }
+
+    pub fn run_with_context(&self, ctx: &mut VmContext, program: &Program) -> Result<Value, Error> {
+        negu_vm::execute_with_context(ctx, program, self.instruction_budget).map_err(Error::from)
     }
 }
 

@@ -42,3 +42,6 @@ ADRs existentes:
 - `0009-heap-gc-mark-and-sweep.md` — heap sobre `handle_raw`, recolector
   Mark-and-Sweep preciso iterativo, `RootStack`, contrato OOM y política de
   evolución del GC.
+- `0010-objetos-shapes-y-builtins-base.md` — `Shape` con transiciones y
+  `INLINE_SLOTS = 4`, `ArrayStorage` (`UnboxedI32`/`Compact64`/`Sparse`) y
+  builtins base de capa 1 en `negu-builtins`.

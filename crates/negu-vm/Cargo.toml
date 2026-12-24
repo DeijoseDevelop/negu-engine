@@ -8,5 +8,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+negu-builtins = { path = "../negu-builtins" }
 negu-bytecode = { path = "../negu-bytecode" }
+negu-gc = { path = "../negu-gc" }
 negu-runtime = { path = "../negu-runtime" }
