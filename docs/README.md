@@ -48,3 +48,6 @@ ADRs existentes:
 - `0011-formato-bytecode-nbc-y-verificador.md` — contenedor binario `.nbc`
   v1.0 (little-endian, CRC-64/XZ, prefijo `WIDE`), política de versionado y
   verificador estructural obligatorio (`VerifiedModule`).
+- `0012-frontend-ecmascript-y-hir.md` — pipeline `Lexer → Parser/AST → HIR
+  → Codegen (.nbc)` en `negu-compiler` con ES5 + núcleo ES6+, TDZ, análisis
+  de captura y límite `MAX_PARSE_DEPTH = 64`.

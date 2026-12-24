@@ -1,0 +1,907 @@
+//! Tokenizador ECMAScript con soporte de ASI (detección de terminador de
+//! línea), escapes Unicode completos (incluyendo *lone surrogates*) y
+//! template literals.
+
+use crate::ast::JsLitStr;
+use crate::error::CompileError;
+use crate::span::Span;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TokenKind {
+    Ident(String),
+    Number(f64),
+    String(JsLitStr),
+    TemplateHead(JsLitStr),
+    TemplateMiddle(JsLitStr),
+    TemplateTail(JsLitStr),
+    TemplateNoSub(JsLitStr),
+    // Palabras clave
+    Var,
+    Let,
+    Const,
+    Function,
+    Return,
+    If,
+    Else,
+    While,
+    Do,
+    For,
+    In,
+    Of,
+    Break,
+    Continue,
+    Switch,
+    Case,
+    Default,
+    Try,
+    Catch,
+    Finally,
+    Throw,
+    New,
+    This,
+    True,
+    False,
+    Null,
+    Typeof,
+    Void,
+    Delete,
+    InstanceOf,
+    Class,
+    Extends,
+    Static,
+    Debugger,
+    // Puntuación y operadores
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    LBracket,
+    RBracket,
+    Dot,
+    Ellipsis,
+    Comma,
+    Semi,
+    Colon,
+    Question,
+    Nullish,
+    Arrow,
+    Plus,
+    Minus,
+    Star,
+    StarStar,
+    Slash,
+    Percent,
+    PlusPlus,
+    MinusMinus,
+    Eq,
+    EqEq,
+    EqEqEq,
+    Bang,
+    BangEq,
+    BangEqEq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+    Shl,
+    Shr,
+    Ushr,
+    Amp,
+    AmpAmp,
+    Pipe,
+    PipePipe,
+    Caret,
+    Tilde,
+    PlusEq,
+    MinusEq,
+    StarEq,
+    StarStarEq,
+    SlashEq,
+    PercentEq,
+    AmpEq,
+    PipeEq,
+    CaretEq,
+    ShlEq,
+    ShrEq,
+    UshrEq,
+    AmpAmpEq,
+    PipePipeEq,
+    NullishEq,
+    Eof,
+}
+
+#[derive(Clone, Debug)]
+pub struct Token {
+    pub kind: TokenKind,
+    pub span: Span,
+    pub had_newline_before: bool,
+}
+
+pub struct Lexer<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+    pub had_newline: bool,
+    template_brace_stack: Vec<u32>,
+}
+
+impl<'a> Lexer<'a> {
+    pub fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            bytes: src.as_bytes(),
+            pos: 0,
+            had_newline: false,
+            template_brace_stack: Vec::new(),
+        }
+    }
+
+    pub fn pos(&self) -> usize {
+        self.pos
+    }
+
+    pub fn push_template_brace(&mut self) {
+        self.template_brace_stack.push(0);
+    }
+
+    pub fn note_open_brace(&mut self) {
+        if let Some(depth) = self.template_brace_stack.last_mut() {
+            *depth += 1;
+        }
+    }
+
+    pub fn is_template_close_brace(&mut self) -> bool {
+        if let Some(depth) = self.template_brace_stack.last_mut() {
+            if *depth == 0 {
+                return true;
+            }
+            *depth -= 1;
+        }
+        false
+    }
+
+    pub fn pop_template_brace(&mut self) {
+        self.template_brace_stack.pop();
+    }
+
+    #[inline]
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    #[inline]
+    fn peek_at(&self, offset: usize) -> Option<u8> {
+        self.bytes.get(self.pos + offset).copied()
+    }
+
+    #[inline]
+    fn bump(&mut self) -> Option<u8> {
+        let b = self.peek()?;
+        self.pos += 1;
+        Some(b)
+    }
+
+    fn peek_char(&self) -> Option<char> {
+        self.src[self.pos..].chars().next()
+    }
+
+    fn bump_char(&mut self) -> Option<char> {
+        let ch = self.peek_char()?;
+        self.pos += ch.len_utf8();
+        Some(ch)
+    }
+
+    fn skip_ws_and_comments(&mut self) -> Result<(), CompileError> {
+        self.had_newline = false;
+        loop {
+            match self.peek() {
+                Some(b' ' | b'\t' | 0x0B | 0x0C) => {
+                    self.pos += 1;
+                }
+                Some(b'\n' | b'\r') => {
+                    self.had_newline = true;
+                    self.pos += 1;
+                }
+                Some(b'/') if self.peek_at(1) == Some(b'/') => {
+                    self.pos += 2;
+                    while let Some(b) = self.peek() {
+                        if b == b'\n' || b == b'\r' {
+                            break;
+                        }
+                        if b >= 0x80 && matches!(self.peek_char(), Some('\u{2028}' | '\u{2029}')) {
+                            break;
+                        }
+                        self.pos += 1;
+                    }
+                }
+                Some(b'/') if self.peek_at(1) == Some(b'*') => {
+                    let start = self.pos;
+                    self.pos += 2;
+                    let mut closed = false;
+                    while let Some(b) = self.peek() {
+                        if b == b'*' && self.peek_at(1) == Some(b'/') {
+                            self.pos += 2;
+                            closed = true;
+                            break;
+                        }
+                        if b == b'\n'
+                            || b == b'\r'
+                            || (b >= 0x80
+                                && matches!(self.peek_char(), Some('\u{2028}' | '\u{2029}')))
+                        {
+                            self.had_newline = true;
+                        }
+                        self.pos += 1;
+                    }
+                    if !closed {
+                        return Err(CompileError::syntax(
+                            Span::new(start, self.pos),
+                            "comentario de bloque sin cerrar",
+                        ));
+                    }
+                }
+                Some(b) if b >= 0x80 => {
+                    if let Some(ch) = self.peek_char() {
+                        if ch == '\u{2028}' || ch == '\u{2029}' {
+                            self.had_newline = true;
+                            self.pos += ch.len_utf8();
+                        } else if ch.is_whitespace() || ch == '\u{FEFF}' {
+                            self.pos += ch.len_utf8();
+                        } else {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        Ok(())
+    }
+
+    pub fn next_token(&mut self) -> Result<Token, CompileError> {
+        self.skip_ws_and_comments()?;
+        let had_newline_before = self.had_newline;
+        let start = self.pos;
+        let Some(b) = self.peek() else {
+            return Ok(Token {
+                kind: TokenKind::Eof,
+                span: Span::new(start, start),
+                had_newline_before,
+            });
+        };
+
+        let kind = match b {
+            b'(' => {
+                self.pos += 1;
+                TokenKind::LParen
+            }
+            b')' => {
+                self.pos += 1;
+                TokenKind::RParen
+            }
+            b'{' => {
+                self.pos += 1;
+                TokenKind::LBrace
+            }
+            b'}' => {
+                self.pos += 1;
+                TokenKind::RBrace
+            }
+            b'[' => {
+                self.pos += 1;
+                TokenKind::LBracket
+            }
+            b']' => {
+                self.pos += 1;
+                TokenKind::RBracket
+            }
+            b',' => {
+                self.pos += 1;
+                TokenKind::Comma
+            }
+            b';' => {
+                self.pos += 1;
+                TokenKind::Semi
+            }
+            b':' => {
+                self.pos += 1;
+                TokenKind::Colon
+            }
+            b'~' => {
+                self.pos += 1;
+                TokenKind::Tilde
+            }
+            b'.' => {
+                if self.peek_at(1) == Some(b'.') && self.peek_at(2) == Some(b'.') {
+                    self.pos += 3;
+                    TokenKind::Ellipsis
+                } else if self.peek_at(1).is_some_and(|c| c.is_ascii_digit()) {
+                    self.read_number(start)?
+                } else {
+                    self.pos += 1;
+                    TokenKind::Dot
+                }
+            }
+            b'?' => {
+                self.pos += 1;
+                if self.peek() == Some(b'?') {
+                    self.pos += 1;
+                    if self.peek() == Some(b'=') {
+                        self.pos += 1;
+                        TokenKind::NullishEq
+                    } else {
+                        TokenKind::Nullish
+                    }
+                } else {
+                    TokenKind::Question
+                }
+            }
+            b'+' => {
+                self.pos += 1;
+                match self.peek() {
+                    Some(b'+') => {
+                        self.pos += 1;
+                        TokenKind::PlusPlus
+                    }
+                    Some(b'=') => {
+                        self.pos += 1;
+                        TokenKind::PlusEq
+                    }
+                    _ => TokenKind::Plus,
+                }
+            }
+            b'-' => {
+                self.pos += 1;
+                match self.peek() {
+                    Some(b'-') => {
+                        self.pos += 1;
+                        TokenKind::MinusMinus
+                    }
+                    Some(b'=') => {
+                        self.pos += 1;
+                        TokenKind::MinusEq
+                    }
+                    _ => TokenKind::Minus,
+                }
+            }
+            b'*' => {
+                self.pos += 1;
+                match self.peek() {
+                    Some(b'*') => {
+                        self.pos += 1;
+                        if self.peek() == Some(b'=') {
+                            self.pos += 1;
+                            TokenKind::StarStarEq
+                        } else {
+                            TokenKind::StarStar
+                        }
+                    }
+                    Some(b'=') => {
+                        self.pos += 1;
+                        TokenKind::StarEq
+                    }
+                    _ => TokenKind::Star,
+                }
+            }
+            b'/' => {
+                self.pos += 1;
+                if self.peek() == Some(b'=') {
+                    self.pos += 1;
+                    TokenKind::SlashEq
+                } else {
+                    TokenKind::Slash
+                }
+            }
+            b'%' => {
+                self.pos += 1;
+                if self.peek() == Some(b'=') {
+                    self.pos += 1;
+                    TokenKind::PercentEq
+                } else {
+                    TokenKind::Percent
+                }
+            }
+            b'=' => {
+                self.pos += 1;
+                match self.peek() {
+                    Some(b'=') => {
+                        self.pos += 1;
+                        if self.peek() == Some(b'=') {
+                            self.pos += 1;
+                            TokenKind::EqEqEq
+                        } else {
+                            TokenKind::EqEq
+                        }
+                    }
+                    Some(b'>') => {
+                        self.pos += 1;
+                        TokenKind::Arrow
+                    }
+                    _ => TokenKind::Eq,
+                }
+            }
+            b'!' => {
+                self.pos += 1;
+                if self.peek() == Some(b'=') {
+                    self.pos += 1;
+                    if self.peek() == Some(b'=') {
+                        self.pos += 1;
+                        TokenKind::BangEqEq
+                    } else {
+                        TokenKind::BangEq
+                    }
+                } else {
+                    TokenKind::Bang
+                }
+            }
+            b'<' => {
+                self.pos += 1;
+                match self.peek() {
+                    Some(b'<') => {
+                        self.pos += 1;
+                        if self.peek() == Some(b'=') {
+                            self.pos += 1;
+                            TokenKind::ShlEq
+                        } else {
+                            TokenKind::Shl
+                        }
+                    }
+                    Some(b'=') => {
+                        self.pos += 1;
+                        TokenKind::LtEq
+                    }
+                    _ => TokenKind::Lt,
+                }
+            }
+            b'>' => {
+                self.pos += 1;
+                match self.peek() {
+                    Some(b'>') => {
+                        self.pos += 1;
+                        match self.peek() {
+                            Some(b'>') => {
+                                self.pos += 1;
+                                if self.peek() == Some(b'=') {
+                                    self.pos += 1;
+                                    TokenKind::UshrEq
+                                } else {
+                                    TokenKind::Ushr
+                                }
+                            }
+                            Some(b'=') => {
+                                self.pos += 1;
+                                TokenKind::ShrEq
+                            }
+                            _ => TokenKind::Shr,
+                        }
+                    }
+                    Some(b'=') => {
+                        self.pos += 1;
+                        TokenKind::GtEq
+                    }
+                    _ => TokenKind::Gt,
+                }
+            }
+            b'&' => {
+                self.pos += 1;
+                match self.peek() {
+                    Some(b'&') => {
+                        self.pos += 1;
+                        if self.peek() == Some(b'=') {
+                            self.pos += 1;
+                            TokenKind::AmpAmpEq
+                        } else {
+                            TokenKind::AmpAmp
+                        }
+                    }
+                    Some(b'=') => {
+                        self.pos += 1;
+                        TokenKind::AmpEq
+                    }
+                    _ => TokenKind::Amp,
+                }
+            }
+            b'|' => {
+                self.pos += 1;
+                match self.peek() {
+                    Some(b'|') => {
+                        self.pos += 1;
+                        if self.peek() == Some(b'=') {
+                            self.pos += 1;
+                            TokenKind::PipePipeEq
+                        } else {
+                            TokenKind::PipePipe
+                        }
+                    }
+                    Some(b'=') => {
+                        self.pos += 1;
+                        TokenKind::PipeEq
+                    }
+                    _ => TokenKind::Pipe,
+                }
+            }
+            b'^' => {
+                self.pos += 1;
+                if self.peek() == Some(b'=') {
+                    self.pos += 1;
+                    TokenKind::CaretEq
+                } else {
+                    TokenKind::Caret
+                }
+            }
+            b'\'' | b'"' => self.read_string(b, start)?,
+            b'`' => self.read_template(start, true)?,
+            b'0'..=b'9' => self.read_number(start)?,
+            _ => self.read_ident_or_keyword(start)?,
+        };
+
+        Ok(Token {
+            kind,
+            span: Span::new(start, self.pos),
+            had_newline_before,
+        })
+    }
+
+    pub fn continue_template(&mut self) -> Result<Token, CompileError> {
+        let start = self.pos;
+        let kind = self.read_template(start, false)?;
+        Ok(Token {
+            kind,
+            span: Span::new(start, self.pos),
+            had_newline_before: false,
+        })
+    }
+
+    fn read_escape(&mut self, start: usize) -> Result<Vec<u16>, CompileError> {
+        let Some(esc) = self.bump_char() else {
+            return Err(CompileError::syntax(
+                Span::new(start, self.pos),
+                "secuencia de escape incompleta",
+            ));
+        };
+        let mut units = Vec::with_capacity(2);
+        match esc {
+            'n' => units.push(b'\n' as u16),
+            'r' => units.push(b'\r' as u16),
+            't' => units.push(b'\t' as u16),
+            'b' => units.push(0x08),
+            'f' => units.push(0x0C),
+            'v' => units.push(0x0B),
+            '\\' => units.push(b'\\' as u16),
+            '\'' => units.push(b'\'' as u16),
+            '"' => units.push(b'"' as u16),
+            '`' => units.push(b'`' as u16),
+            '$' => units.push(b'$' as u16),
+            '0' => units.push(0),
+            '\n' | '\u{2028}' | '\u{2029}' => {}
+            '\r' => {
+                if self.peek() == Some(b'\n') {
+                    self.pos += 1;
+                }
+            }
+            'x' => {
+                let code = self.read_hex_digits(2, start)?;
+                units.push(code as u16);
+            }
+            'u' => {
+                if self.peek() == Some(b'{') {
+                    self.pos += 1;
+                    let mut val = 0u32;
+                    let mut digits = 0;
+                    while let Some(b) = self.peek() {
+                        if b == b'}' {
+                            self.pos += 1;
+                            break;
+                        }
+                        let d = hex_val(b).ok_or_else(|| {
+                            CompileError::syntax(
+                                Span::new(start, self.pos),
+                                "escape Unicode inválido",
+                            )
+                        })?;
+                        val = val
+                            .checked_mul(16)
+                            .and_then(|v| v.checked_add(d as u32))
+                            .ok_or_else(|| {
+                                CompileError::syntax(
+                                    Span::new(start, self.pos),
+                                    "code point Unicode fuera de rango",
+                                )
+                            })?;
+                        digits += 1;
+                        self.pos += 1;
+                    }
+                    if digits == 0 || val > 0x10_FFFF {
+                        return Err(CompileError::syntax(
+                            Span::new(start, self.pos),
+                            "code point Unicode fuera de rango",
+                        ));
+                    }
+                    if val <= 0xFFFF {
+                        units.push(val as u16);
+                    } else {
+                        let v = val - 0x10000;
+                        units.push((0xD800 + (v >> 10)) as u16);
+                        units.push((0xDC00 + (v & 0x3FF)) as u16);
+                    }
+                } else {
+                    let code = self.read_hex_digits(4, start)?;
+                    units.push(code as u16);
+                }
+            }
+            other => {
+                let mut buf = [0u16; 2];
+                for &u in other.encode_utf16(&mut buf).iter() {
+                    units.push(u);
+                }
+            }
+        }
+        Ok(units)
+    }
+
+    fn read_hex_digits(&mut self, count: usize, start: usize) -> Result<u32, CompileError> {
+        let mut val = 0u32;
+        for _ in 0..count {
+            let b = self.bump().ok_or_else(|| {
+                CompileError::syntax(Span::new(start, self.pos), "escape hexadecimal incompleto")
+            })?;
+            let d = hex_val(b).ok_or_else(|| {
+                CompileError::syntax(Span::new(start, self.pos), "dígito hexadecimal inválido")
+            })?;
+            val = (val << 4) | d as u32;
+        }
+        Ok(val)
+    }
+
+    fn read_string(&mut self, quote: u8, start: usize) -> Result<TokenKind, CompileError> {
+        self.pos += 1;
+        let mut out = Vec::new();
+        while let Some(ch) = self.bump_char() {
+            if ch as u32 == quote as u32 {
+                return Ok(TokenKind::String(JsLitStr(out)));
+            }
+            if ch == '\n' || ch == '\r' {
+                return Err(CompileError::syntax(
+                    Span::new(start, self.pos),
+                    "salto de línea sin escapar en literal string",
+                ));
+            }
+            if ch == '\\' {
+                let esc = self.read_escape(start)?;
+                out.extend(esc);
+            } else {
+                let mut buf = [0u16; 2];
+                for &u in ch.encode_utf16(&mut buf).iter() {
+                    out.push(u);
+                }
+            }
+        }
+        Err(CompileError::syntax(
+            Span::new(start, self.pos),
+            "literal string sin cerrar",
+        ))
+    }
+
+    fn read_template(&mut self, start: usize, is_head: bool) -> Result<TokenKind, CompileError> {
+        if is_head {
+            self.pos += 1; // '`'
+        }
+        let mut out = Vec::new();
+        while let Some(ch) = self.bump_char() {
+            if ch == '`' {
+                return Ok(if is_head {
+                    TokenKind::TemplateNoSub(JsLitStr(out))
+                } else {
+                    TokenKind::TemplateTail(JsLitStr(out))
+                });
+            }
+            if ch == '$' && self.peek() == Some(b'{') {
+                self.pos += 1;
+                return Ok(if is_head {
+                    TokenKind::TemplateHead(JsLitStr(out))
+                } else {
+                    TokenKind::TemplateMiddle(JsLitStr(out))
+                });
+            }
+            if ch == '\r' {
+                if self.peek() == Some(b'\n') {
+                    self.pos += 1;
+                }
+                out.push(b'\n' as u16);
+            } else if ch == '\\' {
+                out.extend(self.read_escape(start)?);
+            } else {
+                let mut buf = [0u16; 2];
+                for &u in ch.encode_utf16(&mut buf).iter() {
+                    out.push(u);
+                }
+            }
+        }
+        Err(CompileError::syntax(
+            Span::new(start, self.pos),
+            "template literal sin cerrar",
+        ))
+    }
+
+    fn read_number(&mut self, start: usize) -> Result<TokenKind, CompileError> {
+        if self.peek() == Some(b'0') {
+            match self.peek_at(1) {
+                Some(b'x' | b'X') => {
+                    self.pos += 2;
+                    return self.read_radix(16, start);
+                }
+                Some(b'b' | b'B') => {
+                    self.pos += 2;
+                    return self.read_radix(2, start);
+                }
+                Some(b'o' | b'O') => {
+                    self.pos += 2;
+                    return self.read_radix(8, start);
+                }
+                _ => {}
+            }
+        }
+
+        let mut buf = String::new();
+        while let Some(b) = self.peek() {
+            if b.is_ascii_digit() {
+                buf.push(b as char);
+                self.pos += 1;
+            } else if b == b'_' {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if self.peek() == Some(b'.') {
+            buf.push('.');
+            self.pos += 1;
+            while let Some(b) = self.peek() {
+                if b.is_ascii_digit() {
+                    buf.push(b as char);
+                    self.pos += 1;
+                } else if b == b'_' {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            buf.push('e');
+            self.pos += 1;
+            if let Some(s @ (b'+' | b'-')) = self.peek() {
+                buf.push(s as char);
+                self.pos += 1;
+            }
+            let exp_start = self.pos;
+            while let Some(b) = self.peek() {
+                if b.is_ascii_digit() {
+                    buf.push(b as char);
+                    self.pos += 1;
+                } else if b == b'_' {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+            if self.pos == exp_start {
+                return Err(CompileError::syntax(
+                    Span::new(start, self.pos),
+                    "exponente numérico inválido",
+                ));
+            }
+        }
+        let val = buf.parse::<f64>().map_err(|_| {
+            CompileError::syntax(Span::new(start, self.pos), "literal numérico inválido")
+        })?;
+        Ok(TokenKind::Number(val))
+    }
+
+    fn read_radix(&mut self, radix: u32, start: usize) -> Result<TokenKind, CompileError> {
+        let mut val = 0.0f64;
+        let mut any = false;
+        while let Some(b) = self.peek() {
+            if b == b'_' {
+                self.pos += 1;
+                continue;
+            }
+            let d = match b {
+                b'0'..=b'9' => (b - b'0') as u32,
+                b'a'..=b'f' => (b - b'a' + 10) as u32,
+                b'A'..=b'F' => (b - b'A' + 10) as u32,
+                _ => break,
+            };
+            if d >= radix {
+                return Err(CompileError::syntax(
+                    Span::new(start, self.pos),
+                    "dígito inválido para la base numérica",
+                ));
+            }
+            val = val * radix as f64 + d as f64;
+            any = true;
+            self.pos += 1;
+        }
+        if !any {
+            return Err(CompileError::syntax(
+                Span::new(start, self.pos),
+                "literal numérico vacío",
+            ));
+        }
+        Ok(TokenKind::Number(val))
+    }
+
+    fn read_ident_or_keyword(&mut self, start: usize) -> Result<TokenKind, CompileError> {
+        let Some(first) = self.peek_char() else {
+            return Err(CompileError::syntax(
+                Span::new(start, self.pos),
+                "carácter inesperado",
+            ));
+        };
+        if !(first == '_' || first == '$' || first.is_alphabetic()) {
+            return Err(CompileError::syntax(
+                Span::new(start, self.pos + first.len_utf8()),
+                format!("carácter inesperado '{first}'"),
+            ));
+        }
+        self.pos += first.len_utf8();
+        while let Some(ch) = self.peek_char() {
+            if ch == '_' || ch == '$' || ch.is_alphanumeric() {
+                self.pos += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let text = &self.src[start..self.pos];
+        let kind = match text {
+            "var" => TokenKind::Var,
+            "let" => TokenKind::Let,
+            "const" => TokenKind::Const,
+            "function" => TokenKind::Function,
+            "return" => TokenKind::Return,
+            "if" => TokenKind::If,
+            "else" => TokenKind::Else,
+            "while" => TokenKind::While,
+            "do" => TokenKind::Do,
+            "for" => TokenKind::For,
+            "in" => TokenKind::In,
+            "of" => TokenKind::Of,
+            "break" => TokenKind::Break,
+            "continue" => TokenKind::Continue,
+            "switch" => TokenKind::Switch,
+            "case" => TokenKind::Case,
+            "default" => TokenKind::Default,
+            "try" => TokenKind::Try,
+            "catch" => TokenKind::Catch,
+            "finally" => TokenKind::Finally,
+            "throw" => TokenKind::Throw,
+            "new" => TokenKind::New,
+            "this" => TokenKind::This,
+            "true" => TokenKind::True,
+            "false" => TokenKind::False,
+            "null" => TokenKind::Null,
+            "typeof" => TokenKind::Typeof,
+            "void" => TokenKind::Void,
+            "delete" => TokenKind::Delete,
+            "instanceof" => TokenKind::InstanceOf,
+            "class" => TokenKind::Class,
+            "extends" => TokenKind::Extends,
+            "static" => TokenKind::Static,
+            "debugger" => TokenKind::Debugger,
+            _ => TokenKind::Ident(text.to_string()),
+        };
+        Ok(kind)
+    }
+}
+
+#[inline]
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
