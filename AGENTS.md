@@ -26,27 +26,25 @@ este archivo.
 
 ## 2. Estado actual (actualizar al cambiar)
 
-Versión 0.1.0 — Fases 0, 1, 2 y 3 implementadas (laboratorio + `Compact64` +
-handles indexados + VM de acumulador T0 + heap/GC mark-and-sweep + shapes +
-strings + builtins base de capa 1 + formato `.nbc` verificable + frontend
-ECMAScript + closures/excepciones + corredor `negu-test262`).
+Versión 0.1.0 — Fases 0, 1, 2 y 3 cerradas (laboratorio + `Compact64` +
+handles indexados + VM de acumulador T0 + heap/GC mark-and-sweep + shapes con
+caché `proto_roots` + strings + builtins base de capa 1 + formato `.nbc` v1.0
+verificable + frontend ECMAScript + closures/`const`/excepciones `finally` +
+línea base `tc39/test262` + comparativa de 4 motores en `negu-lab`).
 
 Existe: pipeline end-to-end completo (`Lexer → Parser/AST → HIR → Codegen →
 .nbc v1.0 verificable → VM T0 de acumulador sobre Compact64/UpvalueCell → CLI
 run/build/inspect`), presupuesto de instrucciones/pila/heap por instancia,
 capacidades explícitas del host (`register_native`), pruebas unitarias,
 diferenciales (fuente vs. `.nbc` sobre las 8 cargas de `benchmarks/workloads/`
-coincidiendo con QuickJS-ng), estrés GC/OOM y fuzzing del verificador `.nbc`
-(incluyendo verificación sin feature `compiler` y target `wasm32-unknown-unknown`),
-laboratorio comparativo reproducible `negu-lab` (ADR-0002, ADR-0003, ADR-0004)
-con QuickJS-ng, Static Hermes y MicroQuickJS fijados, cero dependencias externas
-y cero `unsafe` en Rust, medición de RSS vía `rss-run`, decisiones de Fase 1
-(`ADR-0005`..`ADR-0007`), Fase 2 (`ADR-0008`..`ADR-0010`) y Fase 3
-(`ADR-0011` `.nbc` v1.0 y verificador obligatorio, `ADR-0012` frontend
-ECMAScript ES5 + núcleo ES6+, `ADR-0013` VM T0 con `CallFrame`s, closures,
-excepciones `try`/`catch`/`finally` y capacidades del host, `ADR-0014`
-corredor `negu-test262`, suite diferencial y habilitación de Negu en
-`negu-lab`).
+coincidiendo con QuickJS-ng, Static Hermes y MicroQuickJS), estrés GC/OOM y
+fuzzing del verificador `.nbc` (incluyendo verificación sin feature `compiler`
+y target `wasm32-unknown-unknown`), laboratorio comparativo reproducible
+`negu-lab` (`ADR-0002`..`ADR-0004`) con 64/64 series medidas en los 4 motores,
+línea base real `tc39/test262` (`3bdf15a6e251`: `3874 passed / 14442 failed /
+12946 skipped / 0 crashed`), cero dependencias externas y cero `unsafe` en
+Rust, medición de RSS vía `rss-run`, decisiones de Fase 1 (`ADR-0005`..`0007`),
+Fase 2 (`ADR-0008`..`0010`) y Fase 3 (`ADR-0011`..`0015`).
 
 **No existe todavía** (no fingir que existe):
 
@@ -54,8 +52,8 @@ corredor `negu-test262`, suite diferencial y habilitación de Negu en
   distribución P0 Windows/macOS (Fase 4).
 - `RegExp`, `Promise`, `Map`, `Set`, `BigInt`, `Proxy`, `Intl`, `async`/`await`,
   generadores, módulos ES en runtime, `eval`/`new Function` (Fase 5+).
-- T1 adaptativo, AOT, JIT, corrida publicada de `tc39/test262` (infraestructura
-  `negu-test262` lista; corrida con red pendiente).
+- T1 adaptativo, AOT, JIT ni conformidad ECMAScript completa (ver desglose
+  Test262 actual en `ADR-0015`).
 
 ## 3. Invariantes arquitectónicos (no negociables)
 

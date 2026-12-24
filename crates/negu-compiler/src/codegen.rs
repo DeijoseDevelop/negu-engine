@@ -48,6 +48,11 @@ struct LoopCtx {
     is_switch: bool,
 }
 
+struct FinallyEntry {
+    body: Vec<Stmt>,
+    loop_depth: usize,
+}
+
 struct FnBuilder {
     name_atom: u32,
     arity: u16,
@@ -58,13 +63,14 @@ struct FnBuilder {
     captured: BTreeSet<String>,
     scopes: Vec<Scope>,
     upvalues: Vec<UpvalueDesc>,
-    upvalue_map: BTreeMap<String, u16>,
+    upvalue_map: BTreeMap<String, (u16, bool)>,
     code: Vec<u8>,
     exceptions: Vec<ExceptionHandler>,
     debug: Vec<(u32, u32, u32)>,
     next_reg: u16,
     max_reg: u16,
     loops: Vec<LoopCtx>,
+    active_finally: Vec<FinallyEntry>,
     /// Si estamos en el script raíz y se evalúa una sentencia de expresión,
     /// guardamos el último valor para que `negu run` / `eval` lo retorne.
     script_result_reg: Option<u16>,
@@ -101,6 +107,7 @@ impl FnBuilder {
             next_reg: arity,
             max_reg: arity,
             loops: Vec::new(),
+            active_finally: Vec::new(),
             script_result_reg: None,
         }
     }
@@ -472,8 +479,8 @@ impl Compiler {
         if let Some(found) = self.fns[fn_idx].lookup_local(name) {
             return Ok(found);
         }
-        if let Some(&u) = self.fns[fn_idx].upvalue_map.get(name) {
-            return Ok((Binding::Upvalue(u), false, false));
+        if let Some(&(u, is_const)) = self.fns[fn_idx].upvalue_map.get(name) {
+            return Ok((Binding::Upvalue(u), false, is_const));
         }
         let parent = self.fns[fn_idx].parent_idx;
         if let Some(parent_idx) = parent
@@ -499,7 +506,9 @@ impl Compiler {
             let idx = u16::try_from(self.fns[fn_idx].upvalues.len())
                 .map_err(|_| CompileError::resource(Span::default(), "demasiados upvalues"))?;
             self.fns[fn_idx].upvalues.push(desc);
-            self.fns[fn_idx].upvalue_map.insert(name.to_string(), idx);
+            self.fns[fn_idx]
+                .upvalue_map
+                .insert(name.to_string(), (idx, is_const));
             return Ok((Binding::Upvalue(idx), false, is_const));
         }
         let atom = self.atoms.intern_str(name)?;
@@ -546,7 +555,23 @@ impl Compiler {
     }
 
     fn emit_store_binding(&mut self, fn_idx: usize, name: &str) -> Result<(), CompileError> {
-        let (b, is_tdz, _) = self.resolve_binding(fn_idx, name)?;
+        let (b, is_tdz, is_const) = self.resolve_binding(fn_idx, name)?;
+        if is_const {
+            let te_atom = self.atoms.intern_str("TypeError")?;
+            let msg_atom = self.atoms.intern_str("Assignment to constant variable.")?;
+            let msg_k = self.consts.intern(Constant::String(msg_atom))?;
+            let ctor_reg = self.fns[fn_idx].alloc_reg()?;
+            let arg_reg = self.fns[fn_idx].alloc_reg()?;
+            self.fns[fn_idx].emit_u16_idx_op(op::LOAD_GLOBAL, te_atom);
+            self.fns[fn_idx].emit_reg_op(op::STA, ctor_reg);
+            self.fns[fn_idx].emit_u16_idx_op(op::LDK, msg_k);
+            self.fns[fn_idx].emit_reg_op(op::STA, arg_reg);
+            self.fns[fn_idx].emit_reg_op(op::LDA, ctor_reg);
+            self.fns[fn_idx].emit_reg_cnt(op::CONSTRUCT, arg_reg, 1);
+            self.fns[fn_idx].emit_op(op::THROW);
+            self.fns[fn_idx].free_to(ctor_reg);
+            return Ok(());
+        }
         match b {
             Binding::Local(r) => {
                 if is_tdz {
@@ -1191,7 +1216,14 @@ impl Compiler {
                 finally,
             } => {
                 let catch_reg = self.fns[fn_idx].alloc_reg()?;
+                let loop_depth = self.fns[fn_idx].loops.len();
                 let try_start = self.fns[fn_idx].pc();
+                if let Some(fin) = finally {
+                    self.fns[fn_idx].active_finally.push(FinallyEntry {
+                        body: fin.clone(),
+                        loop_depth,
+                    });
+                }
                 self.fns[fn_idx].push_scope();
                 for s in block {
                     self.emit_stmt(fn_idx, s, is_script)?;
@@ -1214,6 +1246,9 @@ impl Compiler {
                 } else {
                     None
                 };
+                if finally.is_some() {
+                    self.fns[fn_idx].active_finally.pop();
+                }
                 let after_catch_pc = self.fns[fn_idx].pc();
                 self.fns[fn_idx].patch_jump(jmp_after_try, after_catch_pc);
 
@@ -1268,37 +1303,57 @@ impl Compiler {
                 } else {
                     self.fns[fn_idx].emit_op(op::LD_UNDEF);
                 }
+                if !self.fns[fn_idx].active_finally.is_empty() {
+                    let ret_reg = self.fns[fn_idx].alloc_reg()?;
+                    self.fns[fn_idx].emit_reg_op(op::STA, ret_reg);
+                    let saved = core::mem::take(&mut self.fns[fn_idx].active_finally);
+                    for entry in saved.iter().rev() {
+                        self.fns[fn_idx].push_scope();
+                        for s in &entry.body {
+                            self.emit_stmt(fn_idx, s, false)?;
+                        }
+                        self.fns[fn_idx].pop_scope();
+                    }
+                    self.fns[fn_idx].active_finally = saved;
+                    self.fns[fn_idx].emit_reg_op(op::LDA, ret_reg);
+                }
                 self.fns[fn_idx].emit_op(op::RET);
             }
             StmtKind::Break(label) => {
-                let patch = self.fns[fn_idx].emit_jump(op::JMP);
-                for ctx in self.fns[fn_idx].loops.iter_mut().rev() {
+                let target_idx = self.fns[fn_idx].loops.iter().rposition(|ctx| {
                     if let Some(l) = label {
-                        if ctx.label.as_deref() == Some(l.as_str()) {
-                            ctx.breaks.push(patch);
-                            break;
-                        }
+                        ctx.label.as_deref() == Some(l.as_str())
                     } else {
-                        ctx.breaks.push(patch);
-                        break;
+                        true
                     }
+                });
+                if let Some(tidx) = target_idx {
+                    let min_depth = tidx + 1;
+                    self.emit_pending_finally_down_to(fn_idx, min_depth)?;
+                }
+                let patch = self.fns[fn_idx].emit_jump(op::JMP);
+                if let Some(tidx) = target_idx {
+                    self.fns[fn_idx].loops[tidx].breaks.push(patch);
                 }
             }
             StmtKind::Continue(label) => {
-                let patch = self.fns[fn_idx].emit_jump(op::JMP);
-                for ctx in self.fns[fn_idx].loops.iter_mut().rev() {
+                let target_idx = self.fns[fn_idx].loops.iter().rposition(|ctx| {
                     if ctx.is_switch {
-                        continue;
+                        return false;
                     }
                     if let Some(l) = label {
-                        if ctx.label.as_deref() == Some(l.as_str()) {
-                            ctx.continues.push(patch);
-                            break;
-                        }
+                        ctx.label.as_deref() == Some(l.as_str())
                     } else {
-                        ctx.continues.push(patch);
-                        break;
+                        true
                     }
+                });
+                if let Some(tidx) = target_idx {
+                    let min_depth = tidx + 1;
+                    self.emit_pending_finally_down_to(fn_idx, min_depth)?;
+                }
+                let patch = self.fns[fn_idx].emit_jump(op::JMP);
+                if let Some(tidx) = target_idx {
+                    self.fns[fn_idx].loops[tidx].continues.push(patch);
                 }
             }
             StmtKind::Labeled { label, body } => {
@@ -1309,6 +1364,29 @@ impl Compiler {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn emit_pending_finally_down_to(
+        &mut self,
+        fn_idx: usize,
+        min_loop_depth: usize,
+    ) -> Result<(), CompileError> {
+        let mut to_run = Vec::new();
+        let saved = core::mem::take(&mut self.fns[fn_idx].active_finally);
+        for entry in saved.iter().rev() {
+            if entry.loop_depth >= min_loop_depth {
+                to_run.push(entry.body.clone());
+            }
+        }
+        for body in to_run {
+            self.fns[fn_idx].push_scope();
+            for s in &body {
+                self.emit_stmt(fn_idx, s, false)?;
+            }
+            self.fns[fn_idx].pop_scope();
+        }
+        self.fns[fn_idx].active_finally = saved;
         Ok(())
     }
 

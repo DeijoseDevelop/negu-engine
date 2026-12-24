@@ -45,8 +45,9 @@ capacidades implícitas.
   `cargo check -p negu-engine --no-default-features --target wasm32-unknown-unknown`.
 - `negu-cli` — binario CLI (`run`, `build`, `inspect`).
 - `conformance/test262-runner` — corredor `negu-test262` sobre
-  `conformance/test262.toml` (corrida con red de `tc39/test262` pendiente; no
-  se afirma conformidad Test262 hasta publicarla).
+  `conformance/test262.toml` (línea base real en `tc39/test262` `3bdf15a6e251`:
+  `3874 passed / 14442 failed / 12946 skipped / 0 crashed`; ver `ADR-0015`).
+  No se afirma conformidad ECMAScript completa.
 - `negu-ffi` — reserva de frontera C (`libnegu`, Fase 4). `backends/` queda
   fuera de la compilación.
 

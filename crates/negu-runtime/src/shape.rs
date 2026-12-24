@@ -95,10 +95,12 @@ impl Shape {
     }
 }
 
-/// Tabla de formas (`Shape`) con árbol de transiciones compartidas.
+/// Tabla de formas (`Shape`) con árbol de transiciones compartidas y caché de
+/// formas raíz por prototipo.
 #[derive(Debug)]
 pub struct ShapeTable {
     shapes: Vec<Shape>,
+    proto_roots: BTreeMap<Option<u32>, ShapeId>,
 }
 
 impl Default for ShapeTable {
@@ -109,8 +111,11 @@ impl Default for ShapeTable {
 
 impl ShapeTable {
     pub fn new() -> Self {
+        let mut proto_roots = BTreeMap::new();
+        proto_roots.insert(None, ShapeId(0));
         Self {
             shapes: alloc::vec![Shape::empty(None)],
+            proto_roots,
         }
     }
 
@@ -120,8 +125,13 @@ impl ShapeTable {
     }
 
     pub fn create_with_proto(&mut self, prototype: Option<ObjectHandle>) -> ShapeId {
+        let key = prototype.map(|h| h.0);
+        if let Some(&existing) = self.proto_roots.get(&key) {
+            return existing;
+        }
         let id = ShapeId(self.shapes.len() as u32);
         self.shapes.push(Shape::empty(prototype));
+        self.proto_roots.insert(key, id);
         id
     }
 
@@ -242,5 +252,17 @@ mod tests {
                 .0;
         }
         assert!(table.get(cur).unwrap().is_dictionary);
+    }
+
+    #[test]
+    fn reuses_root_shape_for_identical_prototype() {
+        let mut table = ShapeTable::new();
+        let p1 = Some(ObjectHandle(7));
+        let p2 = Some(ObjectHandle(8));
+        let s1 = table.create_with_proto(p1);
+        let s2 = table.create_with_proto(p1);
+        let s3 = table.create_with_proto(p2);
+        assert_eq!(s1, s2);
+        assert_ne!(s1, s3);
     }
 }

@@ -86,9 +86,24 @@ fn differential_source_vs_nbc_covers_core_ecmascript() {
         "var a = 0; a ||= 5; a &&= 9; var b = null; b ??= 4; var o = { x: 0 }; o.x ||= 7; [a, b, o.x].join(',');",
         "9,4,7",
     );
+    eval_and_nbc_match(
+        "var err = ''; try { const c = 1; c = 2; } catch (e) { err = e.name; } err;",
+        "TypeError",
+    );
+    eval_and_nbc_match(
+        "var log = ''; function f() { try { log += 't'; return 1; } finally { log += 'f'; } } var r = f(); log + ':' + r;",
+        "tf:1",
+    );
+    eval_and_nbc_match(
+        "function g() { try { return 1; } finally { return 2; } } g();",
+        "2",
+    );
+    eval_and_nbc_match(
+        "var log = ''; for (var i = 0; i < 3; i++) { try { if (i === 1) continue; if (i === 2) break; log += i; } finally { log += 'f'; } } log;",
+        "0fff",
+    );
 }
 
-#[cfg(feature = "compiler")]
 #[test]
 fn motor_errors_cannot_be_caught_by_js_try_catch() {
     let engine = Engine::builder().instruction_budget(200).build();
@@ -111,9 +126,8 @@ fn motor_errors_cannot_be_caught_by_js_try_catch() {
     );
 }
 
-#[cfg(feature = "compiler")]
 #[test]
-fn enforces_call_stack_limit_and_matches_benchmark_oracles() {
+fn enforces_call_stack_limit_and_fast_benchmark_oracles() {
     let stack_engine = Engine::builder()
         .instruction_budget(100_000)
         .stack_limit(64)
@@ -123,15 +137,24 @@ fn enforces_call_stack_limit_and_matches_benchmark_oracles() {
         Some(Error::StackOverflow)
     );
 
+    let fast_workloads = [("startup.js", "3"), ("app-bundle.js", "426718")];
+    for (file, expected) in fast_workloads {
+        let path = format!("../../benchmarks/workloads/{file}");
+        let src = std::fs::read_to_string(&path).unwrap();
+        eval_and_nbc_match(&src, expected);
+    }
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore)]
+fn matches_heavy_benchmark_oracles_in_release() {
     let workloads = [
-        ("startup.js", "3"),
         ("arithmetic-loop.js", "20000000"),
         ("fibonacci.js", "317811"),
         ("closures.js", "3001579"),
         ("object-shapes.js", "997796927:200000"),
         ("array-ops.js", "62499028:0:250:500000"),
         ("string-build.js", "200000:201045"),
-        ("app-bundle.js", "426718"),
     ];
     for (file, expected) in workloads {
         let path = format!("../../benchmarks/workloads/{file}");

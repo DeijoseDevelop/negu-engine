@@ -57,3 +57,7 @@ ADRs existentes:
 - `0014-integracion-test262-y-linea-base-fase-3.md` — corredor
   `negu-test262`, suite diferencial fuente vs. `.nbc` (`phase3_conformance.rs`),
   habilitación de Negu en `negu-lab` y línea base de Fase 3.
+- `0015-cierre-fase-3-test262-y-comparativa-4-motores.md` — cierre formal de
+  Fase 3: caché `proto_roots` en `ShapeTable` (−87.3% RSS en `object-shapes`),
+  `const`/`finally`, primera corrida real de `tc39/test262` (`3874/18316`,
+  0 crashes) y comparativa completa de 4 motores en `negu-lab`.
