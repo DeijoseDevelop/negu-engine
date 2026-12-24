@@ -197,6 +197,53 @@ impl ArrayStorage {
         (val, self.byte_len() as isize - before as isize)
     }
 
+    pub fn estimate_set_delta(&self, index: usize, value: Value) -> usize {
+        let cur_len = self.len();
+        if index < cur_len {
+            if matches!(self, Self::UnboxedI32(_)) && value.as_int32().is_none() {
+                return cur_len.saturating_mul(core::mem::size_of::<i32>());
+            }
+            if let Self::Sparse { entries, .. } = self {
+                let k = index as u32;
+                if !entries.contains_key(&k) && !value.is_undefined() {
+                    return SPARSE_ARRAY_ENTRY_BYTES;
+                }
+            }
+            return 0;
+        }
+        let target_len = index.saturating_add(1);
+        if target_len > SPARSE_ARRAY_MIN_LEN {
+            return match self {
+                Self::Sparse { .. } => {
+                    if value.is_undefined() {
+                        0
+                    } else {
+                        SPARSE_ARRAY_ENTRY_BYTES
+                    }
+                }
+                _ => {
+                    if value.is_undefined() {
+                        0
+                    } else {
+                        SPARSE_ARRAY_ENTRY_BYTES
+                    }
+                }
+            };
+        }
+        let grow = target_len - cur_len;
+        if let Self::UnboxedI32(v) = self
+            && value.as_int32().is_some()
+            && index == v.len()
+        {
+            return core::mem::size_of::<i32>();
+        }
+        let promote = match self {
+            Self::UnboxedI32(v) => v.len().saturating_mul(core::mem::size_of::<i32>()),
+            _ => 0,
+        };
+        promote.saturating_add(grow.saturating_mul(core::mem::size_of::<Value>()))
+    }
+
     pub fn set(&mut self, index: usize, value: Value) -> Result<isize, GcError> {
         let before = self.byte_len();
         let cur_len = self.len();
@@ -800,25 +847,21 @@ impl Heap {
         value: Value,
         roots: &dyn TraceRoots,
     ) -> Result<(), GcError> {
-        self.write_barrier(handle, value);
-        let cur_len = self.array_len(handle)?;
-        let est = if index >= cur_len {
-            ((index + 1) - cur_len).min(1024) * core::mem::size_of::<Value>()
-        } else {
-            0
+        let est = match &self.get_object(handle)?.kind {
+            ObjectKind::Array(arr) => arr.estimate_set_delta(index, value),
+            _ => return Err(GcError::InvalidHandle),
         };
         if est > 0 && self.allocated_bytes.saturating_add(est) > self.config.heap_limit_bytes {
             self.collect(roots);
         }
+        if est > 0 && self.allocated_bytes.saturating_add(est) > self.config.heap_limit_bytes {
+            return Err(GcError::OutOfMemory);
+        }
+        self.write_barrier(handle, value);
         let delta = match &mut self.get_object_mut(handle)?.kind {
             ObjectKind::Array(arr) => arr.set(index, value)?,
             _ => return Err(GcError::InvalidHandle),
         };
-        if delta > 0
-            && self.allocated_bytes.saturating_add(delta as usize) > self.config.heap_limit_bytes
-        {
-            return Err(GcError::OutOfMemory);
-        }
         self.apply_byte_delta(delta);
         Ok(())
     }
@@ -907,7 +950,19 @@ impl Heap {
             if let HandleSlot::Occupied(obj) = slot {
                 if obj_marks[idx] {
                     live_objs += 1;
-                    live_bytes = live_bytes.saturating_add(obj.size_bytes);
+                    let extra = match &obj.kind {
+                        ObjectKind::Ordinary | ObjectKind::Error(_) => 0,
+                        ObjectKind::Array(arr) => arr.byte_len(),
+                        ObjectKind::Function(f) => f.upvalues.len() * core::mem::size_of::<Value>(),
+                    };
+                    let ov = obj
+                        .overflow
+                        .as_ref()
+                        .map_or(0, |s| s.len() * core::mem::size_of::<Value>());
+                    live_bytes = live_bytes
+                        .saturating_add(obj.size_bytes)
+                        .saturating_add(ov)
+                        .saturating_add(extra);
                 } else {
                     *slot = HandleSlot::Free(self.free_obj_head);
                     self.free_obj_head = idx as u32;

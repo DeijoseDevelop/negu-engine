@@ -137,3 +137,23 @@ fn array_storage_transitions_unboxed_compact_and_sparse() {
     assert_eq!(heap.array_get(arr, 4096).unwrap().as_int32(), Some(99));
     assert!(heap.array_get(arr, 2000).unwrap().is_undefined());
 }
+
+#[test]
+fn array_set_checks_oom_before_mutating() {
+    let mut heap = Heap::new(HeapConfig {
+        heap_limit_bytes: 96,
+        initial_gc_threshold: 64,
+        growth_factor_pct: 200,
+    });
+    let mut roots = RootStack::new();
+    let arr = heap.alloc_array(None, &roots).unwrap();
+    roots.push(Value::from_object(arr));
+    heap.array_push(arr, Value::from_int32(1), &roots).unwrap();
+    let len_before = heap.array_len(arr).unwrap();
+    let bytes_before = heap.stats().allocated_bytes;
+
+    let res = heap.array_set(arr, 100, Value::from_int32(42), &roots);
+    assert_eq!(res, Err(GcError::OutOfMemory));
+    assert_eq!(heap.array_len(arr).unwrap(), len_before);
+    assert_eq!(heap.stats().allocated_bytes, bytes_before);
+}
