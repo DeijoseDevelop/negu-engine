@@ -24,3 +24,6 @@ ADRs existentes:
 - `0005-representacion-compact64.md` — representación `Compact64` (NaN-boxing
   IEEE 754 en `u64`, cero `unsafe`), `ObjectHandle`/`StringHandle`/`SymbolId`
   y operaciones numéricas compartidas en `negu-runtime`.
+- `0006-referencias-de-heap.md` — adopción de handles indexados
+  (`handle_raw`, `4 B/obj`) tras estudio empírico frente a handles
+  generacionales y punteros comprimidos (`heap-refs.rs`).

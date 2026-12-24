@@ -124,7 +124,7 @@ parte del mensaje — nunca como firma.
 (sección 24 del documento v4.0 — tachar aquí solo cuando exista el ADR)
 
 - [ ] ISA virtual definitiva (pila vs. registros vs. acumulador) — Fase 1.
-- [ ] Referencias de heap: handles indexados vs. punteros comprimidos.
+- [x] Referencias de heap: handles indexados vs. punteros comprimidos (`ADR-0006`).
 - [ ] Codificación interna de strings (UTF-8, UTF-16, ropes, compartición).
 - [ ] Backend AOT: Cranelift vs. LLVM — Fase 6.
 - [ ] Política de evolución del GC.
