@@ -17,7 +17,6 @@ pub struct Engine {
     pub binary: String,
     pub capabilities: Vec<String>,
     pub extra_measure_files: Vec<String>,
-    pub precompile: Option<String>,
     pub compile_bin: String,
     pub compile_args: Vec<String>,
     pub run_bc_bin: String,
@@ -133,7 +132,6 @@ pub fn load(path: &Path) -> io::Result<BTreeMap<String, Engine>> {
             "ref_type" => engine.ref_type = parse_string(line_no, value)?,
             "build" => engine.build = parse_string(line_no, value)?,
             "binary" => engine.binary = parse_string(line_no, value)?,
-            "precompile" => engine.precompile = Some(parse_string(line_no, value)?),
             "capabilities" => engine.capabilities = parse_array(line_no, value)?,
             "extra_measure_files" => engine.extra_measure_files = parse_array(line_no, value)?,
             "compile_bin" => engine.compile_bin = parse_string(line_no, value)?,
@@ -158,7 +156,14 @@ mod tests {
         assert_eq!(qjs.reference, "v0.19.0");
         assert_eq!(qjs.ref_type, "tag");
         assert!(qjs.capabilities.contains(&"print".to_string()));
-        assert!(engines["hermes"].precompile.is_some());
+        let hermes = &engines["hermes"];
+        assert!(hermes.has_bytecode_pipeline());
+        assert_eq!(hermes.bc_ext, "hbc");
+        assert!(!hermes.compile_bin.is_empty());
+        assert!(hermes.compile_args.iter().any(|a| a.contains("{out}")));
+        assert!(hermes.compile_args.iter().any(|a| a.contains("{src}")));
+        assert!(!engines["quickjs-ng"].run_bc_bin.is_empty());
+        assert!(!engines["mquickjs"].run_bc_args.is_empty());
         assert_eq!(engines["negu"].build, "cargo");
     }
 }
