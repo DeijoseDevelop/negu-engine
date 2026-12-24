@@ -1,5 +1,7 @@
 #![no_std]
 
+pub mod proto;
+
 use negu_bytecode::Program;
 use negu_runtime::{Value, ops};
 

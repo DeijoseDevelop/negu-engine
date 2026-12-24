@@ -1,0 +1,15 @@
+[package]
+name = "negu-vm-bench"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "negu-vm-bench"
+path = "src/main.rs"
+
+[dependencies]
+negu-vm = { path = "../../crates/negu-vm" }

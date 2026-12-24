@@ -27,3 +27,6 @@ ADRs existentes:
 - `0006-referencias-de-heap.md` — adopción de handles indexados
   (`handle_raw`, `4 B/obj`) tras estudio empírico frente a handles
   generacionales y punteros comprimidos (`heap-refs.rs`).
+- `0007-isa-virtual-definitiva.md` — elección de la VM de acumulador
+  (estilo V8 Ignition) como ISA virtual definitiva tras comparar pila,
+  registros y acumulador en `negu-vm-bench`, `rss-run` y ensamblador LLVM.
