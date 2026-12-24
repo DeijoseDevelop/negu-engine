@@ -8,6 +8,6 @@ pub mod roots;
 
 pub use heap::{
     ArrayStorage, ErrorData, FunctionData, FunctionTarget, GcError, Heap, HeapConfig, HeapObject,
-    HeapStats, NativeFnId, ObjectKind,
+    HeapStats, HostFnId, NativeFnId, ObjectKind,
 };
 pub use roots::{RootScope, RootStack, TraceRoots, Tracer};

@@ -1,27 +1,102 @@
+//! Fachada pública de Negu Engine (`no_std + alloc`, `compiler` opcional).
 #![no_std]
 
+extern crate alloc;
+
+use alloc::boxed::Box;
+use alloc::string::String;
+#[cfg(feature = "compiler")]
+use alloc::string::ToString;
+use alloc::sync::Arc;
+#[cfg(feature = "compiler")]
+use alloc::vec::Vec;
+
 pub use negu_builtins as builtins;
-pub use negu_bytecode::Program;
+pub use negu_bytecode::{
+    NBC_MAGIC, Program, VerifiedHeader, VerifiedModule, VerifyError, decode_and_verify, disassemble,
+};
 pub use negu_gc::{HeapConfig, HeapStats};
 pub use negu_runtime::Value;
-pub use negu_vm::VmContext;
+pub use negu_vm::{HostCallback, VmContext, VmError};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(feature = "compiler")]
+pub use negu_compiler::CompileOptions;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
-    UnsupportedSyntax,
+    SyntaxError(String),
+    VerifyError(VerifyError),
     BudgetExceeded,
+    StackOverflow,
     TypeError,
     InvalidBytecode,
     OutOfMemory,
+    UncaughtException {
+        name: String,
+        message: String,
+        stack: String,
+    },
 }
 
-impl From<negu_vm::VmError> for Error {
-    fn from(err: negu_vm::VmError) -> Self {
+impl From<VmError> for Error {
+    fn from(err: VmError) -> Self {
         match err {
-            negu_vm::VmError::BudgetExceeded => Self::BudgetExceeded,
-            negu_vm::VmError::TypeError => Self::TypeError,
-            negu_vm::VmError::InvalidBytecode => Self::InvalidBytecode,
-            negu_vm::VmError::OutOfMemory => Self::OutOfMemory,
+            VmError::BudgetExceeded => Self::BudgetExceeded,
+            VmError::StackOverflow => Self::StackOverflow,
+            VmError::TypeError => Self::TypeError,
+            VmError::InvalidBytecode => Self::InvalidBytecode,
+            VmError::OutOfMemory => Self::OutOfMemory,
+            VmError::UncaughtException {
+                name,
+                message,
+                stack,
+            } => Self::UncaughtException {
+                name,
+                message,
+                stack,
+            },
+        }
+    }
+}
+
+/// Constructor ergonómico de `Engine` (especificación §18).
+pub struct EngineBuilder {
+    instruction_budget: usize,
+    heap_config: HeapConfig,
+    stack_limit: usize,
+}
+
+impl Default for EngineBuilder {
+    fn default() -> Self {
+        Self {
+            instruction_budget: 10_000_000,
+            heap_config: HeapConfig::default(),
+            stack_limit: 1024,
+        }
+    }
+}
+
+impl EngineBuilder {
+    pub fn heap_limit(mut self, bytes: usize) -> Self {
+        self.heap_config.heap_limit_bytes = bytes;
+        self
+    }
+
+    pub fn stack_limit(mut self, max_frames: usize) -> Self {
+        self.stack_limit = max_frames;
+        self
+    }
+
+    pub fn instruction_budget(mut self, budget: usize) -> Self {
+        self.instruction_budget = budget;
+        self
+    }
+
+    pub fn build(self) -> Engine {
+        Engine {
+            instruction_budget: self.instruction_budget,
+            heap_config: self.heap_config,
+            stack_limit: self.stack_limit,
         }
     }
 }
@@ -29,14 +104,18 @@ impl From<negu_vm::VmError> for Error {
 pub struct Engine {
     instruction_budget: usize,
     heap_config: HeapConfig,
+    stack_limit: usize,
 }
 
 impl Engine {
     pub fn new(instruction_budget: usize) -> Self {
-        Self {
-            instruction_budget,
-            heap_config: HeapConfig::default(),
-        }
+        EngineBuilder::default()
+            .instruction_budget(instruction_budget)
+            .build()
+    }
+
+    pub fn builder() -> EngineBuilder {
+        EngineBuilder::default()
     }
 
     pub fn with_heap_limit(mut self, heap_limit_bytes: usize) -> Self {
@@ -45,88 +124,148 @@ impl Engine {
     }
 
     pub fn create_context(&self) -> Result<VmContext, Error> {
-        VmContext::new(self.heap_config).map_err(Error::from)
+        VmContext::new(self.heap_config)
+            .map(|ctx| ctx.with_max_call_depth(self.stack_limit))
+            .map_err(Error::from)
     }
 
+    /// Compila código fuente ECMAScript a bytes `.nbc` v1.0.
+    #[cfg(feature = "compiler")]
+    pub fn compile_to_nbc(&self, source: &str) -> Result<Vec<u8>, Error> {
+        negu_compiler::compile_to_nbc(source, CompileOptions { emit_debug: true })
+            .map_err(|e| Error::SyntaxError(e.to_string()))
+    }
+
+    /// Compila a `.nbc` sin información de depuración (menor tamaño de artefacto).
+    #[cfg(feature = "compiler")]
+    pub fn compile_to_nbc_compact(&self, source: &str) -> Result<Vec<u8>, Error> {
+        negu_compiler::compile_to_nbc(source, CompileOptions { emit_debug: false })
+            .map_err(|e| Error::SyntaxError(e.to_string()))
+    }
+
+    /// Carga y verifica obligatoriamente un contenedor binario `.nbc`.
+    /// Disponible incluso sin el feature `compiler`.
+    pub fn load_nbc(&self, bytes: &[u8]) -> Result<Arc<VerifiedModule>, Error> {
+        decode_and_verify(bytes)
+            .map(Arc::new)
+            .map_err(Error::VerifyError)
+    }
+
+    /// Ejecuta un `Arc<VerifiedModule>` dentro de un `VmContext` existente.
+    pub fn run_module(
+        &self,
+        ctx: &mut VmContext,
+        module: Arc<VerifiedModule>,
+    ) -> Result<Value, Error> {
+        negu_vm::execute_module(ctx, module, self.instruction_budget).map_err(Error::from)
+    }
+
+    /// Compila y ejecuta código fuente en un contexto nuevo.
     #[cfg(feature = "compiler")]
     pub fn eval(&self, source: &str) -> Result<Value, Error> {
-        let program = negu_compiler::compile(source).map_err(|_| Error::UnsupportedSyntax)?;
-        self.run(&program)
+        let mut ctx = self.create_context()?;
+        self.eval_in(&mut ctx, source)
     }
 
-    pub fn run(&self, program: &Program) -> Result<Value, Error> {
-        negu_vm::execute(program, self.instruction_budget).map_err(Error::from)
+    /// Compila y ejecuta código fuente en un contexto existente (conserva globales
+    /// y capacidades registradas por el host).
+    #[cfg(feature = "compiler")]
+    pub fn eval_in(&self, ctx: &mut VmContext, source: &str) -> Result<Value, Error> {
+        let bytes = self.compile_to_nbc(source)?;
+        let module = self.load_nbc(&bytes)?;
+        self.run_module(ctx, module)
     }
 
-    pub fn run_with_context(&self, ctx: &mut VmContext, program: &Program) -> Result<Value, Error> {
-        negu_vm::execute_with_context(ctx, program, self.instruction_budget).map_err(Error::from)
+    /// Atajo para registrar una función nativa del host en un `VmContext`.
+    pub fn register_native(
+        ctx: &mut VmContext,
+        name: &str,
+        arity: u8,
+        callback: HostCallback,
+    ) -> Result<(), Error> {
+        ctx.register_native(name, arity, callback)
+            .map_err(Error::from)
+    }
+
+    /// Helper interno para crear un callback de host desde cualquier closure `FnMut`.
+    pub fn make_host_callback<F>(f: F) -> HostCallback
+    where
+        F: FnMut(&mut VmContext, Value, &[Value]) -> Result<Value, VmError> + 'static,
+    {
+        Box::new(f)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    extern crate alloc;
-
     use super::*;
-    use alloc::boxed::Box;
-    use negu_bytecode::op;
+    use negu_bytecode::{AtomEntry, FunctionDesc, Module, NO_ATOM, NO_PARENT_FN, encode, op};
 
     #[test]
-    fn run_works_without_compiler_feature() {
-        let program = Program {
-            code: Box::new([op::LDI8, 1, op::STA, 0, op::LDI8, 2, op::ADD, 0, op::RET]),
-            constants: Box::new([]),
-            frame_size: 1,
-        };
+    fn loads_and_runs_verified_nbc_without_compiler_feature() {
+        let code = alloc::vec![op::LDI8, 1, op::STA, 0, op::LDI8, 2, op::ADD, 0, op::RET];
+        let raw = encode(&Module {
+            features: 0,
+            entry_fn: 0,
+            atoms: alloc::vec![AtomEntry::from_utf8("ok")],
+            constants: alloc::vec![],
+            functions: alloc::vec![FunctionDesc {
+                name_atom: NO_ATOM,
+                arity: 0,
+                frame_size: 1,
+                upvalue_count: 0,
+                flags: 0,
+                parent_fn: NO_PARENT_FN,
+                code_offset: 0,
+                code_len: code.len() as u32,
+                upval_offset: 0,
+                exc_start: 0,
+                exc_count: 0,
+            }],
+            upvalues: alloc::vec![],
+            code,
+            exceptions: alloc::vec![],
+            debug: alloc::vec![],
+        })
+        .unwrap();
+
+        let module = Engine::new(4).load_nbc(&raw).unwrap();
+        let mut ctx = Engine::new(4).create_context().unwrap();
         assert_eq!(
-            Engine::new(4).run(&program).err(),
+            Engine::new(4).run_module(&mut ctx, module.clone()).err(),
             Some(Error::BudgetExceeded)
         );
+        let mut ctx2 = Engine::new(5).create_context().unwrap();
         assert_eq!(
-            Engine::new(5).run(&program).ok().and_then(Value::as_number),
+            Engine::new(5)
+                .run_module(&mut ctx2, module)
+                .ok()
+                .and_then(Value::as_number),
             Some(3.0)
         );
     }
 
     #[cfg(feature = "compiler")]
     #[test]
-    fn numeric_addition_uses_left_to_right_number_semantics() {
-        let engine = Engine::new(16);
+    fn evaluates_arithmetic_closures_and_exceptions() {
+        let engine = Engine::new(10_000);
         assert_eq!(
-            engine.eval(" 1 + 2;\n").ok().and_then(Value::as_number),
+            engine.eval("1 + 2;").ok().and_then(Value::as_number),
             Some(3.0)
         );
         assert_eq!(
             engine
-                .eval("9007199254740992 + 1 + 1")
+                .eval("function f(x){ return function(y){ return x + y; }; } f(3)(4);")
                 .ok()
                 .and_then(Value::as_number),
-            Some(9_007_199_254_740_992.0)
-        );
-    }
-
-    #[cfg(feature = "compiler")]
-    #[test]
-    fn rejects_unsupported_input_instead_of_running_a_prefix() {
-        for input in ["", "1+", "01", "1;2", "1++2", "1 + x", "1.5", "2 * 3"] {
-            assert_eq!(
-                Engine::new(5).eval(input).err(),
-                Some(Error::UnsupportedSyntax)
-            );
-        }
-    }
-
-    #[cfg(feature = "compiler")]
-    #[test]
-    fn shared_program_respects_each_instance_budget() {
-        let program = negu_compiler::compile("1 + 2").unwrap();
-        assert_eq!(
-            Engine::new(4).run(&program).err(),
-            Some(Error::BudgetExceeded)
+            Some(7.0)
         );
         assert_eq!(
-            Engine::new(5).run(&program).ok().and_then(Value::as_number),
-            Some(3.0)
+            engine
+                .eval("var r = 0; try { throw 9; } catch (e) { r = e; } r;")
+                .ok()
+                .and_then(Value::as_number),
+            Some(9.0)
         );
     }
 }

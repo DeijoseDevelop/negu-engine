@@ -309,9 +309,13 @@ impl ArrayStorage {
 pub struct NativeFnId(pub u16);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostFnId(pub u16);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FunctionTarget {
     Native(NativeFnId),
-    Bytecode(u16),
+    Host(HostFnId),
+    Bytecode { module_id: u32, fn_idx: u32 },
 }
 
 #[derive(Clone, Debug)]
@@ -334,6 +338,8 @@ pub enum ObjectKind {
     Array(ArrayStorage),
     Function(FunctionData),
     Error(ErrorData),
+    /// Celda mutable para variables capturadas por closures (`ADR-0013`).
+    Upvalue(Value),
 }
 
 #[derive(Debug)]
@@ -600,6 +606,32 @@ impl Heap {
         )
     }
 
+    pub fn alloc_upvalue(
+        &mut self,
+        initial: Value,
+        roots: &dyn TraceRoots,
+    ) -> Result<ObjectHandle, GcError> {
+        self.alloc_object(None, ObjectKind::Upvalue(initial), roots)
+    }
+
+    pub fn get_upvalue(&self, handle: ObjectHandle) -> Result<Value, GcError> {
+        match self.get_object(handle)?.kind {
+            ObjectKind::Upvalue(v) => Ok(v),
+            _ => Err(GcError::InvalidHandle),
+        }
+    }
+
+    pub fn set_upvalue(&mut self, handle: ObjectHandle, value: Value) -> Result<(), GcError> {
+        self.write_barrier(handle, value);
+        match &mut self.get_object_mut(handle)?.kind {
+            ObjectKind::Upvalue(v) => {
+                *v = value;
+                Ok(())
+            }
+            _ => Err(GcError::InvalidHandle),
+        }
+    }
+
     pub fn alloc_string(
         &mut self,
         text: JsString,
@@ -707,6 +739,59 @@ impl Heap {
         let obj = self.get_object(handle)?;
         let shape = self.shapes.get(obj.shape).ok_or(GcError::InvalidHandle)?;
         Ok(shape.lookup(name).is_some())
+    }
+
+    pub fn has_property(&self, handle: ObjectHandle, name: AtomId) -> Result<bool, GcError> {
+        let mut cur = Some(handle);
+        let mut guard = 0usize;
+        while let Some(h) = cur {
+            if guard > 256 {
+                break;
+            }
+            guard += 1;
+            let obj = self.get_object(h)?;
+            let shape = self.shapes.get(obj.shape).ok_or(GcError::InvalidHandle)?;
+            if shape.lookup(name).is_some() {
+                return Ok(true);
+            }
+            cur = shape.prototype;
+        }
+        Ok(false)
+    }
+
+    pub fn delete_property(&mut self, handle: ObjectHandle, name: AtomId) -> Result<bool, GcError> {
+        let shape_id = self.get_object(handle)?.shape;
+        let shape = self.shapes.get(shape_id).ok_or(GcError::InvalidHandle)?;
+        let Some(desc) = shape.lookup(name) else {
+            return Ok(true);
+        };
+        if !desc.attrs.is_configurable() {
+            return Ok(false);
+        }
+        let slot = desc.slot as usize;
+        let obj = self.get_object_mut(handle)?;
+        let _ = obj.set_slot(slot, Value::UNDEFINED);
+        Ok(true)
+    }
+
+    pub fn instance_of(
+        &self,
+        value: ObjectHandle,
+        expected_proto: ObjectHandle,
+    ) -> Result<bool, GcError> {
+        let mut cur = self.get_prototype(value)?;
+        let mut guard = 0usize;
+        while let Some(h) = cur {
+            if h == expected_proto {
+                return Ok(true);
+            }
+            if guard > 256 {
+                break;
+            }
+            guard += 1;
+            cur = self.get_prototype(h)?;
+        }
+        Ok(false)
     }
 
     pub fn get_property(&self, handle: ObjectHandle, name: AtomId) -> Result<Value, GcError> {
@@ -880,6 +965,15 @@ impl Heap {
         }
     }
 
+    pub fn array_set_len(&mut self, handle: ObjectHandle, new_len: usize) -> Result<(), GcError> {
+        let delta = match &mut self.get_object_mut(handle)?.kind {
+            ObjectKind::Array(arr) => arr.truncate(new_len),
+            _ => return Err(GcError::InvalidHandle),
+        };
+        self.apply_byte_delta(delta);
+        Ok(())
+    }
+
     /// Ejecuta un ciclo completo de Mark-and-Sweep preciso e iterativo.
     pub fn collect(&mut self, roots: &dyn TraceRoots) -> usize {
         let before_bytes = self.allocated_bytes;
@@ -940,6 +1034,9 @@ impl Heap {
                 ObjectKind::Error(err) => {
                     tracer.mark_string(err.message);
                 }
+                ObjectKind::Upvalue(v) => {
+                    tracer.mark_value(*v);
+                }
             }
         }
 
@@ -951,7 +1048,7 @@ impl Heap {
                 if obj_marks[idx] {
                     live_objs += 1;
                     let extra = match &obj.kind {
-                        ObjectKind::Ordinary | ObjectKind::Error(_) => 0,
+                        ObjectKind::Ordinary | ObjectKind::Error(_) | ObjectKind::Upvalue(_) => 0,
                         ObjectKind::Array(arr) => arr.byte_len(),
                         ObjectKind::Function(f) => f.upvalues.len() * core::mem::size_of::<Value>(),
                     };

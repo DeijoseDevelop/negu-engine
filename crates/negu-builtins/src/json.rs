@@ -438,7 +438,7 @@ fn stringify_value(
                 }
                 out.push('}');
             }
-            ObjectKind::Function(_) => out.push_str("null"),
+            ObjectKind::Function(_) | ObjectKind::Upvalue(_) => out.push_str("null"),
         }
         stack.pop();
     } else {

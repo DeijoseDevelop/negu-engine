@@ -51,3 +51,6 @@ ADRs existentes:
 - `0012-frontend-ecmascript-y-hir.md` — pipeline `Lexer → Parser/AST → HIR
   → Codegen (.nbc)` en `negu-compiler` con ES5 + núcleo ES6+, TDZ, análisis
   de captura y límite `MAX_PARSE_DEPTH = 64`.
+- `0013-vm-closures-excepciones-y-host.md` — VM T0 sobre `VerifiedModule` con
+  `CallFrame`s, closures (`UpvalueCell`), excepciones `try`/`catch`/`finally`,
+  builtins de capa 1 invocables, `register_native` y CLI `run`/`build`/`inspect`.

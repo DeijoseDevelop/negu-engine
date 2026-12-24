@@ -1,65 +1,91 @@
 use negu_builtins::{BuiltinError, array, error, json, math, object, string};
-use negu_bytecode::op;
-use negu_engine::{Engine, Error, Program, Value};
+use negu_bytecode::{AtomEntry, FunctionDesc, Module, NO_ATOM, NO_PARENT_FN, encode, op};
+use negu_engine::{Engine, Error, Value};
 use negu_runtime::JsErrorKind;
+
+fn wrap_nbc(code: Vec<u8>, atoms: Vec<AtomEntry>, frame_size: u16) -> Vec<u8> {
+    encode(&Module {
+        features: 0,
+        entry_fn: 0,
+        atoms,
+        constants: vec![],
+        functions: vec![FunctionDesc {
+            name_atom: NO_ATOM,
+            arity: 0,
+            frame_size,
+            upvalue_count: 0,
+            flags: 0,
+            parent_fn: NO_PARENT_FN,
+            code_offset: 0,
+            code_len: code.len() as u32,
+            upval_offset: 0,
+            exc_start: 0,
+            exc_count: 0,
+        }],
+        upvalues: vec![],
+        code,
+        exceptions: vec![],
+        debug: vec![],
+    })
+    .unwrap()
+}
 
 #[test]
 fn vm_context_executes_object_and_array_bytecodes_with_shapes_and_gc() {
     let engine = Engine::new(1000);
     let mut ctx = engine.create_context().unwrap();
-    let x = ctx.atoms.intern_str("x");
-    let [x_lo, x_hi] = (x.0 as u16).to_le_bytes();
 
     // obj = {}; obj.x = 41; acc = obj.x + 1; return acc;
-    let prog = Program {
-        code: Box::new([
+    let raw = wrap_nbc(
+        vec![
             op::NEW_OBJ,
             op::STA,
-            0, // r0 = obj
+            0,
             op::LDI8,
             41,
             op::SET_PROP,
             0,
-            x_lo,
-            x_hi,
+            0,
+            0,
             op::LDA,
             0,
             op::GET_PROP,
-            x_lo,
-            x_hi,
+            0,
+            0,
             op::STA,
-            1, // r1 = 41
+            1,
             op::LDI8,
             1,
             op::ADD,
             1,
             op::RET,
-        ]),
-        constants: Box::new([]),
-        frame_size: 2,
-    };
-    let res = engine.run_with_context(&mut ctx, &prog).unwrap();
+        ],
+        vec![AtomEntry::from_utf8("x")],
+        2,
+    );
+    let module = engine.load_nbc(&raw).unwrap();
+    let res = engine.run_module(&mut ctx, module).unwrap();
     assert_eq!(res.as_int32(), Some(42));
 }
 
 #[test]
 fn vm_context_enforces_oom_limit_without_panicking() {
-    let engine = Engine::new(1000).with_heap_limit(1024);
+    let engine = Engine::new(10_000).with_heap_limit(16 * 1024);
     let mut ctx = engine.create_context().unwrap();
-    // Intenta asignar muchos objetos hasta agotar el heap de 1024 B.
-    let prog = Program {
-        code: Box::new([
+    // Intenta asignar muchos objetos hasta agotar el heap.
+    let raw = wrap_nbc(
+        vec![
             op::LDI8,
             0,
             op::STA,
-            0, // r0 = i
+            0,
             op::NEW_ARRAY,
             op::STA,
-            1, // r1 = arr (mantiene vivos los objetos)
+            1,
             op::NEW_OBJ,
             op::SET_ELEM,
             1,
-            0, // arr[i] = obj
+            0,
             op::LDI8,
             1,
             op::ADD,
@@ -70,13 +96,14 @@ fn vm_context_enforces_oom_limit_without_panicking() {
             7,
             0,
             0,
-            0, // loop en 7
-        ]),
-        constants: Box::new([]),
-        frame_size: 2,
-    };
+            0,
+        ],
+        vec![],
+        2,
+    );
+    let module = engine.load_nbc(&raw).unwrap();
     assert_eq!(
-        engine.run_with_context(&mut ctx, &prog).err(),
+        engine.run_module(&mut ctx, module).err(),
         Some(Error::OutOfMemory)
     );
 }
