@@ -1,0 +1,55 @@
+# Laboratorio comparativo de Negu Engine — referencias fijadas (Fase 0)
+# Protocolo: especificación técnica v4.0, secciones 21–22.
+#
+# REGLA DE REPRODUCIBILIDAD: las referencias no se actualizan editando este
+# archivo sin más. Cambiar una versión exige regenerar la línea base completa
+# y citar el cambio en el reporte correspondiente.
+
+[engines.quickjs-ng]
+family = "compactos"
+repo = "https://github.com/quickjs-ng/quickjs.git"
+ref = "v0.19.0"
+ref_type = "tag"
+build = "cmake"
+binary = "build/qjs"
+extra_measure_files = ["build/qjsc", "build/libqjs.a"]
+capabilities = ["print", "json", "es2023"]
+# Pendiente: salida de bytecode de qjsc para la dimensión precompilado.
+
+[engines.hermes]
+family = "aplicaciones"
+repo = "https://github.com/facebook/hermes.git"
+ref = "2d3084618ed93f82db11d22562c094a76ca9f007"
+ref_type = "commit"
+build = "prebuilt"
+binary = "build/bin/hermes"
+extra_measure_files = ["build/bin/hermesc"]
+capabilities = ["print", "json", "es6"]
+precompile = "bytecode"
+# Linaje Static Hermes (rama static_h). El build completo excede los recursos
+# de una estación de trabajo ligera; se usa el binario compilado en el host
+# con provenance completo en vendor/hermes/PROVENANCE.txt (commit, compilador,
+# flags, Intl). La compilación desde fuente sigue siendo la vía canónica de CI.
+# Hermes compila a .hbc con: hermes -emit-binary -out=<salida> <fuente>
+
+[engines.mquickjs]
+family = "compactos"
+repo = "https://github.com/bellard/mquickjs.git"
+ref = "7dbcb772e3370951dda120de9ce38a749b5ca6eb"
+ref_type = "commit"
+build = "auto"
+binary = "src/mqjs"
+capabilities = ["print"]
+# MicroQuickJS implementa un subconjunto estricto de JS; el harness omite
+# las cargas incompatibles en lugar de forzar equivalencias falsas.
+
+[engines.negu]
+family = "sujeto"
+repo = ""
+ref = "workspace"
+ref_type = "local"
+build = "cargo"
+binary = "../../target/release/negu"
+capabilities = ["suma-enteros"]
+# Negu ejecuta únicamente la carga 'negu-suma' por ahora. Participa en
+# arranque en frío y tamaño binario; no en las cargas ECMAScript generales.

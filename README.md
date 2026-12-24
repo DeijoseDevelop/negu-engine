@@ -32,8 +32,23 @@ limita las operaciones de la VM, no la lectura del archivo ni la compilación.
 - `negu-gc`, `negu-builtins` y `negu-ffi` reservan los límites de módulos
   futuros. `backends/` queda fuera de la compilación.
 
+## Laboratorio comparativo (Fase 0)
+
+`benchmarks/` contiene `negu-lab`, el arnés de medición reproducible
+(ADR-0002) con QuickJS-ng v0.19.0, Hermes v0.13.0 y MicroQuickJS fijados
+por commit. Reproduce la línea base con:
+
+```sh
+cargo build --release -p negu-lab
+./target/release/negu-lab setup     # clona y compila los motores (lento la 1ª vez)
+./target/release/negu-lab measure   # escribe results/<fecha>_<host>/
+```
+
+Detalles en `benchmarks/README.md`. El ejemplo `smoke.js` solo comprueba
+el flujo de ejecución; no mide rendimiento.
+
 ## Siguiente hito
 
-Fase 0: fijar revisiones de QuickJS-ng y Hermes, registrar el entorno de
-compilación y automatizar corridas comparables en `benchmarks/`. El ejemplo
-actual solo comprueba el flujo de ejecución; no mide rendimiento.
+Fase 1: prototipos de VM de pila, registros y acumulador más la
+representación Compact64, con decisión de ISA basada en datos medidos
+con el laboratorio (ADR pendiente).

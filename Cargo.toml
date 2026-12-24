@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = ["crates/*", "benchmarks/lab"]
 default-members = ["crates/negu-cli"]
 
 [workspace.package]

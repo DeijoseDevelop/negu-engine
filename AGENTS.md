@@ -26,11 +26,13 @@ este archivo.
 
 ## 2. Estado actual (actualizar al cambiar)
 
-Versión 0.1.0 — esqueleto funcional del workspace.
+Versión 0.1.0 — esqueleto funcional del workspace + laboratorio de Fase 0.
 
 Existe: pipeline end-to-end mínimo (fuente → compilador provisional →
 representación en memoria → VM provisional → CLI), presupuesto de
-instrucciones por instancia, 3 pruebas unitarias.
+instrucciones por instancia, pruebas unitarias, y el laboratorio
+comparativo reproducible `negu-lab` (ADR-0002) con QuickJS-ng, Hermes y
+MicroQuickJS fijados.
 
 **No existe todavía** (no fingir que existe):
 
