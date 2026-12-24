@@ -1,0 +1,15 @@
+[package]
+name = "negu-ffi"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "negu"
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+negu-engine = { path = "../negu-engine" }

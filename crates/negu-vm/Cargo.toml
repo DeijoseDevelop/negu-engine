@@ -1,0 +1,12 @@
+[package]
+name = "negu-vm"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+negu-bytecode = { path = "../negu-bytecode" }
+negu-runtime = { path = "../negu-runtime" }

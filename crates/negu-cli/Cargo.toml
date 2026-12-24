@@ -1,0 +1,15 @@
+[package]
+name = "negu-cli"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "negu"
+path = "src/main.rs"
+
+[dependencies]
+negu-engine = { path = "../negu-engine" }

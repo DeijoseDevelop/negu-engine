@@ -1,0 +1,23 @@
+use negu_bytecode::Program;
+
+#[derive(Debug)]
+pub struct SyntaxError;
+
+fn integer(token: &str) -> Result<f64, SyntaxError> {
+    let digits = token.trim_matches([' ', '\t', '\r', '\n']);
+    if digits.is_empty()
+        || (digits.len() > 1 && digits.starts_with('0'))
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(SyntaxError);
+    }
+    digits.parse().map_err(|_| SyntaxError)
+}
+
+pub fn compile(source: &str) -> Result<Program, SyntaxError> {
+    let source = source.trim_end_matches([' ', '\t', '\r', '\n']);
+    let mut terms = source.strip_suffix(';').unwrap_or(source).split('+');
+    let first = integer(terms.next().ok_or(SyntaxError)?)?;
+    let additions = terms.map(integer).collect::<Result<_, _>>()?;
+    Ok(Program { first, additions })
+}
