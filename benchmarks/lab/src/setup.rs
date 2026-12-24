@@ -268,6 +268,9 @@ pub fn build_engine(
         }
         other => return Err(io::Error::other(format!("build desconocido: {other}"))),
     }
+    if name == "quickjs-ng" {
+        build_qjs_bcrun(vendor, workspace_root)?;
+    }
     Ok(sha)
 }
 
@@ -298,4 +301,37 @@ fn is_executable(path: &Path) -> bool {
     path.metadata()
         .map(|m| m.permissions().mode() & 0o111 != 0)
         .unwrap_or(false)
+}
+
+/// Compila el cargador embebido de bytecode (benchmarks/loaders/qjs-bcrun.c)
+/// contra libqjs.a: el CLI qjs no ejecuta bytecode crudo, y la medición de
+/// la dimensión precompilada exige el mismo despliegue que un embed real.
+fn build_qjs_bcrun(vendor: &Path, workspace_root: &Path) -> io::Result<()> {
+    let qjs_dir = vendor.join("quickjs-ng");
+    let out = qjs_dir.join("build").join("qjs-bcrun");
+    if out.exists() {
+        return Ok(());
+    }
+    let loader = workspace_root
+        .join("benchmarks")
+        .join("loaders")
+        .join("qjs-bcrun.c");
+    let build = qjs_dir.join("build");
+    run(
+        &[
+            "gcc",
+            "-O2",
+            "-o",
+            out.to_str().expect("utf-8"),
+            loader.to_str().expect("utf-8"),
+            "-I",
+            qjs_dir.join("src").to_str().expect("utf-8"),
+            build.join("libqjs.a").to_str().expect("utf-8"),
+            build.join("libqjs-libc.a").to_str().expect("utf-8"),
+            "-lm",
+            "-lpthread",
+            "-ldl",
+        ],
+        None,
+    )
 }

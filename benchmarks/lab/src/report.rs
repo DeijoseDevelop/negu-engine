@@ -50,6 +50,8 @@ pub struct RowSummary {
     pub wall: Stats,
     pub rss: Stats,
     pub stdout: String,
+    pub compile_ns: Option<f64>,
+    pub artifact_bytes: Option<u64>,
 }
 
 pub struct EngineMeta {
@@ -65,6 +67,7 @@ pub fn write_markdown(
     environment: &str,
     engine_meta: &BTreeMap<String, EngineMeta>,
     summary: &BTreeMap<String, RowSummary>,
+    source_sizes: &BTreeMap<String, u64>,
 ) -> io::Result<()> {
     let mut out = String::from("# Línea base del laboratorio — Negu Engine Fase 0\n\n");
     let _ = writeln!(out, "{environment}\n");
@@ -111,10 +114,89 @@ pub fn write_markdown(
         );
     }
 
+    out.push_str("\n## Artefactos de bytecode precompilado\n\n");
+    out.push_str(
+        "| Motor × carga | Compilación (mediana de 3) | Artefacto | Ratio artefacto/fuente |\n",
+    );
+    out.push_str("|---|---|---|---|\n");
+    let mut any_bc = false;
+    for (key, row) in summary {
+        let (Some(compile_ns), Some(artifact_bytes)) = (row.compile_ns, row.artifact_bytes) else {
+            continue;
+        };
+        any_bc = true;
+        let workload = key
+            .split('/')
+            .nth(1)
+            .unwrap_or("")
+            .split('@')
+            .next()
+            .unwrap_or("");
+        let ratio = source_sizes
+            .get(workload)
+            .map(|s| format!("{:.2}×", artifact_bytes as f64 / *s as f64))
+            .unwrap_or_else(|| "—".to_string());
+        let _ = writeln!(
+            out,
+            "| {key} | {} | {} B | {ratio} |",
+            fmt_ns(compile_ns),
+            artifact_bytes
+        );
+    }
+    if !any_bc {
+        out.push_str("| — | — | — | — |\n");
+    }
+
+    out.push_str("\n## Validación cruzada de salidas\n\n");
+    let mut groups: BTreeMap<String, Vec<(&String, &String)>> = BTreeMap::new();
+    for (key, row) in summary {
+        let workload = key
+            .split('/')
+            .nth(1)
+            .unwrap_or("")
+            .split('@')
+            .next()
+            .unwrap_or("");
+        groups
+            .entry(workload.to_string())
+            .or_default()
+            .push((key, &row.stdout));
+    }
+    for (workload, series) in &groups {
+        let reference = series.first().map(|(_, s)| s.as_str()).unwrap_or("");
+        let agrees = series
+            .iter()
+            .filter(|(_, s)| s.as_str() == reference)
+            .count();
+        if agrees == series.len() {
+            let _ = writeln!(
+                out,
+                "- `{workload}`: consistente — {} series, salida idéntica en todos los motores y modos.",
+                series.len()
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "- `{workload}`: **DISCREPANCIA** — {}/{} series coinciden; revisar antes de comparar.",
+                agrees,
+                series.len()
+            );
+        }
+    }
+
     out.push_str(
         "\nNotas de interpretación:\n\n\
-         - Las cifras de pared incluyen arranque de proceso, carga/verificación\n  \
-         y ejecución; no separan todavía compilación de ejecución.\n\
+         - Doble dimensión (protocolo sección 21): las series sin sufijo miden\n  \
+         fuente contra fuente; las series `@hbc`/`@bc` miden precompilado contra\n  \
+         precompilado. Nunca agregar cifras mezclando ambos modos.\n\
+         - Las cifras de pared incluyen arranque de proceso, carga del artefacto\n  \
+         y ejecución. La compilación a bytecode se mide aparte (tabla de artefactos)\n  \
+         y no forma parte de la ejecución precompilada: en producción se compila\n  \
+         en tiempo de build, no en el arranque.\n\
+         - quickjs-ng ejecuta bytecode mediante `qjs-bcrun`, cargador mínimo\n  \
+         construido sobre libqjs.a con la misma secuencia de API que qjs.c\n  \
+         (`JS_ReadObject` + `JS_EvalFunction`, la secuencia que\n  \
+         `js_std_eval_binary` realiza internamente en quickjs-libc); ver ADR-0003.\n\
          - `first_run` en summary.json captura el arranque con caché de disco fría.\n\
          - Negu solo ejecuta `negu-suma`; no es comparable con las cargas\n  \
          ECMAScript generales y no debe interpretarse como tal.\n\

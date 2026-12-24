@@ -1,7 +1,27 @@
 # Laboratorio comparativo — Fase 0
 
 Implementa el protocolo de las secciones 21–22 de la especificación v4.0.
-La decisión arquitectónica completa está en `docs/adr/0002-laboratorio-comparativo.md`.
+Las decisiones arquitectónicas completas están en
+`docs/adr/0002-laboratorio-comparativo.md` (harness) y
+`docs/adr/0003-dimension-bytecode-del-laboratorio.md` (doble dimensión).
+
+## Doble dimensión: fuente y precompilado
+
+Cada carga se mide dos veces por motor: **fuente contra fuente** (series
+sin sufijo) y **precompilado contra precompilado** (series `@hbc`/`@bc`).
+La compilación a bytecode se mide aparte y ocurre en tiempo de build, como
+en producción. Los pipelines por motor:
+
+| Motor | Compilador | Ejecución del bytecode |
+|---|---|---|
+| hermes | `hermesc -emit-binary -O` | `hermes x.hbc` (directo) |
+| quickjs-ng | `qjsc -b -s` | `qjs-bcrun` — cargador mínimo sobre `libqjs.a` (el CLI `qjs` no ejecuta `.bc` crudo; ver ADR-0003) |
+| mquickjs | `mqjs -o x.bc` | `mqjs -b x.bc` |
+
+Las cargas están escritas en el subconjunto ES5-compatible común para que
+todos los motores reciban exactamente la misma entrada (ADR-0003, opción 4).
+`app-bundle` (60 KiB, 80 módulos estilo framework) es la carga representativa
+de arranque de aplicación real — donde la dimensión bytecode importa.
 
 ## Reproducir la línea base
 
@@ -45,7 +65,8 @@ cada corrida. Sin provenance no hay medición — es la guardia del protocolo.
 - `engines.toml` — referencias fijadas (commit/tag exacto). Cambiar una
   versión exige regenerar la línea base completa y citar el cambio.
 - `workloads/` — cargas ECMAScript con checksum impreso; la salida debe ser
-  idéntica entre motores o la comparación no es válida.
+  idéntica entre motores y modos o la comparación no es válida (el reporte
+  la verifica automáticamente en «Validación cruzada de salidas»).
 - `lab/` — crate dev-only `negu-lab` (única dependencia: `libc`).
 - `vendor/`, `results/` — artefactos y datos crudos; ignorados por git.
 
@@ -53,5 +74,6 @@ cada corrida. Sin provenance no hay medición — es la guardia del protocolo.
 
 Cada corrida genera `environment.json` (host, toolchain, commits y tamaños),
 `raw.json` (cada ejecución individual), `summary.json` (mediana, dispersión,
-p95/p99, primera corrida fría) y `report.md`. Nunca publicar medias sin
-dispersión ni mezclar arquitecturas en una cifra agregada.
+p95/p99, primera corrida fría, tiempos de compilación y tamaños de artefacto
+de bytecode) y `report.md`. Nunca publicar medias sin dispersión ni mezclar
+arquitecturas —ni modos fuente/precompilado— en una cifra agregada.

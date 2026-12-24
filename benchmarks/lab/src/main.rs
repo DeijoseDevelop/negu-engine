@@ -16,15 +16,15 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use manifest::Engine;
 use measure::Stats;
-use report::{EngineMeta, RowSummary, json_escape};
+use report::{EngineMeta, RowSummary, fmt_ns, json_escape};
 use setup::{build_engine, find_executables, git_head, log};
 
-const WORKLOADS: [&str; 7] = [
+const WORKLOADS: [&str; 8] = [
     "startup",
     "fibonacci",
     "arithmetic-loop",
@@ -32,6 +32,7 @@ const WORKLOADS: [&str; 7] = [
     "array-ops",
     "object-shapes",
     "closures",
+    "app-bundle",
 ];
 const COLD_START_RUNS: usize = 30;
 const WORKLOAD_RUNS: usize = 10;
@@ -206,6 +207,160 @@ fn stats_json(name: &str, s: &Stats) -> String {
     )
 }
 
+struct Series {
+    walls: Vec<f64>,
+    rss: Vec<f64>,
+    failures: usize,
+    stdout_ref: String,
+    mismatch: bool,
+    first: Option<(f64, f64)>,
+}
+
+/// Ejecuta `runs` mediciones más una extra: la primera captura la caché de
+/// disco fría y, salvo en cargas de arranque (`include_first`), se descarta
+/// como calentamiento.
+fn measure_series(argv: &[String], runs: usize, include_first: bool) -> Series {
+    let mut series = Series {
+        walls: Vec::new(),
+        rss: Vec::new(),
+        failures: 0,
+        stdout_ref: String::new(),
+        mismatch: false,
+        first: None,
+    };
+    for i in 0..runs + WARMUP_RUNS {
+        let sample = match measure::measure_once(argv) {
+            Ok(s) => s,
+            Err(_) => {
+                series.failures += 1;
+                continue;
+            }
+        };
+        if !sample.exit_ok {
+            series.failures += 1;
+            continue;
+        }
+        if i == 0 {
+            series.first = Some((sample.wall_ns as f64, sample.maxrss_kib as f64));
+            series.stdout_ref = sample.stdout.clone();
+            if include_first {
+                series.walls.push(sample.wall_ns as f64);
+                series.rss.push(sample.maxrss_kib as f64);
+            }
+            continue;
+        }
+        if sample.stdout != series.stdout_ref {
+            series.mismatch = true;
+        }
+        series.walls.push(sample.wall_ns as f64);
+        series.rss.push(sample.maxrss_kib as f64);
+    }
+    series
+}
+
+/// Compila `source` a bytecode con la plantilla del manifiesto ({src}/{out})
+/// y devuelve (ns de compilación mediana de 3, bytes del artefacto).
+fn compile_bytecode(
+    engine: &Engine,
+    vendor: &Path,
+    name: &str,
+    source: &Path,
+    artifact: &Path,
+) -> Option<(f64, u64)> {
+    let compile_bin = vendor.join(name).join(&engine.compile_bin);
+    if !compile_bin.exists() {
+        log(&format!(
+            "{name}: sin compilador de bytecode en {compile_bin:?}"
+        ));
+        return None;
+    }
+    let argv: Vec<String> = std::iter::once(compile_bin.to_string_lossy().to_string())
+        .chain(engine.compile_args.iter().map(|a| {
+            a.replace("{src}", &source.to_string_lossy())
+                .replace("{out}", &artifact.to_string_lossy())
+        }))
+        .collect();
+    let mut times = Vec::new();
+    for _ in 0..3 {
+        let start = std::time::Instant::now();
+        let ok = Command::new(&argv[0])
+            .args(&argv[1..])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok || !artifact.exists() {
+            return None;
+        }
+        times.push(start.elapsed().as_nanos() as f64);
+    }
+    let bytes = artifact.metadata().ok()?.len();
+    times.sort_by(f64::total_cmp);
+    Some((times[1], bytes))
+}
+
+fn bytecode_argv(engine: &Engine, vendor: &Path, name: &str, artifact: &Path) -> Vec<String> {
+    let runner = if engine.run_bc_bin.is_empty() {
+        engine_binary(name, engine)
+    } else {
+        vendor.join(name).join(&engine.run_bc_bin)
+    };
+    std::iter::once(runner.to_string_lossy().to_string())
+        .chain(engine.run_bc_args.iter().cloned())
+        .chain(std::iter::once(artifact.to_string_lossy().to_string()))
+        .collect()
+}
+
+fn push_entry(
+    rows: &mut BTreeMap<String, RowSummary>,
+    summary_json: &mut Vec<String>,
+    raw_entries: &mut Vec<String>,
+    key: &str,
+    series: &Series,
+    compile: Option<(f64, u64)>,
+) {
+    if series.walls.is_empty() {
+        log(&format!("{key}: todas las ejecuciones fallaron, se omite"));
+        return;
+    }
+    let wall_stats = measure::stats(&series.walls);
+    let rss_stats = measure::stats(&series.rss);
+    rows.insert(
+        key.to_string(),
+        RowSummary {
+            wall: measure::stats(&series.walls),
+            rss: measure::stats(&series.rss),
+            stdout: series.stdout_ref.clone(),
+            compile_ns: compile.map(|(ns, _)| ns),
+            artifact_bytes: compile.map(|(_, b)| b),
+        },
+    );
+    let first_json = series
+        .first
+        .map(|(w, r)| format!(", \"first_run_wall_ns\": {w:.0}, \"first_run_maxrss_kib\": {r:.0}"))
+        .unwrap_or_default();
+    summary_json.push(format!(
+        "    \"{key}\": {{{}, {}, \"failures\": {}, \"stdout\": \"{}\", \"stdout_mismatch\": {}{}{}}}",
+        stats_json("wall", &wall_stats),
+        stats_json("maxrss_kib", &rss_stats),
+        series.failures,
+        json_escape(&series.stdout_ref),
+        series.mismatch,
+        first_json,
+        compile
+            .map(|(ns, b)| format!(", \"compile_ns\": {ns:.0}, \"artifact_bytes\": {b}"))
+            .unwrap_or_default(),
+    ));
+    let walls_raw: Vec<String> = series.walls.iter().map(|v| format!("{v:.0}")).collect();
+    let rss_raw: Vec<String> = series.rss.iter().map(|v| format!("{v:.0}")).collect();
+    raw_entries.push(format!(
+        "    {{\"series\": \"{key}\", \"samples_ns\": [{}], \"maxrss_kib\": [{}]}}",
+        walls_raw.join(", "),
+        rss_raw.join(", "),
+    ));
+}
+
 fn cmd_measure(engines: &BTreeMap<String, Engine>, selected: &[String]) -> io::Result<()> {
     let vendor = bench_dir().join("vendor");
     let workloads_dir = bench_dir().join("workloads");
@@ -307,81 +462,54 @@ fn cmd_measure(engines: &BTreeMap<String, Engine>, selected: &[String]) -> io::R
             } else {
                 WORKLOAD_RUNS
             };
-            log(&format!("{name} × {workload}: {runs} ejecuciones"));
-
-            let mut walls: Vec<f64> = Vec::new();
-            let mut rss: Vec<f64> = Vec::new();
-            let mut failures = 0usize;
-            let mut stdout_ref = String::new();
-            let mut mismatch = false;
-            let mut first: Option<(f64, f64)> = None;
-
-            for i in 0..runs + WARMUP_RUNS {
-                let sample = match measure::measure_once(&argv) {
-                    Ok(s) => s,
-                    Err(_) => {
-                        failures += 1;
-                        continue;
-                    }
-                };
-                if !sample.exit_ok {
-                    failures += 1;
-                    continue;
-                }
-                if i == 0 {
-                    first = Some((sample.wall_ns as f64, sample.maxrss_kib as f64));
-                    stdout_ref = sample.stdout.clone();
-                    if is_cold {
-                        walls.push(sample.wall_ns as f64);
-                        rss.push(sample.maxrss_kib as f64);
-                    }
-                    continue;
-                }
-                if sample.stdout != stdout_ref {
-                    mismatch = true;
-                }
-                walls.push(sample.wall_ns as f64);
-                rss.push(sample.maxrss_kib as f64);
-            }
-            if walls.is_empty() {
-                log(&format!(
-                    "{name} × {workload}: todas las ejecuciones fallaron, se omite"
-                ));
-                continue;
-            }
-
-            let wall_stats = measure::stats(&walls);
-            let rss_stats = measure::stats(&rss);
-            let key = format!("{name}/{workload}");
-            rows.insert(
-                key.clone(),
-                RowSummary {
-                    wall: measure::stats(&walls),
-                    rss: measure::stats(&rss),
-                    stdout: stdout_ref.clone(),
-                },
+            log(&format!("{name} × {workload} (fuente): {runs} ejecuciones"));
+            let series = measure_series(&argv, runs, is_cold);
+            push_entry(
+                &mut rows,
+                &mut summary_json,
+                &mut raw_entries,
+                &format!("{name}/{workload}"),
+                &series,
+                None,
             );
 
-            let first_json = first
-                .map(|(w, r)| {
-                    format!(", \"first_run_wall_ns\": {w:.0}, \"first_run_maxrss_kib\": {r:.0}")
-                })
-                .unwrap_or_default();
-            summary_json.push(format!(
-                "    \"{key}\": {{{}, {}, \"failures\": {failures}, \
-                 \"stdout\": \"{}\", \"stdout_mismatch\": {mismatch}{first_json}}}",
-                stats_json("wall", &wall_stats),
-                stats_json("maxrss_kib", &rss_stats),
-                json_escape(&stdout_ref),
+            if !engine.has_bytecode_pipeline() || engine.build == "cargo" {
+                continue;
+            }
+            let bc_dir = std::env::temp_dir().join(format!("negu-lab-bc-{}", std::process::id()));
+            fs::create_dir_all(&bc_dir)?;
+            let artifact = bc_dir.join(format!("{name}-{workload}.{}", engine.bc_ext));
+            let compiled = compile_bytecode(engine, &vendor, name, &source, &artifact);
+            let Some((compile_ns, artifact_bytes)) = compiled else {
+                log(&format!(
+                    "{name} × {workload}: compilación de bytecode fallida, se omite"
+                ));
+                continue;
+            };
+            log(&format!(
+                "{name} × {workload}@{}: {runs} ejecuciones (compilación {}, artefacto {} B)",
+                engine.bc_ext,
+                fmt_ns(compile_ns),
+                artifact_bytes,
             ));
-            let walls_raw: Vec<String> = walls.iter().map(|v| format!("{v:.0}")).collect();
-            let rss_raw: Vec<String> = rss.iter().map(|v| format!("{v:.0}")).collect();
-            raw_entries.push(format!(
-                "    {{\"engine\": \"{name}\", \"workload\": \"{workload}\", \
-                 \"samples_ns\": [{}], \"maxrss_kib\": [{}]}}",
-                walls_raw.join(", "),
-                rss_raw.join(", "),
-            ));
+            let bc_argv = bytecode_argv(engine, &vendor, name, &artifact);
+            let series_bc = measure_series(&bc_argv, runs, is_cold);
+            push_entry(
+                &mut rows,
+                &mut summary_json,
+                &mut raw_entries,
+                &format!("{name}/{workload}@{}", engine.bc_ext),
+                &series_bc,
+                Some((compile_ns, artifact_bytes)),
+            );
+        }
+    }
+
+    let mut source_sizes: BTreeMap<String, u64> = BTreeMap::new();
+    for workload in WORKLOADS {
+        let f = workloads_dir.join(format!("{workload}.js"));
+        if let Ok(meta) = f.metadata() {
+            source_sizes.insert(workload.to_string(), meta.len());
         }
     }
 
@@ -480,7 +608,15 @@ fn cmd_measure(engines: &BTreeMap<String, Engine>, selected: &[String]) -> io::R
             .map(|(_, v)| v.as_str())
             .unwrap_or("?"),
     );
-    report::write_markdown(&out_dir.join("report.md"), &env_md, &engine_meta, &rows)?;
+    report::write_markdown(
+        &out_dir.join("report.md"),
+        &env_md,
+        &engine_meta,
+        &rows,
+        &source_sizes,
+    )?;
+    let bc_tmp = std::env::temp_dir().join(format!("negu-lab-bc-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&bc_tmp);
     log(&format!("resultados en {}", out_dir.display()));
     Ok(())
 }

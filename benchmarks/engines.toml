@@ -14,7 +14,12 @@ build = "cmake"
 binary = "build/qjs"
 extra_measure_files = ["build/qjsc", "build/libqjs.a"]
 capabilities = ["print", "json", "es2023"]
-# Pendiente: salida de bytecode de qjsc para la dimensión precompilado.
+compile_bin = "build/qjsc"
+compile_args = ["-b", "-s", "-o", "{out}", "{src}"]
+run_bc_bin = "build/qjs-bcrun"
+bc_ext = "bc"
+# qjs no ejecuta bytecode crudo desde el CLI: qjs-bcrun es el cargador
+# embebido mínimo (benchmarks/loaders/qjs-bcrun.c), compilado en setup.
 
 [engines.hermes]
 family = "aplicaciones"
@@ -25,12 +30,13 @@ build = "prebuilt"
 binary = "build/bin/hermes"
 extra_measure_files = ["build/bin/hermesc"]
 capabilities = ["print", "json", "es6"]
-precompile = "bytecode"
+compile_bin = "build/bin/hermesc"
+compile_args = ["-emit-binary", "-O", "-out", "{out}", "{src}"]
+bc_ext = "hbc"
 # Linaje Static Hermes (rama static_h). El build completo excede los recursos
 # de una estación de trabajo ligera; se usa el binario compilado en el host
 # con provenance completo en vendor/hermes/PROVENANCE.txt (commit, compilador,
 # flags, Intl). La compilación desde fuente sigue siendo la vía canónica de CI.
-# Hermes compila a .hbc con: hermes -emit-binary -out=<salida> <fuente>
 
 [engines.mquickjs]
 family = "compactos"
@@ -40,6 +46,10 @@ ref_type = "commit"
 build = "auto"
 binary = "src/mqjs"
 capabilities = ["print"]
+compile_bin = "src/mqjs"
+compile_args = ["-o", "{out}", "{src}"]
+run_bc_args = ["-b"]
+bc_ext = "bc"
 # MicroQuickJS implementa un subconjunto estricto de JS; el harness omite
 # las cargas incompatibles en lugar de forzar equivalencias falsas.
 

@@ -32,7 +32,8 @@ Existe: pipeline end-to-end mínimo (fuente → compilador provisional →
 representación en memoria → VM provisional → CLI), presupuesto de
 instrucciones por instancia, pruebas unitarias, y el laboratorio
 comparativo reproducible `negu-lab` (ADR-0002) con QuickJS-ng, Hermes y
-MicroQuickJS fijados.
+MicroQuickJS fijados, midiendo en doble dimensión fuente/precompilado
+(ADR-0003) con validación cruzada automática de salidas.
 
 **No existe todavía** (no fingir que existe):
 

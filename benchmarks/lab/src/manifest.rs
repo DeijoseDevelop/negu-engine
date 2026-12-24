@@ -18,6 +18,17 @@ pub struct Engine {
     pub capabilities: Vec<String>,
     pub extra_measure_files: Vec<String>,
     pub precompile: Option<String>,
+    pub compile_bin: String,
+    pub compile_args: Vec<String>,
+    pub run_bc_bin: String,
+    pub run_bc_args: Vec<String>,
+    pub bc_ext: String,
+}
+
+impl Engine {
+    pub fn has_bytecode_pipeline(&self) -> bool {
+        !self.compile_bin.is_empty() && !self.bc_ext.is_empty()
+    }
 }
 
 #[derive(Debug)]
@@ -125,6 +136,11 @@ pub fn load(path: &Path) -> io::Result<BTreeMap<String, Engine>> {
             "precompile" => engine.precompile = Some(parse_string(line_no, value)?),
             "capabilities" => engine.capabilities = parse_array(line_no, value)?,
             "extra_measure_files" => engine.extra_measure_files = parse_array(line_no, value)?,
+            "compile_bin" => engine.compile_bin = parse_string(line_no, value)?,
+            "compile_args" => engine.compile_args = parse_array(line_no, value)?,
+            "run_bc_bin" => engine.run_bc_bin = parse_string(line_no, value)?,
+            "run_bc_args" => engine.run_bc_args = parse_array(line_no, value)?,
+            "bc_ext" => engine.bc_ext = parse_string(line_no, value)?,
             other => return Err(error(line_no, format!("clave desconocida: {other}")).into()),
         }
     }
