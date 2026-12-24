@@ -131,7 +131,7 @@ parte del mensaje — nunca como firma.
 - [x] Referencias de heap: handles indexados vs. punteros comprimidos (`ADR-0006`).
 - [x] Codificación interna de strings (UTF-8, UTF-16, ropes, compartición) (`ADR-0008`).
 - [ ] Backend AOT: Cranelift vs. LLVM — Fase 6.
-- [ ] Política de evolución del GC.
+- [x] Política de evolución del GC (`ADR-0009`).
 - [ ] Alcance exacto de `Intl`.
 - [ ] Formato binario de `.nbc` y su política de versionado.
 - [ ] Versionado de la ABI C (`libnegu`).

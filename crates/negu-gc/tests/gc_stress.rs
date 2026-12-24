@@ -1,0 +1,139 @@
+use negu_gc::{ArrayStorage, GcError, Heap, HeapConfig, ObjectKind, RootStack};
+use negu_runtime::{AtomId, Value};
+
+#[test]
+fn collects_cycles_and_preserves_rooted_objects() {
+    let mut heap = Heap::new(HeapConfig::default());
+    let mut roots = RootStack::new();
+    let next = AtomId(1);
+
+    let a = heap.alloc_ordinary(None, &roots).unwrap();
+    let b = heap.alloc_ordinary(None, &roots).unwrap();
+    heap.set_property(a, next, Value::from_object(b), &roots)
+        .unwrap();
+    heap.set_property(b, next, Value::from_object(a), &roots)
+        .unwrap();
+    assert_eq!(heap.stats().live_objects, 2);
+
+    // Con raíz viva, el ciclo sobrevive a la colección.
+    roots.push(Value::from_object(a));
+    heap.collect(&roots);
+    assert_eq!(heap.stats().live_objects, 2);
+
+    // Al soltar la raíz, el ciclo completo se recolecta.
+    roots.pop();
+    heap.collect(&roots);
+    assert_eq!(heap.stats().live_objects, 0);
+    assert_eq!(heap.stats().allocated_bytes, 0);
+}
+
+#[test]
+fn deep_graph_marks_iteratively_without_stack_overflow() {
+    let mut heap = Heap::new(HeapConfig {
+        heap_limit_bytes: 64 * 1024 * 1024,
+        initial_gc_threshold: 64 * 1024 * 1024,
+        growth_factor_pct: 200,
+    });
+    let mut roots = RootStack::new();
+    let link = AtomId(1);
+    const DEPTH: usize = 50_000;
+
+    let mut head = heap.alloc_ordinary(None, &roots).unwrap();
+    roots.push(Value::from_object(head));
+    for _ in 0..DEPTH {
+        let next = heap.alloc_ordinary(None, &roots).unwrap();
+        heap.set_property(head, link, Value::from_object(next), &roots)
+            .unwrap();
+        head = next;
+    }
+    heap.collect(&roots);
+    assert_eq!(heap.stats().live_objects, DEPTH + 1);
+
+    roots.pop();
+    heap.collect(&roots);
+    assert_eq!(heap.stats().live_objects, 0);
+}
+
+#[test]
+fn oom_injection_never_panics_and_preserves_live_state() {
+    let mut roots = RootStack::new();
+    for limit in (0..2048).step_by(64) {
+        let mut heap = Heap::new(HeapConfig {
+            heap_limit_bytes: limit,
+            initial_gc_threshold: limit.max(1) / 2,
+            growth_factor_pct: 200,
+        });
+        let scope = roots.open_scope();
+        let mut ok_count = 0usize;
+        let mut saw_oom = false;
+        for i in 0..64 {
+            match heap.alloc_ordinary(None, &roots) {
+                Ok(h) => {
+                    roots.push(Value::from_object(h));
+                    let _ = heap.set_property(h, AtomId(1), Value::from_int32(i), &roots);
+                    ok_count += 1;
+                }
+                Err(GcError::OutOfMemory) => {
+                    saw_oom = true;
+                    break;
+                }
+                Err(other) => panic!("error inesperado: {other:?}"),
+            }
+        }
+        assert!(saw_oom, "limit={limit} debió disparar OOM");
+        assert_eq!(heap.stats().live_objects, ok_count);
+        roots.close_scope(scope);
+        heap.collect(&roots);
+        assert_eq!(heap.stats().live_objects, 0);
+    }
+}
+
+#[test]
+fn recycles_handles_without_unbounded_table_growth() {
+    let mut heap = Heap::new(HeapConfig {
+        heap_limit_bytes: 16 * 1024 * 1024,
+        initial_gc_threshold: 4096,
+        growth_factor_pct: 200,
+    });
+    let roots = RootStack::new();
+    for _ in 0..20_000 {
+        let _ = heap.alloc_ordinary(None, &roots).unwrap();
+    }
+    let stats = heap.stats();
+    assert!(
+        stats.handle_capacity < 512,
+        "tabla de handles creció demasiado: {}",
+        stats.handle_capacity
+    );
+    assert!(stats.collections > 0);
+}
+
+#[test]
+fn array_storage_transitions_unboxed_compact_and_sparse() {
+    let mut heap = Heap::new(HeapConfig::default());
+    let mut roots = RootStack::new();
+    let arr = heap.alloc_array(None, &roots).unwrap();
+    roots.push(Value::from_object(arr));
+
+    heap.array_push(arr, Value::from_int32(10), &roots).unwrap();
+    assert!(matches!(
+        heap.get_object(arr).unwrap().kind,
+        ObjectKind::Array(ArrayStorage::UnboxedI32(_))
+    ));
+
+    heap.array_push(arr, Value::from_f64(1.5), &roots).unwrap();
+    assert!(matches!(
+        heap.get_object(arr).unwrap().kind,
+        ObjectKind::Array(ArrayStorage::Compact64(_))
+    ));
+
+    heap.array_set(arr, 4096, Value::from_int32(99), &roots)
+        .unwrap();
+    assert!(matches!(
+        heap.get_object(arr).unwrap().kind,
+        ObjectKind::Array(ArrayStorage::Sparse { .. })
+    ));
+    assert_eq!(heap.array_len(arr).unwrap(), 4097);
+    assert_eq!(heap.array_get(arr, 4096).unwrap().as_int32(), Some(99));
+    assert!(heap.array_get(arr, 2000).unwrap().is_undefined());
+}

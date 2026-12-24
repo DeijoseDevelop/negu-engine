@@ -1,0 +1,949 @@
+//! Heap administrado sobre handles indexados (`handle_raw`, `ADR-0006`) y
+//! recolector de basura Mark-and-Sweep preciso e iterativo (`ADR-0009`).
+
+extern crate alloc;
+
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use negu_runtime::{
+    AtomId, INLINE_SLOTS, JsErrorKind, JsString, ObjectHandle, PropertyAttrs, ShapeId, ShapeTable,
+    StringHandle, Value,
+};
+
+use crate::roots::{TraceRoots, Tracer};
+
+const OBJECT_HEADER_BYTES: usize = 64;
+const STRING_HEADER_BYTES: usize = 24;
+const SPARSE_ARRAY_MIN_LEN: usize = 1024;
+const SPARSE_ARRAY_ENTRY_BYTES: usize = 24;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GcError {
+    OutOfMemory,
+    InvalidHandle,
+    HandleTableExhausted,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct HeapConfig {
+    pub heap_limit_bytes: usize,
+    pub initial_gc_threshold: usize,
+    pub growth_factor_pct: usize,
+}
+
+impl Default for HeapConfig {
+    fn default() -> Self {
+        Self {
+            heap_limit_bytes: 64 * 1024 * 1024,
+            initial_gc_threshold: 1024 * 1024,
+            growth_factor_pct: 200,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HeapStats {
+    pub allocated_bytes: usize,
+    pub peak_bytes: usize,
+    pub live_objects: usize,
+    pub live_strings: usize,
+    pub collections: u64,
+    pub bytes_reclaimed: u64,
+    pub handle_capacity: usize,
+    pub free_handles: usize,
+}
+
+/// Almacenamiento interno de arrays densos y dispersos (con ruta `UnboxedI32`
+/// conforme a la evidencia de `ADR-0006`).
+#[derive(Clone, Debug)]
+pub enum ArrayStorage {
+    UnboxedI32(Vec<i32>),
+    Compact64(Vec<Value>),
+    Sparse {
+        len: u32,
+        entries: BTreeMap<u32, Value>,
+    },
+}
+
+impl ArrayStorage {
+    pub fn empty() -> Self {
+        Self::UnboxedI32(Vec::new())
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            Self::UnboxedI32(v) => v.len(),
+            Self::Compact64(v) => v.len(),
+            Self::Sparse { len, .. } => *len as usize,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn get(&self, index: usize) -> Value {
+        match self {
+            Self::UnboxedI32(v) => v
+                .get(index)
+                .map(|&n| Value::from_int32(n))
+                .unwrap_or(Value::UNDEFINED),
+            Self::Compact64(v) => v.get(index).copied().unwrap_or(Value::UNDEFINED),
+            Self::Sparse { entries, .. } => u32::try_from(index)
+                .ok()
+                .and_then(|k| entries.get(&k).copied())
+                .unwrap_or(Value::UNDEFINED),
+        }
+    }
+
+    pub fn byte_len(&self) -> usize {
+        match self {
+            Self::UnboxedI32(v) => v.len() * core::mem::size_of::<i32>(),
+            Self::Compact64(v) => v.len() * core::mem::size_of::<Value>(),
+            Self::Sparse { entries, .. } => entries.len() * SPARSE_ARRAY_ENTRY_BYTES,
+        }
+    }
+
+    fn promote_to_compact64(&mut self) -> Result<(), GcError> {
+        if let Self::UnboxedI32(ints) = self {
+            let mut vals = Vec::new();
+            vals.try_reserve(ints.len())
+                .map_err(|_| GcError::OutOfMemory)?;
+            for &n in ints.iter() {
+                vals.push(Value::from_int32(n));
+            }
+            *self = Self::Compact64(vals);
+        }
+        Ok(())
+    }
+
+    fn maybe_transition_sparse(&mut self, target_len: usize) {
+        if target_len <= SPARSE_ARRAY_MIN_LEN {
+            return;
+        }
+        let non_empty = match self {
+            Self::UnboxedI32(v) => v.len(),
+            Self::Compact64(v) => v.iter().filter(|v| !v.is_undefined()).count(),
+            Self::Sparse { .. } => return,
+        };
+        if non_empty.saturating_mul(4) < target_len {
+            let mut entries = BTreeMap::new();
+            match self {
+                Self::UnboxedI32(v) => {
+                    for (i, &n) in v.iter().enumerate() {
+                        entries.insert(i as u32, Value::from_int32(n));
+                    }
+                }
+                Self::Compact64(v) => {
+                    for (i, &val) in v.iter().enumerate() {
+                        if !val.is_undefined() {
+                            entries.insert(i as u32, val);
+                        }
+                    }
+                }
+                Self::Sparse { .. } => {}
+            }
+            *self = Self::Sparse {
+                len: target_len as u32,
+                entries,
+            };
+        }
+    }
+
+    pub fn push(&mut self, value: Value) -> Result<isize, GcError> {
+        let before = self.byte_len();
+        match self {
+            Self::UnboxedI32(v) => {
+                if let Some(i) = value.as_int32() {
+                    v.try_reserve(1).map_err(|_| GcError::OutOfMemory)?;
+                    v.push(i);
+                } else {
+                    self.promote_to_compact64()?;
+                    return self.push(value);
+                }
+            }
+            Self::Compact64(v) => {
+                v.try_reserve(1).map_err(|_| GcError::OutOfMemory)?;
+                v.push(value);
+            }
+            Self::Sparse { len, entries } => {
+                let idx = *len;
+                *len = len.checked_add(1).ok_or(GcError::OutOfMemory)?;
+                if !value.is_undefined() {
+                    entries.insert(idx, value);
+                }
+            }
+        }
+        Ok(self.byte_len() as isize - before as isize)
+    }
+
+    pub fn pop(&mut self) -> (Value, isize) {
+        let before = self.byte_len();
+        let val = match self {
+            Self::UnboxedI32(v) => v.pop().map(Value::from_int32).unwrap_or(Value::UNDEFINED),
+            Self::Compact64(v) => v.pop().unwrap_or(Value::UNDEFINED),
+            Self::Sparse { len, entries } => {
+                if *len == 0 {
+                    Value::UNDEFINED
+                } else {
+                    *len -= 1;
+                    entries.remove(len).unwrap_or(Value::UNDEFINED)
+                }
+            }
+        };
+        (val, self.byte_len() as isize - before as isize)
+    }
+
+    pub fn set(&mut self, index: usize, value: Value) -> Result<isize, GcError> {
+        let before = self.byte_len();
+        let cur_len = self.len();
+        if index >= cur_len {
+            let new_len = index.checked_add(1).ok_or(GcError::OutOfMemory)?;
+            self.maybe_transition_sparse(new_len);
+        }
+        match self {
+            Self::UnboxedI32(v) => {
+                if index <= v.len()
+                    && let Some(i) = value.as_int32()
+                {
+                    if index == v.len() {
+                        v.try_reserve(1).map_err(|_| GcError::OutOfMemory)?;
+                        v.push(i);
+                    } else {
+                        v[index] = i;
+                    }
+                } else {
+                    self.promote_to_compact64()?;
+                    return self.set(index, value);
+                }
+            }
+            Self::Compact64(v) => {
+                if index >= v.len() {
+                    let grow = (index + 1) - v.len();
+                    v.try_reserve(grow).map_err(|_| GcError::OutOfMemory)?;
+                    v.resize(index + 1, Value::UNDEFINED);
+                }
+                v[index] = value;
+            }
+            Self::Sparse { len, entries } => {
+                let idx = u32::try_from(index).map_err(|_| GcError::OutOfMemory)?;
+                if idx >= *len {
+                    *len = idx.checked_add(1).ok_or(GcError::OutOfMemory)?;
+                }
+                if value.is_undefined() {
+                    entries.remove(&idx);
+                } else {
+                    entries.insert(idx, value);
+                }
+            }
+        }
+        Ok(self.byte_len() as isize - before as isize)
+    }
+
+    pub fn truncate(&mut self, new_len: usize) -> isize {
+        let before = self.byte_len();
+        match self {
+            Self::UnboxedI32(v) => v.truncate(new_len),
+            Self::Compact64(v) => v.truncate(new_len),
+            Self::Sparse { len, entries } => {
+                let target = new_len as u32;
+                entries.retain(|&k, _| k < target);
+                *len = (*len).min(target);
+            }
+        }
+        self.byte_len() as isize - before as isize
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeFnId(pub u16);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FunctionTarget {
+    Native(NativeFnId),
+    Bytecode(u16),
+}
+
+#[derive(Clone, Debug)]
+pub struct FunctionData {
+    pub name: AtomId,
+    pub arity: u8,
+    pub target: FunctionTarget,
+    pub upvalues: Vec<Value>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ErrorData {
+    pub kind: JsErrorKind,
+    pub message: StringHandle,
+}
+
+#[derive(Clone, Debug)]
+pub enum ObjectKind {
+    Ordinary,
+    Array(ArrayStorage),
+    Function(FunctionData),
+    Error(ErrorData),
+}
+
+#[derive(Debug)]
+pub struct HeapObject {
+    pub shape: ShapeId,
+    pub inline_slots: [Value; INLINE_SLOTS],
+    pub overflow: Option<Box<[Value]>>,
+    pub kind: ObjectKind,
+    pub size_bytes: usize,
+}
+
+impl HeapObject {
+    fn new(shape: ShapeId, kind: ObjectKind, size_bytes: usize) -> Self {
+        Self {
+            shape,
+            inline_slots: [Value::UNDEFINED; INLINE_SLOTS],
+            overflow: None,
+            kind,
+            size_bytes,
+        }
+    }
+
+    #[inline]
+    pub fn get_slot(&self, slot: usize) -> Value {
+        if slot < INLINE_SLOTS {
+            self.inline_slots[slot]
+        } else {
+            self.overflow
+                .as_ref()
+                .and_then(|ov| ov.get(slot - INLINE_SLOTS).copied())
+                .unwrap_or(Value::UNDEFINED)
+        }
+    }
+
+    pub fn set_slot(&mut self, slot: usize, value: Value) -> Result<usize, GcError> {
+        if slot < INLINE_SLOTS {
+            self.inline_slots[slot] = value;
+            return Ok(0);
+        }
+        let ov_idx = slot - INLINE_SLOTS;
+        let needed = ov_idx + 1;
+        let cur_len = self.overflow.as_ref().map_or(0, |o| o.len());
+        let mut added_bytes = 0usize;
+        if needed > cur_len {
+            let mut next = Vec::new();
+            next.try_reserve(needed).map_err(|_| GcError::OutOfMemory)?;
+            if let Some(old) = &self.overflow {
+                next.extend_from_slice(old);
+            }
+            next.resize(needed, Value::UNDEFINED);
+            added_bytes = (needed - cur_len) * core::mem::size_of::<Value>();
+            self.overflow = Some(next.into_boxed_slice());
+            self.size_bytes = self.size_bytes.saturating_add(added_bytes);
+        }
+        if let Some(ov) = self.overflow.as_mut() {
+            ov[ov_idx] = value;
+        }
+        Ok(added_bytes)
+    }
+}
+
+#[derive(Debug)]
+enum HandleSlot<T> {
+    Occupied(T),
+    Free(u32),
+}
+
+const FREE_END: u32 = u32::MAX;
+
+/// Heap principal monohilo con tabla de handles indexados (`handle_raw`) y
+/// recolector Mark-and-Sweep preciso.
+#[derive(Debug)]
+pub struct Heap {
+    config: HeapConfig,
+    pub shapes: ShapeTable,
+    objects: Vec<HandleSlot<HeapObject>>,
+    strings: Vec<HandleSlot<JsString>>,
+    free_obj_head: u32,
+    free_str_head: u32,
+    live_objects: usize,
+    live_strings: usize,
+    allocated_bytes: usize,
+    peak_bytes: usize,
+    next_gc_threshold: usize,
+    collections: u64,
+    bytes_reclaimed: u64,
+}
+
+impl Heap {
+    pub fn new(config: HeapConfig) -> Self {
+        Self {
+            next_gc_threshold: config.initial_gc_threshold.min(config.heap_limit_bytes),
+            config,
+            shapes: ShapeTable::new(),
+            objects: Vec::new(),
+            strings: Vec::new(),
+            free_obj_head: FREE_END,
+            free_str_head: FREE_END,
+            live_objects: 0,
+            live_strings: 0,
+            allocated_bytes: 0,
+            peak_bytes: 0,
+            collections: 0,
+            bytes_reclaimed: 0,
+        }
+    }
+
+    pub fn stats(&self) -> HeapStats {
+        let free_handles = self
+            .objects
+            .iter()
+            .filter(|s| matches!(s, HandleSlot::Free(_)))
+            .count();
+        HeapStats {
+            allocated_bytes: self.allocated_bytes,
+            peak_bytes: self.peak_bytes,
+            live_objects: self.live_objects,
+            live_strings: self.live_strings,
+            collections: self.collections,
+            bytes_reclaimed: self.bytes_reclaimed,
+            handle_capacity: self.objects.len(),
+            free_handles,
+        }
+    }
+
+    pub fn config(&self) -> HeapConfig {
+        self.config
+    }
+
+    /// Hook de barrera de escritura (no-op en Fase 2; reserva el contrato
+    /// para marcado tricolor/generacional según §14 y `ADR-0009`).
+    #[inline]
+    pub fn write_barrier(&mut self, _owner: ObjectHandle, _value: Value) {}
+
+    fn charge_bytes(&mut self, additional: usize, roots: &dyn TraceRoots) -> Result<(), GcError> {
+        let projected = self
+            .allocated_bytes
+            .checked_add(additional)
+            .ok_or(GcError::OutOfMemory)?;
+        if projected > self.next_gc_threshold || projected > self.config.heap_limit_bytes {
+            self.collect(roots);
+        }
+        let next = self
+            .allocated_bytes
+            .checked_add(additional)
+            .ok_or(GcError::OutOfMemory)?;
+        if next > self.config.heap_limit_bytes {
+            return Err(GcError::OutOfMemory);
+        }
+        self.allocated_bytes = next;
+        if self.allocated_bytes > self.peak_bytes {
+            self.peak_bytes = self.allocated_bytes;
+        }
+        Ok(())
+    }
+
+    fn apply_byte_delta(&mut self, delta: isize) {
+        if delta >= 0 {
+            self.allocated_bytes = self.allocated_bytes.saturating_add(delta as usize);
+            if self.allocated_bytes > self.peak_bytes {
+                self.peak_bytes = self.allocated_bytes;
+            }
+        } else {
+            self.allocated_bytes = self.allocated_bytes.saturating_sub((-delta) as usize);
+        }
+    }
+
+    fn insert_object(&mut self, obj: HeapObject) -> Result<ObjectHandle, GcError> {
+        if self.free_obj_head != FREE_END {
+            let idx = self.free_obj_head as usize;
+            let next = match &self.objects[idx] {
+                HandleSlot::Free(next) => *next,
+                HandleSlot::Occupied(_) => return Err(GcError::InvalidHandle),
+            };
+            self.objects[idx] = HandleSlot::Occupied(obj);
+            self.free_obj_head = next;
+            self.live_objects += 1;
+            return Ok(ObjectHandle(idx as u32));
+        }
+        let idx = u32::try_from(self.objects.len()).map_err(|_| GcError::HandleTableExhausted)?;
+        self.objects
+            .try_reserve(1)
+            .map_err(|_| GcError::OutOfMemory)?;
+        self.objects.push(HandleSlot::Occupied(obj));
+        self.live_objects += 1;
+        Ok(ObjectHandle(idx))
+    }
+
+    pub fn alloc_object(
+        &mut self,
+        prototype: Option<ObjectHandle>,
+        kind: ObjectKind,
+        roots: &dyn TraceRoots,
+    ) -> Result<ObjectHandle, GcError> {
+        let extra = match &kind {
+            ObjectKind::Array(arr) => arr.byte_len(),
+            ObjectKind::Function(f) => f.upvalues.len() * core::mem::size_of::<Value>(),
+            _ => 0,
+        };
+        let size = OBJECT_HEADER_BYTES.saturating_add(extra);
+        self.charge_bytes(size, roots)?;
+        let shape = if let Some(proto) = prototype {
+            self.shapes.create_with_proto(Some(proto))
+        } else {
+            self.shapes.root()
+        };
+        match self.insert_object(HeapObject::new(shape, kind, size)) {
+            Ok(h) => Ok(h),
+            Err(e) => {
+                self.allocated_bytes = self.allocated_bytes.saturating_sub(size);
+                Err(e)
+            }
+        }
+    }
+
+    pub fn alloc_ordinary(
+        &mut self,
+        prototype: Option<ObjectHandle>,
+        roots: &dyn TraceRoots,
+    ) -> Result<ObjectHandle, GcError> {
+        self.alloc_object(prototype, ObjectKind::Ordinary, roots)
+    }
+
+    pub fn alloc_array(
+        &mut self,
+        prototype: Option<ObjectHandle>,
+        roots: &dyn TraceRoots,
+    ) -> Result<ObjectHandle, GcError> {
+        self.alloc_object(prototype, ObjectKind::Array(ArrayStorage::empty()), roots)
+    }
+
+    pub fn alloc_function(
+        &mut self,
+        prototype: Option<ObjectHandle>,
+        name: AtomId,
+        arity: u8,
+        target: FunctionTarget,
+        upvalues: Vec<Value>,
+        roots: &dyn TraceRoots,
+    ) -> Result<ObjectHandle, GcError> {
+        self.alloc_object(
+            prototype,
+            ObjectKind::Function(FunctionData {
+                name,
+                arity,
+                target,
+                upvalues,
+            }),
+            roots,
+        )
+    }
+
+    pub fn alloc_error(
+        &mut self,
+        prototype: Option<ObjectHandle>,
+        kind: JsErrorKind,
+        message: StringHandle,
+        roots: &dyn TraceRoots,
+    ) -> Result<ObjectHandle, GcError> {
+        self.alloc_object(
+            prototype,
+            ObjectKind::Error(ErrorData { kind, message }),
+            roots,
+        )
+    }
+
+    pub fn alloc_string(
+        &mut self,
+        text: JsString,
+        roots: &dyn TraceRoots,
+    ) -> Result<StringHandle, GcError> {
+        let size = STRING_HEADER_BYTES.saturating_add(text.byte_len());
+        self.charge_bytes(size, roots)?;
+        let res = if self.free_str_head != FREE_END {
+            let idx = self.free_str_head as usize;
+            let next = match &self.strings[idx] {
+                HandleSlot::Free(next) => *next,
+                HandleSlot::Occupied(_) => {
+                    self.allocated_bytes = self.allocated_bytes.saturating_sub(size);
+                    return Err(GcError::InvalidHandle);
+                }
+            };
+            self.strings[idx] = HandleSlot::Occupied(text);
+            self.free_str_head = next;
+            self.live_strings += 1;
+            Ok(StringHandle(idx as u32))
+        } else {
+            let idx =
+                u32::try_from(self.strings.len()).map_err(|_| GcError::HandleTableExhausted)?;
+            self.strings
+                .try_reserve(1)
+                .map_err(|_| GcError::OutOfMemory)?;
+            self.strings.push(HandleSlot::Occupied(text));
+            self.live_strings += 1;
+            Ok(StringHandle(idx))
+        };
+        if res.is_err() {
+            self.allocated_bytes = self.allocated_bytes.saturating_sub(size);
+        }
+        res
+    }
+
+    pub fn alloc_str(
+        &mut self,
+        text: &str,
+        roots: &dyn TraceRoots,
+    ) -> Result<StringHandle, GcError> {
+        self.alloc_string(JsString::from_utf8(text), roots)
+    }
+
+    pub fn concat_strings(
+        &mut self,
+        a: StringHandle,
+        b: StringHandle,
+        roots: &dyn TraceRoots,
+    ) -> Result<StringHandle, GcError> {
+        let sa = self.get_string(a)?;
+        let sb = self.get_string(b)?;
+        let est = sa.byte_len().saturating_add(sb.byte_len());
+        if self.allocated_bytes.saturating_add(est) > self.config.heap_limit_bytes {
+            self.collect(roots);
+        }
+        if self
+            .allocated_bytes
+            .checked_add(est.saturating_add(STRING_HEADER_BYTES))
+            .is_none_or(|t| t > self.config.heap_limit_bytes)
+        {
+            return Err(GcError::OutOfMemory);
+        }
+        let sa = self.get_string(a)?;
+        let sb = self.get_string(b)?;
+        let joined = JsString::try_concat(sa, sb).ok_or(GcError::OutOfMemory)?;
+        self.alloc_string(joined, roots)
+    }
+
+    #[inline]
+    pub fn get_object(&self, handle: ObjectHandle) -> Result<&HeapObject, GcError> {
+        match self.objects.get(handle.0 as usize) {
+            Some(HandleSlot::Occupied(obj)) => Ok(obj),
+            _ => Err(GcError::InvalidHandle),
+        }
+    }
+
+    #[inline]
+    pub fn get_object_mut(&mut self, handle: ObjectHandle) -> Result<&mut HeapObject, GcError> {
+        match self.objects.get_mut(handle.0 as usize) {
+            Some(HandleSlot::Occupied(obj)) => Ok(obj),
+            _ => Err(GcError::InvalidHandle),
+        }
+    }
+
+    #[inline]
+    pub fn get_string(&self, handle: StringHandle) -> Result<&JsString, GcError> {
+        match self.strings.get(handle.0 as usize) {
+            Some(HandleSlot::Occupied(s)) => Ok(s),
+            _ => Err(GcError::InvalidHandle),
+        }
+    }
+
+    pub fn get_own_property(
+        &self,
+        handle: ObjectHandle,
+        name: AtomId,
+    ) -> Result<Option<Value>, GcError> {
+        let obj = self.get_object(handle)?;
+        let shape = self.shapes.get(obj.shape).ok_or(GcError::InvalidHandle)?;
+        Ok(shape.lookup(name).map(|d| obj.get_slot(d.slot as usize)))
+    }
+
+    pub fn has_own_property(&self, handle: ObjectHandle, name: AtomId) -> Result<bool, GcError> {
+        let obj = self.get_object(handle)?;
+        let shape = self.shapes.get(obj.shape).ok_or(GcError::InvalidHandle)?;
+        Ok(shape.lookup(name).is_some())
+    }
+
+    pub fn get_property(&self, handle: ObjectHandle, name: AtomId) -> Result<Value, GcError> {
+        let mut cur = Some(handle);
+        let mut guard = 0usize;
+        while let Some(h) = cur {
+            if guard > 256 {
+                break;
+            }
+            guard += 1;
+            let obj = self.get_object(h)?;
+            let shape = self.shapes.get(obj.shape).ok_or(GcError::InvalidHandle)?;
+            if let Some(desc) = shape.lookup(name) {
+                return Ok(obj.get_slot(desc.slot as usize));
+            }
+            cur = shape.prototype;
+        }
+        Ok(Value::UNDEFINED)
+    }
+
+    pub fn set_property_attrs(
+        &mut self,
+        handle: ObjectHandle,
+        name: AtomId,
+        value: Value,
+        attrs: PropertyAttrs,
+        roots: &dyn TraceRoots,
+    ) -> Result<(), GcError> {
+        let shape_id = self.get_object(handle)?.shape;
+        let existing = self
+            .shapes
+            .get(shape_id)
+            .ok_or(GcError::InvalidHandle)?
+            .lookup(name);
+        if let Some(desc) = existing {
+            if !desc.attrs.is_writable() {
+                return Ok(());
+            }
+            self.write_barrier(handle, value);
+            let obj = self.get_object_mut(handle)?;
+            let added = obj.set_slot(desc.slot as usize, value)?;
+            if added > 0 {
+                self.charge_bytes(added, roots)?;
+            }
+            return Ok(());
+        }
+        let (new_shape, slot) = self
+            .shapes
+            .transition_add(shape_id, name, attrs)
+            .ok_or(GcError::InvalidHandle)?;
+        self.write_barrier(handle, value);
+        let added = {
+            let obj = self.get_object_mut(handle)?;
+            obj.shape = new_shape;
+            obj.set_slot(slot as usize, value)?
+        };
+        if added > 0 {
+            self.charge_bytes(added, roots)?;
+        }
+        Ok(())
+    }
+
+    pub fn set_property(
+        &mut self,
+        handle: ObjectHandle,
+        name: AtomId,
+        value: Value,
+        roots: &dyn TraceRoots,
+    ) -> Result<(), GcError> {
+        self.set_property_attrs(handle, name, value, PropertyAttrs::DATA_DEFAULT, roots)
+    }
+
+    pub fn own_enumerable_keys(&self, handle: ObjectHandle) -> Result<Vec<AtomId>, GcError> {
+        let obj = self.get_object(handle)?;
+        let shape = self.shapes.get(obj.shape).ok_or(GcError::InvalidHandle)?;
+        Ok(shape
+            .properties
+            .iter()
+            .filter(|p| p.attrs.is_enumerable())
+            .map(|p| p.name)
+            .collect())
+    }
+
+    pub fn get_prototype(&self, handle: ObjectHandle) -> Result<Option<ObjectHandle>, GcError> {
+        let obj = self.get_object(handle)?;
+        Ok(self.shapes.get(obj.shape).and_then(|s| s.prototype))
+    }
+
+    pub fn set_prototype(
+        &mut self,
+        handle: ObjectHandle,
+        proto: Option<ObjectHandle>,
+    ) -> Result<(), GcError> {
+        let shape_id = self.get_object(handle)?.shape;
+        let new_shape = self.shapes.set_prototype(shape_id, proto);
+        self.get_object_mut(handle)?.shape = new_shape;
+        Ok(())
+    }
+
+    pub fn array_push(
+        &mut self,
+        handle: ObjectHandle,
+        value: Value,
+        roots: &dyn TraceRoots,
+    ) -> Result<usize, GcError> {
+        let est = core::mem::size_of::<Value>();
+        if self.allocated_bytes.saturating_add(est) > self.config.heap_limit_bytes {
+            self.collect(roots);
+        }
+        if self.allocated_bytes.saturating_add(est) > self.config.heap_limit_bytes {
+            return Err(GcError::OutOfMemory);
+        }
+        self.write_barrier(handle, value);
+        let (delta, len) = match &mut self.get_object_mut(handle)?.kind {
+            ObjectKind::Array(arr) => {
+                let d = arr.push(value)?;
+                (d, arr.len())
+            }
+            _ => return Err(GcError::InvalidHandle),
+        };
+        self.apply_byte_delta(delta);
+        Ok(len)
+    }
+
+    pub fn array_pop(&mut self, handle: ObjectHandle) -> Result<Value, GcError> {
+        let (val, delta) = match &mut self.get_object_mut(handle)?.kind {
+            ObjectKind::Array(arr) => arr.pop(),
+            _ => return Err(GcError::InvalidHandle),
+        };
+        self.apply_byte_delta(delta);
+        Ok(val)
+    }
+
+    pub fn array_set(
+        &mut self,
+        handle: ObjectHandle,
+        index: usize,
+        value: Value,
+        roots: &dyn TraceRoots,
+    ) -> Result<(), GcError> {
+        self.write_barrier(handle, value);
+        let cur_len = self.array_len(handle)?;
+        let est = if index >= cur_len {
+            ((index + 1) - cur_len).min(1024) * core::mem::size_of::<Value>()
+        } else {
+            0
+        };
+        if est > 0 && self.allocated_bytes.saturating_add(est) > self.config.heap_limit_bytes {
+            self.collect(roots);
+        }
+        let delta = match &mut self.get_object_mut(handle)?.kind {
+            ObjectKind::Array(arr) => arr.set(index, value)?,
+            _ => return Err(GcError::InvalidHandle),
+        };
+        if delta > 0
+            && self.allocated_bytes.saturating_add(delta as usize) > self.config.heap_limit_bytes
+        {
+            return Err(GcError::OutOfMemory);
+        }
+        self.apply_byte_delta(delta);
+        Ok(())
+    }
+
+    pub fn array_get(&self, handle: ObjectHandle, index: usize) -> Result<Value, GcError> {
+        match &self.get_object(handle)?.kind {
+            ObjectKind::Array(arr) => Ok(arr.get(index)),
+            _ => Err(GcError::InvalidHandle),
+        }
+    }
+
+    pub fn array_len(&self, handle: ObjectHandle) -> Result<usize, GcError> {
+        match &self.get_object(handle)?.kind {
+            ObjectKind::Array(arr) => Ok(arr.len()),
+            _ => Err(GcError::InvalidHandle),
+        }
+    }
+
+    /// Ejecuta un ciclo completo de Mark-and-Sweep preciso e iterativo.
+    pub fn collect(&mut self, roots: &dyn TraceRoots) -> usize {
+        let before_bytes = self.allocated_bytes;
+        let mut obj_marks = vec![false; self.objects.len()];
+        let mut str_marks = vec![false; self.strings.len()];
+        let mut worklist = Vec::new();
+
+        {
+            let mut tracer = Tracer {
+                obj_worklist: &mut worklist,
+                obj_marks: &mut obj_marks,
+                str_marks: &mut str_marks,
+            };
+            roots.trace(&mut tracer);
+        }
+
+        // Fase Mark iterativa (sin recursión sobre la pila nativa).
+        while let Some(handle) = worklist.pop() {
+            let Some(HandleSlot::Occupied(obj)) = self.objects.get(handle.0 as usize) else {
+                continue;
+            };
+            let mut tracer = Tracer {
+                obj_worklist: &mut worklist,
+                obj_marks: &mut obj_marks,
+                str_marks: &mut str_marks,
+            };
+            if let Some(shape) = self.shapes.get(obj.shape)
+                && let Some(proto) = shape.prototype
+            {
+                tracer.mark_object(proto);
+            }
+            for &slot in &obj.inline_slots {
+                tracer.mark_value(slot);
+            }
+            if let Some(ov) = &obj.overflow {
+                for &slot in ov.iter() {
+                    tracer.mark_value(slot);
+                }
+            }
+            match &obj.kind {
+                ObjectKind::Ordinary => {}
+                ObjectKind::Array(ArrayStorage::UnboxedI32(_)) => {}
+                ObjectKind::Array(ArrayStorage::Compact64(vals)) => {
+                    for &v in vals {
+                        tracer.mark_value(v);
+                    }
+                }
+                ObjectKind::Array(ArrayStorage::Sparse { entries, .. }) => {
+                    for &v in entries.values() {
+                        tracer.mark_value(v);
+                    }
+                }
+                ObjectKind::Function(func) => {
+                    for &v in &func.upvalues {
+                        tracer.mark_value(v);
+                    }
+                }
+                ObjectKind::Error(err) => {
+                    tracer.mark_string(err.message);
+                }
+            }
+        }
+
+        // Fase Sweep: recicla handles muertos en la free-list y recalcula bytes.
+        let mut live_bytes = 0usize;
+        let mut live_objs = 0usize;
+        for (idx, slot) in self.objects.iter_mut().enumerate() {
+            if let HandleSlot::Occupied(obj) = slot {
+                if obj_marks[idx] {
+                    live_objs += 1;
+                    live_bytes = live_bytes.saturating_add(obj.size_bytes);
+                } else {
+                    *slot = HandleSlot::Free(self.free_obj_head);
+                    self.free_obj_head = idx as u32;
+                }
+            }
+        }
+
+        let mut live_strs = 0usize;
+        for (idx, slot) in self.strings.iter_mut().enumerate() {
+            if let HandleSlot::Occupied(s) = slot {
+                if str_marks[idx] {
+                    live_strs += 1;
+                    live_bytes =
+                        live_bytes.saturating_add(STRING_HEADER_BYTES.saturating_add(s.byte_len()));
+                } else {
+                    *slot = HandleSlot::Free(self.free_str_head);
+                    self.free_str_head = idx as u32;
+                }
+            }
+        }
+
+        self.live_objects = live_objs;
+        self.live_strings = live_strs;
+        self.allocated_bytes = live_bytes;
+        let reclaimed = before_bytes.saturating_sub(live_bytes);
+        self.bytes_reclaimed = self.bytes_reclaimed.saturating_add(reclaimed as u64);
+        self.collections = self.collections.saturating_add(1);
+
+        let grown = live_bytes
+            .saturating_mul(self.config.growth_factor_pct)
+            .checked_div(100)
+            .unwrap_or(self.config.heap_limit_bytes);
+        self.next_gc_threshold = grown
+            .max(self.config.initial_gc_threshold)
+            .min(self.config.heap_limit_bytes);
+
+        reclaimed
+    }
+}

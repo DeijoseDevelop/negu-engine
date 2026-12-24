@@ -39,3 +39,6 @@ ADRs existentes:
 - `0008-codificacion-strings-y-atomos.md` — codificación dual Latin-1 /
   UTF-16 plana (`JsString`) y `AtomTable` (`AtomId(u32)`) basada en
   `benchmarks/experiments/strings.rs`.
+- `0009-heap-gc-mark-and-sweep.md` — heap sobre `handle_raw`, recolector
+  Mark-and-Sweep preciso iterativo, `RootStack`, contrato OOM y política de
+  evolución del GC.

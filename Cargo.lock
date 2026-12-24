@@ -44,6 +44,9 @@ dependencies = [
 [[package]]
 name = "negu-gc"
 version = "0.1.0"
+dependencies = [
+ "negu-runtime",
+]
 
 [[package]]
 name = "negu-lab"
