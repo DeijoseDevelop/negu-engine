@@ -114,6 +114,44 @@ pub fn write_markdown(
         );
     }
 
+    // Coste marginal (metodología de baseline sustraído): cada serie menos
+    // la serie `startup` de su mismo motor y modo. Aproxima load+eval sin el
+    // arranque del proceso/VM — la medida comparable al uso embebido real.
+    out.push_str("\n## Coste marginal sobre startup (load+eval sin arranque de proceso)\n\n");
+    out.push_str(
+        "Cada serie menos la mediana de `startup` de su propio motor y modo.\n\
+         Aproximación (resta de medianas, no mediana de restas) — la misma\n\
+         metodología que usa la medición de referencia de Elur Universal.\n\n",
+    );
+    out.push_str("| Motor × carga | Marginal mediana | Marginal p95 |\n");
+    out.push_str("|---|---|---|\n");
+    for (key, row) in summary {
+        let slash = match key.find('/') {
+            Some(i) => i,
+            None => continue,
+        };
+        let (engine, rest) = (&key[..slash], &key[slash + 1..]);
+        let (workload, mode) = match rest.split_once('@') {
+            Some((w, ext)) => (w, format!("@{ext}")),
+            None => (rest, String::new()),
+        };
+        if workload == "startup" {
+            continue;
+        }
+        let baseline_key = format!("{engine}/startup{mode}");
+        let Some(baseline) = summary.get(&baseline_key) else {
+            continue;
+        };
+        let marginal = row.wall.median - baseline.wall.median;
+        let marginal_p95 = row.wall.p95 - baseline.wall.median;
+        let _ = writeln!(
+            out,
+            "| {key} | {} | {} |",
+            fmt_ns(marginal.max(0.0)),
+            fmt_ns(marginal_p95.max(0.0))
+        );
+    }
+
     out.push_str("\n## Artefactos de bytecode precompilado\n\n");
     out.push_str(
         "| Motor × carga | Compilación (mediana de 3) | Artefacto | Ratio artefacto/fuente |\n",
@@ -198,6 +236,11 @@ pub fn write_markdown(
          (`JS_ReadObject` + `JS_EvalFunction`, la secuencia que\n  \
          `js_std_eval_binary` realiza internamente en quickjs-libc); ver ADR-0003.\n\
          - `first_run` en summary.json captura el arranque con caché de disco fría.\n\
+         - El tiempo de pared total incluye el arranque del proceso y la VM\n  \
+         (piso observado: ~3.4 ms hermes, ~1.0 ms quickjs-ng, ~0.6 ms mquickjs),\n  \
+         que domina las cargas cortas. En uso embebido real ese coste se paga\n  \
+         una vez y se amortiza: para comparar throughput de motor usar la\n  \
+         tabla de coste marginal, no el total.\n\
          - Negu solo ejecuta `negu-suma`; no es comparable con las cargas\n  \
          ECMAScript generales y no debe interpretarse como tal.\n\
          - Los datos crudos por ejecución están en raw.json; nunca publicar\n  \
