@@ -4,6 +4,20 @@ use negu_engine::{Engine, Error, Value};
 
 const USAGE: &str = "Uso: negu run <archivo.js>";
 
+fn format_number(number: f64) -> String {
+    if number.is_nan() {
+        "NaN".to_string()
+    } else if number.is_infinite() {
+        if number.is_sign_negative() {
+            "-Infinity".to_string()
+        } else {
+            "Infinity".to_string()
+        }
+    } else {
+        number.to_string()
+    }
+}
+
 fn run() -> Result<(), String> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     match args.as_slice() {
@@ -18,7 +32,7 @@ fn run() -> Result<(), String> {
                     }
                     Error::BudgetExceeded => "Presupuesto de instrucciones agotado.",
                 })?;
-            println!("{number}");
+            println!("{}", format_number(number));
         }
         _ => return Err(USAGE.into()),
     }
@@ -32,5 +46,19 @@ fn main() -> ExitCode {
             eprintln!("negu: {message}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_special_ieee754_values_like_ecmascript() {
+        assert_eq!(format_number(3.0), "3");
+        assert_eq!(format_number(0.0), "0");
+        assert_eq!(format_number(f64::INFINITY), "Infinity");
+        assert_eq!(format_number(f64::NEG_INFINITY), "-Infinity");
+        assert_eq!(format_number(f64::NAN), "NaN");
     }
 }

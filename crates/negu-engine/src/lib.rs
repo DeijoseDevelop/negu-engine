@@ -29,10 +29,24 @@ impl Engine {
     }
 }
 
-#[cfg(all(test, feature = "compiler"))]
+#[cfg(test)]
 mod tests {
-    use super::*;
+    extern crate alloc;
 
+    use super::*;
+    use alloc::boxed::Box;
+
+    #[test]
+    fn run_works_without_compiler_feature() {
+        let program = Program {
+            first: 1.0,
+            additions: Box::new([2.0]),
+        };
+        assert_eq!(Engine::new(1).run(&program), Err(Error::BudgetExceeded));
+        assert_eq!(Engine::new(2).run(&program), Ok(Value::Number(3.0)));
+    }
+
+    #[cfg(feature = "compiler")]
     #[test]
     fn numeric_addition_uses_left_to_right_number_semantics() {
         let engine = Engine::new(3);
@@ -43,6 +57,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn rejects_unsupported_input_instead_of_running_a_prefix() {
         for input in ["", "1+", "01", "1;2", "1++2", "1 + x", "1.5", "2 * 3"] {
@@ -50,6 +65,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn shared_program_respects_each_instance_budget() {
         let program = negu_compiler::compile("1 + 2").unwrap();
