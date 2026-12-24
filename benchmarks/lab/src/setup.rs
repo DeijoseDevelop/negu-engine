@@ -1,5 +1,6 @@
 //! Clonación y compilación reproducible de los motores fijados.
-//! Idempotente: no recompila builds presentes (borrar vendor/ para reiniciar).
+//! Idempotente: reutiliza builds presentes, pero verifica referencias y
+//! recompila helpers/motores si cambiaron sus fuentes o banderas.
 
 use std::fs;
 use std::io;
@@ -7,6 +8,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::manifest::Engine;
+use crate::measure;
+
+pub const MQUICKJS_FLAGS: &str =
+    "-Wall -O3 -DNDEBUG -MMD -D_GNU_SOURCE -fno-math-errno -fno-trapping-math";
 
 pub fn log(message: &str) {
     println!("[lab] {message}");
@@ -38,8 +43,23 @@ pub fn git_head(src: &Path) -> String {
         .unwrap_or_default()
 }
 
+fn git_tag_commit(src: &Path, tag: &str) -> String {
+    let spec = format!("{tag}^{{commit}}");
+    Command::new("git")
+        .args(["rev-parse", "--verify", &spec])
+        .current_dir(src)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default()
+}
+
 fn clone_or_verify(name: &str, engine: &Engine, vendor: &Path) -> io::Result<String> {
     let src = vendor.join(name).join("src");
+    let src_str = src
+        .to_str()
+        .ok_or_else(|| io::Error::other("ruta de fuente no UTF-8"))?;
     if src.exists() {
         log(&format!(
             "{name}: fuentes ya presentes, verificando referencia"
@@ -56,40 +76,51 @@ fn clone_or_verify(name: &str, engine: &Engine, vendor: &Path) -> io::Result<Str
                     "--branch",
                     &engine.reference,
                     &engine.repo,
-                    src.to_str().expect("ruta utf-8"),
+                    src_str,
                 ],
                 None,
             )?;
         } else {
             run(
-                &[
-                    "git",
-                    "clone",
-                    "--depth",
-                    "1",
-                    &engine.repo,
-                    src.to_str().expect("ruta utf-8"),
-                ],
+                &["git", "clone", "--depth", "1", &engine.repo, src_str],
                 None,
             )?;
+            // Si el commit fijado ya no es HEAD de la rama por defecto, lo
+            // descargamos explícitamente antes de verificar.
+            if engine.ref_type == "commit" && git_head(&src) != engine.reference {
+                run(
+                    &["git", "fetch", "--depth", "1", "origin", &engine.reference],
+                    Some(&src),
+                )?;
+                run(&["git", "checkout", "--detach", "FETCH_HEAD"], Some(&src))?;
+            }
         }
     }
     let sha = git_head(&src);
     if engine.ref_type == "commit" && sha != engine.reference {
         return Err(io::Error::other(format!(
-            "{name}: la referencia fijada {:.12} no coincide con HEAD {:.12}; \
-             el upstream se movió, clonar el commit exacto manualmente o \
-             actualizar engines.toml con una nueva línea base",
+            "{name}: la referencia fijada {} no coincide con HEAD {}; \
+             actualizar vendor/ o regenerar la línea base con el nuevo commit",
             engine.reference, sha
         )));
+    }
+    if engine.ref_type == "tag" {
+        let tag_sha = git_tag_commit(&src, &engine.reference);
+        if tag_sha.is_empty() || tag_sha != sha {
+            return Err(io::Error::other(format!(
+                "{name}: el tag fijado {} no coincide con HEAD ({sha}); \
+                 borrar vendor/{name} y repetir setup",
+                engine.reference
+            )));
+        }
     }
     Ok(sha)
 }
 
-/// CMake fijado del laboratorio. Hermes v0.13.0 exige comportamientos que
-/// cmake 4.x eliminó; en lugar de parchear fuentes ajenas fijadas, el
-/// laboratorio usa un cmake 3.31.8 vendored verificado por SHA-256 para
-/// TODOS los builds cmake (uniformidad de toolchain, sección 21).
+/// CMake fijado del laboratorio. Ciertos builds de referencia (p. ej. Hermes
+/// clásico v0.13.0) exigen políticas eliminadas en cmake 4.x; se usa cmake
+/// 3.31.8 vendored verificado por SHA-256 para todos los builds cmake
+/// (uniformidad de toolchain, sección 21).
 pub const CMAKE_VERSION: &str = "3.31.8";
 const CMAKE_SHA256: &str = "630615d8e98ac33eba7fbe472626dff5c899c85af3c024585ae109166a6909d0";
 
@@ -155,6 +186,16 @@ fn jobs() -> String {
     })
 }
 
+fn is_newer(src: &Path, dst: &Path) -> bool {
+    let Ok(src_t) = src.metadata().and_then(|m| m.modified()) else {
+        return true;
+    };
+    let Ok(dst_t) = dst.metadata().and_then(|m| m.modified()) else {
+        return true;
+    };
+    src_t > dst_t
+}
+
 fn build_cmake(name: &str, src: &Path, cmake: &Path) -> io::Result<()> {
     let build = src.parent().expect("vendor/<nombre>/src").join("build");
     if build.join("build.ninja").exists() {
@@ -203,12 +244,45 @@ fn build_cmake(name: &str, src: &Path, cmake: &Path) -> io::Result<()> {
     )
 }
 
+fn build_make_mquickjs(vendor: &Path, src: &Path) -> io::Result<()> {
+    let marker = vendor.join("mquickjs").join(".negu-build-flags");
+    let current_flags = format!("CONFIG_SMALL= CFLAGS={MQUICKJS_FLAGS} LDFLAGS=");
+    let previous = fs::read_to_string(&marker).unwrap_or_default();
+    let src_str = src.to_str().expect("utf-8");
+    if previous.trim() != current_flags {
+        log("mquickjs: banderas cambiadas, ejecutando make clean");
+        let _ = run(&["make", "-C", src_str, "clean"], None);
+    }
+    let cflags_arg = format!("CFLAGS={MQUICKJS_FLAGS}");
+    run(
+        &[
+            "nice",
+            "-n",
+            "19",
+            "make",
+            "-C",
+            src_str,
+            "-j",
+            &jobs(),
+            "CONFIG_SMALL=",
+            &cflags_arg,
+            "LDFLAGS=",
+        ],
+        None,
+    )?;
+    fs::write(&marker, format!("{current_flags}\n"))
+}
+
 pub fn build_engine(
     name: &str,
     engine: &Engine,
     vendor: &Path,
     workspace_root: &Path,
 ) -> io::Result<String> {
+    let rss_src = workspace_root.join("benchmarks/loaders/rss-run.c");
+    let rss_out = vendor.join("tools/rss-run");
+    measure::ensure_rss_shim(&rss_src, &rss_out)?;
+
     if engine.build == "cargo" {
         run(
             &["cargo", "build", "--release", "-p", "negu-cli"],
@@ -217,9 +291,6 @@ pub fn build_engine(
         return Ok("workspace".to_string());
     }
     if engine.build == "prebuilt" {
-        // Binario importado manualmente (ver benchmarks/README.md): no se
-        // clona ni compila; se exige provenance completo como guardia del
-        // protocolo y el sha sale de ahí, no del clon.
         let provenance = vendor.join(name).join("PROVENANCE.txt");
         let text = fs::read_to_string(&provenance).map_err(|_| {
             io::Error::other(format!(
@@ -228,7 +299,7 @@ pub fn build_engine(
                 provenance.display()
             ))
         })?;
-        return text
+        let sha = text
             .lines()
             .find_map(|l| l.strip_prefix("commit: "))
             .map(|s| s.trim().to_string())
@@ -237,7 +308,14 @@ pub fn build_engine(
                     "{name}: {} sin línea 'commit: <sha>'",
                     provenance.display()
                 ))
-            });
+            })?;
+        if !engine.reference.is_empty() && sha != engine.reference {
+            return Err(io::Error::other(format!(
+                "{name}: PROVENANCE.txt commit ({sha}) no coincide con engines.toml ({})",
+                engine.reference
+            )));
+        }
+        return Ok(sha);
     }
     let sha = clone_or_verify(name, engine, vendor)?;
     let src = vendor.join(name).join("src");
@@ -250,6 +328,8 @@ pub fn build_engine(
             if src.join("CMakeLists.txt").exists() {
                 let cmake = bootstrap_cmake(vendor)?;
                 build_cmake(name, &src, &cmake)?;
+            } else if name == "mquickjs" {
+                build_make_mquickjs(vendor, &src)?;
             } else {
                 run(
                     &[
@@ -303,30 +383,39 @@ fn is_executable(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(not(unix))]
+fn is_executable(_path: &Path) -> bool {
+    false
+}
+
 /// Compila el cargador embebido de bytecode (benchmarks/loaders/qjs-bcrun.c)
-/// contra libqjs.a: el CLI qjs no ejecuta bytecode crudo, y la medición de
-/// la dimensión precompilada exige el mismo despliegue que un embed real.
+/// contra libqjs.a con `-O3 -DNDEBUG`, reconstruyéndolo si cambian la fuente
+/// o la biblioteca estática.
 fn build_qjs_bcrun(vendor: &Path, workspace_root: &Path) -> io::Result<()> {
     let qjs_dir = vendor.join("quickjs-ng");
-    let out = qjs_dir.join("build").join("qjs-bcrun");
-    if out.exists() {
-        return Ok(());
-    }
+    let build = qjs_dir.join("build");
+    let out = build.join("qjs-bcrun");
     let loader = workspace_root
         .join("benchmarks")
         .join("loaders")
         .join("qjs-bcrun.c");
-    let build = qjs_dir.join("build");
+    let libqjs = build.join("libqjs.a");
+    if out.exists() && !is_newer(&loader, &out) && !is_newer(&libqjs, &out) {
+        return Ok(());
+    }
     run(
         &[
             "gcc",
-            "-O2",
+            "-O3",
+            "-DNDEBUG",
+            "-Wall",
+            "-Wextra",
             "-o",
             out.to_str().expect("utf-8"),
             loader.to_str().expect("utf-8"),
             "-I",
             qjs_dir.join("src").to_str().expect("utf-8"),
-            build.join("libqjs.a").to_str().expect("utf-8"),
+            libqjs.to_str().expect("utf-8"),
             build.join("libqjs-libc.a").to_str().expect("utf-8"),
             "-lm",
             "-lpthread",

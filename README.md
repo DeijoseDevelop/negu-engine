@@ -16,7 +16,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 El ejemplo imprime `3`. La CLI acepta una sola expresión de enteros decimales
-sin signo ni ceros iniciales, separados por `+`, con `;` final opcional.
+sin signo ni ceros iniciales, separados por `+`, con `;` final opcional
+(imprimiendo `Infinity` si el literal o la suma desbordan `f64`).
 No es un intérprete de JavaScript general. El presupuesto por ejecución
 limita las operaciones de la VM, no la lectura del archivo ni la compilación.
 
@@ -35,8 +36,9 @@ limita las operaciones de la VM, no la lectura del archivo ni la compilación.
 ## Laboratorio comparativo (Fase 0)
 
 `benchmarks/` contiene `negu-lab`, el arnés de medición reproducible
-(ADR-0002) con QuickJS-ng v0.19.0, Hermes v0.13.0 y MicroQuickJS fijados
-por commit. Reproduce la línea base con:
+(ADR-0002, ADR-0003 y ADR-0004) con QuickJS-ng v0.19.0, Static Hermes
+(`2d30846`, rama `static_h`) y MicroQuickJS (`7dbcb77`) fijados en
+`benchmarks/engines.toml`. Reproduce la línea base con:
 
 ```sh
 cargo build --release -p negu-lab

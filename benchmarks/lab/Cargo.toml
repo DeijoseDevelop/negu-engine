@@ -11,7 +11,6 @@ workspace = true
 name = "negu-lab"
 path = "src/main.rs"
 
-[dependencies]
-# Única dependencia dev-only justificada en ADR-0002: std no expone wait4
-# ni rusage, imprescindibles para medir el pico de RSS por proceso hijo.
-libc = "0.2"
+# Cero dependencias externas (ADR-0004): wait4/rusage y CLOCK_MONOTONIC se
+# ejecutan desde el lanzador mínimo benchmarks/loaders/rss-run.c para evitar
+# la herencia de hiwater_rss del proceso padre en Linux.

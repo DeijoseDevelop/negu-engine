@@ -30,10 +30,12 @@ Versión 0.1.0 — esqueleto funcional del workspace + laboratorio de Fase 0.
 
 Existe: pipeline end-to-end mínimo (fuente → compilador provisional →
 representación en memoria → VM provisional → CLI), presupuesto de
-instrucciones por instancia, pruebas unitarias, y el laboratorio
-comparativo reproducible `negu-lab` (ADR-0002) con QuickJS-ng, Hermes y
-MicroQuickJS fijados, midiendo en doble dimensión fuente/precompilado
-(ADR-0003) con validación cruzada automática de salidas.
+instrucciones por instancia, pruebas unitarias (incluyendo verificación sin
+feature `compiler`), y el laboratorio comparativo reproducible `negu-lab`
+(ADR-0002, ADR-0003, ADR-0004) con QuickJS-ng, Static Hermes y MicroQuickJS
+fijados, cero dependencias externas y cero `unsafe` en Rust, medición de RSS
+vía `rss-run`, paridad `-O3 -DNDEBUG`, doble dimensión fuente/precompilado y
+validación cruzada estricta de salidas.
 
 **No existe todavía** (no fingir que existe):
 

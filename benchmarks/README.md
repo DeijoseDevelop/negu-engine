@@ -2,8 +2,11 @@
 
 Implementa el protocolo de las secciones 21–22 de la especificación v4.0.
 Las decisiones arquitectónicas completas están en
-`docs/adr/0002-laboratorio-comparativo.md` (harness) y
-`docs/adr/0003-dimension-bytecode-del-laboratorio.md` (doble dimensión).
+`docs/adr/0002-laboratorio-comparativo.md` (harness),
+`docs/adr/0003-dimension-bytecode-del-laboratorio.md` (doble dimensión) y
+`docs/adr/0004-correcciones-metodologicas-del-laboratorio.md` (RSS vía
+`rss-run`, paridad de banderas, `size`/`ldd`, límite de memoria de MicroQuickJS
+y validación cruzada estricta).
 
 ## Doble dimensión: fuente y precompilado
 
@@ -16,12 +19,14 @@ en producción. Los pipelines por motor:
 |---|---|---|
 | hermes | `hermesc -emit-binary -O` | `hermes x.hbc` (directo) |
 | quickjs-ng | `qjsc -b -s` | `qjs-bcrun` — cargador mínimo sobre `libqjs.a` (el CLI `qjs` no ejecuta `.bc` crudo; ver ADR-0003) |
-| mquickjs | `mqjs -o x.bc` | `mqjs -b x.bc` |
+| mquickjs | `mqjs -o x.bc` | `mqjs --memory-limit 64M -b x.bc` |
 
 Las cargas están escritas en el subconjunto ES5-compatible común para que
 todos los motores reciban exactamente la misma entrada (ADR-0003, opción 4).
-`app-bundle` (60 KiB, 80 módulos estilo framework) es la carga representativa
-de arranque de aplicación real — donde la dimensión bytecode importa.
+`app-bundle` (60 KiB, 80 módulos estilo framework) es la carga sintética de
+arranque dominado por parseo — donde la dimensión bytecode importa.
+`array-ops` usa comparador numérico (`function (x, y) { return x - y; }`) y
+`object-shapes` acumula un checksum no nulo (ADR-0004).
 
 ## Reproducir la línea base
 
@@ -67,13 +72,21 @@ cada corrida. Sin provenance no hay medición — es la guardia del protocolo.
 - `workloads/` — cargas ECMAScript con checksum impreso; la salida debe ser
   idéntica entre motores y modos o la comparación no es válida (el reporte
   la verifica automáticamente en «Validación cruzada de salidas»).
-- `lab/` — crate dev-only `negu-lab` (única dependencia: `libc`).
+- `lab/` — crate dev-only `negu-lab` (cero dependencias externas, cero `unsafe`
+  en Rust; delega `wait4`/`rusage` y `CLOCK_MONOTONIC` a `loaders/rss-run.c`
+  para evitar la herencia de `hiwater_rss` del proceso padre en Linux).
+- `loaders/` — utilidades C de soporte del laboratorio (`qjs-bcrun.c`,
+  `rss-run.c`), compiladas con `gcc -O3 -DNDEBUG`.
 - `vendor/`, `results/` — artefactos y datos crudos; ignorados por git.
 
 ## Lectura de resultados
 
-Cada corrida genera `environment.json` (host, toolchain, commits y tamaños),
-`raw.json` (cada ejecución individual), `summary.json` (mediana, dispersión,
-p95/p99, primera corrida fría, tiempos de compilación y tamaños de artefacto
-de bytecode) y `report.md`. Nunca publicar medias sin dispersión ni mezclar
-arquitecturas —ni modos fuente/precompilado— en una cifra agregada.
+Cada corrida genera `environment.json` (host, toolchain del host y por motor,
+commits, tamaños de archivo y secciones `text/data/bss`, dependencias
+dinámicas `ldd`), `raw.json` (cada ejecución individual), `summary.json`
+(mediana, `stdev`, dispersión, p95/p99, primera corrida, tiempos de
+compilación, tamaños de artefacto de bytecode, conteo de muestras RSS
+enmascaradas y `_omitted`) y `report.md`. Nunca publicar medias sin dispersión
+ni mezclar arquitecturas —ni modos fuente/precompilado— en una cifra agregada.
+La tabla de coste marginal sobre `startup` no trunca negativos: los valores
+negativos o dentro del `stdev` de `startup` se marcan como ruido.

@@ -13,3 +13,11 @@ ADRs existentes:
 
 - `0001-esqueleto-inicial.md` — workspace, edición de Rust y andamiaje
   provisional del pipeline.
+- `0002-laboratorio-comparativo.md` — laboratorio comparativo reproducible
+  (`negu-lab`) y referencias fijadas.
+- `0003-dimension-bytecode-del-laboratorio.md` — doble dimensión fuente vs.
+  bytecode precompilado y cargador `qjs-bcrun`.
+- `0004-correcciones-metodologicas-del-laboratorio.md` — medición de RSS vía
+  `rss-run` (cero dependencias y cero `unsafe` en Rust), paridad de banderas,
+  `--memory-limit 64M` en MicroQuickJS, costes marginales sin truncado y
+  validación cruzada estricta.
