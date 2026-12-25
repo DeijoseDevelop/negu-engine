@@ -1,11 +1,11 @@
-# Configuración del corredor inicial Test262 de Negu Engine (Fase 3, ADR-0014).
+# Configuración del corredor Test262 de Negu Engine (Fase 5, ADR-0025).
 # REGLA: los directorios se ejecutan completos sin cherry-picking; solo se
-# omiten etiquetas `features:` explícitamente fuera del alcance de Fase 3.
+# omiten etiquetas `features:` explícitamente fuera del alcance actual.
 
 repo = "https://github.com/tc39/test262.git"
 commit = "3bdf15a6e251c469fea90cc613486b84272785a7"
 
-# Subconjuntos de lenguaje y builtins capa 1 (Fase 3)
+# Subconjuntos de lenguaje y builtins capa 1 (comparación directa con Fase 3)
 dirs = [
     "language/comments",
     "language/identifiers",
@@ -26,22 +26,45 @@ dirs = [
     "built-ins/JSON",
 ]
 
-# Características explícitamente diferidas a Fase 5+
+# Suite ampliada de Fase 5 (capa 1 + capa 2 + Promise)
+dirs_expanded = [
+    "language/comments",
+    "language/identifiers",
+    "language/literals",
+    "language/types",
+    "language/expressions",
+    "language/statements",
+    "language/block-scope",
+    "language/function-code",
+    "built-ins/Object",
+    "built-ins/Function",
+    "built-ins/Array",
+    "built-ins/String",
+    "built-ins/Number",
+    "built-ins/Boolean",
+    "built-ins/Math",
+    "built-ins/Error",
+    "built-ins/JSON",
+    "built-ins/Symbol",
+    "built-ins/Map",
+    "built-ins/Set",
+    "built-ins/WeakMap",
+    "built-ins/WeakSet",
+    "built-ins/BigInt",
+    "built-ins/ArrayBuffer",
+    "built-ins/DataView",
+    "built-ins/TypedArray",
+    "built-ins/Proxy",
+    "built-ins/Reflect",
+    "built-ins/RegExp",
+    "built-ins/Promise",
+]
+
+# Características explícitamente fuera de alcance o detrás de feature opcional
 unsupported_features = [
-    "BigInt",
-    "Symbol",
-    "Proxy",
-    "Reflect",
-    "Map",
-    "Set",
-    "WeakMap",
-    "WeakSet",
     "WeakRef",
     "FinalizationRegistry",
-    "Promise",
-    "async-functions",
     "async-iteration",
-    "generators",
     "tail-call-optimization",
     "class-fields-private",
     "class-static-fields-private",
@@ -51,9 +74,6 @@ unsupported_features = [
     "Intl",
     "SharedArrayBuffer",
     "Atomics",
-    "TypedArray",
-    "ArrayBuffer",
-    "DataView",
     "regexp-unicode-property-escapes",
     "regexp-lookbehind",
     "regexp-named-groups",

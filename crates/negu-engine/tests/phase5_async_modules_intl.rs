@@ -280,6 +280,71 @@ fn promises_and_async_await_survive_forced_gc_cycles() {
     assert_eq!(ctx.format_value(out), "11:12");
 }
 
+#[test]
+fn uncaught_throw_in_generator_does_not_corrupt_caller_regs() {
+    let engine = Engine::builder().instruction_budget(500_000).build();
+    let mut ctx = engine.create_context().unwrap();
+    let out = engine
+        .eval_in(
+            &mut ctx,
+            r#"
+            function* boom() {
+                yield 1;
+                throw new Error("gen-boom");
+            }
+            function caller() {
+                let a = 10;
+                let b = 20;
+                let g = boom();
+                let first = g.next().value;
+                let caught = "";
+                try {
+                    g.next();
+                } catch (e) {
+                    caught = e.message;
+                }
+                return [a, b, first, caught].join("|");
+            }
+            caller();
+            "#,
+        )
+        .unwrap();
+    assert_eq!(ctx.format_value(out), "10|20|1|gen-boom");
+}
+
+#[test]
+fn throw_in_promise_executor_does_not_corrupt_caller_regs() {
+    let engine = Engine::builder().instruction_budget(500_000).build();
+    let mut ctx = engine.create_context().unwrap();
+    engine
+        .eval_in(
+            &mut ctx,
+            r#"
+            var rejectedMsg = "";
+            function run() {
+                let x = 7;
+                let y = 6;
+                const p = new Promise(function() {
+                    throw new Error("p-boom");
+                });
+                p.catch(function(err) {
+                    rejectedMsg = err.message;
+                });
+                return x * y;
+            }
+            var prod = run();
+            "#,
+        )
+        .unwrap();
+    assert_eq!(
+        engine.eval_in(&mut ctx, "prod;").unwrap().as_number(),
+        Some(42.0)
+    );
+    let _ = engine.poll_jobs(&mut ctx, 100).unwrap();
+    let msg = engine.eval_in(&mut ctx, "rejectedMsg;").unwrap();
+    assert_eq!(ctx.format_value(msg), "p-boom");
+}
+
 #[cfg(feature = "intl")]
 #[test]
 fn intl_additive_feature_works_without_external_deps() {

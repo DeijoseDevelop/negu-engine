@@ -712,6 +712,7 @@ impl Runner<'_> {
             gd.regs.clear();
             gd.saved_iters.clear();
         }
+        self.frames.truncate(stop_depth);
         self.regs = saved_regs;
         self.iter_stack = saved_iters;
         self.acc = saved_acc;
@@ -946,11 +947,24 @@ impl Runner<'_> {
                 let Some(gh) = this_val.as_object() else {
                     return Some(Err(VmError::TypeError));
                 };
-                self.resume_generator_raw(gh, arg0, false)
-                    .and_then(|(v, done)| {
+                match self.resume_generator_raw(gh, arg0, false) {
+                    Ok((v, done)) => {
                         let s = snap!(self);
                         make_iter_result(self.ctx, v, done, Some(&s))
-                    })
+                    }
+                    Err(VmError::UncaughtException { name, message, .. }) => {
+                        let kind = match name.as_str() {
+                            "TypeError" => JsErrorKind::TypeError,
+                            "RangeError" => JsErrorKind::RangeError,
+                            "SyntaxError" => JsErrorKind::SyntaxError,
+                            "ReferenceError" => JsErrorKind::ReferenceError,
+                            _ => JsErrorKind::Error,
+                        };
+                        self.throw_new_error(kind, &message, stop_depth)
+                            .map(|_| Value::UNDEFINED)
+                    }
+                    Err(e) => Err(e),
+                }
             }
             native::GEN_RETURN => {
                 let Some(gh) = this_val.as_object() else {
@@ -968,11 +982,24 @@ impl Runner<'_> {
                 let Some(gh) = this_val.as_object() else {
                     return Some(Err(VmError::TypeError));
                 };
-                self.resume_generator_raw(gh, arg0, true)
-                    .and_then(|(v, done)| {
+                match self.resume_generator_raw(gh, arg0, true) {
+                    Ok((v, done)) => {
                         let s = snap!(self);
                         make_iter_result(self.ctx, v, done, Some(&s))
-                    })
+                    }
+                    Err(VmError::UncaughtException { name, message, .. }) => {
+                        let kind = match name.as_str() {
+                            "TypeError" => JsErrorKind::TypeError,
+                            "RangeError" => JsErrorKind::RangeError,
+                            "SyntaxError" => JsErrorKind::SyntaxError,
+                            "ReferenceError" => JsErrorKind::ReferenceError,
+                            _ => JsErrorKind::Error,
+                        };
+                        self.throw_new_error(kind, &message, stop_depth)
+                            .map(|_| Value::UNDEFINED)
+                    }
+                    Err(e) => Err(e),
+                }
             }
             native::GEN_SELF_ITER => Ok(this_val),
 

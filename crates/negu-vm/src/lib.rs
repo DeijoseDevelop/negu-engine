@@ -461,12 +461,20 @@ impl<'a> Runner<'a> {
         args: &[Value],
     ) -> Result<Value, VmError> {
         let stop_depth = self.frames.len();
-        self.push_call(callee, this_val, args, false, stop_depth)?;
-        if self.frames.len() > stop_depth {
-            self.run_until_depth(stop_depth)
-        } else {
-            Ok(self.acc)
+        let saved_regs_len = self.regs.len();
+        let res = (|| {
+            self.push_call(callee, this_val, args, false, stop_depth)?;
+            if self.frames.len() > stop_depth {
+                self.run_until_depth(stop_depth)
+            } else {
+                Ok(self.acc)
+            }
+        })();
+        if res.is_err() {
+            self.frames.truncate(stop_depth);
+            self.regs.truncate(saved_regs_len);
         }
+        res
     }
 
     #[inline(never)]

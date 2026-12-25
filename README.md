@@ -22,73 +22,91 @@ cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 El ejemplo `smoke.js` imprime `3`. La CLI `negu` soporta `run` (con
-`--heap-limit`, `--stack-limit`, `--budget`), `build` (`--target bytecode`,
-`--strip-debug`), `inspect` y `benchmark` (fuente vs. `.nbc`, mediana, stdev,
-p95/p99, min/max, `HeapStats` y salida JSON). El host CLI inyecta
-explícitamente la capacidad `print`; el núcleo no tiene capacidades implícitas.
+`--module`, `--tier t0|t1`, `--heap-limit`, `--stack-limit`, `--budget`),
+`build` (`--target bytecode`, `--strip-debug`), `inspect` y `benchmark` (fuente
+vs. `.nbc`, `--tier t0|t1`, mediana, stdev, p95/p99, min/max, `HeapStats` y
+salida JSON). El host CLI inyecta explícitamente la capacidad `print` y
+`FsModuleLoader` para `.mjs`/`--module`; el núcleo no tiene capacidades
+implícitas.
 
 ## Componentes
 
 - `negu-compiler` — frontend ECMAScript (`Lexer → Parser/AST → HIR → Codegen`,
-  `ADR-0012`) con ES5 completo y núcleo ES6+ esencial, que emite `.nbc` v1.0.
-- `negu-bytecode` — contenedor binario `.nbc` v1.0 (little-endian, CRC-64/XZ,
-  prefijo `WIDE`), verificador estructural obligatorio (`VerifiedModule`) y
-  desensamblador (`ADR-0007`, `ADR-0011`).
-- `negu-vm` — máquina virtual de acumulador T0 sobre `Compact64`, con
-  `CallFrame`s, closures (`UpvalueCell`), excepciones `try`/`catch`/`finally`,
-  cola FIFO de jobs controlada por el host, cancelación asíncrona
-  (`InterruptHandle`) y reentrada GC-safe (`ADR-0013`, `ADR-0016`).
-- `negu-runtime` — `Compact64`, `JsString` dual Latin-1/UTF-16, `AtomTable` y
-  `Shape`/`ShapeTable` (`ADR-0005`, `ADR-0008`).
-- `negu-gc` — heap sobre handles indexados (`ADR-0006`), GC mark-and-sweep
-  preciso e iterativo y manejo controlado de OOM (`ADR-0009`).
-- `negu-builtins` — builtins base de capa 1 (`Object`, `Function`, `Array`,
-  `String`, `Number`, `Math`, `Error`, `JSON`, `ADR-0010`).
-- `negu-engine` — fachada pública con `compiler` opcional. Comprobar núcleo
-  `no_std` + `alloc` sin compilador con:
+  `ADR-0012`, `ADR-0021`–`ADR-0023`) con ES5 completo, clases/accesores,
+  `BigInt`, `RegExp`, generadores, `async`/`await` y módulos ES, emitiendo
+  `.nbc` v1.2.
+- `negu-bytecode` — contenedor binario `.nbc` v1.2 (compatible con v1.0/v1.1,
+  little-endian, CRC-64/XZ, prefijo `WIDE`, `SectionKind::Modules`),
+  verificador estructural obligatorio (`VerifiedModule`) y desensamblador
+  (`ADR-0007`, `ADR-0011`, `ADR-0022`, `ADR-0023`).
+- `negu-vm` — máquina virtual de acumulador T0/T1 adaptativo (ICs acotadas con
+  `proto_epoch`, rutas rápidas `Int32`/arrays densos, `ADR-0020`) sobre
+  `Compact64`, closures (`UpvalueCell`), excepciones `try`/`catch`/`finally`,
+  `Promise`/generadores/`async`/`await`/módulos ES con *live bindings*, cola
+  FIFO de jobs controlada por el host, cancelación asíncrona
+  (`InterruptHandle`) y reentrada GC-safe (`ADR-0013`, `ADR-0016`, `ADR-0023`).
+- `negu-runtime` — `Compact64` (incl. `TAG_BIGINT`), `JsBigInt`, `JsString`
+  dual Latin-1/UTF-16, `AtomTable` y `Shape`/`ShapeTable` (`ADR-0005`,
+  `ADR-0008`, `ADR-0022`).
+- `negu-gc` — heap sobre handles indexados (`ADR-0006`), ropes iterativos
+  (`ADR-0020`), GC mark-and-sweep preciso e iterativo con *ephemerons*
+  (`ADR-0022`) y manejo controlado de OOM (`ADR-0009`).
+- `negu-builtins` — builtins de capa 1 y capa 2 (`Object`, `Function`,
+  `Array`, `String`, `Number`, `Boolean`, `Math`, `Error`, `JSON`, `Symbol`,
+  `Map`, `Set`, `WeakMap`, `WeakSet`, `BigInt`, `ArrayBuffer`, `DataView`, 9
+  `TypedArray`, `Proxy`, `Reflect`, `RegExp` acotado, `Promise`) y feature
+  aditiva opcional `intl` (`#![no_std]`, tablas mínimas integradas,
+  `ADR-0021`–`ADR-0023`).
+- `negu-engine` — fachada pública con features aditivas `compiler` e `intl`.
+  Comprobar núcleo `no_std` + `alloc` sin compilador con:
   `cargo check -p negu-engine --no-default-features --target wasm32-unknown-unknown`.
 - `negu-ffi` — ABI C estable `libnegu` (`crates/negu-ffi/include/negu.h`,
-  SemVer ABI `1.0.0`, `cdylib`/`staticlib`/`rlib`, afinidad estricta de hilo y
-  `catch_unwind`, `ADR-0017`). Feature `compiler` opcional.
+  SemVer ABI `1.1.0` retrocompatible con `1.0.0`, `cdylib`/`staticlib`/`rlib`,
+  `NEGU_VAL_BIGINT`, `negu_has_intl`, afinidad estricta de hilo y
+  `catch_unwind`, `ADR-0017`, `ADR-0024`). Features `compiler` e `intl`
+  opcionales.
+- `sdk/` — SDK oficial C++17 header-only RAII (`sdk/cpp/`) y SDK oficial
+  Python 3 `ctypes` sin dependencias (`sdk/python/`) (`ADR-0024`).
 - `negu-cli` — binario CLI (`run`, `build`, `inspect`, `benchmark`, `ADR-0018`).
-- `conformance/test262-runner` — corredor `negu-test262` sobre
-  `conformance/test262.toml` (línea base real en `tc39/test262` `3bdf15a6e251`:
-  `3874 passed / 14442 failed / 12946 skipped / 0 crashed`; ver `ADR-0015`).
-  No se afirma conformidad ECMAScript completa.
+- `conformance/test262-runner` — corredor `negu-test262` (con `flags: [async]`)
+  sobre `conformance/test262.toml` (`tc39/test262` `3bdf15a6e251`: **`6823
+  passed / 15281 failed / 9158 skipped / 0 crashed`** en los 17 dirs base y
+  **`7480 passed / 20025 failed / 10081 skipped / 0 crashed`** en 30 dirs
+  ampliados; ver `ADR-0025`). No se afirma conformidad ECMAScript completa.
 - `platforms/` — integración `pkg-config`, `CMake` (`Negu::negu`,
   `Negu::negu_static`) y scripts de empaquetado P0 Linux/Windows/macOS
   (`ADR-0019`).
 
-## Tamaños y huella multi-instancia (Linux x86_64, `rustc 1.97.1`)
+## Tamaños (Linux x86_64, `rustc 1.97.1`, Fase 5)
 
-Mediciones reproducibles archivadas en `benchmarks/results/` (detalle completo
-en [`ADR-0018`](docs/adr/0018-cli-benchmark-perfiles-y-multi-instancia.md)):
+Mediciones reproducibles (detalle completo en
+[`ADR-0025`](docs/adr/0025-cierre-fase-5-test262-y-comparativa-t1.md)):
 
-| Artefacto / Caso | Perfil / Modo | Valor medido |
-|---|---|---:|
-| `negu` | `release` / `release-size` | 1.29 MiB / 738.6 KiB |
-| `libnegu.so` (con `compiler`) | `release` / `release-size` | 1.24 MiB / 831.2 KiB |
-| `libnegu.so` (sin `compiler`) | `release` / `release-size` | 835.7 KiB / 601.4 KiB |
-| `app-bundle.nbc` | debug / `--strip-debug` | 89.3 KiB / 69.2 KiB |
-| 1 000 `VmContext` vacíos | `rss-run` (`empty`) | 60.4 MiB (59.2 KiB/inst) |
-| 1 000 `VmContext` (`app-bundle.js`) | `rss-run` (`shared`) | 383.6 MiB (387.5 KiB/inst) |
+| Artefacto | `release` (`panic=unwind`) | `release-size` (`panic=abort`) |
+|---|---:|---:|
+| `negu` (`intl=off`) | 1.81 MiB | 1.00 MiB (`1 053 824 B`) |
+| `negu` (`intl=on`) | — | 1.03 MiB (`1 080 192 B`, `+26 368 B`) |
+| `libnegu.so` (`compiler=on`) | 1.72 MiB | 1.12 MiB |
+| `libnegu.so` (`compiler=off`) | 1.22 MiB | 881.25 KiB |
 
-## Empaquetado P0 y consumo desde C
+## Empaquetado P0 y consumo desde C / C++17 / Python 3
 
 ```sh
 cargo build --release -p negu-cli -p negu-ffi
 ./platforms/dist/package.sh target/release dist/
 ```
 
-Ver `platforms/README.md` para `pkg-config`, `CMake` y Windows (`package.ps1`).
-Los binarios distribuibles de `libnegu` se compilan con `release`
-(`panic = "unwind"`) para preservar `catch_unwind` → `NEGU_ERR_PANIC`.
+Ver `platforms/README.md` y `sdk/README.md` para `pkg-config`, `CMake`, C++17,
+Python 3 y Windows (`package.ps1`). Los binarios distribuibles de `libnegu` se
+compilan con `release` (`panic = "unwind"`) para preservar `catch_unwind` →
+`NEGU_ERR_PANIC`.
 
 ## Laboratorio comparativo
 
 `benchmarks/` contiene `negu-lab` (`ADR-0002`, `ADR-0003`, `ADR-0004`) con
 QuickJS-ng v0.19.0, Static Hermes (`2d30846`, rama `static_h`), MicroQuickJS
-(`7dbcb77`) y Negu T0 (fuente y `.nbc`):
+(`7dbcb77`) y Negu (fuente y `.nbc`, 8/8 validación cruzada idéntica en
+64/64 series):
 
 ```sh
 cargo build --release -p negu-lab -p negu-cli
@@ -100,7 +118,9 @@ Detalles en `benchmarks/README.md`.
 
 ## Siguiente hito
 
-Fase 5+: conformidad moderna (`RegExp`, `Promise`, `Map`/`Set`, `BigInt`,
-`Proxy`, `Intl`, `async`/`await`, generadores, módulos ES en runtime), T1
-adaptativo y SDKs multi-lenguaje sobre `libnegu`. Las decisiones vigentes están
-en `docs/adr/` (`ADR-0001`–`ADR-0019`).
+Fase 6+: backend AOT (`Cranelift` vs. `LLVM`, decisión abierta en `AGENTS.md`
+§4), reducción del tamaño de `ObjectKind` y bootstrap perezoso para mejorar
+arranque/RSS, `Intl` CLDR completo (opcional externo si hace falta),
+`WeakRef`/`FinalizationRegistry`, `SharedArrayBuffer`/`Atomics`, campos
+privados de clase y `eval`/`new Function`. Las decisiones vigentes están en
+`docs/adr/` (`ADR-0001`–`ADR-0025`).

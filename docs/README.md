@@ -100,3 +100,8 @@ ADRs existentes:
   `ic_budget_bytes` en `NeguEngineConfig` con lectura sin UB para llamadores
   v1.0 (`NeguEngineConfigV10`), `negu_has_intl`, SDK oficial C++17 header-only
   RAII (`sdk/cpp/`) y SDK oficial Python 3 `ctypes` (`sdk/python/`).
+- `0025-cierre-fase-5-test262-y-comparativa-t1.md` — cierre formal de Fase 5:
+  soporte `flags: [async]`/`$DONE` en `negu-test262`, corrección de marcos
+  huérfanos en `resume_generator_raw`/`invoke_callback`, Test262 ampliado
+  (`6823` en 17 dirs base, `7480` en 30 dirs, `0 crashed`), comparativa T0 vs.
+  T1 (`1.30×–1.68×`) y corrida de 4 motores en `negu-lab`.

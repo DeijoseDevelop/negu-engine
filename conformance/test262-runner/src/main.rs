@@ -2,13 +2,15 @@
 //! `unsafe`, `ADR-0014`). Emite conteos transparentes `passed / failed /
 //! skipped / crashed` desglosados por directorio.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::rc::Rc;
 
-use negu_engine::{Engine, Error};
+use negu_engine::{Engine, Error, Value};
 
 #[derive(Default)]
 struct Frontmatter {
@@ -106,11 +108,37 @@ fn collect_js_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+fn is_falsy_done_arg(ctx: &negu_engine::VmContext, err: Value) -> bool {
+    err.is_undefined()
+        || err.is_null()
+        || err.as_bool() == Some(false)
+        || err.as_number().is_some_and(|n| n == 0.0 || n.is_nan())
+        || (err.is_string() && ctx.format_value(err).is_empty())
+}
+
+fn match_negative(fm: &Frontmatter, err: Error) -> bool {
+    match (&fm.neg_phase, &fm.neg_type) {
+        (Some(phase), Some(ty)) => match phase.as_str() {
+            "parse" | "resolution" => matches!(err, Error::SyntaxError(_)),
+            "runtime" => match err {
+                Error::UncaughtException { ref name, .. } => name == ty,
+                Error::TypeError => ty == "TypeError",
+                Error::StackOverflow => ty == "RangeError",
+                _ => false,
+            },
+            _ => false,
+        },
+        (Some(_), None) => true,
+        _ => false,
+    }
+}
+
 fn run_single_test(
     engine: &Engine,
     src: &str,
     harness: &str,
     strict: bool,
+    is_async: bool,
     fm: &Frontmatter,
 ) -> Result<bool, ()> {
     let mut full = String::new();
@@ -121,27 +149,54 @@ fn run_single_test(
     full.push('\n');
     full.push_str(src);
 
+    if is_async {
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            let mut ctx = engine.create_context()?;
+            let done_state: Rc<RefCell<Option<Option<String>>>> = Rc::new(RefCell::new(None));
+            let done_flag = Rc::clone(&done_state);
+            Engine::register_native(
+                &mut ctx,
+                "$DONE",
+                1,
+                Engine::make_host_callback(move |ctx, _this, args| {
+                    let arg = args.first().copied().unwrap_or(Value::UNDEFINED);
+                    let mut st = done_flag.borrow_mut();
+                    if st.is_none() {
+                        if is_falsy_done_arg(ctx, arg) {
+                            *st = Some(None);
+                        } else {
+                            *st = Some(Some(ctx.format_value(arg)));
+                        }
+                    }
+                    Ok(Value::UNDEFINED)
+                }),
+            )?;
+            let eval_res = engine.eval_in(&mut ctx, &full);
+            let final_res = match eval_res {
+                Ok(_) => engine.poll_jobs(&mut ctx, 10_000).map(|_| ()),
+                Err(e) => Err(e),
+            };
+            let done = done_state.borrow().clone();
+            Ok::<_, Error>((final_res, done))
+        }));
+        let Ok(Ok((final_res, done))) = outcome else {
+            return Err(());
+        };
+        return match (&fm.neg_phase, final_res) {
+            (None, Ok(())) => Ok(matches!(done, Some(None))),
+            (Some(_), Err(err)) => Ok(match_negative(fm, err)),
+            _ => Ok(false),
+        };
+    }
+
     let outcome = catch_unwind(AssertUnwindSafe(|| engine.eval(&full)));
     let Ok(res) = outcome else {
         return Err(());
     };
 
-    match (&fm.neg_phase, &fm.neg_type, res) {
-        (None, None, Ok(_)) => Ok(true),
-        (Some(phase), Some(ty), Err(err)) => {
-            let ok = match phase.as_str() {
-                "parse" | "resolution" => matches!(err, Error::SyntaxError(_)),
-                "runtime" => match err {
-                    Error::UncaughtException { ref name, .. } => name == ty,
-                    Error::TypeError => ty == "TypeError",
-                    Error::StackOverflow => ty == "RangeError",
-                    _ => false,
-                },
-                _ => false,
-            };
-            Ok(ok)
-        }
-        (Some(_), None, Err(_)) => Ok(true),
+    match (&fm.neg_phase, res) {
+        (None, Ok(_)) => Ok(true),
+        (Some(_), Err(err)) => Ok(match_negative(fm, err)),
         _ => Ok(false),
     }
 }
@@ -211,7 +266,7 @@ fn load_toml_array(path: &Path, key: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-fn cmd_run(filter: Option<&str>, json_out: Option<&str>) -> Result<(), String> {
+fn cmd_run(dirs_key: &str, filter: Option<&str>, json_out: Option<&str>) -> Result<(), String> {
     let vendor = PathBuf::from("conformance/vendor/test262");
     if !vendor.join("test").exists() {
         return Err(
@@ -223,7 +278,7 @@ fn cmd_run(filter: Option<&str>, json_out: Option<&str>) -> Result<(), String> {
     let base_harness = format!("{sta}\n{assert_js}\n");
 
     let cfg_path = Path::new("conformance/test262.toml");
-    let dirs = load_toml_array(cfg_path, "dirs")?;
+    let dirs = load_toml_array(cfg_path, dirs_key)?;
     let unsupported = load_toml_array(cfg_path, "unsupported_features")?;
 
     let engine = Engine::builder()
@@ -252,7 +307,8 @@ fn cmd_run(filter: Option<&str>, json_out: Option<&str>) -> Result<(), String> {
                 continue;
             };
             let fm = parse_frontmatter(&src);
-            if fm.flags.iter().any(|f| f == "module" || f == "async")
+            let is_async = fm.flags.iter().any(|f| f == "async");
+            if fm.flags.iter().any(|f| f == "module")
                 || fm
                     .features
                     .iter()
@@ -268,13 +324,16 @@ fn cmd_run(filter: Option<&str>, json_out: Option<&str>) -> Result<(), String> {
                 base_harness.clone()
             };
             for inc in &fm.includes {
+                if is_async && inc == "doneprintHandle.js" {
+                    continue;
+                }
                 if let Ok(extra) = fs::read_to_string(vendor.join("harness").join(inc)) {
                     h.push_str(&extra);
                     h.push('\n');
                 }
             }
             let strict = fm.flags.iter().any(|f| f == "onlyStrict");
-            match run_single_test(&engine, &src, &h, strict, &fm) {
+            match run_single_test(&engine, &src, &h, strict, is_async, &fm) {
                 Ok(true) => {
                     st.passed += 1;
                     total.passed += 1;
@@ -328,14 +387,73 @@ fn cmd_run(filter: Option<&str>, json_out: Option<&str>) -> Result<(), String> {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let res = match refs.as_slice() {
-        ["setup"] => cmd_setup(),
-        ["run"] => cmd_run(None, None),
-        ["run", "--filter", f] => cmd_run(Some(f), None),
-        ["run", "--json", out] => cmd_run(None, Some(out)),
-        ["run", "--filter", f, "--json", out] => cmd_run(Some(f), Some(out)),
-        _ => Err("uso: negu-test262 <setup|run [--filter <dir>] [--json <out.json>]>".into()),
+    if args.as_slice() == ["setup"] {
+        return match cmd_setup() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("negu-test262: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    let res = if args.first().map(String::as_str) == Some("run") {
+        let mut dirs_key = "dirs";
+        let mut filter: Option<&str> = None;
+        let mut json_out: Option<&str> = None;
+        let mut i = 1;
+        let mut parse_err = None;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--expanded" => {
+                    dirs_key = "dirs_expanded";
+                    i += 1;
+                }
+                "--dirs-key" => match args.get(i + 1) {
+                    Some(k) => {
+                        dirs_key = k.as_str();
+                        i += 2;
+                    }
+                    None => {
+                        parse_err = Some("falta valor para --dirs-key".to_string());
+                        break;
+                    }
+                },
+                "--filter" => match args.get(i + 1) {
+                    Some(f) => {
+                        filter = Some(f.as_str());
+                        i += 2;
+                    }
+                    None => {
+                        parse_err = Some("falta valor para --filter".to_string());
+                        break;
+                    }
+                },
+                "--json" => match args.get(i + 1) {
+                    Some(o) => {
+                        json_out = Some(o.as_str());
+                        i += 2;
+                    }
+                    None => {
+                        parse_err = Some("falta valor para --json".to_string());
+                        break;
+                    }
+                },
+                other => {
+                    parse_err = Some(format!("opción desconocida: {other}"));
+                    break;
+                }
+            }
+        }
+        if let Some(e) = parse_err {
+            Err(e)
+        } else {
+            cmd_run(dirs_key, filter, json_out)
+        }
+    } else {
+        Err(
+            "uso: negu-test262 <setup|run [--expanded] [--dirs-key <clave>] [--filter <dir>] [--json <out.json>]>"
+                .into(),
+        )
     };
     match res {
         Ok(()) => ExitCode::SUCCESS,
@@ -354,9 +472,15 @@ mod tests {
     fn loads_dirs_and_features_from_test262_toml() {
         let path = Path::new("../test262.toml");
         let dirs = load_toml_array(path, "dirs").unwrap();
+        let expanded = load_toml_array(path, "dirs_expanded").unwrap();
         let unsupported = load_toml_array(path, "unsupported_features").unwrap();
+        assert_eq!(dirs.len(), 17);
+        assert_eq!(expanded.len(), 30);
         assert!(dirs.iter().any(|d| d == "built-ins/Array"));
-        assert!(unsupported.iter().any(|f| f == "BigInt"));
+        assert!(expanded.iter().any(|d| d == "built-ins/Promise"));
+        assert!(!unsupported.iter().any(|f| f == "BigInt"));
+        assert!(!unsupported.iter().any(|f| f == "Promise"));
+        assert!(unsupported.iter().any(|f| f == "WeakRef"));
         assert!(unsupported.iter().any(|f| f == "regexp-lookbehind"));
     }
 }

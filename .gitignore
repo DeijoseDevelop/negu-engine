@@ -3,3 +3,5 @@
 /benchmarks/vendor/
 /conformance/vendor/
 /conformance/results/
+__pycache__/
+*.pyc
