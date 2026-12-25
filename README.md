@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/assets/pako-hero.png" alt="Pako, mascota oficial de Negu Engine" width="220" />
+</p>
+
 # Negu Engine
 
 Motor ECMAScript embebible escrito en Rust. El workspace sigue la sección 18
@@ -124,3 +128,14 @@ arranque/RSS, `Intl` CLDR completo (opcional externo si hace falta),
 `WeakRef`/`FinalizationRegistry`, `SharedArrayBuffer`/`Atomics`, campos
 privados de clase y `eval`/`new Function`. Las decisiones vigentes están en
 `docs/adr/` (`ADR-0001`–`ADR-0025`).
+
+## Mascota
+
+**Pako** es la mascota oficial de Negu Engine: un pangolín de placas
+modulares con emblema hexagonal de cobre, como símbolo de modularidad,
+seguridad de memoria y portabilidad.
+
+| Versión 2D (`1024×1024`, RGBA) | Versión 3D hero (`1024×1024`, RGBA) |
+| :---: | :---: |
+| <img src="docs/assets/pako.png" alt="Pako 2D" width="160" /> | <img src="docs/assets/pako-hero.png" alt="Pako 3D" width="160" /> |
+| [`docs/assets/pako.png`](docs/assets/pako.png) | [`docs/assets/pako-hero.png`](docs/assets/pako-hero.png) |
