@@ -239,6 +239,7 @@ pub fn stats(samples: &[f64]) -> Stats {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     fn test_shim() -> (PathBuf, FileGuard) {
         let id = NEXT_STAT_ID.fetch_add(1, Ordering::Relaxed);
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../loaders/rss-run.c");
@@ -248,6 +249,7 @@ mod tests {
         (built, FileGuard(out))
     }
 
+    #[cfg(unix)]
     #[test]
     fn measures_echo_process_without_inheriting_parent_rss() {
         let (shim, _guard) = test_shim();
@@ -273,6 +275,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn detects_truncated_and_invalid_utf8_stdout() {
         let (shim, _guard) = test_shim();
@@ -287,6 +290,7 @@ mod tests {
         assert!(sample.stdout_invalid_utf8);
     }
 
+    #[cfg(unix)]
     #[test]
     fn captures_stderr_on_child_failure() {
         let (shim, _guard) = test_shim();

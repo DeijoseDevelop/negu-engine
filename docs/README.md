@@ -105,3 +105,6 @@ ADRs existentes:
   huérfanos en `resume_generator_raw`/`invoke_callback`, Test262 ampliado
   (`6823` en 17 dirs base, `7480` en 30 dirs, `0 crashed`), comparativa T0 vs.
   T1 (`1.30×–1.68×`) y corrida de 4 motores en `negu-lab`.
+- `0026-compatibilidad-windows-macos-negu-lab.md` — pruebas POSIX de
+  `negu-lab` acotadas con `#[cfg(unix)]` para `cargo test --workspace` en
+  Windows y `_DARWIN_C_SOURCE` en `rss-run.c` para exponer `wait4()` en macOS.
