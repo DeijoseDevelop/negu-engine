@@ -12,7 +12,10 @@ pub fn to_boolean(heap: &Heap, v: Value) -> bool {
     if let Some(sh) = v.as_string() {
         return heap.string_len(sh).is_ok_and(|l| l > 0);
     }
-    if v.is_object() {
+    if let Some(bh) = v.as_bigint() {
+        return heap.get_bigint(bh).is_ok_and(|b| !b.is_zero());
+    }
+    if v.is_symbol() || v.is_object() {
         return true;
     }
     v.to_bool_primitive().unwrap_or(false)
@@ -61,6 +64,14 @@ pub fn to_string_lossy(heap: &Heap, v: Value) -> String {
     if let Some(n) = v.as_number() {
         return format_number_js(n);
     }
+    if let Some(bh) = v.as_bigint()
+        && let Ok(b) = heap.get_bigint(bh)
+    {
+        return b.to_string_radix(10);
+    }
+    if v.is_symbol() {
+        return String::from("Symbol()");
+    }
     if let Some(sh) = v.as_string()
         && let Ok(s) = heap.get_string(sh)
     {
@@ -87,6 +98,33 @@ pub fn to_string_lossy(heap: &Heap, v: Value) -> String {
                 String::from("[Function]")
             }
             ObjectKind::PrimitiveWrapper(prim) => to_string_lossy(heap, *prim),
+            ObjectKind::RegExp { pattern, flags, .. } => {
+                let p = heap
+                    .get_string(*pattern)
+                    .map(|s| s.to_utf8_lossy())
+                    .unwrap_or_default();
+                let f = heap
+                    .get_string(*flags)
+                    .map(|s| s.to_utf8_lossy())
+                    .unwrap_or_default();
+                let mut s = String::from("/");
+                s.push_str(&p);
+                s.push('/');
+                s.push_str(&f);
+                s
+            }
+            ObjectKind::Map(_) => String::from("[object Map]"),
+            ObjectKind::Set(_) => String::from("[object Set]"),
+            ObjectKind::WeakMap(_) => String::from("[object WeakMap]"),
+            ObjectKind::WeakSet(_) => String::from("[object WeakSet]"),
+            ObjectKind::ArrayBuffer(_) => String::from("[object ArrayBuffer]"),
+            ObjectKind::DataView { .. } => String::from("[object DataView]"),
+            ObjectKind::TypedArray { kind, .. } => {
+                let mut s = String::from("[object ");
+                s.push_str(kind.name());
+                s.push(']');
+                s
+            }
             ObjectKind::Error(e) => {
                 let msg = heap
                     .get_string(e.message)
@@ -132,6 +170,8 @@ pub fn typeof_str(heap: &Heap, v: Value) -> &'static str {
         "string"
     } else if v.is_symbol() {
         "symbol"
+    } else if v.is_bigint() {
+        "bigint"
     } else if let Some(oh) = v.as_object() {
         match heap.get_object(oh).map(|o| &o.kind) {
             Ok(ObjectKind::Function(_) | ObjectKind::BoundFunction { .. }) => "function",
@@ -146,7 +186,20 @@ pub fn strict_eq(heap: &Heap, a: Value, b: Value) -> Result<bool, VmError> {
     if let (Some(sa), Some(sb)) = (a.as_string(), b.as_string()) {
         return Ok(heap.get_string(sa)? == heap.get_string(sb)?);
     }
+    if let (Some(ba), Some(bb)) = (a.as_bigint(), b.as_bigint()) {
+        return Ok(heap.get_bigint(ba)? == heap.get_bigint(bb)?);
+    }
     Ok(a.strict_eq(b))
+}
+
+pub fn same_value_zero(heap: &Heap, a: Value, b: Value) -> Result<bool, VmError> {
+    if let (Some(na), Some(nb)) = (a.as_number(), b.as_number()) {
+        if na.is_nan() && nb.is_nan() {
+            return Ok(true);
+        }
+        return Ok(na == nb);
+    }
+    strict_eq(heap, a, b)
 }
 
 pub fn abstract_eq(heap: &Heap, a: Value, b: Value) -> Result<bool, VmError> {
@@ -158,6 +211,29 @@ pub fn abstract_eq(heap: &Heap, a: Value, b: Value) -> Result<bool, VmError> {
     }
     if a.is_string() && b.is_string() {
         return strict_eq(heap, a, b);
+    }
+    if a.is_bigint() && b.is_bigint() {
+        return strict_eq(heap, a, b);
+    }
+    if let (Some(ba), Some(nb)) = (a.as_bigint(), b.as_number()) {
+        return Ok(cmp_bigint_f64(heap.get_bigint(ba)?, nb) == Some(core::cmp::Ordering::Equal));
+    }
+    if let (Some(na), Some(bb)) = (a.as_number(), b.as_bigint()) {
+        return Ok(cmp_bigint_f64(heap.get_bigint(bb)?, na) == Some(core::cmp::Ordering::Equal));
+    }
+    if let (Some(ba), Some(sb)) = (a.as_bigint(), b.as_string()) {
+        let raw = heap.get_string(sb)?.to_utf8_lossy();
+        let trimmed = raw.trim();
+        return if trimmed.is_empty() {
+            Ok(heap.get_bigint(ba)?.is_zero())
+        } else if let Some(parsed) = negu_runtime::JsBigInt::parse_str(trimmed) {
+            Ok(heap.get_bigint(ba)? == &parsed)
+        } else {
+            Ok(false)
+        };
+    }
+    if a.is_string() && b.is_bigint() {
+        return abstract_eq(heap, b, a);
     }
     if a.is_bool() {
         let an = Value::from_f64(if a.as_bool() == Some(true) { 1.0 } else { 0.0 });
@@ -173,4 +249,64 @@ pub fn abstract_eq(heap: &Heap, a: Value, b: Value) -> Result<bool, VmError> {
         return Ok(an == bn);
     }
     Ok(a.strict_eq(b))
+}
+
+pub fn cmp_bigint_f64(bi: &negu_runtime::JsBigInt, n: f64) -> Option<core::cmp::Ordering> {
+    use core::cmp::Ordering;
+    if n.is_nan() {
+        return None;
+    }
+    if n.is_infinite() {
+        return Some(if n.is_sign_positive() {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        });
+    }
+    let trunc = negu_builtins::math::trunc(n);
+    let bi_neg = bi.is_negative();
+    let n_neg = trunc < 0.0;
+    if bi_neg != n_neg && !(bi.is_zero() && trunc == 0.0) {
+        return Some(if bi_neg {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        });
+    }
+    // Comparación exacta mediante representación entera decimal/potencia.
+    let n_abs = if n_neg { -trunc } else { trunc };
+    let n_bi = f64_int_to_bigint(n_abs);
+    let ord = if bi_neg {
+        n_bi.cmp_val(bi)
+    } else {
+        bi.cmp_val(&n_bi)
+    };
+    if trunc == n {
+        Some(ord)
+    } else if ord == Ordering::Equal {
+        Some(if n > trunc {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        })
+    } else {
+        Some(ord)
+    }
+}
+
+fn f64_int_to_bigint(abs_trunc: f64) -> negu_runtime::JsBigInt {
+    if abs_trunc == 0.0 {
+        return negu_runtime::JsBigInt::zero();
+    }
+    let bits = abs_trunc.to_bits();
+    let exp = ((bits >> 52) & 0x7ff) as i32 - 1023;
+    let mant = (bits & ((1u64 << 52) - 1)) | (1u64 << 52);
+    let base = negu_runtime::JsBigInt::from_u64(mant);
+    if exp >= 52 {
+        base.shl((exp - 52) as u32).unwrap_or(base)
+    } else if exp >= 0 {
+        base.shr((52 - exp) as u32)
+    } else {
+        negu_runtime::JsBigInt::zero()
+    }
 }

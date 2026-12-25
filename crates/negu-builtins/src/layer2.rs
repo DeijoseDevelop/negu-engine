@@ -1,0 +1,739 @@
+//! Registro de builtins estándar de capa 2 (`ADR-0022`): `Symbol`, `Map`,
+//! `Set`, `WeakMap`, `WeakSet`, `BigInt`, `ArrayBuffer`, `DataView`, las 9
+//! vistas `TypedArray`, `Proxy`, `Reflect` y `RegExp`.
+
+extern crate alloc;
+
+use alloc::vec::Vec;
+use negu_gc::{FunctionTarget, GcError, Heap, NativeFnId, TypedArrayKind};
+use negu_runtime::{AtomTable, ObjectHandle, PropertyAttrs, SymbolId, Value};
+
+use crate::{Intrinsics, def_native, native};
+
+/// Identificadores estables de los símbolos conocidos (`well-known`).
+pub mod sym {
+    use negu_runtime::SymbolId;
+
+    pub const ITERATOR: SymbolId = SymbolId(0);
+    pub const TO_STRING_TAG: SymbolId = SymbolId(1);
+    pub const TO_PRIMITIVE: SymbolId = SymbolId(2);
+    pub const HAS_INSTANCE: SymbolId = SymbolId(3);
+    pub const FIRST_USER: u32 = 4;
+}
+
+pub const TYPED_ARRAY_KINDS: [TypedArrayKind; 9] = [
+    TypedArrayKind::Int8,
+    TypedArrayKind::Uint8,
+    TypedArrayKind::Uint8Clamped,
+    TypedArrayKind::Int16,
+    TypedArrayKind::Uint16,
+    TypedArrayKind::Int32,
+    TypedArrayKind::Uint32,
+    TypedArrayKind::Float32,
+    TypedArrayKind::Float64,
+];
+
+fn def_getter(
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    intrinsics: &Intrinsics,
+    target: ObjectHandle,
+    prop_name: &str,
+    getter_id: NativeFnId,
+) -> Result<(), GcError> {
+    let atom = atoms.intern_str(prop_name);
+    let getter = heap.alloc_function(
+        Some(intrinsics.function_proto),
+        atom,
+        0,
+        FunctionTarget::Native(getter_id),
+        Vec::new(),
+        intrinsics,
+    )?;
+    let acc = heap.alloc_accessor(Some(Value::from_object(getter)), None, intrinsics)?;
+    heap.define_property(
+        target,
+        atom,
+        Value::from_object(acc),
+        PropertyAttrs(PropertyAttrs::ACCESSOR | PropertyAttrs::CONFIGURABLE),
+        intrinsics,
+    )?;
+    Ok(())
+}
+
+pub fn bootstrap_layer2(
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    intrinsics: &mut Intrinsics,
+) -> Result<(), GcError> {
+    let a_proto = atoms.intern_str("prototype");
+    let a_ctor = atoms.intern_str("constructor");
+    let global_obj = intrinsics.global_obj;
+    let function_proto = intrinsics.function_proto;
+
+    // Métodos adicionales de capa 1 que exponen capa 2.
+    let a_obj = atoms.intern_str("Object");
+    if let Some(obj_ctor) = heap
+        .get_own_property(global_obj, a_obj)?
+        .and_then(Value::as_object)
+    {
+        def_native(
+            heap,
+            atoms,
+            intrinsics,
+            obj_ctor,
+            "getOwnPropertySymbols",
+            native::OBJECT_GET_OWN_PROP_SYMBOLS,
+            1,
+        )?;
+    }
+    def_native(
+        heap,
+        atoms,
+        intrinsics,
+        intrinsics.string_proto,
+        "match",
+        native::STRING_MATCH,
+        1,
+    )?;
+    def_native(
+        heap,
+        atoms,
+        intrinsics,
+        intrinsics.string_proto,
+        "search",
+        native::STRING_SEARCH,
+        1,
+    )?;
+
+    // Símbolos conocidos registrados en `AtomTable`.
+    let _ = atoms.intern_symbol(sym::ITERATOR);
+    let _ = atoms.intern_symbol(sym::TO_STRING_TAG);
+    let _ = atoms.intern_symbol(sym::TO_PRIMITIVE);
+    let _ = atoms.intern_symbol(sym::HAS_INSTANCE);
+
+    // `Symbol`
+    let a_sym = atoms.intern_str("Symbol");
+    let sym_ctor = heap.alloc_function(
+        Some(function_proto),
+        a_sym,
+        0,
+        FunctionTarget::Native(native::SYMBOL_CTOR),
+        Vec::new(),
+        intrinsics,
+    )?;
+    heap.set_property(
+        sym_ctor,
+        a_proto,
+        Value::from_object(intrinsics.symbol_proto),
+        intrinsics,
+    )?;
+    heap.set_property(
+        intrinsics.symbol_proto,
+        a_ctor,
+        Value::from_object(sym_ctor),
+        intrinsics,
+    )?;
+    def_native(
+        heap,
+        atoms,
+        intrinsics,
+        sym_ctor,
+        "for",
+        native::SYMBOL_FOR,
+        1,
+    )?;
+    def_native(
+        heap,
+        atoms,
+        intrinsics,
+        sym_ctor,
+        "keyFor",
+        native::SYMBOL_KEY_FOR,
+        1,
+    )?;
+    for (name, id) in [
+        ("iterator", sym::ITERATOR),
+        ("toStringTag", sym::TO_STRING_TAG),
+        ("toPrimitive", sym::TO_PRIMITIVE),
+        ("hasInstance", sym::HAS_INSTANCE),
+    ] {
+        let atom = atoms.intern_str(name);
+        heap.set_property_attrs(
+            sym_ctor,
+            atom,
+            Value::from_symbol(id),
+            PropertyAttrs::READONLY,
+            intrinsics,
+        )?;
+    }
+    def_native(
+        heap,
+        atoms,
+        intrinsics,
+        intrinsics.symbol_proto,
+        "toString",
+        native::SYMBOL_TO_STRING,
+        0,
+    )?;
+    def_native(
+        heap,
+        atoms,
+        intrinsics,
+        intrinsics.symbol_proto,
+        "valueOf",
+        native::SYMBOL_VALUE_OF,
+        0,
+    )?;
+    heap.set_property(global_obj, a_sym, Value::from_object(sym_ctor), intrinsics)?;
+
+    // `Map`
+    let a_map = atoms.intern_str("Map");
+    let map_ctor = heap.alloc_function(
+        Some(function_proto),
+        a_map,
+        0,
+        FunctionTarget::Native(native::MAP_CTOR),
+        Vec::new(),
+        intrinsics,
+    )?;
+    heap.set_property(
+        map_ctor,
+        a_proto,
+        Value::from_object(intrinsics.map_proto),
+        intrinsics,
+    )?;
+    heap.set_property(
+        intrinsics.map_proto,
+        a_ctor,
+        Value::from_object(map_ctor),
+        intrinsics,
+    )?;
+    def_getter(
+        heap,
+        atoms,
+        intrinsics,
+        intrinsics.map_proto,
+        "size",
+        native::MAP_SIZE,
+    )?;
+    for (name, id, arity) in [
+        ("get", native::MAP_GET, 1),
+        ("set", native::MAP_SET, 2),
+        ("has", native::MAP_HAS, 1),
+        ("delete", native::MAP_DELETE, 1),
+        ("clear", native::MAP_CLEAR, 0),
+        ("forEach", native::MAP_FOR_EACH, 1),
+        ("keys", native::MAP_KEYS, 0),
+        ("values", native::MAP_VALUES, 0),
+        ("entries", native::MAP_ENTRIES, 0),
+    ] {
+        def_native(
+            heap,
+            atoms,
+            intrinsics,
+            intrinsics.map_proto,
+            name,
+            id,
+            arity,
+        )?;
+    }
+    heap.set_property(global_obj, a_map, Value::from_object(map_ctor), intrinsics)?;
+
+    // `Set`
+    let a_set = atoms.intern_str("Set");
+    let set_ctor = heap.alloc_function(
+        Some(function_proto),
+        a_set,
+        0,
+        FunctionTarget::Native(native::SET_CTOR),
+        Vec::new(),
+        intrinsics,
+    )?;
+    heap.set_property(
+        set_ctor,
+        a_proto,
+        Value::from_object(intrinsics.set_proto),
+        intrinsics,
+    )?;
+    heap.set_property(
+        intrinsics.set_proto,
+        a_ctor,
+        Value::from_object(set_ctor),
+        intrinsics,
+    )?;
+    def_getter(
+        heap,
+        atoms,
+        intrinsics,
+        intrinsics.set_proto,
+        "size",
+        native::SET_SIZE,
+    )?;
+    for (name, id, arity) in [
+        ("add", native::SET_ADD, 1),
+        ("has", native::SET_HAS, 1),
+        ("delete", native::SET_DELETE, 1),
+        ("clear", native::SET_CLEAR, 0),
+        ("forEach", native::SET_FOR_EACH, 1),
+        ("keys", native::SET_VALUES, 0),
+        ("values", native::SET_VALUES, 0),
+        ("entries", native::SET_ENTRIES, 0),
+    ] {
+        def_native(
+            heap,
+            atoms,
+            intrinsics,
+            intrinsics.set_proto,
+            name,
+            id,
+            arity,
+        )?;
+    }
+    heap.set_property(global_obj, a_set, Value::from_object(set_ctor), intrinsics)?;
+
+    // `WeakMap`
+    let a_wm = atoms.intern_str("WeakMap");
+    let wm_ctor = heap.alloc_function(
+        Some(function_proto),
+        a_wm,
+        0,
+        FunctionTarget::Native(native::WEAK_MAP_CTOR),
+        Vec::new(),
+        intrinsics,
+    )?;
+    heap.set_property(
+        wm_ctor,
+        a_proto,
+        Value::from_object(intrinsics.weak_map_proto),
+        intrinsics,
+    )?;
+    heap.set_property(
+        intrinsics.weak_map_proto,
+        a_ctor,
+        Value::from_object(wm_ctor),
+        intrinsics,
+    )?;
+    for (name, id, arity) in [
+        ("get", native::WEAK_MAP_GET, 1),
+        ("set", native::WEAK_MAP_SET, 2),
+        ("has", native::WEAK_MAP_HAS, 1),
+        ("delete", native::WEAK_MAP_DELETE, 1),
+    ] {
+        def_native(
+            heap,
+            atoms,
+            intrinsics,
+            intrinsics.weak_map_proto,
+            name,
+            id,
+            arity,
+        )?;
+    }
+    heap.set_property(global_obj, a_wm, Value::from_object(wm_ctor), intrinsics)?;
+
+    // `WeakSet`
+    let a_ws = atoms.intern_str("WeakSet");
+    let ws_ctor = heap.alloc_function(
+        Some(function_proto),
+        a_ws,
+        0,
+        FunctionTarget::Native(native::WEAK_SET_CTOR),
+        Vec::new(),
+        intrinsics,
+    )?;
+    heap.set_property(
+        ws_ctor,
+        a_proto,
+        Value::from_object(intrinsics.weak_set_proto),
+        intrinsics,
+    )?;
+    heap.set_property(
+        intrinsics.weak_set_proto,
+        a_ctor,
+        Value::from_object(ws_ctor),
+        intrinsics,
+    )?;
+    for (name, id, arity) in [
+        ("add", native::WEAK_SET_ADD, 1),
+        ("has", native::WEAK_SET_HAS, 1),
+        ("delete", native::WEAK_SET_DELETE, 1),
+    ] {
+        def_native(
+            heap,
+            atoms,
+            intrinsics,
+            intrinsics.weak_set_proto,
+            name,
+            id,
+            arity,
+        )?;
+    }
+    heap.set_property(global_obj, a_ws, Value::from_object(ws_ctor), intrinsics)?;
+
+    // `BigInt`
+    let a_bi = atoms.intern_str("BigInt");
+    let bi_ctor = heap.alloc_function(
+        Some(function_proto),
+        a_bi,
+        1,
+        FunctionTarget::Native(native::BIGINT_CTOR),
+        Vec::new(),
+        intrinsics,
+    )?;
+    heap.set_property(
+        bi_ctor,
+        a_proto,
+        Value::from_object(intrinsics.bigint_proto),
+        intrinsics,
+    )?;
+    heap.set_property(
+        intrinsics.bigint_proto,
+        a_ctor,
+        Value::from_object(bi_ctor),
+        intrinsics,
+    )?;
+    def_native(
+        heap,
+        atoms,
+        intrinsics,
+        bi_ctor,
+        "asIntN",
+        native::BIGINT_AS_INT_N,
+        2,
+    )?;
+    def_native(
+        heap,
+        atoms,
+        intrinsics,
+        bi_ctor,
+        "asUintN",
+        native::BIGINT_AS_UINT_N,
+        2,
+    )?;
+    def_native(
+        heap,
+        atoms,
+        intrinsics,
+        intrinsics.bigint_proto,
+        "toString",
+        native::BIGINT_TO_STRING,
+        1,
+    )?;
+    def_native(
+        heap,
+        atoms,
+        intrinsics,
+        intrinsics.bigint_proto,
+        "valueOf",
+        native::BIGINT_VALUE_OF,
+        0,
+    )?;
+    heap.set_property(global_obj, a_bi, Value::from_object(bi_ctor), intrinsics)?;
+
+    // `ArrayBuffer`
+    let a_ab = atoms.intern_str("ArrayBuffer");
+    let ab_ctor = heap.alloc_function(
+        Some(function_proto),
+        a_ab,
+        1,
+        FunctionTarget::Native(native::ARRAY_BUFFER_CTOR),
+        Vec::new(),
+        intrinsics,
+    )?;
+    heap.set_property(
+        ab_ctor,
+        a_proto,
+        Value::from_object(intrinsics.array_buffer_proto),
+        intrinsics,
+    )?;
+    heap.set_property(
+        intrinsics.array_buffer_proto,
+        a_ctor,
+        Value::from_object(ab_ctor),
+        intrinsics,
+    )?;
+    def_native(
+        heap,
+        atoms,
+        intrinsics,
+        ab_ctor,
+        "isView",
+        native::ARRAY_BUFFER_IS_VIEW,
+        1,
+    )?;
+    def_getter(
+        heap,
+        atoms,
+        intrinsics,
+        intrinsics.array_buffer_proto,
+        "byteLength",
+        native::ARRAY_BUFFER_BYTE_LEN,
+    )?;
+    def_native(
+        heap,
+        atoms,
+        intrinsics,
+        intrinsics.array_buffer_proto,
+        "slice",
+        native::ARRAY_BUFFER_SLICE,
+        2,
+    )?;
+    heap.set_property(global_obj, a_ab, Value::from_object(ab_ctor), intrinsics)?;
+
+    // `DataView`
+    let a_dv = atoms.intern_str("DataView");
+    let dv_ctor = heap.alloc_function(
+        Some(function_proto),
+        a_dv,
+        1,
+        FunctionTarget::Native(native::DATA_VIEW_CTOR),
+        Vec::new(),
+        intrinsics,
+    )?;
+    heap.set_property(
+        dv_ctor,
+        a_proto,
+        Value::from_object(intrinsics.data_view_proto),
+        intrinsics,
+    )?;
+    heap.set_property(
+        intrinsics.data_view_proto,
+        a_ctor,
+        Value::from_object(dv_ctor),
+        intrinsics,
+    )?;
+    def_getter(
+        heap,
+        atoms,
+        intrinsics,
+        intrinsics.data_view_proto,
+        "byteLength",
+        native::VIEW_BYTE_LENGTH,
+    )?;
+    def_getter(
+        heap,
+        atoms,
+        intrinsics,
+        intrinsics.data_view_proto,
+        "byteOffset",
+        native::VIEW_BYTE_OFFSET,
+    )?;
+    def_getter(
+        heap,
+        atoms,
+        intrinsics,
+        intrinsics.data_view_proto,
+        "buffer",
+        native::VIEW_BUFFER,
+    )?;
+    for (name, id, arity) in [
+        ("getInt8", native::DV_GET_I8, 1),
+        ("setInt8", native::DV_SET_I8, 2),
+        ("getUint8", native::DV_GET_U8, 1),
+        ("setUint8", native::DV_SET_U8, 2),
+        ("getInt16", native::DV_GET_I16, 1),
+        ("setInt16", native::DV_SET_I16, 2),
+        ("getUint16", native::DV_GET_U16, 1),
+        ("setUint16", native::DV_SET_U16, 2),
+        ("getInt32", native::DV_GET_I32, 1),
+        ("setInt32", native::DV_SET_I32, 2),
+        ("getUint32", native::DV_GET_U32, 1),
+        ("setUint32", native::DV_SET_U32, 2),
+        ("getFloat32", native::DV_GET_F32, 1),
+        ("setFloat32", native::DV_SET_F32, 2),
+        ("getFloat64", native::DV_GET_F64, 1),
+        ("setFloat64", native::DV_SET_F64, 2),
+    ] {
+        def_native(
+            heap,
+            atoms,
+            intrinsics,
+            intrinsics.data_view_proto,
+            name,
+            id,
+            arity,
+        )?;
+    }
+    heap.set_property(global_obj, a_dv, Value::from_object(dv_ctor), intrinsics)?;
+
+    // Vistas `TypedArray` (9 tipos).
+    let ta_base = intrinsics.typed_array_base_proto;
+    def_getter(
+        heap,
+        atoms,
+        intrinsics,
+        ta_base,
+        "length",
+        native::TA_LENGTH,
+    )?;
+    def_getter(
+        heap,
+        atoms,
+        intrinsics,
+        ta_base,
+        "byteLength",
+        native::VIEW_BYTE_LENGTH,
+    )?;
+    def_getter(
+        heap,
+        atoms,
+        intrinsics,
+        ta_base,
+        "byteOffset",
+        native::VIEW_BYTE_OFFSET,
+    )?;
+    def_getter(
+        heap,
+        atoms,
+        intrinsics,
+        ta_base,
+        "buffer",
+        native::VIEW_BUFFER,
+    )?;
+    for (name, id, arity) in [
+        ("subarray", native::TA_SUBARRAY, 2),
+        ("slice", native::TA_SLICE, 2),
+        ("set", native::TA_SET, 1),
+        ("fill", native::TA_FILL, 1),
+        ("at", native::TA_AT, 1),
+    ] {
+        def_native(heap, atoms, intrinsics, ta_base, name, id, arity)?;
+    }
+    let a_bpe = atoms.intern_str("BYTES_PER_ELEMENT");
+    for (idx, kind) in TYPED_ARRAY_KINDS.iter().enumerate() {
+        let a_name = atoms.intern_str(kind.name());
+        let proto = intrinsics.typed_array_protos[idx];
+        let ctor = heap.alloc_function(
+            Some(function_proto),
+            a_name,
+            3,
+            FunctionTarget::Native(NativeFnId(native::TYPED_ARRAY_CTOR_BASE + idx as u16)),
+            Vec::new(),
+            intrinsics,
+        )?;
+        heap.set_property(ctor, a_proto, Value::from_object(proto), intrinsics)?;
+        heap.set_property(proto, a_ctor, Value::from_object(ctor), intrinsics)?;
+        let bpe = Value::from_int32(kind.byte_width() as i32);
+        heap.set_property_attrs(ctor, a_bpe, bpe, PropertyAttrs::READONLY, intrinsics)?;
+        heap.set_property_attrs(proto, a_bpe, bpe, PropertyAttrs::READONLY, intrinsics)?;
+        heap.set_property(global_obj, a_name, Value::from_object(ctor), intrinsics)?;
+    }
+
+    // `Proxy`
+    let a_proxy = atoms.intern_str("Proxy");
+    let proxy_ctor = heap.alloc_function(
+        Some(function_proto),
+        a_proxy,
+        2,
+        FunctionTarget::Native(native::PROXY_CTOR),
+        Vec::new(),
+        intrinsics,
+    )?;
+    def_native(
+        heap,
+        atoms,
+        intrinsics,
+        proxy_ctor,
+        "revocable",
+        native::PROXY_REVOCABLE,
+        2,
+    )?;
+    heap.set_property(
+        global_obj,
+        a_proxy,
+        Value::from_object(proxy_ctor),
+        intrinsics,
+    )?;
+
+    // `Reflect`
+    let reflect_obj = heap.alloc_ordinary(Some(intrinsics.object_proto), intrinsics)?;
+    for (name, id, arity) in [
+        ("get", native::REFLECT_GET, 2),
+        ("set", native::REFLECT_SET, 3),
+        ("has", native::REFLECT_HAS, 2),
+        ("deleteProperty", native::REFLECT_DELETE, 2),
+        ("ownKeys", native::REFLECT_OWN_KEYS, 1),
+        (
+            "getOwnPropertyDescriptor",
+            native::REFLECT_GET_OWN_PROP_DESC,
+            2,
+        ),
+        ("defineProperty", native::REFLECT_DEFINE_PROPERTY, 3),
+        ("getPrototypeOf", native::REFLECT_GET_PROTO, 1),
+        ("setPrototypeOf", native::REFLECT_SET_PROTO, 2),
+        ("isExtensible", native::REFLECT_IS_EXTENSIBLE, 1),
+        ("preventExtensions", native::REFLECT_PREVENT_EXT, 1),
+        ("apply", native::REFLECT_APPLY, 3),
+        ("construct", native::REFLECT_CONSTRUCT, 2),
+    ] {
+        def_native(heap, atoms, intrinsics, reflect_obj, name, id, arity)?;
+    }
+    let a_reflect = atoms.intern_str("Reflect");
+    heap.set_property(
+        global_obj,
+        a_reflect,
+        Value::from_object(reflect_obj),
+        intrinsics,
+    )?;
+
+    // `RegExp`
+    let a_re = atoms.intern_str("RegExp");
+    let re_ctor = heap.alloc_function(
+        Some(function_proto),
+        a_re,
+        2,
+        FunctionTarget::Native(native::REGEXP_CTOR),
+        Vec::new(),
+        intrinsics,
+    )?;
+    heap.set_property(
+        re_ctor,
+        a_proto,
+        Value::from_object(intrinsics.regexp_proto),
+        intrinsics,
+    )?;
+    heap.set_property(
+        intrinsics.regexp_proto,
+        a_ctor,
+        Value::from_object(re_ctor),
+        intrinsics,
+    )?;
+    def_getter(
+        heap,
+        atoms,
+        intrinsics,
+        intrinsics.regexp_proto,
+        "source",
+        native::REGEXP_SOURCE,
+    )?;
+    def_getter(
+        heap,
+        atoms,
+        intrinsics,
+        intrinsics.regexp_proto,
+        "flags",
+        native::REGEXP_FLAGS,
+    )?;
+    for (name, id, arity) in [
+        ("test", native::REGEXP_TEST, 1),
+        ("exec", native::REGEXP_EXEC, 1),
+        ("toString", native::REGEXP_TO_STRING, 0),
+    ] {
+        def_native(
+            heap,
+            atoms,
+            intrinsics,
+            intrinsics.regexp_proto,
+            name,
+            id,
+            arity,
+        )?;
+    }
+    heap.set_property(global_obj, a_re, Value::from_object(re_ctor), intrinsics)?;
+
+    // Silencia warning de import si `SymbolId` no se menciona directamente.
+    let _: SymbolId = sym::ITERATOR;
+
+    Ok(())
+}

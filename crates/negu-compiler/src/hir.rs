@@ -419,7 +419,9 @@ impl Analyzer {
             | ExprKind::Null
             | ExprKind::Bool(_)
             | ExprKind::Number(_)
+            | ExprKind::BigInt(_)
             | ExprKind::String(_)
+            | ExprKind::RegExp { .. }
             | ExprKind::This => {}
             ExprKind::Ident(n) => self.reference(n),
             ExprKind::Array(elems) => {

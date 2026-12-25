@@ -157,3 +157,64 @@ fn array_set_checks_oom_before_mutating() {
     assert_eq!(heap.array_len(arr).unwrap(), len_before);
     assert_eq!(heap.stats().allocated_bytes, bytes_before);
 }
+
+#[test]
+fn weak_map_ephemerons_release_dead_keys_and_cycles() {
+    let mut heap = Heap::new(HeapConfig::default());
+    let mut roots = RootStack::new();
+    let link = AtomId(1);
+
+    let wm = heap.alloc_weak_map(None, &roots).unwrap();
+    roots.push(Value::from_object(wm));
+
+    // Caso 1: clave muerta libera su valor aunque WeakMap siga vivo.
+    let key1 = heap.alloc_ordinary(None, &roots).unwrap();
+    let val1 = heap.alloc_ordinary(None, &roots).unwrap();
+    if let ObjectKind::WeakMap(entries) = &mut heap.get_object_mut(wm).unwrap().kind {
+        entries.push((key1, Value::from_object(val1)));
+    }
+    heap.collect(&roots);
+    assert_eq!(heap.stats().live_objects, 1);
+
+    // Caso 2: ciclo k -> v -> k a través de WeakMap se recolecta si cae raíz de k.
+    let key2 = heap.alloc_ordinary(None, &roots).unwrap();
+    roots.push(Value::from_object(key2));
+    let val2 = heap.alloc_ordinary(None, &roots).unwrap();
+    heap.set_property(val2, link, Value::from_object(key2), &roots)
+        .unwrap();
+    if let ObjectKind::WeakMap(entries) = &mut heap.get_object_mut(wm).unwrap().kind {
+        entries.push((key2, Value::from_object(val2)));
+    }
+    // Con raíz viva en key2, tanto key2 como val2 sobreviven por ephemeron.
+    heap.collect(&roots);
+    assert_eq!(heap.stats().live_objects, 3);
+
+    // Al soltar key2, ni key2 ni val2 sobreviven.
+    roots.pop();
+    heap.collect(&roots);
+    assert_eq!(heap.stats().live_objects, 1);
+    match &heap.get_object(wm).unwrap().kind {
+        ObjectKind::WeakMap(entries) => assert!(entries.is_empty()),
+        _ => panic!("esperaba WeakMap"),
+    }
+}
+
+#[test]
+fn weak_map_ephemeron_chain_propagates_to_fixed_point() {
+    let mut heap = Heap::new(HeapConfig::default());
+    let mut roots = RootStack::new();
+    let wm = heap.alloc_weak_map(None, &roots).unwrap();
+    roots.push(Value::from_object(wm));
+
+    let k1 = heap.alloc_ordinary(None, &roots).unwrap();
+    let k2 = heap.alloc_ordinary(None, &roots).unwrap();
+    let k3 = heap.alloc_ordinary(None, &roots).unwrap();
+    if let ObjectKind::WeakMap(entries) = &mut heap.get_object_mut(wm).unwrap().kind {
+        // Orden inverso para obligar a varias pasadas de punto fijo.
+        entries.push((k2, Value::from_object(k3)));
+        entries.push((k1, Value::from_object(k2)));
+    }
+    roots.push(Value::from_object(k1));
+    heap.collect(&roots);
+    assert_eq!(heap.stats().live_objects, 4);
+}

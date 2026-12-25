@@ -10,6 +10,7 @@ use crate::span::Span;
 pub enum TokenKind {
     Ident(String),
     Number(f64),
+    BigInt(String),
     String(JsLitStr),
     TemplateHead(JsLitStr),
     TemplateMiddle(JsLitStr),
@@ -740,6 +741,71 @@ impl<'a> Lexer<'a> {
         ))
     }
 
+    pub fn scan_regex(&mut self, slash_start: usize) -> Result<(JsLitStr, String), CompileError> {
+        self.pos = slash_start + 1;
+        let mut pat = Vec::new();
+        let mut in_class = false;
+        let mut closed = false;
+        while let Some(ch) = self.bump_char() {
+            if ch == '\n' || ch == '\r' || ch == '\u{2028}' || ch == '\u{2029}' {
+                return Err(CompileError::syntax(
+                    Span::new(slash_start, self.pos),
+                    "salto de línea en literal RegExp",
+                ));
+            }
+            if ch == '\\' {
+                let mut buf = [0u16; 2];
+                for &u in ch.encode_utf16(&mut buf).iter() {
+                    pat.push(u);
+                }
+                let Some(next) = self.bump_char() else {
+                    return Err(CompileError::syntax(
+                        Span::new(slash_start, self.pos),
+                        "escape incompleto en literal RegExp",
+                    ));
+                };
+                if next == '\n' || next == '\r' || next == '\u{2028}' || next == '\u{2029}' {
+                    return Err(CompileError::syntax(
+                        Span::new(slash_start, self.pos),
+                        "salto de línea escapado en literal RegExp",
+                    ));
+                }
+                for &u in next.encode_utf16(&mut buf).iter() {
+                    pat.push(u);
+                }
+                continue;
+            }
+            if ch == '[' {
+                in_class = true;
+            } else if ch == ']' {
+                in_class = false;
+            } else if ch == '/' && !in_class {
+                closed = true;
+                break;
+            }
+            let mut buf = [0u16; 2];
+            for &u in ch.encode_utf16(&mut buf).iter() {
+                pat.push(u);
+            }
+        }
+        if !closed {
+            return Err(CompileError::syntax(
+                Span::new(slash_start, self.pos),
+                "literal RegExp sin cerrar",
+            ));
+        }
+        let mut flags = String::new();
+        while let Some(b) = self.peek() {
+            if b.is_ascii_alphabetic() {
+                flags.push(b as char);
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        Ok((JsLitStr(pat), flags))
+    }
+
     fn read_number(&mut self, start: usize) -> Result<TokenKind, CompileError> {
         if self.peek() == Some(b'0') {
             match self.peek_at(1) {
@@ -760,6 +826,7 @@ impl<'a> Lexer<'a> {
         }
 
         let mut buf = String::new();
+        let mut has_dot_or_exp = false;
         while let Some(b) = self.peek() {
             if b.is_ascii_digit() {
                 buf.push(b as char);
@@ -771,6 +838,7 @@ impl<'a> Lexer<'a> {
             }
         }
         if self.peek() == Some(b'.') {
+            has_dot_or_exp = true;
             buf.push('.');
             self.pos += 1;
             while let Some(b) = self.peek() {
@@ -785,6 +853,7 @@ impl<'a> Lexer<'a> {
             }
         }
         if matches!(self.peek(), Some(b'e' | b'E')) {
+            has_dot_or_exp = true;
             buf.push('e');
             self.pos += 1;
             if let Some(s @ (b'+' | b'-')) = self.peek() {
@@ -809,6 +878,16 @@ impl<'a> Lexer<'a> {
                 ));
             }
         }
+        if self.peek() == Some(b'n') {
+            if has_dot_or_exp {
+                return Err(CompileError::syntax(
+                    Span::new(start, self.pos + 1),
+                    "literal BigInt no admite decimales ni exponente",
+                ));
+            }
+            self.pos += 1;
+            return Ok(TokenKind::BigInt(buf));
+        }
         let val = buf.parse::<f64>().map_err(|_| {
             CompileError::syntax(Span::new(start, self.pos), "literal numérico inválido")
         })?;
@@ -818,6 +897,7 @@ impl<'a> Lexer<'a> {
     fn read_radix(&mut self, radix: u32, start: usize) -> Result<TokenKind, CompileError> {
         let mut val = 0.0f64;
         let mut any = false;
+        let mut raw = String::new();
         while let Some(b) = self.peek() {
             if b == b'_' {
                 self.pos += 1;
@@ -835,6 +915,7 @@ impl<'a> Lexer<'a> {
                     "dígito inválido para la base numérica",
                 ));
             }
+            raw.push(b as char);
             val = val * radix as f64 + d as f64;
             any = true;
             self.pos += 1;
@@ -844,6 +925,16 @@ impl<'a> Lexer<'a> {
                 Span::new(start, self.pos),
                 "literal numérico vacío",
             ));
+        }
+        if self.peek() == Some(b'n') {
+            self.pos += 1;
+            let prefix = match radix {
+                16 => "0x",
+                8 => "0o",
+                2 => "0b",
+                _ => "",
+            };
+            return Ok(TokenKind::BigInt(format!("{prefix}{raw}")));
         }
         Ok(TokenKind::Number(val))
     }

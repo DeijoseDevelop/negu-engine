@@ -127,6 +127,11 @@ pub fn disassemble(verified: &VerifiedModule) -> String {
                                         format_atom_preview(&verified.atoms()[ai as usize]);
                                     let _ = write!(out, "(\"{preview}\")");
                                 }
+                                Constant::BigInt(ai) => {
+                                    let preview =
+                                        format_atom_preview(&verified.atoms()[ai as usize]);
+                                    let _ = write!(out, "({preview}n)");
+                                }
                                 _ => {}
                             }
                         }

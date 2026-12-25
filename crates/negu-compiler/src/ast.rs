@@ -299,7 +299,12 @@ pub enum ExprKind {
     Null,
     Bool(bool),
     Number(f64),
+    BigInt(String),
     String(JsLitStr),
+    RegExp {
+        pattern: JsLitStr,
+        flags: String,
+    },
     This,
     Ident(String),
     Array(Vec<ArrayElem>),

@@ -84,3 +84,8 @@ ADRs existentes:
   `BoundFunction`, `ToPrimitive`, `get`/`set` (`op::DEF_METHOD`), descriptores
   (`defineProperty`/`freeze`/`seal`) con `ShapeTable::alloc_shape` y métodos
   de `Array`/`String`/`Math` `#![no_std]`.
+- `0022-biblioteca-estandar-capa-2-y-ephemerons.md` — `Symbol`, `Map`, `Set`,
+  `WeakMap`/`WeakSet` con ephemerons iterativos en `Heap::collect`, `BigInt`
+  `#![no_std]` (`TAG_BIGINT`), `ArrayBuffer`/`DataView`/9 `TypedArray`,
+  `Proxy`/`Reflect`, `RegExp` acotado contra ReDoS y `.nbc` v1.1 compatible
+  con v1.0.

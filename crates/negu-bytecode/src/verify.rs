@@ -332,7 +332,7 @@ pub fn decode_and_verify(bytes: &[u8]) -> Result<VerifiedModule, VerifyError> {
     // Validar referencias en el pool de constantes.
     for c in &constants {
         match *c {
-            Constant::String(idx) if (idx as usize) >= atoms.len() => {
+            Constant::String(idx) | Constant::BigInt(idx) if (idx as usize) >= atoms.len() => {
                 return Err(VerifyError::InvalidAtomIndex);
             }
             Constant::Function(idx) if (idx as usize) >= functions.len() => {
@@ -502,6 +502,7 @@ fn decode_constants(slice: &[u8]) -> Result<Vec<Constant>, VerifyError> {
             0x04 => Constant::Float64(cur.read_u64()?),
             0x05 => Constant::String(cur.read_u32()?),
             0x06 => Constant::Function(cur.read_u32()?),
+            0x07 => Constant::BigInt(cur.read_u32()?),
             _ => return Err(VerifyError::InvalidConstantTag(tag)),
         };
         out.push(c);

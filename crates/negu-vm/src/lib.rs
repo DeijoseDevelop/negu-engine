@@ -11,6 +11,7 @@ pub mod context;
 pub mod frame;
 pub mod ops;
 mod stdlib1;
+mod stdlib2;
 pub mod tier1;
 
 use alloc::string::{String, ToString};
@@ -286,6 +287,11 @@ impl<'a> Runner<'a> {
                         self.ctx.roots.push(k);
                     }
                 }
+                IterState::Values { items, .. } => {
+                    for &v in items {
+                        self.ctx.roots.push(v);
+                    }
+                }
                 IterState::Array { obj, .. } => self.ctx.roots.push(Value::from_object(*obj)),
                 IterState::String { str_h, .. } => self.ctx.roots.push(Value::from_string(*str_h)),
             }
@@ -432,7 +438,7 @@ impl<'a> Runner<'a> {
         }
     }
 
-    #[inline]
+    #[inline(never)]
     fn push_call_from_regs(
         &mut self,
         callee: Value,
@@ -476,6 +482,20 @@ impl<'a> Runner<'a> {
                 is_construct,
                 stop_depth,
             );
+        }
+        if self.is_proxy(oh) {
+            let end = args_start
+                .checked_add(argc)
+                .ok_or(VmError::InvalidBytecode)?;
+            let args = self
+                .regs
+                .get(args_start..end)
+                .ok_or(VmError::InvalidBytecode)?
+                .to_vec();
+            if let Some(v) = self.proxy_call(oh, this_val, &args, is_construct, stop_depth)? {
+                self.acc = v;
+            }
+            return Ok(());
         }
         let target = match &self.ctx.heap.get_object(oh)?.kind {
             ObjectKind::Function(fd) => fd.target,
@@ -559,6 +579,32 @@ impl<'a> Runner<'a> {
         }
     }
 
+    #[inline(never)]
+    fn run_host_callback(
+        &mut self,
+        host_id: negu_gc::HostFnId,
+        this_val: Value,
+        args: &[Value],
+    ) -> Result<Value, VmError> {
+        let cb = alloc::rc::Rc::clone(&self.ctx.host_fns[host_id.0 as usize]);
+        let scope = self.root_runner_state(this_val, args);
+        let prev_depth = self.ctx.active_call_depth;
+        let prev_budget = self.ctx.active_budget;
+        self.ctx.active_call_depth = prev_depth + self.frames.len();
+        self.ctx.active_budget = Some(self.budget);
+        let guard = HostCallGuard {
+            ctx: self.ctx,
+            scope,
+            prev_depth,
+            prev_budget,
+            budget_out: &mut self.budget,
+        };
+        let res = cb(guard.ctx, this_val, args);
+        drop(guard);
+        res
+    }
+
+    #[inline(never)]
     fn push_call(
         &mut self,
         callee: Value,
@@ -594,6 +640,12 @@ impl<'a> Runner<'a> {
                 is_construct,
                 stop_depth,
             );
+        }
+        if self.is_proxy(oh) {
+            if let Some(v) = self.proxy_call(oh, this_val, args, is_construct, stop_depth)? {
+                self.acc = v;
+            }
+            return Ok(());
         }
         let target = match &self.ctx.heap.get_object(oh)?.kind {
             ObjectKind::Function(fd) => fd.target,
@@ -660,28 +712,9 @@ impl<'a> Runner<'a> {
                 Ok(())
             }
             FunctionTarget::Host(host_id) => {
-                let cb = alloc::rc::Rc::clone(&self.ctx.host_fns[host_id.0 as usize]);
-                let scope = self.root_runner_state(this_val, args);
-                let prev_depth = self.ctx.active_call_depth;
-                let prev_budget = self.ctx.active_budget;
-                self.ctx.active_call_depth = prev_depth + self.frames.len();
-                self.ctx.active_budget = Some(self.budget);
-                let guard = HostCallGuard {
-                    ctx: self.ctx,
-                    scope,
-                    prev_depth,
-                    prev_budget,
-                    budget_out: &mut self.budget,
-                };
-                let res = cb(guard.ctx, this_val, args);
-                drop(guard);
-                match res {
-                    Ok(v) => {
-                        self.acc = v;
-                        Ok(())
-                    }
-                    Err(e) => Err(e),
-                }
+                let v = self.run_host_callback(host_id, this_val, args)?;
+                self.acc = v;
+                Ok(())
             }
             FunctionTarget::Native(native_id) => {
                 let res = self.call_native(native_id, oh, this_val, args, is_construct, stop_depth);
@@ -711,6 +744,9 @@ impl<'a> Runner<'a> {
             native::OBJECT_IS => Ok(Value::from_bool(negu_builtins::object::is(arg0, arg1))),
             native::OBJECT_KEYS => {
                 let obj = arg0.as_object().ok_or(VmError::TypeError)?;
+                if self.is_proxy(obj) {
+                    return self.proxy_own_keys(obj, _stop_depth);
+                }
                 let arr = negu_builtins::object::keys(
                     &mut self.ctx.heap,
                     &self.ctx.atoms,
@@ -725,6 +761,7 @@ impl<'a> Runner<'a> {
                 let obj = arg0.as_object().ok_or(VmError::TypeError)?;
                 let arr = negu_builtins::object::values(
                     &mut self.ctx.heap,
+                    &self.ctx.atoms,
                     &self.ctx.intrinsics,
                     obj,
                     &vm_roots!(self),
@@ -760,6 +797,9 @@ impl<'a> Runner<'a> {
             }
             native::OBJECT_GET_PROTO => {
                 let obj = arg0.as_object().ok_or(VmError::TypeError)?;
+                if self.is_proxy(obj) {
+                    return self.proxy_get_proto(obj, _stop_depth);
+                }
                 Ok(self
                     .ctx
                     .heap
@@ -769,13 +809,16 @@ impl<'a> Runner<'a> {
             }
             native::OBJECT_SET_PROTO => {
                 let obj = arg0.as_object().ok_or(VmError::TypeError)?;
+                if self.is_proxy(obj) {
+                    let _ = self.proxy_set_proto(obj, arg1.as_object(), _stop_depth)?;
+                    return Ok(arg0);
+                }
                 self.ctx.heap.set_prototype(obj, arg1.as_object())?;
                 Ok(arg0)
             }
             native::OBJECT_HAS_OWN => {
                 let obj = this_val.as_object().ok_or(VmError::TypeError)?;
-                let key_s = ops::to_string_lossy(&self.ctx.heap, arg0);
-                let atom = self.ctx.atoms.intern_str(&key_s);
+                let atom = self.key_to_atom(arg0);
                 Ok(Value::from_bool(self.ctx.heap.has_own_property(obj, atom)?))
             }
             native::OBJECT_TO_STRING => {
@@ -1123,6 +1166,14 @@ impl<'a> Runner<'a> {
                 ))
             }
             native::STRING_SPLIT => {
+                if let Some(re_obj) = arg0.as_object()
+                    && matches!(
+                        self.ctx.heap.get_object(re_obj)?.kind,
+                        ObjectKind::RegExp { .. }
+                    )
+                {
+                    return self.str_split_regexp(this_val, re_obj, _stop_depth);
+                }
                 let text = ops::to_string_lossy(&self.ctx.heap, this_val);
                 let sep = ops::to_string_lossy(&self.ctx.heap, arg0);
                 let out = self
@@ -1320,6 +1371,10 @@ impl<'a> Runner<'a> {
                     self.call_native_ext(id, this_val, args, _is_construct, _stop_depth)
                 {
                     res
+                } else if let Some(res) =
+                    self.call_native_layer2(id, this_val, args, _is_construct, _stop_depth)
+                {
+                    res
                 } else {
                     Err(VmError::TypeError)
                 }
@@ -1365,6 +1420,7 @@ impl<'a> Runner<'a> {
         items.copy_from_slice(&merged);
     }
 
+    #[inline(never)]
     fn read_prop_cached(
         &mut self,
         obj_val: Value,
@@ -1372,10 +1428,14 @@ impl<'a> Runner<'a> {
         mod_id: u32,
         fn_idx: u32,
         site_pc: usize,
+        stop_depth: usize,
     ) -> Result<Value, VmError> {
         let Some(oh) = obj_val.as_object() else {
-            return self.read_prop_value(obj_val, atom);
+            return self.read_prop_value(obj_val, atom, stop_depth);
         };
+        if self.is_proxy(oh) {
+            return self.proxy_get(oh, atom, obj_val, stop_depth);
+        }
         if self.ctx.tier1.is_enabled() {
             let obj = self.ctx.heap.get_object(oh)?;
             let is_fast_kind = matches!(
@@ -1459,7 +1519,7 @@ impl<'a> Runner<'a> {
                 return Ok(Value::UNDEFINED);
             }
         }
-        self.read_prop_value(obj_val, atom)
+        self.read_prop_value(obj_val, atom, stop_depth)
     }
 
     fn find_accessor_setter(
@@ -1501,6 +1561,7 @@ impl<'a> Runner<'a> {
         Ok(None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write_prop_cached(
         &mut self,
         obj: ObjectHandle,
@@ -1509,7 +1570,12 @@ impl<'a> Runner<'a> {
         mod_id: u32,
         fn_idx: u32,
         site_pc: usize,
+        stop_depth: usize,
     ) -> Result<(), VmError> {
+        if self.is_proxy(obj) {
+            let _ = self.proxy_set(obj, atom, val, Value::from_object(obj), stop_depth)?;
+            return Ok(());
+        }
         if let Some(setter_opt) = self.find_accessor_setter(obj, atom)? {
             if let Some(setter) = setter_opt {
                 let _ = self.invoke_callback(setter, Value::from_object(obj), &[val])?;
@@ -1589,7 +1655,13 @@ impl<'a> Runner<'a> {
         Ok(())
     }
 
-    fn read_prop_value(&mut self, obj_val: Value, atom: AtomId) -> Result<Value, VmError> {
+    #[inline(never)]
+    fn read_prop_value(
+        &mut self,
+        obj_val: Value,
+        atom: AtomId,
+        stop_depth: usize,
+    ) -> Result<Value, VmError> {
         if let Some(sh) = obj_val.as_string() {
             if atom == well_known::LENGTH {
                 let len = self.ctx.heap.string_len(sh)?;
@@ -1612,9 +1684,24 @@ impl<'a> Runner<'a> {
                 .heap
                 .get_property(self.ctx.intrinsics.boolean_proto, atom)?);
         }
+        if obj_val.is_symbol() {
+            return Ok(self
+                .ctx
+                .heap
+                .get_property(self.ctx.intrinsics.symbol_proto, atom)?);
+        }
+        if obj_val.is_bigint() {
+            return Ok(self
+                .ctx
+                .heap
+                .get_property(self.ctx.intrinsics.bigint_proto, atom)?);
+        }
         let Some(oh) = obj_val.as_object() else {
             return Err(VmError::TypeError);
         };
+        if self.is_proxy(oh) {
+            return self.proxy_get(oh, atom, obj_val, stop_depth);
+        }
         if atom == well_known::LENGTH {
             match &self.ctx.heap.get_object(oh)?.kind {
                 ObjectKind::Array(_) => {
@@ -1664,6 +1751,7 @@ impl<'a> Runner<'a> {
         Ok(Value::UNDEFINED)
     }
 
+    #[inline(never)]
     fn run_until_depth(&mut self, stop_depth: usize) -> Result<Value, VmError> {
         let mut top = self.frames.len() - 1;
         let (mut mod_id, mut fn_idx, mut reg_base, mut pc) = {
@@ -1744,6 +1832,10 @@ impl<'a> Runner<'a> {
                             let h = loaded.string_consts[k].ok_or(VmError::InvalidBytecode)?;
                             Value::from_string(h)
                         }
+                        Constant::BigInt(_) => {
+                            let h = loaded.bigint_consts[k].ok_or(VmError::InvalidBytecode)?;
+                            Value::from_bigint(h)
+                        }
                         Constant::Function(_) => Value::UNDEFINED,
                     };
                 }
@@ -1760,135 +1852,33 @@ impl<'a> Runner<'a> {
                     let src = read_reg(self.ctx, &mut pc)?;
                     self.regs[dst] = self.regs[src];
                 }
-                op::CHECK_TDZ => {
-                    let r = read_reg(self.ctx, &mut pc)?;
-                    if self.regs[r].is_uninitialized() {
-                        self.frames[top].pc = pc;
-                        self.throw_new_error(
-                            JsErrorKind::ReferenceError,
-                            "no se puede acceder a la variable antes de inicializarla",
-                            stop_depth,
-                        )?;
-                        reload_frame = true;
-                    }
-                }
-                op::DECL_GLOBAL => {
-                    let a_idx = read_u32w(self.ctx, &mut pc)? as usize;
-                    let atom = self.ctx.modules[mod_id as usize].atom_map[a_idx];
-                    if !self
-                        .ctx
-                        .heap
-                        .has_own_property(self.ctx.intrinsics.global_obj, atom)?
-                    {
-                        self.ctx.heap.set_property(
-                            self.ctx.intrinsics.global_obj,
-                            atom,
-                            Value::UNDEFINED,
-                            &vm_roots!(self),
-                        )?;
-                    }
-                }
                 op::LOAD_GLOBAL => {
                     let a_idx = read_u32w(self.ctx, &mut pc)? as usize;
                     let atom = self.ctx.modules[mod_id as usize].atom_map[a_idx];
                     let g = Value::from_object(self.ctx.intrinsics.global_obj);
-                    self.acc = self.read_prop_cached(g, atom, mod_id, fn_idx, site_pc)?;
+                    self.frames[top].pc = pc;
+                    self.acc =
+                        self.read_prop_cached(g, atom, mod_id, fn_idx, site_pc, stop_depth)?;
+                    reload_frame = true;
                 }
                 op::STORE_GLOBAL => {
                     let a_idx = read_u32w(self.ctx, &mut pc)? as usize;
                     let atom = self.ctx.modules[mod_id as usize].atom_map[a_idx];
                     let g = self.ctx.intrinsics.global_obj;
-                    self.write_prop_cached(g, atom, self.acc, mod_id, fn_idx, site_pc)?;
-                }
-                op::TYPEOF_GLOBAL => {
-                    let a_idx = read_u32w(self.ctx, &mut pc)? as usize;
-                    let atom = self.ctx.modules[mod_id as usize].atom_map[a_idx];
-                    let val = self
-                        .ctx
-                        .heap
-                        .get_property(self.ctx.intrinsics.global_obj, atom)?;
-                    let t = ops::typeof_str(&self.ctx.heap, val);
-                    self.acc = Value::from_string(self.ctx.heap.alloc_str(t, &vm_roots!(self))?);
-                }
-                op::MAKE_CELL => {
-                    let r = read_reg(self.ctx, &mut pc)?;
-                    let cell = self.ctx.heap.alloc_upvalue(self.acc, &vm_roots!(self))?;
-                    self.regs[r] = Value::from_object(cell);
-                }
-                op::LOAD_CELL => {
-                    let r = read_reg(self.ctx, &mut pc)?;
-                    let cell = self.regs[r].as_object().ok_or(VmError::TypeError)?;
-                    self.acc = self.ctx.heap.get_upvalue(cell)?;
-                }
-                op::STORE_CELL => {
-                    let r = read_reg(self.ctx, &mut pc)?;
-                    let cell = self.regs[r].as_object().ok_or(VmError::TypeError)?;
-                    self.ctx.heap.set_upvalue(cell, self.acc)?;
-                }
-                op::LOAD_UPVAL => {
-                    let u = read_u16w(self.ctx, &mut pc)? as usize;
-                    let cl = self.frames[top].closure.ok_or(VmError::TypeError)?;
-                    let uv = match &self.ctx.heap.get_object(cl)?.kind {
-                        ObjectKind::Function(fd) => fd.upvalues[u],
-                        _ => return Err(VmError::TypeError),
-                    };
-                    if let Some(cell) = uv.as_object()
-                        && matches!(self.ctx.heap.get_object(cell)?.kind, ObjectKind::Upvalue(_))
-                    {
-                        self.acc = self.ctx.heap.get_upvalue(cell)?;
-                    } else {
-                        self.acc = uv;
-                    }
-                }
-                op::STORE_UPVAL => {
-                    let u = read_u16w(self.ctx, &mut pc)? as usize;
-                    let cl = self.frames[top].closure.ok_or(VmError::TypeError)?;
-                    let uv = match &self.ctx.heap.get_object(cl)?.kind {
-                        ObjectKind::Function(fd) => fd.upvalues[u],
-                        _ => return Err(VmError::TypeError),
-                    };
-                    if let Some(cell) = uv.as_object()
-                        && matches!(self.ctx.heap.get_object(cell)?.kind, ObjectKind::Upvalue(_))
-                    {
-                        self.ctx.heap.set_upvalue(cell, self.acc)?;
-                    } else if let ObjectKind::Function(fd) =
-                        &mut self.ctx.heap.get_object_mut(cl)?.kind
-                    {
-                        fd.upvalues[u] = self.acc;
-                    }
+                    self.write_prop_cached(g, atom, self.acc, mod_id, fn_idx, site_pc, stop_depth)?;
                 }
                 op::ADD => {
                     let r = read_reg(self.ctx, &mut pc)?;
-                    let mut lhs = self.regs[r];
-                    let mut rhs = self.acc;
+                    let lhs = self.regs[r];
                     if tier1_on
-                        && let (Some(a), Some(b)) = (lhs.as_int32(), rhs.as_int32())
+                        && let (Some(a), Some(b)) = (lhs.as_int32(), self.acc.as_int32())
                         && let Some(sum) = a.checked_add(b)
                     {
                         self.acc = Value::from_int32(sum);
                     } else {
-                        if lhs.is_object() {
-                            lhs = self.coerce_primitive(lhs, false)?;
-                        }
-                        if rhs.is_object() {
-                            self.temp = lhs;
-                            rhs = self.coerce_primitive(rhs, false)?;
-                            self.temp = Value::UNDEFINED;
-                        }
-                        if lhs.is_string() || rhs.is_string() {
-                            let sa = ops::to_js_string(&mut self.ctx.heap, lhs, &vm_roots!(self))?;
-                            self.temp = Value::from_string(sa);
-                            let sb = ops::to_js_string(&mut self.ctx.heap, rhs, &vm_roots!(self))?;
-                            let joined = self.ctx.heap.concat_strings(sa, sb, &vm_roots!(self))?;
-                            self.temp = Value::UNDEFINED;
-                            self.acc = Value::from_string(joined);
-                        } else if let Some(v) = num_ops::add(lhs, rhs) {
-                            self.acc = v;
-                        } else {
-                            let a = ops::to_number(&self.ctx.heap, lhs);
-                            let b = ops::to_number(&self.ctx.heap, rhs);
-                            self.acc = Value::from_f64(a + b);
-                        }
+                        self.frames[top].pc = pc;
+                        self.slow_add(lhs, self.acc, stop_depth)?;
+                        reload_frame = true;
                     }
                 }
                 op::SUB => {
@@ -1900,12 +1890,9 @@ impl<'a> Runner<'a> {
                     {
                         self.acc = Value::from_int32(diff);
                     } else {
-                        self.acc = num_ops::sub(lhs, self.acc).unwrap_or_else(|| {
-                            Value::from_f64(
-                                ops::to_number(&self.ctx.heap, lhs)
-                                    - ops::to_number(&self.ctx.heap, self.acc),
-                            )
-                        });
+                        self.frames[top].pc = pc;
+                        self.slow_num_binop(op::SUB, lhs, self.acc, stop_depth)?;
+                        reload_frame = true;
                     }
                 }
                 op::MUL => {
@@ -1919,213 +1906,49 @@ impl<'a> Runner<'a> {
                     {
                         self.acc = Value::from_int32(prod);
                     } else {
-                        self.acc = num_ops::mul(lhs, self.acc).unwrap_or_else(|| {
-                            Value::from_f64(
-                                ops::to_number(&self.ctx.heap, lhs)
-                                    * ops::to_number(&self.ctx.heap, self.acc),
-                            )
-                        });
+                        self.frames[top].pc = pc;
+                        self.slow_num_binop(op::MUL, lhs, self.acc, stop_depth)?;
+                        reload_frame = true;
                     }
-                }
-                op::DIV => {
-                    let r = read_reg(self.ctx, &mut pc)?;
-                    let lhs = self.regs[r];
-                    self.acc = num_ops::div(lhs, self.acc).unwrap_or_else(|| {
-                        Value::from_f64(
-                            ops::to_number(&self.ctx.heap, lhs)
-                                / ops::to_number(&self.ctx.heap, self.acc),
-                        )
-                    });
-                }
-                op::REM => {
-                    let r = read_reg(self.ctx, &mut pc)?;
-                    let lhs = self.regs[r];
-                    if tier1_on
-                        && let (Some(a), Some(b)) = (lhs.as_int32(), self.acc.as_int32())
-                        && b != 0
-                        && a >= 0
-                        && b > 0
-                    {
-                        self.acc = Value::from_int32(a % b);
-                    } else {
-                        self.acc = num_ops::rem(lhs, self.acc).unwrap_or_else(|| {
-                            Value::from_f64(
-                                ops::to_number(&self.ctx.heap, lhs)
-                                    % ops::to_number(&self.ctx.heap, self.acc),
-                            )
-                        });
-                    }
-                }
-                op::POW => {
-                    let r = read_reg(self.ctx, &mut pc)?;
-                    let lhs = self.regs[r];
-                    self.acc = num_ops::pow(lhs, self.acc).unwrap_or_else(|| {
-                        Value::from_f64(negu_runtime::pow_f64(
-                            ops::to_number(&self.ctx.heap, lhs),
-                            ops::to_number(&self.ctx.heap, self.acc),
-                        ))
-                    });
-                }
-                op::BIT_AND => {
-                    let r = read_reg(self.ctx, &mut pc)?;
-                    let a =
-                        negu_runtime::to_int32_bits(ops::to_number(&self.ctx.heap, self.regs[r]));
-                    let b = negu_runtime::to_int32_bits(ops::to_number(&self.ctx.heap, self.acc));
-                    self.acc = Value::from_int32(a & b);
-                }
-                op::BIT_OR => {
-                    let r = read_reg(self.ctx, &mut pc)?;
-                    let a =
-                        negu_runtime::to_int32_bits(ops::to_number(&self.ctx.heap, self.regs[r]));
-                    let b = negu_runtime::to_int32_bits(ops::to_number(&self.ctx.heap, self.acc));
-                    self.acc = Value::from_int32(a | b);
-                }
-                op::BIT_XOR => {
-                    let r = read_reg(self.ctx, &mut pc)?;
-                    let a =
-                        negu_runtime::to_int32_bits(ops::to_number(&self.ctx.heap, self.regs[r]));
-                    let b = negu_runtime::to_int32_bits(ops::to_number(&self.ctx.heap, self.acc));
-                    self.acc = Value::from_int32(a ^ b);
-                }
-                op::SHL => {
-                    let r = read_reg(self.ctx, &mut pc)?;
-                    let a =
-                        negu_runtime::to_int32_bits(ops::to_number(&self.ctx.heap, self.regs[r]));
-                    let b = negu_runtime::to_uint32_bits(ops::to_number(&self.ctx.heap, self.acc))
-                        & 0x1f;
-                    self.acc = Value::from_int32(a.wrapping_shl(b));
-                }
-                op::SHR => {
-                    let r = read_reg(self.ctx, &mut pc)?;
-                    let a =
-                        negu_runtime::to_int32_bits(ops::to_number(&self.ctx.heap, self.regs[r]));
-                    let b = negu_runtime::to_uint32_bits(ops::to_number(&self.ctx.heap, self.acc))
-                        & 0x1f;
-                    self.acc = Value::from_int32(a.wrapping_shr(b));
-                }
-                op::USHR => {
-                    let r = read_reg(self.ctx, &mut pc)?;
-                    let a =
-                        negu_runtime::to_uint32_bits(ops::to_number(&self.ctx.heap, self.regs[r]));
-                    let b = negu_runtime::to_uint32_bits(ops::to_number(&self.ctx.heap, self.acc))
-                        & 0x1f;
-                    let v = a.wrapping_shr(b);
-                    self.acc = match i32::try_from(v) {
-                        Ok(i) => Value::from_int32(i),
-                        Err(_) => Value::from_f64(v as f64),
-                    };
-                }
-                op::NEG => {
-                    self.acc = num_ops::neg(self.acc).unwrap_or_else(|| {
-                        Value::from_f64(-ops::to_number(&self.ctx.heap, self.acc))
-                    });
-                }
-                op::POS => {
-                    let n = ops::to_number(&self.ctx.heap, self.acc);
-                    self.acc = Value::from_f64(n);
-                }
-                op::BIT_NOT => {
-                    let n = negu_runtime::to_int32_bits(ops::to_number(&self.ctx.heap, self.acc));
-                    self.acc = Value::from_int32(!n);
                 }
                 op::LOG_NOT => {
                     self.acc = Value::from_bool(!ops::to_boolean(&self.ctx.heap, self.acc));
                 }
-                op::TYPEOF => {
-                    let t = ops::typeof_str(&self.ctx.heap, self.acc);
-                    self.acc = Value::from_string(self.ctx.heap.alloc_str(t, &vm_roots!(self))?);
-                }
                 op::LT => {
                     let r = read_reg(self.ctx, &mut pc)?;
                     let lhs = self.regs[r];
-                    let res = if tier1_on
-                        && let (Some(a), Some(b)) = (lhs.as_int32(), self.acc.as_int32())
-                    {
-                        a < b
-                    } else if let (Some(sa), Some(sb)) = (lhs.as_string(), self.acc.as_string()) {
-                        self.ctx.heap.flatten_string(sa)?;
-                        self.ctx.heap.flatten_string(sb)?;
-                        self.ctx
-                            .heap
-                            .get_string(sa)?
-                            .cmp_utf16(self.ctx.heap.get_string(sb)?.as_ref())
-                            == core::cmp::Ordering::Less
+                    if tier1_on && let (Some(a), Some(b)) = (lhs.as_int32(), self.acc.as_int32()) {
+                        self.acc = Value::from_bool(a < b);
                     } else {
-                        num_ops::lt(lhs, self.acc).unwrap_or_else(|| {
-                            ops::to_number(&self.ctx.heap, lhs)
-                                < ops::to_number(&self.ctx.heap, self.acc)
-                        })
-                    };
-                    self.acc = Value::from_bool(res);
+                        self.slow_cmp(op::LT, lhs, self.acc)?;
+                    }
                 }
                 op::LE => {
                     let r = read_reg(self.ctx, &mut pc)?;
                     let lhs = self.regs[r];
-                    let res = if tier1_on
-                        && let (Some(a), Some(b)) = (lhs.as_int32(), self.acc.as_int32())
-                    {
-                        a <= b
-                    } else if let (Some(sa), Some(sb)) = (lhs.as_string(), self.acc.as_string()) {
-                        self.ctx.heap.flatten_string(sa)?;
-                        self.ctx.heap.flatten_string(sb)?;
-                        self.ctx
-                            .heap
-                            .get_string(sa)?
-                            .cmp_utf16(self.ctx.heap.get_string(sb)?.as_ref())
-                            != core::cmp::Ordering::Greater
+                    if tier1_on && let (Some(a), Some(b)) = (lhs.as_int32(), self.acc.as_int32()) {
+                        self.acc = Value::from_bool(a <= b);
                     } else {
-                        num_ops::le(lhs, self.acc).unwrap_or_else(|| {
-                            ops::to_number(&self.ctx.heap, lhs)
-                                <= ops::to_number(&self.ctx.heap, self.acc)
-                        })
-                    };
-                    self.acc = Value::from_bool(res);
+                        self.slow_cmp(op::LE, lhs, self.acc)?;
+                    }
                 }
                 op::GT => {
                     let r = read_reg(self.ctx, &mut pc)?;
                     let lhs = self.regs[r];
-                    let res = if tier1_on
-                        && let (Some(a), Some(b)) = (lhs.as_int32(), self.acc.as_int32())
-                    {
-                        a > b
-                    } else if let (Some(sa), Some(sb)) = (lhs.as_string(), self.acc.as_string()) {
-                        self.ctx.heap.flatten_string(sa)?;
-                        self.ctx.heap.flatten_string(sb)?;
-                        self.ctx
-                            .heap
-                            .get_string(sa)?
-                            .cmp_utf16(self.ctx.heap.get_string(sb)?.as_ref())
-                            == core::cmp::Ordering::Greater
+                    if tier1_on && let (Some(a), Some(b)) = (lhs.as_int32(), self.acc.as_int32()) {
+                        self.acc = Value::from_bool(a > b);
                     } else {
-                        num_ops::gt(lhs, self.acc).unwrap_or_else(|| {
-                            ops::to_number(&self.ctx.heap, lhs)
-                                > ops::to_number(&self.ctx.heap, self.acc)
-                        })
-                    };
-                    self.acc = Value::from_bool(res);
+                        self.slow_cmp(op::GT, lhs, self.acc)?;
+                    }
                 }
                 op::GE => {
                     let r = read_reg(self.ctx, &mut pc)?;
                     let lhs = self.regs[r];
-                    let res = if tier1_on
-                        && let (Some(a), Some(b)) = (lhs.as_int32(), self.acc.as_int32())
-                    {
-                        a >= b
-                    } else if let (Some(sa), Some(sb)) = (lhs.as_string(), self.acc.as_string()) {
-                        self.ctx.heap.flatten_string(sa)?;
-                        self.ctx.heap.flatten_string(sb)?;
-                        self.ctx
-                            .heap
-                            .get_string(sa)?
-                            .cmp_utf16(self.ctx.heap.get_string(sb)?.as_ref())
-                            != core::cmp::Ordering::Less
+                    if tier1_on && let (Some(a), Some(b)) = (lhs.as_int32(), self.acc.as_int32()) {
+                        self.acc = Value::from_bool(a >= b);
                     } else {
-                        num_ops::ge(lhs, self.acc).unwrap_or_else(|| {
-                            ops::to_number(&self.ctx.heap, lhs)
-                                >= ops::to_number(&self.ctx.heap, self.acc)
-                        })
-                    };
-                    self.acc = Value::from_bool(res);
+                        self.slow_cmp(op::GE, lhs, self.acc)?;
+                    }
                 }
                 op::EQ => {
                     let r = read_reg(self.ctx, &mut pc)?;
@@ -2146,29 +1969,6 @@ impl<'a> Runner<'a> {
                     let r = read_reg(self.ctx, &mut pc)?;
                     let eq = ops::strict_eq(&self.ctx.heap, self.regs[r], self.acc)?;
                     self.acc = Value::from_bool(!eq);
-                }
-                op::IN => {
-                    let r = read_reg(self.ctx, &mut pc)?;
-                    let key_s = ops::to_string_lossy(&self.ctx.heap, self.regs[r]);
-                    let obj = self.acc.as_object().ok_or(VmError::TypeError)?;
-                    let atom = self.ctx.atoms.intern_str(&key_s);
-                    let has = self.ctx.heap.has_property(obj, atom)?;
-                    self.acc = Value::from_bool(has);
-                }
-                op::INSTANCEOF => {
-                    let r = read_reg(self.ctx, &mut pc)?;
-                    let lhs = self.regs[r].as_object();
-                    let ctor = self.acc.as_object().ok_or(VmError::TypeError)?;
-                    let proto = self
-                        .ctx
-                        .heap
-                        .get_property(ctor, well_known::PROTOTYPE)?
-                        .as_object();
-                    let res = match (lhs, proto) {
-                        (Some(o), Some(p)) => self.ctx.heap.instance_of(o, p)?,
-                        _ => false,
-                    };
-                    self.acc = Value::from_bool(res);
                 }
                 op::JMP => {
                     let target = read_jmp(self.ctx, &mut pc)?;
@@ -2201,82 +2001,6 @@ impl<'a> Runner<'a> {
                         pc = target;
                     }
                 }
-                op::ENTER_FINALLY => {
-                    let target = read_jmp(self.ctx, &mut pc)?;
-                    pc = target;
-                }
-                op::END_FINALLY => {
-                    if let Some(PendingCompletion::Throw(exc)) = self.frames[top].pending.take() {
-                        self.frames[top].pc = pc;
-                        self.unwind(exc, stop_depth)?;
-                        reload_frame = true;
-                    }
-                }
-                op::THROW => {
-                    self.frames[top].pc = pc;
-                    let exc = self.acc;
-                    self.unwind(exc, stop_depth)?;
-                    reload_frame = true;
-                }
-                op::NEW_OBJ => {
-                    let h = self
-                        .ctx
-                        .heap
-                        .alloc_ordinary(Some(self.ctx.intrinsics.object_proto), &vm_roots!(self))?;
-                    self.acc = Value::from_object(h);
-                }
-                op::NEW_ARRAY => {
-                    let h = self
-                        .ctx
-                        .heap
-                        .alloc_array(Some(self.ctx.intrinsics.array_proto), &vm_roots!(self))?;
-                    self.acc = Value::from_object(h);
-                }
-                op::ARRAY_PUSH => {
-                    let r_arr = read_reg(self.ctx, &mut pc)?;
-                    let arr = self.regs[r_arr].as_object().ok_or(VmError::TypeError)?;
-                    self.ctx.heap.array_push(arr, self.acc, &vm_roots!(self))?;
-                }
-                op::ARRAY_SPREAD => {
-                    let r_arr = read_reg(self.ctx, &mut pc)?;
-                    let dst = self.regs[r_arr].as_object().ok_or(VmError::TypeError)?;
-                    if let Some(src) = self.acc.as_object()
-                        && let Ok(len) = self.ctx.heap.array_len(src)
-                    {
-                        for i in 0..len {
-                            let v = self.ctx.heap.array_get(src, i)?;
-                            self.ctx.heap.array_push(dst, v, &vm_roots!(self))?;
-                        }
-                    } else if let Some(sh) = self.acc.as_string() {
-                        let units_len = self.ctx.heap.flatten_string(sh)?.len();
-                        for i in 0..units_len {
-                            if let Some(u) = self.ctx.heap.get_string(sh)?.char_code_at(i) {
-                                let cs = self
-                                    .ctx
-                                    .heap
-                                    .alloc_string(JsString::from_utf16(&[u]), &vm_roots!(self))?;
-                                self.ctx.heap.array_push(
-                                    dst,
-                                    Value::from_string(cs),
-                                    &vm_roots!(self),
-                                )?;
-                            }
-                        }
-                    }
-                }
-                op::OBJ_SPREAD => {
-                    let r_obj = read_reg(self.ctx, &mut pc)?;
-                    let dst = self.regs[r_obj].as_object().ok_or(VmError::TypeError)?;
-                    if let Some(src) = self.acc.as_object() {
-                        negu_builtins::object::assign(
-                            &mut self.ctx.heap,
-                            dst,
-                            src,
-                            &vm_roots!(self),
-                        )
-                        .map_err(|_| VmError::OutOfMemory)?;
-                    }
-                }
                 op::GET_PROP => {
                     let a_idx = read_u32w(self.ctx, &mut pc)? as usize;
                     let atom = self.ctx.modules[mod_id as usize].atom_map[a_idx];
@@ -2289,8 +2013,11 @@ impl<'a> Runner<'a> {
                         )?;
                         reload_frame = true;
                     } else {
-                        self.acc =
-                            self.read_prop_cached(self.acc, atom, mod_id, fn_idx, site_pc)?;
+                        self.frames[top].pc = pc;
+                        self.acc = self.read_prop_cached(
+                            self.acc, atom, mod_id, fn_idx, site_pc, stop_depth,
+                        )?;
+                        reload_frame = true;
                     }
                 }
                 op::SET_PROP => {
@@ -2298,7 +2025,9 @@ impl<'a> Runner<'a> {
                     let a_idx = read_u32w(self.ctx, &mut pc)? as usize;
                     let atom = self.ctx.modules[mod_id as usize].atom_map[a_idx];
                     if let Some(obj) = self.regs[r_obj].as_object() {
-                        self.write_prop_cached(obj, atom, self.acc, mod_id, fn_idx, site_pc)?;
+                        self.write_prop_cached(
+                            obj, atom, self.acc, mod_id, fn_idx, site_pc, stop_depth,
+                        )?;
                     } else {
                         self.frames[top].pc = pc;
                         self.throw_new_error(
@@ -2309,310 +2038,42 @@ impl<'a> Runner<'a> {
                         reload_frame = true;
                     }
                 }
-                op::DEF_METHOD => {
-                    let r_obj = read_reg(self.ctx, &mut pc)?;
-                    let a_idx = read_u32w(self.ctx, &mut pc)? as usize;
-                    let c = &self.ctx.modules[mod_id as usize].module.code()[code_start..code_end];
-                    let flags = read_u8(c, &mut pc)?;
-                    let atom = self.ctx.modules[mod_id as usize].atom_map[a_idx];
-                    let obj = self.regs[r_obj].as_object().ok_or(VmError::TypeError)?;
-                    if flags == 1 || flags == 2 {
-                        let (mut getter, mut setter) = (None, None);
-                        if let Some((prev_val, prev_attrs)) =
-                            self.ctx.heap.get_own_property_descriptor_info(obj, atom)?
-                            && prev_attrs.is_accessor()
-                            && let Some(ah) = prev_val.as_object()
-                            && let ObjectKind::Accessor {
-                                getter: g,
-                                setter: s,
-                            } = self.ctx.heap.get_object(ah)?.kind
-                        {
-                            getter = g;
-                            setter = s;
-                        }
-                        if flags == 1 {
-                            getter = Some(self.acc);
-                        } else {
-                            setter = Some(self.acc);
-                        }
-                        let acc_h =
-                            self.ctx
-                                .heap
-                                .alloc_accessor(getter, setter, &vm_roots!(self))?;
-                        let attrs = negu_runtime::PropertyAttrs(
-                            negu_runtime::PropertyAttrs::ENUMERABLE
-                                | negu_runtime::PropertyAttrs::CONFIGURABLE
-                                | negu_runtime::PropertyAttrs::ACCESSOR,
-                        );
-                        let _ = self.ctx.heap.define_property(
-                            obj,
-                            atom,
-                            Value::from_object(acc_h),
-                            attrs,
-                            &vm_roots!(self),
-                        )?;
-                    } else {
-                        self.ctx
-                            .heap
-                            .set_property(obj, atom, self.acc, &vm_roots!(self))?;
-                    }
-                }
-                op::DEL_PROP => {
-                    let a_idx = read_u32w(self.ctx, &mut pc)? as usize;
-                    let atom = self.ctx.modules[mod_id as usize].atom_map[a_idx];
-                    if let Some(obj) = self.acc.as_object() {
-                        self.acc = Value::from_bool(self.ctx.heap.delete_property(obj, atom)?);
-                    } else {
-                        self.acc = Value::TRUE;
-                    }
-                }
                 op::GET_ELEM => {
                     let r_obj = read_reg(self.ctx, &mut pc)?;
                     let obj_val = self.regs[r_obj];
                     let key = self.acc;
-                    if let Some(oh) = obj_val.as_object() {
-                        if tier1_on
-                            && let Some(idx) = key.as_int32()
-                            && idx >= 0
-                            && let ObjectKind::Array(arr) = &self.ctx.heap.get_object(oh)?.kind
-                        {
-                            let i = idx as usize;
-                            let v = match arr {
-                                ArrayStorage::UnboxedI32(vec) => vec
-                                    .get(i)
-                                    .map(|&n| Value::from_int32(n))
-                                    .unwrap_or(Value::UNDEFINED),
-                                ArrayStorage::Compact64(vec) => {
-                                    vec.get(i).copied().unwrap_or(Value::UNDEFINED)
-                                }
-                                ArrayStorage::Sparse { .. } => self.ctx.heap.array_get(oh, i)?,
-                            };
-                            self.acc = if v.is_hole() { Value::UNDEFINED } else { v };
-                        } else if matches!(self.ctx.heap.get_object(oh)?.kind, ObjectKind::Array(_))
-                            && let Some(n) = key.as_number()
-                            && n >= 0.0
-                            && negu_builtins::math::trunc(n) == n
-                        {
-                            let v = self.ctx.heap.array_get(oh, n as usize)?;
-                            self.acc = if v.is_hole() { Value::UNDEFINED } else { v };
-                        } else {
-                            let s = ops::to_string_lossy(&self.ctx.heap, key);
-                            let atom = self.ctx.atoms.intern_str(&s);
-                            self.acc = self.ctx.heap.get_property(oh, atom)?;
-                        }
-                    } else if let Some(sh) = obj_val.as_string()
-                        && let Some(n) = key.as_number()
-                        && n >= 0.0
+                    if tier1_on
+                        && let Some(oh) = obj_val.as_object()
+                        && let Some(idx) = key.as_int32()
+                        && idx >= 0
+                        && let ObjectKind::Array(arr) = &self.ctx.heap.get_object(oh)?.kind
                     {
-                        let unit = self.ctx.heap.flatten_string(sh)?.char_code_at(n as usize);
-                        self.acc = match unit {
-                            Some(u) => Value::from_string(
-                                self.ctx
-                                    .heap
-                                    .alloc_string(JsString::from_utf16(&[u]), &vm_roots!(self))?,
-                            ),
-                            None => Value::UNDEFINED,
+                        let i = idx as usize;
+                        let v = match arr {
+                            ArrayStorage::UnboxedI32(vec) => vec
+                                .get(i)
+                                .map(|&n| Value::from_int32(n))
+                                .unwrap_or(Value::UNDEFINED),
+                            ArrayStorage::Compact64(vec) => {
+                                vec.get(i).copied().unwrap_or(Value::UNDEFINED)
+                            }
+                            ArrayStorage::Sparse { .. } => self.ctx.heap.array_get(oh, i)?,
                         };
+                        self.acc = if v.is_hole() { Value::UNDEFINED } else { v };
                     } else {
-                        self.acc = Value::UNDEFINED;
+                        self.frames[top].pc = pc;
+                        self.slow_get_elem(obj_val, key, stop_depth)?;
+                        reload_frame = true;
                     }
                 }
                 op::SET_ELEM => {
                     let r_obj = read_reg(self.ctx, &mut pc)?;
                     let r_key = read_reg(self.ctx, &mut pc)?;
-                    let obj = self.regs[r_obj].as_object().ok_or(VmError::TypeError)?;
+                    let obj_val = self.regs[r_obj];
                     let key = self.regs[r_key];
-                    if matches!(self.ctx.heap.get_object(obj)?.kind, ObjectKind::Array(_))
-                        && let Some(n) = key.as_number()
-                        && n >= 0.0
-                        && negu_builtins::math::trunc(n) == n
-                    {
-                        self.ctx
-                            .heap
-                            .array_set(obj, n as usize, self.acc, &vm_roots!(self))?;
-                    } else {
-                        let s = ops::to_string_lossy(&self.ctx.heap, key);
-                        let atom = self.ctx.atoms.intern_str(&s);
-                        self.ctx
-                            .heap
-                            .set_property(obj, atom, self.acc, &vm_roots!(self))?;
-                    }
-                }
-                op::DEL_ELEM => {
-                    let r_obj = read_reg(self.ctx, &mut pc)?;
-                    let obj = self.regs[r_obj].as_object().ok_or(VmError::TypeError)?;
-                    let key = self.acc;
-                    if matches!(self.ctx.heap.get_object(obj)?.kind, ObjectKind::Array(_))
-                        && let Some(n) = key.as_number()
-                        && n >= 0.0
-                    {
-                        self.ctx
-                            .heap
-                            .array_set(obj, n as usize, Value::HOLE, &vm_roots!(self))?;
-                        self.acc = Value::TRUE;
-                    } else {
-                        let s = ops::to_string_lossy(&self.ctx.heap, key);
-                        let atom = self.ctx.atoms.intern_str(&s);
-                        self.acc = Value::from_bool(self.ctx.heap.delete_property(obj, atom)?);
-                    }
-                }
-                op::SET_PROTO => {
-                    let r_obj = read_reg(self.ctx, &mut pc)?;
-                    let obj = self.regs[r_obj].as_object().ok_or(VmError::TypeError)?;
-                    self.ctx.heap.set_prototype(obj, self.acc.as_object())?;
-                }
-                op::FOR_IN_INIT => {
-                    let r_iter = read_reg(self.ctx, &mut pc)?;
-                    let mut keys = Vec::new();
-                    if let Some(oh) = self.acc.as_object() {
-                        for atom in self.ctx.heap.own_enumerable_keys(oh)? {
-                            let s = self
-                                .ctx
-                                .atoms
-                                .get(atom)
-                                .cloned()
-                                .unwrap_or_else(|| JsString::from_utf8(""));
-                            let h = self.ctx.heap.alloc_string(s, &vm_roots!(self))?;
-                            keys.push(Value::from_string(h));
-                        }
-                    }
-                    let id = self.iter_stack.len();
-                    self.iter_stack.push(IterState::Keys { keys, idx: 0 });
-                    self.regs[r_iter] = Value::from_int32(id as i32);
-                }
-                op::FOR_IN_NEXT => {
-                    let r_iter = read_reg(self.ctx, &mut pc)?;
-                    let r_val = read_reg(self.ctx, &mut pc)?;
-                    let id = self.regs[r_iter].as_int32().ok_or(VmError::TypeError)? as usize;
-                    let next = match self.iter_stack.get_mut(id) {
-                        Some(IterState::Keys { keys, idx }) if *idx < keys.len() => {
-                            let v = keys[*idx];
-                            *idx += 1;
-                            Some(v)
-                        }
-                        _ => None,
-                    };
-                    if let Some(v) = next {
-                        self.regs[r_val] = v;
-                        self.acc = Value::TRUE;
-                    } else {
-                        self.acc = Value::FALSE;
-                    }
-                }
-                op::FOR_OF_INIT => {
-                    let r_iter = read_reg(self.ctx, &mut pc)?;
-                    let state = if let Some(oh) = self.acc.as_object() {
-                        IterState::Array { obj: oh, idx: 0 }
-                    } else if let Some(sh) = self.acc.as_string() {
-                        IterState::String { str_h: sh, idx: 0 }
-                    } else {
-                        IterState::Keys {
-                            keys: Vec::new(),
-                            idx: 0,
-                        }
-                    };
-                    let id = self.iter_stack.len();
-                    self.iter_stack.push(state);
-                    self.regs[r_iter] = Value::from_int32(id as i32);
-                }
-                op::FOR_OF_NEXT => {
-                    let r_iter = read_reg(self.ctx, &mut pc)?;
-                    let r_val = read_reg(self.ctx, &mut pc)?;
-                    let id = self.regs[r_iter].as_int32().ok_or(VmError::TypeError)? as usize;
-                    let next = match self.iter_stack.get(id).cloned() {
-                        Some(IterState::Array { obj, idx }) => {
-                            let len = self.ctx.heap.array_len(obj).unwrap_or(0);
-                            if idx < len {
-                                let v = self.ctx.heap.array_get(obj, idx)?;
-                                if let Some(IterState::Array { idx: i, .. }) =
-                                    self.iter_stack.get_mut(id)
-                                {
-                                    *i += 1;
-                                }
-                                Some(if v.is_hole() { Value::UNDEFINED } else { v })
-                            } else {
-                                None
-                            }
-                        }
-                        Some(IterState::String { str_h, idx }) => {
-                            let ch = self.ctx.heap.flatten_string(str_h)?.char_code_at(idx);
-                            if let Some(u) = ch {
-                                if let Some(IterState::String { idx: i, .. }) =
-                                    self.iter_stack.get_mut(id)
-                                {
-                                    *i += 1;
-                                }
-                                let s = self
-                                    .ctx
-                                    .heap
-                                    .alloc_string(JsString::from_utf16(&[u]), &vm_roots!(self))?;
-                                Some(Value::from_string(s))
-                            } else {
-                                None
-                            }
-                        }
-                        _ => None,
-                    };
-                    if let Some(v) = next {
-                        self.regs[r_val] = v;
-                        self.acc = Value::TRUE;
-                    } else {
-                        self.acc = Value::FALSE;
-                    }
-                }
-                op::MAKE_CLOSURE => {
-                    let child_fn = read_u32w(self.ctx, &mut pc)?;
-                    let (name_atom, arity, upvals_desc) = {
-                        let loaded = &self.ctx.modules[mod_id as usize];
-                        let fd = &loaded.module.functions()[child_fn as usize];
-                        let name = if fd.name_atom == negu_bytecode::NO_ATOM {
-                            well_known::EMPTY
-                        } else {
-                            loaded.atom_map[fd.name_atom as usize]
-                        };
-                        let uvs = loaded.module.upvalues()[fd.upval_offset as usize
-                            ..(fd.upval_offset + fd.upvalue_count as u32) as usize]
-                            .to_vec();
-                        (name, fd.arity as u8, uvs)
-                    };
-                    let mut captured = Vec::with_capacity(upvals_desc.len());
-                    for u in upvals_desc {
-                        if u.is_local {
-                            captured.push(self.regs[reg_base + u.index as usize]);
-                        } else if let Some(cl) = self.frames[top].closure {
-                            let uv = match &self.ctx.heap.get_object(cl)?.kind {
-                                ObjectKind::Function(fd) => fd.upvalues[u.index as usize],
-                                _ => Value::UNDEFINED,
-                            };
-                            captured.push(uv);
-                        } else {
-                            captured.push(Value::UNDEFINED);
-                        }
-                    }
-                    let fn_obj = self.ctx.heap.alloc_function(
-                        Some(self.ctx.intrinsics.function_proto),
-                        name_atom,
-                        arity,
-                        FunctionTarget::Bytecode {
-                            module_id: mod_id,
-                            fn_idx: child_fn,
-                        },
-                        captured,
-                        &vm_roots!(self),
-                    )?;
-                    let proto_obj = {
-                        self.ctx.heap.alloc_ordinary(
-                            Some(self.ctx.intrinsics.object_proto),
-                            &vm_roots!(self),
-                        )?
-                    };
-                    self.ctx.heap.set_property(
-                        fn_obj,
-                        well_known::PROTOTYPE,
-                        Value::from_object(proto_obj),
-                        &vm_roots!(self),
-                    )?;
-                    self.acc = Value::from_object(fn_obj);
+                    self.frames[top].pc = pc;
+                    self.slow_set_elem(obj_val, key, self.acc, stop_depth)?;
+                    reload_frame = true;
                 }
                 op::CALL => {
                     let base = read_reg(self.ctx, &mut pc)?;
@@ -2660,23 +2121,6 @@ impl<'a> Runner<'a> {
                     )?;
                     reload_frame = true;
                 }
-                op::CALL_SPREAD | op::CONSTRUCT_SPREAD => {
-                    let is_construct = opcode == op::CONSTRUCT_SPREAD;
-                    let r_callee = read_reg(self.ctx, &mut pc)?;
-                    let r_arr = read_reg(self.ctx, &mut pc)?;
-                    let callee = self.regs[r_callee];
-                    let recv = self.acc;
-                    let mut args = Vec::new();
-                    if let Some(arr) = self.regs[r_arr].as_object() {
-                        let len = self.ctx.heap.array_len(arr)?;
-                        for i in 0..len {
-                            args.push(self.ctx.heap.array_get(arr, i)?);
-                        }
-                    }
-                    self.frames[top].pc = pc;
-                    self.push_call(callee, recv, &args, is_construct, stop_depth)?;
-                    reload_frame = true;
-                }
                 op::RET => {
                     let popped = self.frames.pop().ok_or(VmError::InvalidBytecode)?;
                     self.regs.truncate(popped.reg_base);
@@ -2691,8 +2135,19 @@ impl<'a> Runner<'a> {
                     reload_frame = true;
                 }
                 _ => {
-                    self.frames[top].pc = pc;
-                    return Err(VmError::InvalidBytecode);
+                    reload_frame = self.dispatch_cold(
+                        StepCtx {
+                            opcode,
+                            wide,
+                            top,
+                            mod_id,
+                            reg_base,
+                            code_start,
+                            code_end,
+                            stop_depth,
+                        },
+                        &mut pc,
+                    )?;
                 }
             }
 
@@ -2709,4 +2164,811 @@ impl<'a> Runner<'a> {
             }
         }
     }
+
+    #[inline(never)]
+    fn slow_add(
+        &mut self,
+        mut lhs: Value,
+        mut rhs: Value,
+        stop_depth: usize,
+    ) -> Result<(), VmError> {
+        if lhs.is_object() {
+            lhs = self.coerce_primitive(lhs, false)?;
+        }
+        if rhs.is_object() {
+            self.temp = lhs;
+            rhs = self.coerce_primitive(rhs, false)?;
+            self.temp = Value::UNDEFINED;
+        }
+        if lhs.is_string() || rhs.is_string() {
+            let sa = ops::to_js_string(&mut self.ctx.heap, lhs, &vm_roots!(self))?;
+            self.temp = Value::from_string(sa);
+            let sb = ops::to_js_string(&mut self.ctx.heap, rhs, &vm_roots!(self))?;
+            let joined = self.ctx.heap.concat_strings(sa, sb, &vm_roots!(self))?;
+            self.temp = Value::UNDEFINED;
+            self.acc = Value::from_string(joined);
+        } else if lhs.is_bigint() || rhs.is_bigint() {
+            if let Some(bi_res) = self.bigint_binop(op::ADD, lhs, rhs, stop_depth)? {
+                self.acc = bi_res;
+            }
+        } else if let Some(v) = num_ops::add(lhs, rhs) {
+            self.acc = v;
+        } else {
+            let a = ops::to_number(&self.ctx.heap, lhs);
+            let b = ops::to_number(&self.ctx.heap, rhs);
+            self.acc = Value::from_f64(a + b);
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn slow_num_binop(
+        &mut self,
+        opcode: u8,
+        lhs: Value,
+        rhs: Value,
+        stop_depth: usize,
+    ) -> Result<(), VmError> {
+        if lhs.is_bigint() || rhs.is_bigint() {
+            if let Some(bi_res) = self.bigint_binop(opcode, lhs, rhs, stop_depth)? {
+                self.acc = bi_res;
+            }
+            return Ok(());
+        }
+        self.acc = match opcode {
+            op::SUB => num_ops::sub(lhs, rhs).unwrap_or_else(|| {
+                Value::from_f64(
+                    ops::to_number(&self.ctx.heap, lhs) - ops::to_number(&self.ctx.heap, rhs),
+                )
+            }),
+            op::MUL => num_ops::mul(lhs, rhs).unwrap_or_else(|| {
+                Value::from_f64(
+                    ops::to_number(&self.ctx.heap, lhs) * ops::to_number(&self.ctx.heap, rhs),
+                )
+            }),
+            op::DIV => num_ops::div(lhs, rhs).unwrap_or_else(|| {
+                Value::from_f64(
+                    ops::to_number(&self.ctx.heap, lhs) / ops::to_number(&self.ctx.heap, rhs),
+                )
+            }),
+            op::REM => num_ops::rem(lhs, rhs).unwrap_or_else(|| {
+                Value::from_f64(
+                    ops::to_number(&self.ctx.heap, lhs) % ops::to_number(&self.ctx.heap, rhs),
+                )
+            }),
+            _ => num_ops::pow(lhs, rhs).unwrap_or_else(|| {
+                Value::from_f64(negu_runtime::pow_f64(
+                    ops::to_number(&self.ctx.heap, lhs),
+                    ops::to_number(&self.ctx.heap, rhs),
+                ))
+            }),
+        };
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn slow_cmp(&mut self, opcode: u8, lhs: Value, rhs: Value) -> Result<(), VmError> {
+        let ord = if let Some(o) = self.bigint_cmp(lhs, rhs)? {
+            Some(o)
+        } else if lhs.is_bigint() || rhs.is_bigint() {
+            None
+        } else if let (Some(sa), Some(sb)) = (lhs.as_string(), rhs.as_string()) {
+            self.ctx.heap.flatten_string(sa)?;
+            self.ctx.heap.flatten_string(sb)?;
+            Some(
+                self.ctx
+                    .heap
+                    .get_string(sa)?
+                    .cmp_utf16(self.ctx.heap.get_string(sb)?.as_ref()),
+            )
+        } else {
+            let res = match opcode {
+                op::LT => num_ops::lt(lhs, rhs).unwrap_or_else(|| {
+                    ops::to_number(&self.ctx.heap, lhs) < ops::to_number(&self.ctx.heap, rhs)
+                }),
+                op::LE => num_ops::le(lhs, rhs).unwrap_or_else(|| {
+                    ops::to_number(&self.ctx.heap, lhs) <= ops::to_number(&self.ctx.heap, rhs)
+                }),
+                op::GT => num_ops::gt(lhs, rhs).unwrap_or_else(|| {
+                    ops::to_number(&self.ctx.heap, lhs) > ops::to_number(&self.ctx.heap, rhs)
+                }),
+                _ => num_ops::ge(lhs, rhs).unwrap_or_else(|| {
+                    ops::to_number(&self.ctx.heap, lhs) >= ops::to_number(&self.ctx.heap, rhs)
+                }),
+            };
+            self.acc = Value::from_bool(res);
+            return Ok(());
+        };
+        let res = match (opcode, ord) {
+            (op::LT, Some(o)) => o == core::cmp::Ordering::Less,
+            (op::LE, Some(o)) => o != core::cmp::Ordering::Greater,
+            (op::GT, Some(o)) => o == core::cmp::Ordering::Greater,
+            (op::GE, Some(o)) => o != core::cmp::Ordering::Less,
+            _ => false,
+        };
+        self.acc = Value::from_bool(res);
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn slow_get_elem(
+        &mut self,
+        obj_val: Value,
+        key: Value,
+        stop_depth: usize,
+    ) -> Result<(), VmError> {
+        if let Some(oh) = obj_val.as_object() {
+            if self.is_proxy(oh) {
+                let atom = self.key_to_atom(key);
+                self.acc = self.proxy_get(oh, atom, obj_val, stop_depth)?;
+            } else if matches!(self.ctx.heap.get_object(oh)?.kind, ObjectKind::Array(_))
+                && let Some(n) = key.as_number()
+                && n >= 0.0
+                && negu_builtins::math::trunc(n) == n
+            {
+                let v = self.ctx.heap.array_get(oh, n as usize)?;
+                self.acc = if v.is_hole() { Value::UNDEFINED } else { v };
+            } else if matches!(
+                self.ctx.heap.get_object(oh)?.kind,
+                ObjectKind::TypedArray { .. }
+            ) && let Some(n) = key.as_number()
+                && n >= 0.0
+                && negu_builtins::math::trunc(n) == n
+            {
+                self.acc = self.typed_array_get(oh, n as usize)?;
+            } else {
+                let atom = self.key_to_atom(key);
+                self.acc = self.read_prop_value(obj_val, atom, stop_depth)?;
+            }
+        } else if let Some(sh) = obj_val.as_string()
+            && let Some(n) = key.as_number()
+            && n >= 0.0
+        {
+            let unit = self.ctx.heap.flatten_string(sh)?.char_code_at(n as usize);
+            self.acc = match unit {
+                Some(u) => Value::from_string(
+                    self.ctx
+                        .heap
+                        .alloc_string(JsString::from_utf16(&[u]), &vm_roots!(self))?,
+                ),
+                None => Value::UNDEFINED,
+            };
+        } else {
+            self.acc = Value::UNDEFINED;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn slow_set_elem(
+        &mut self,
+        obj_val: Value,
+        key: Value,
+        val: Value,
+        stop_depth: usize,
+    ) -> Result<(), VmError> {
+        let obj = obj_val.as_object().ok_or(VmError::TypeError)?;
+        if self.is_proxy(obj) {
+            let atom = self.key_to_atom(key);
+            let _ = self.proxy_set(obj, atom, val, Value::from_object(obj), stop_depth)?;
+        } else if matches!(self.ctx.heap.get_object(obj)?.kind, ObjectKind::Array(_))
+            && let Some(n) = key.as_number()
+            && n >= 0.0
+            && negu_builtins::math::trunc(n) == n
+        {
+            self.ctx
+                .heap
+                .array_set(obj, n as usize, val, &vm_roots!(self))?;
+        } else if matches!(
+            self.ctx.heap.get_object(obj)?.kind,
+            ObjectKind::TypedArray { .. }
+        ) && let Some(n) = key.as_number()
+            && n >= 0.0
+            && negu_builtins::math::trunc(n) == n
+        {
+            let _ = self.typed_array_set(obj, n as usize, val)?;
+        } else {
+            let atom = self.key_to_atom(key);
+            self.ctx
+                .heap
+                .set_property(obj, atom, val, &vm_roots!(self))?;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn dispatch_cold(&mut self, s: StepCtx, pc: &mut usize) -> Result<bool, VmError> {
+        let read_reg = |ctx: &VmContext, pc: &mut usize| -> Result<usize, VmError> {
+            let c = &ctx.modules[s.mod_id as usize].module.code()[s.code_start..s.code_end];
+            Ok(s.reg_base + read_u16_w(c, pc, s.wide)? as usize)
+        };
+        let read_u16w = |ctx: &VmContext, pc: &mut usize| -> Result<u16, VmError> {
+            let c = &ctx.modules[s.mod_id as usize].module.code()[s.code_start..s.code_end];
+            read_u16_w(c, pc, s.wide)
+        };
+        let read_u32w = |ctx: &VmContext, pc: &mut usize| -> Result<u32, VmError> {
+            let c = &ctx.modules[s.mod_id as usize].module.code()[s.code_start..s.code_end];
+            read_u32_w(c, pc, s.wide)
+        };
+        let read_jmp = |ctx: &VmContext, pc: &mut usize| -> Result<usize, VmError> {
+            let c = &ctx.modules[s.mod_id as usize].module.code()[s.code_start..s.code_end];
+            Ok(read_u32(c, pc)? as usize)
+        };
+        let mut reload_frame = false;
+        match s.opcode {
+            op::CHECK_TDZ => {
+                let r = read_reg(self.ctx, pc)?;
+                if self.regs[r].is_uninitialized() {
+                    self.frames[s.top].pc = *pc;
+                    self.throw_new_error(
+                        JsErrorKind::ReferenceError,
+                        "no se puede acceder a la variable antes de inicializarla",
+                        s.stop_depth,
+                    )?;
+                    reload_frame = true;
+                }
+            }
+            op::DECL_GLOBAL => {
+                let a_idx = read_u32w(self.ctx, pc)? as usize;
+                let atom = self.ctx.modules[s.mod_id as usize].atom_map[a_idx];
+                if !self
+                    .ctx
+                    .heap
+                    .has_own_property(self.ctx.intrinsics.global_obj, atom)?
+                {
+                    self.ctx.heap.set_property(
+                        self.ctx.intrinsics.global_obj,
+                        atom,
+                        Value::UNDEFINED,
+                        &vm_roots!(self),
+                    )?;
+                }
+            }
+            op::TYPEOF_GLOBAL => {
+                let a_idx = read_u32w(self.ctx, pc)? as usize;
+                let atom = self.ctx.modules[s.mod_id as usize].atom_map[a_idx];
+                let val = self
+                    .ctx
+                    .heap
+                    .get_property(self.ctx.intrinsics.global_obj, atom)?;
+                let t = ops::typeof_str(&self.ctx.heap, val);
+                self.acc = Value::from_string(self.ctx.heap.alloc_str(t, &vm_roots!(self))?);
+            }
+            op::MAKE_CELL => {
+                let r = read_reg(self.ctx, pc)?;
+                let cell = self.ctx.heap.alloc_upvalue(self.acc, &vm_roots!(self))?;
+                self.regs[r] = Value::from_object(cell);
+            }
+            op::LOAD_CELL => {
+                let r = read_reg(self.ctx, pc)?;
+                let cell = self.regs[r].as_object().ok_or(VmError::TypeError)?;
+                self.acc = self.ctx.heap.get_upvalue(cell)?;
+            }
+            op::STORE_CELL => {
+                let r = read_reg(self.ctx, pc)?;
+                let cell = self.regs[r].as_object().ok_or(VmError::TypeError)?;
+                self.ctx.heap.set_upvalue(cell, self.acc)?;
+            }
+            op::LOAD_UPVAL => {
+                let u = read_u16w(self.ctx, pc)? as usize;
+                let cl = self.frames[s.top].closure.ok_or(VmError::TypeError)?;
+                let uv = match &self.ctx.heap.get_object(cl)?.kind {
+                    ObjectKind::Function(fd) => fd.upvalues[u],
+                    _ => return Err(VmError::TypeError),
+                };
+                if let Some(cell) = uv.as_object()
+                    && matches!(self.ctx.heap.get_object(cell)?.kind, ObjectKind::Upvalue(_))
+                {
+                    self.acc = self.ctx.heap.get_upvalue(cell)?;
+                } else {
+                    self.acc = uv;
+                }
+            }
+            op::STORE_UPVAL => {
+                let u = read_u16w(self.ctx, pc)? as usize;
+                let cl = self.frames[s.top].closure.ok_or(VmError::TypeError)?;
+                let uv = match &self.ctx.heap.get_object(cl)?.kind {
+                    ObjectKind::Function(fd) => fd.upvalues[u],
+                    _ => return Err(VmError::TypeError),
+                };
+                if let Some(cell) = uv.as_object()
+                    && matches!(self.ctx.heap.get_object(cell)?.kind, ObjectKind::Upvalue(_))
+                {
+                    self.ctx.heap.set_upvalue(cell, self.acc)?;
+                } else if let ObjectKind::Function(fd) = &mut self.ctx.heap.get_object_mut(cl)?.kind
+                {
+                    fd.upvalues[u] = self.acc;
+                }
+            }
+            op::DIV | op::REM | op::POW => {
+                let r = read_reg(self.ctx, pc)?;
+                let lhs = self.regs[r];
+                self.frames[s.top].pc = *pc;
+                self.slow_num_binop(s.opcode, lhs, self.acc, s.stop_depth)?;
+                reload_frame = true;
+            }
+            op::BIT_AND | op::BIT_OR | op::BIT_XOR | op::SHL | op::SHR | op::USHR => {
+                let r = read_reg(self.ctx, pc)?;
+                if self.regs[r].is_bigint() || self.acc.is_bigint() {
+                    self.frames[s.top].pc = *pc;
+                    if let Some(bi_res) =
+                        self.bigint_binop(s.opcode, self.regs[r], self.acc, s.stop_depth)?
+                    {
+                        self.acc = bi_res;
+                    }
+                    reload_frame = true;
+                } else {
+                    let ln = ops::to_number(&self.ctx.heap, self.regs[r]);
+                    let rn = ops::to_number(&self.ctx.heap, self.acc);
+                    self.acc = match s.opcode {
+                        op::BIT_AND => Value::from_int32(
+                            negu_runtime::to_int32_bits(ln) & negu_runtime::to_int32_bits(rn),
+                        ),
+                        op::BIT_OR => Value::from_int32(
+                            negu_runtime::to_int32_bits(ln) | negu_runtime::to_int32_bits(rn),
+                        ),
+                        op::BIT_XOR => Value::from_int32(
+                            negu_runtime::to_int32_bits(ln) ^ negu_runtime::to_int32_bits(rn),
+                        ),
+                        op::SHL => {
+                            let b = negu_runtime::to_uint32_bits(rn) & 0x1f;
+                            Value::from_int32(negu_runtime::to_int32_bits(ln).wrapping_shl(b))
+                        }
+                        op::SHR => {
+                            let b = negu_runtime::to_uint32_bits(rn) & 0x1f;
+                            Value::from_int32(negu_runtime::to_int32_bits(ln).wrapping_shr(b))
+                        }
+                        _ => {
+                            let b = negu_runtime::to_uint32_bits(rn) & 0x1f;
+                            let v = negu_runtime::to_uint32_bits(ln).wrapping_shr(b);
+                            match i32::try_from(v) {
+                                Ok(i) => Value::from_int32(i),
+                                Err(_) => Value::from_f64(v as f64),
+                            }
+                        }
+                    };
+                }
+            }
+            op::NEG => {
+                if let Some(bh) = self.acc.as_bigint() {
+                    let neg = self.ctx.heap.get_bigint(bh)?.neg();
+                    self.acc =
+                        Value::from_bigint(self.ctx.heap.alloc_bigint(neg, &vm_roots!(self))?);
+                } else {
+                    self.acc = num_ops::neg(self.acc).unwrap_or_else(|| {
+                        Value::from_f64(-ops::to_number(&self.ctx.heap, self.acc))
+                    });
+                }
+            }
+            op::POS => {
+                if self.acc.is_bigint() {
+                    self.frames[s.top].pc = *pc;
+                    self.throw_new_error(
+                        JsErrorKind::TypeError,
+                        "no se puede aplicar + unario a BigInt",
+                        s.stop_depth,
+                    )?;
+                    reload_frame = true;
+                } else {
+                    let n = ops::to_number(&self.ctx.heap, self.acc);
+                    self.acc = Value::from_f64(n);
+                }
+            }
+            op::BIT_NOT => {
+                if let Some(bh) = self.acc.as_bigint() {
+                    let inv = self.ctx.heap.get_bigint(bh)?.bit_not();
+                    self.acc =
+                        Value::from_bigint(self.ctx.heap.alloc_bigint(inv, &vm_roots!(self))?);
+                } else {
+                    let n = negu_runtime::to_int32_bits(ops::to_number(&self.ctx.heap, self.acc));
+                    self.acc = Value::from_int32(!n);
+                }
+            }
+            op::TYPEOF => {
+                let t = ops::typeof_str(&self.ctx.heap, self.acc);
+                self.acc = Value::from_string(self.ctx.heap.alloc_str(t, &vm_roots!(self))?);
+            }
+            op::IN => {
+                let r = read_reg(self.ctx, pc)?;
+                let atom = self.key_to_atom(self.regs[r]);
+                let obj = self.acc.as_object().ok_or(VmError::TypeError)?;
+                self.frames[s.top].pc = *pc;
+                let has = if self.is_proxy(obj) {
+                    reload_frame = true;
+                    self.proxy_has(obj, atom, s.stop_depth)?
+                } else {
+                    self.ctx.heap.has_property(obj, atom)?
+                };
+                self.acc = Value::from_bool(has);
+            }
+            op::INSTANCEOF => {
+                let r = read_reg(self.ctx, pc)?;
+                let lhs = self.regs[r].as_object();
+                let ctor = self.acc.as_object().ok_or(VmError::TypeError)?;
+                let proto = self
+                    .ctx
+                    .heap
+                    .get_property(ctor, well_known::PROTOTYPE)?
+                    .as_object();
+                let res = match (lhs, proto) {
+                    (Some(o), Some(p)) => self.ctx.heap.instance_of(o, p)?,
+                    _ => false,
+                };
+                self.acc = Value::from_bool(res);
+            }
+            op::ENTER_FINALLY => {
+                *pc = read_jmp(self.ctx, pc)?;
+            }
+            op::END_FINALLY => {
+                if let Some(PendingCompletion::Throw(exc)) = self.frames[s.top].pending.take() {
+                    self.frames[s.top].pc = *pc;
+                    self.unwind(exc, s.stop_depth)?;
+                    reload_frame = true;
+                }
+            }
+            op::THROW => {
+                self.frames[s.top].pc = *pc;
+                let exc = self.acc;
+                self.unwind(exc, s.stop_depth)?;
+                reload_frame = true;
+            }
+            op::NEW_OBJ => {
+                let h = self
+                    .ctx
+                    .heap
+                    .alloc_ordinary(Some(self.ctx.intrinsics.object_proto), &vm_roots!(self))?;
+                self.acc = Value::from_object(h);
+            }
+            op::NEW_ARRAY => {
+                let h = self
+                    .ctx
+                    .heap
+                    .alloc_array(Some(self.ctx.intrinsics.array_proto), &vm_roots!(self))?;
+                self.acc = Value::from_object(h);
+            }
+            op::ARRAY_PUSH => {
+                let r_arr = read_reg(self.ctx, pc)?;
+                let arr = self.regs[r_arr].as_object().ok_or(VmError::TypeError)?;
+                self.ctx.heap.array_push(arr, self.acc, &vm_roots!(self))?;
+            }
+            op::ARRAY_SPREAD => {
+                let r_arr = read_reg(self.ctx, pc)?;
+                let dst = self.regs[r_arr].as_object().ok_or(VmError::TypeError)?;
+                if let Some(src) = self.acc.as_object()
+                    && let Ok(len) = self.ctx.heap.array_len(src)
+                {
+                    for i in 0..len {
+                        let v = self.ctx.heap.array_get(src, i)?;
+                        self.ctx.heap.array_push(dst, v, &vm_roots!(self))?;
+                    }
+                } else if let Some(sh) = self.acc.as_string() {
+                    let units_len = self.ctx.heap.flatten_string(sh)?.len();
+                    for i in 0..units_len {
+                        if let Some(u) = self.ctx.heap.get_string(sh)?.char_code_at(i) {
+                            let cs = self
+                                .ctx
+                                .heap
+                                .alloc_string(JsString::from_utf16(&[u]), &vm_roots!(self))?;
+                            self.ctx.heap.array_push(
+                                dst,
+                                Value::from_string(cs),
+                                &vm_roots!(self),
+                            )?;
+                        }
+                    }
+                }
+            }
+            op::OBJ_SPREAD => {
+                let r_obj = read_reg(self.ctx, pc)?;
+                let dst = self.regs[r_obj].as_object().ok_or(VmError::TypeError)?;
+                if let Some(src) = self.acc.as_object() {
+                    negu_builtins::object::assign(&mut self.ctx.heap, dst, src, &vm_roots!(self))
+                        .map_err(|_| VmError::OutOfMemory)?;
+                }
+            }
+            op::DEF_METHOD => {
+                let r_obj = read_reg(self.ctx, pc)?;
+                let a_idx = read_u32w(self.ctx, pc)? as usize;
+                let c =
+                    &self.ctx.modules[s.mod_id as usize].module.code()[s.code_start..s.code_end];
+                let flags = read_u8(c, pc)?;
+                let atom = self.ctx.modules[s.mod_id as usize].atom_map[a_idx];
+                let obj = self.regs[r_obj].as_object().ok_or(VmError::TypeError)?;
+                if flags == 1 || flags == 2 {
+                    let (mut getter, mut setter) = (None, None);
+                    if let Some((prev_val, prev_attrs)) =
+                        self.ctx.heap.get_own_property_descriptor_info(obj, atom)?
+                        && prev_attrs.is_accessor()
+                        && let Some(ah) = prev_val.as_object()
+                        && let ObjectKind::Accessor {
+                            getter: g,
+                            setter: st,
+                        } = self.ctx.heap.get_object(ah)?.kind
+                    {
+                        getter = g;
+                        setter = st;
+                    }
+                    if flags == 1 {
+                        getter = Some(self.acc);
+                    } else {
+                        setter = Some(self.acc);
+                    }
+                    let acc_h = self
+                        .ctx
+                        .heap
+                        .alloc_accessor(getter, setter, &vm_roots!(self))?;
+                    let attrs = negu_runtime::PropertyAttrs(
+                        negu_runtime::PropertyAttrs::ENUMERABLE
+                            | negu_runtime::PropertyAttrs::CONFIGURABLE
+                            | negu_runtime::PropertyAttrs::ACCESSOR,
+                    );
+                    let _ = self.ctx.heap.define_property(
+                        obj,
+                        atom,
+                        Value::from_object(acc_h),
+                        attrs,
+                        &vm_roots!(self),
+                    )?;
+                } else {
+                    self.ctx
+                        .heap
+                        .set_property(obj, atom, self.acc, &vm_roots!(self))?;
+                }
+            }
+            op::DEL_PROP => {
+                let a_idx = read_u32w(self.ctx, pc)? as usize;
+                let atom = self.ctx.modules[s.mod_id as usize].atom_map[a_idx];
+                if let Some(obj) = self.acc.as_object() {
+                    self.frames[s.top].pc = *pc;
+                    self.acc = Value::from_bool(if self.is_proxy(obj) {
+                        reload_frame = true;
+                        self.proxy_delete(obj, atom, s.stop_depth)?
+                    } else {
+                        self.ctx.heap.delete_property(obj, atom)?
+                    });
+                } else {
+                    self.acc = Value::TRUE;
+                }
+            }
+            op::DEL_ELEM => {
+                let r_obj = read_reg(self.ctx, pc)?;
+                let obj = self.regs[r_obj].as_object().ok_or(VmError::TypeError)?;
+                let key = self.acc;
+                if self.is_proxy(obj) {
+                    let atom = self.key_to_atom(key);
+                    self.frames[s.top].pc = *pc;
+                    self.acc = Value::from_bool(self.proxy_delete(obj, atom, s.stop_depth)?);
+                    reload_frame = true;
+                } else if matches!(self.ctx.heap.get_object(obj)?.kind, ObjectKind::Array(_))
+                    && let Some(n) = key.as_number()
+                    && n >= 0.0
+                {
+                    self.ctx
+                        .heap
+                        .array_set(obj, n as usize, Value::HOLE, &vm_roots!(self))?;
+                    self.acc = Value::TRUE;
+                } else {
+                    let atom = self.key_to_atom(key);
+                    self.acc = Value::from_bool(self.ctx.heap.delete_property(obj, atom)?);
+                }
+            }
+            op::SET_PROTO => {
+                let r_obj = read_reg(self.ctx, pc)?;
+                let obj = self.regs[r_obj].as_object().ok_or(VmError::TypeError)?;
+                self.ctx.heap.set_prototype(obj, self.acc.as_object())?;
+            }
+            op::FOR_IN_INIT => {
+                let r_iter = read_reg(self.ctx, pc)?;
+                let mut keys = Vec::new();
+                if let Some(oh) = self.acc.as_object() {
+                    for atom in self.ctx.heap.own_enumerable_keys(oh)? {
+                        if self.ctx.atoms.is_symbol_atom(atom) {
+                            continue;
+                        }
+                        let st = self
+                            .ctx
+                            .atoms
+                            .get(atom)
+                            .cloned()
+                            .unwrap_or_else(|| JsString::from_utf8(""));
+                        let h = self.ctx.heap.alloc_string(st, &vm_roots!(self))?;
+                        keys.push(Value::from_string(h));
+                    }
+                }
+                let id = self.iter_stack.len();
+                self.iter_stack.push(IterState::Keys { keys, idx: 0 });
+                self.regs[r_iter] = Value::from_int32(id as i32);
+            }
+            op::FOR_IN_NEXT => {
+                let r_iter = read_reg(self.ctx, pc)?;
+                let r_val = read_reg(self.ctx, pc)?;
+                let id = self.regs[r_iter].as_int32().ok_or(VmError::TypeError)? as usize;
+                let next = match self.iter_stack.get_mut(id) {
+                    Some(IterState::Keys { keys, idx }) if *idx < keys.len() => {
+                        let v = keys[*idx];
+                        *idx += 1;
+                        Some(v)
+                    }
+                    _ => None,
+                };
+                if let Some(v) = next {
+                    self.regs[r_val] = v;
+                    self.acc = Value::TRUE;
+                } else {
+                    self.acc = Value::FALSE;
+                }
+            }
+            op::FOR_OF_INIT => {
+                let r_iter = read_reg(self.ctx, pc)?;
+                let state = self.for_of_init(self.acc)?;
+                let id = self.iter_stack.len();
+                self.iter_stack.push(state);
+                self.regs[r_iter] = Value::from_int32(id as i32);
+            }
+            op::FOR_OF_NEXT => {
+                let r_iter = read_reg(self.ctx, pc)?;
+                let r_val = read_reg(self.ctx, pc)?;
+                let id = self.regs[r_iter].as_int32().ok_or(VmError::TypeError)? as usize;
+                let next = match self.iter_stack.get(id).cloned() {
+                    Some(IterState::Values { items, idx }) => {
+                        if idx < items.len() {
+                            let v = items[idx];
+                            if let Some(IterState::Values { idx: i, .. }) =
+                                self.iter_stack.get_mut(id)
+                            {
+                                *i += 1;
+                            }
+                            Some(v)
+                        } else {
+                            None
+                        }
+                    }
+                    Some(IterState::Array { obj, idx }) => {
+                        let len = self.ctx.heap.array_len(obj).unwrap_or(0);
+                        if idx < len {
+                            let v = self.ctx.heap.array_get(obj, idx)?;
+                            if let Some(IterState::Array { idx: i, .. }) =
+                                self.iter_stack.get_mut(id)
+                            {
+                                *i += 1;
+                            }
+                            Some(if v.is_hole() { Value::UNDEFINED } else { v })
+                        } else {
+                            None
+                        }
+                    }
+                    Some(IterState::String { str_h, idx }) => {
+                        let ch = self.ctx.heap.flatten_string(str_h)?.char_code_at(idx);
+                        if let Some(u) = ch {
+                            if let Some(IterState::String { idx: i, .. }) =
+                                self.iter_stack.get_mut(id)
+                            {
+                                *i += 1;
+                            }
+                            let st = self
+                                .ctx
+                                .heap
+                                .alloc_string(JsString::from_utf16(&[u]), &vm_roots!(self))?;
+                            Some(Value::from_string(st))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(v) = next {
+                    self.regs[r_val] = v;
+                    self.acc = Value::TRUE;
+                } else {
+                    self.acc = Value::FALSE;
+                }
+            }
+            op::MAKE_CLOSURE => {
+                let child_fn = read_u32w(self.ctx, pc)?;
+                let (name_atom, arity, upvals_desc) = {
+                    let loaded = &self.ctx.modules[s.mod_id as usize];
+                    let fd = &loaded.module.functions()[child_fn as usize];
+                    let name = if fd.name_atom == negu_bytecode::NO_ATOM {
+                        well_known::EMPTY
+                    } else {
+                        loaded.atom_map[fd.name_atom as usize]
+                    };
+                    let uvs = loaded.module.upvalues()[fd.upval_offset as usize
+                        ..(fd.upval_offset + fd.upvalue_count as u32) as usize]
+                        .to_vec();
+                    (name, fd.arity as u8, uvs)
+                };
+                let mut captured = Vec::with_capacity(upvals_desc.len());
+                for u in upvals_desc {
+                    if u.is_local {
+                        captured.push(self.regs[s.reg_base + u.index as usize]);
+                    } else if let Some(cl) = self.frames[s.top].closure {
+                        let uv = match &self.ctx.heap.get_object(cl)?.kind {
+                            ObjectKind::Function(fd) => fd.upvalues[u.index as usize],
+                            _ => Value::UNDEFINED,
+                        };
+                        captured.push(uv);
+                    } else {
+                        captured.push(Value::UNDEFINED);
+                    }
+                }
+                let fn_obj = self.ctx.heap.alloc_function(
+                    Some(self.ctx.intrinsics.function_proto),
+                    name_atom,
+                    arity,
+                    FunctionTarget::Bytecode {
+                        module_id: s.mod_id,
+                        fn_idx: child_fn,
+                    },
+                    captured,
+                    &vm_roots!(self),
+                )?;
+                let proto_obj = self
+                    .ctx
+                    .heap
+                    .alloc_ordinary(Some(self.ctx.intrinsics.object_proto), &vm_roots!(self))?;
+                self.ctx.heap.set_property(
+                    fn_obj,
+                    well_known::PROTOTYPE,
+                    Value::from_object(proto_obj),
+                    &vm_roots!(self),
+                )?;
+                self.acc = Value::from_object(fn_obj);
+            }
+            op::NEW_REGEXP => {
+                let p_idx = read_u32w(self.ctx, pc)? as usize;
+                let f_idx = read_u32w(self.ctx, pc)? as usize;
+                let (pat_units, flags_s) = {
+                    let loaded = &self.ctx.modules[s.mod_id as usize];
+                    let pa = loaded.atom_map[p_idx];
+                    let fa = loaded.atom_map[f_idx];
+                    let pu = self
+                        .ctx
+                        .atoms
+                        .get(pa)
+                        .map(JsString::to_utf16_vec)
+                        .unwrap_or_default();
+                    let fs = self.ctx.atoms.get_utf8_lossy(fa).unwrap_or_default();
+                    (pu, fs)
+                };
+                self.frames[s.top].pc = *pc;
+                self.acc = self.new_regexp_val(&pat_units, &flags_s, s.stop_depth)?;
+                reload_frame = true;
+            }
+            op::CALL_SPREAD | op::CONSTRUCT_SPREAD => {
+                let is_construct = s.opcode == op::CONSTRUCT_SPREAD;
+                let r_callee = read_reg(self.ctx, pc)?;
+                let r_arr = read_reg(self.ctx, pc)?;
+                let callee = self.regs[r_callee];
+                let recv = self.acc;
+                let mut args = Vec::new();
+                if let Some(arr) = self.regs[r_arr].as_object() {
+                    let len = self.ctx.heap.array_len(arr)?;
+                    for i in 0..len {
+                        args.push(self.ctx.heap.array_get(arr, i)?);
+                    }
+                }
+                self.frames[s.top].pc = *pc;
+                self.push_call(callee, recv, &args, is_construct, s.stop_depth)?;
+                reload_frame = true;
+            }
+            _ => {
+                self.frames[s.top].pc = *pc;
+                return Err(VmError::InvalidBytecode);
+            }
+        }
+        Ok(reload_frame)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct StepCtx {
+    opcode: u8,
+    wide: bool,
+    top: usize,
+    mod_id: u32,
+    reg_base: usize,
+    code_start: usize,
+    code_end: usize,
+    stop_depth: usize,
 }

@@ -102,6 +102,7 @@ pub mod op {
     pub const CONSTRUCT_SPREAD: u8 = 0x65;
     pub const SET_PROTO: u8 = 0x66;
     pub const TYPEOF_GLOBAL: u8 = 0x67;
+    pub const NEW_REGEXP: u8 = 0x68;
 
     /// Prefijo que ensancha operandos `r8 -> r16` y `u16 -> u32` en la
     /// instrucción inmediatamente siguiente (estilo V8 Ignition).
@@ -179,6 +180,7 @@ const REG_REG: &[OperandKind] = &[Reg, Reg];
 const REG_ATOM: &[OperandKind] = &[Reg, AtomIdx];
 const CONST: &[OperandKind] = &[ConstIdx];
 const ATOM: &[OperandKind] = &[AtomIdx];
+const ATOM_ATOM: &[OperandKind] = &[AtomIdx, AtomIdx];
 const FN: &[OperandKind] = &[FnIdx];
 const UPVAL: &[OperandKind] = &[UpvalIdx];
 const JMP: &[OperandKind] = &[JumpTarget];
@@ -278,6 +280,7 @@ pub const fn spec(opcode: u8) -> Option<OpSpec> {
         op::CONSTRUCT => ("CONSTRUCT", REG_CNT),
         op::CALL_SPREAD => ("CALL_SPREAD", REG_REG),
         op::CONSTRUCT_SPREAD => ("CONSTRUCT_SPREAD", REG_REG),
+        op::NEW_REGEXP => ("NEW_REGEXP", ATOM_ATOM),
 
         _ => return None,
     };

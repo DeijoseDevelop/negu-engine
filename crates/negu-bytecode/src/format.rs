@@ -10,7 +10,7 @@ use crate::checksum::crc64_xz_with_zero_range;
 
 pub const NBC_MAGIC: [u8; 4] = *b"NEGU";
 pub const NBC_MAJOR: u16 = 1;
-pub const NBC_MINOR: u16 = 0;
+pub const NBC_MINOR: u16 = 1;
 pub const SUPPORTED_FEATURES: u64 = 0;
 
 pub const HEADER_SIZE: usize = 34;
@@ -90,6 +90,7 @@ pub enum Constant {
     Float64(u64),
     String(u32),
     Function(u32),
+    BigInt(u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -231,6 +232,10 @@ pub fn encode(module: &Module) -> Result<Vec<u8>, EncodeError> {
             Constant::Function(fn_idx) => {
                 consts_sec.push(0x06);
                 push_u32(&mut consts_sec, fn_idx);
+            }
+            Constant::BigInt(atom_idx) => {
+                consts_sec.push(0x07);
+                push_u32(&mut consts_sec, atom_idx);
             }
         }
     }

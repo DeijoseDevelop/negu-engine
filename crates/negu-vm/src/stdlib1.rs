@@ -191,8 +191,10 @@ impl Runner<'_> {
                 native::STRING_TRIM_END => self.str_trim_side(this_val, false),
                 native::STRING_LAST_INDEX_OF => self.str_last_index_of(this_val, arg0, arg1),
                 native::STRING_CONCAT => self.str_concat(this_val, args),
-                native::STRING_REPLACE => self.str_replace(this_val, arg0, arg1, false),
-                native::STRING_REPLACE_ALL => self.str_replace(this_val, arg0, arg1, true),
+                native::STRING_REPLACE => self.str_replace(this_val, arg0, arg1, false, stop_depth),
+                native::STRING_REPLACE_ALL => {
+                    self.str_replace(this_val, arg0, arg1, true, stop_depth)
+                }
                 native::STRING_AT => self.str_at(this_val, arg0),
                 native::STRING_CODE_POINT_AT => self.str_code_point_at(this_val, arg0),
                 native::STRING_FROM_CODE_POINT => self.str_from_code_point(args),
@@ -611,6 +613,9 @@ impl Runner<'_> {
             .heap
             .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?;
         for atom in names {
+            if self.ctx.atoms.is_symbol_atom(atom) {
+                continue;
+            }
             let s = self
                 .ctx
                 .atoms
@@ -633,6 +638,9 @@ impl Runner<'_> {
             .heap
             .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?;
         for atom in keys {
+            if self.ctx.atoms.is_symbol_atom(atom) {
+                continue;
+            }
             let val = self.ctx.heap.get_property(obj, atom)?;
             let pair = self
                 .ctx
@@ -1237,7 +1245,16 @@ impl Runner<'_> {
         search: Value,
         replacement: Value,
         all: bool,
+        stop_depth: usize,
     ) -> Result<Value, VmError> {
+        if let Some(re_obj) = search.as_object()
+            && matches!(
+                self.ctx.heap.get_object(re_obj)?.kind,
+                ObjectKind::RegExp { .. }
+            )
+        {
+            return self.str_replace_regexp(this_val, re_obj, replacement, all, stop_depth);
+        }
         let hay = ops::to_string_lossy(&self.ctx.heap, this_val);
         let needle = ops::to_string_lossy(&self.ctx.heap, search);
         let rep = ops::to_string_lossy(&self.ctx.heap, replacement);

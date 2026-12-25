@@ -10,9 +10,11 @@ extern crate alloc;
 pub mod array;
 pub mod error;
 pub mod json;
+pub mod layer2;
 pub mod math;
 pub mod number;
 pub mod object;
+pub mod regexp;
 pub mod string;
 
 use alloc::vec::Vec;
@@ -186,6 +188,114 @@ pub mod native {
     pub const FN_CALL: NativeFnId = NativeFnId(110);
     pub const FN_APPLY: NativeFnId = NativeFnId(111);
     pub const FN_BIND: NativeFnId = NativeFnId(112);
+
+    // Capa 2 (`ADR-0022`)
+    pub const OBJECT_GET_OWN_PROP_SYMBOLS: NativeFnId = NativeFnId(200);
+    pub const STRING_MATCH: NativeFnId = NativeFnId(201);
+    pub const STRING_SEARCH: NativeFnId = NativeFnId(202);
+
+    pub const SYMBOL_CTOR: NativeFnId = NativeFnId(210);
+    pub const SYMBOL_FOR: NativeFnId = NativeFnId(211);
+    pub const SYMBOL_KEY_FOR: NativeFnId = NativeFnId(212);
+    pub const SYMBOL_TO_STRING: NativeFnId = NativeFnId(213);
+    pub const SYMBOL_VALUE_OF: NativeFnId = NativeFnId(214);
+
+    pub const MAP_CTOR: NativeFnId = NativeFnId(220);
+    pub const MAP_GET: NativeFnId = NativeFnId(221);
+    pub const MAP_SET: NativeFnId = NativeFnId(222);
+    pub const MAP_HAS: NativeFnId = NativeFnId(223);
+    pub const MAP_DELETE: NativeFnId = NativeFnId(224);
+    pub const MAP_CLEAR: NativeFnId = NativeFnId(225);
+    pub const MAP_SIZE: NativeFnId = NativeFnId(226);
+    pub const MAP_FOR_EACH: NativeFnId = NativeFnId(227);
+    pub const MAP_KEYS: NativeFnId = NativeFnId(228);
+    pub const MAP_VALUES: NativeFnId = NativeFnId(229);
+    pub const MAP_ENTRIES: NativeFnId = NativeFnId(230);
+
+    pub const SET_CTOR: NativeFnId = NativeFnId(231);
+    pub const SET_ADD: NativeFnId = NativeFnId(232);
+    pub const SET_HAS: NativeFnId = NativeFnId(233);
+    pub const SET_DELETE: NativeFnId = NativeFnId(234);
+    pub const SET_CLEAR: NativeFnId = NativeFnId(235);
+    pub const SET_SIZE: NativeFnId = NativeFnId(236);
+    pub const SET_FOR_EACH: NativeFnId = NativeFnId(237);
+    pub const SET_VALUES: NativeFnId = NativeFnId(238);
+    pub const SET_ENTRIES: NativeFnId = NativeFnId(239);
+
+    pub const WEAK_MAP_CTOR: NativeFnId = NativeFnId(240);
+    pub const WEAK_MAP_GET: NativeFnId = NativeFnId(241);
+    pub const WEAK_MAP_SET: NativeFnId = NativeFnId(242);
+    pub const WEAK_MAP_HAS: NativeFnId = NativeFnId(243);
+    pub const WEAK_MAP_DELETE: NativeFnId = NativeFnId(244);
+
+    pub const WEAK_SET_CTOR: NativeFnId = NativeFnId(245);
+    pub const WEAK_SET_ADD: NativeFnId = NativeFnId(246);
+    pub const WEAK_SET_HAS: NativeFnId = NativeFnId(247);
+    pub const WEAK_SET_DELETE: NativeFnId = NativeFnId(248);
+
+    pub const BIGINT_CTOR: NativeFnId = NativeFnId(250);
+    pub const BIGINT_AS_INT_N: NativeFnId = NativeFnId(251);
+    pub const BIGINT_AS_UINT_N: NativeFnId = NativeFnId(252);
+    pub const BIGINT_TO_STRING: NativeFnId = NativeFnId(253);
+    pub const BIGINT_VALUE_OF: NativeFnId = NativeFnId(254);
+
+    pub const ARRAY_BUFFER_CTOR: NativeFnId = NativeFnId(260);
+    pub const ARRAY_BUFFER_IS_VIEW: NativeFnId = NativeFnId(261);
+    pub const ARRAY_BUFFER_BYTE_LEN: NativeFnId = NativeFnId(262);
+    pub const ARRAY_BUFFER_SLICE: NativeFnId = NativeFnId(263);
+
+    pub const DATA_VIEW_CTOR: NativeFnId = NativeFnId(265);
+    pub const VIEW_BYTE_LENGTH: NativeFnId = NativeFnId(266);
+    pub const VIEW_BYTE_OFFSET: NativeFnId = NativeFnId(267);
+    pub const VIEW_BUFFER: NativeFnId = NativeFnId(268);
+    pub const DV_GET_I8: NativeFnId = NativeFnId(270);
+    pub const DV_SET_I8: NativeFnId = NativeFnId(271);
+    pub const DV_GET_U8: NativeFnId = NativeFnId(272);
+    pub const DV_SET_U8: NativeFnId = NativeFnId(273);
+    pub const DV_GET_I16: NativeFnId = NativeFnId(274);
+    pub const DV_SET_I16: NativeFnId = NativeFnId(275);
+    pub const DV_GET_U16: NativeFnId = NativeFnId(276);
+    pub const DV_SET_U16: NativeFnId = NativeFnId(277);
+    pub const DV_GET_I32: NativeFnId = NativeFnId(278);
+    pub const DV_SET_I32: NativeFnId = NativeFnId(279);
+    pub const DV_GET_U32: NativeFnId = NativeFnId(280);
+    pub const DV_SET_U32: NativeFnId = NativeFnId(281);
+    pub const DV_GET_F32: NativeFnId = NativeFnId(282);
+    pub const DV_SET_F32: NativeFnId = NativeFnId(283);
+    pub const DV_GET_F64: NativeFnId = NativeFnId(284);
+    pub const DV_SET_F64: NativeFnId = NativeFnId(285);
+
+    pub const TYPED_ARRAY_CTOR_BASE: u16 = 290;
+    pub const TA_LENGTH: NativeFnId = NativeFnId(300);
+    pub const TA_SUBARRAY: NativeFnId = NativeFnId(301);
+    pub const TA_SLICE: NativeFnId = NativeFnId(302);
+    pub const TA_SET: NativeFnId = NativeFnId(303);
+    pub const TA_FILL: NativeFnId = NativeFnId(304);
+    pub const TA_AT: NativeFnId = NativeFnId(305);
+
+    pub const PROXY_CTOR: NativeFnId = NativeFnId(310);
+    pub const PROXY_REVOCABLE: NativeFnId = NativeFnId(311);
+
+    pub const REFLECT_GET: NativeFnId = NativeFnId(320);
+    pub const REFLECT_SET: NativeFnId = NativeFnId(321);
+    pub const REFLECT_HAS: NativeFnId = NativeFnId(322);
+    pub const REFLECT_DELETE: NativeFnId = NativeFnId(323);
+    pub const REFLECT_OWN_KEYS: NativeFnId = NativeFnId(324);
+    pub const REFLECT_GET_OWN_PROP_DESC: NativeFnId = NativeFnId(325);
+    pub const REFLECT_DEFINE_PROPERTY: NativeFnId = NativeFnId(326);
+    pub const REFLECT_GET_PROTO: NativeFnId = NativeFnId(327);
+    pub const REFLECT_SET_PROTO: NativeFnId = NativeFnId(328);
+    pub const REFLECT_IS_EXTENSIBLE: NativeFnId = NativeFnId(329);
+    pub const REFLECT_PREVENT_EXT: NativeFnId = NativeFnId(330);
+    pub const REFLECT_APPLY: NativeFnId = NativeFnId(331);
+    pub const REFLECT_CONSTRUCT: NativeFnId = NativeFnId(332);
+
+    pub const REGEXP_CTOR: NativeFnId = NativeFnId(340);
+    pub const REGEXP_TEST: NativeFnId = NativeFnId(341);
+    pub const REGEXP_EXEC: NativeFnId = NativeFnId(342);
+    pub const REGEXP_TO_STRING: NativeFnId = NativeFnId(343);
+    pub const REGEXP_SOURCE: NativeFnId = NativeFnId(344);
+    pub const REGEXP_FLAGS: NativeFnId = NativeFnId(345);
 }
 
 /// Handles raíz de todos los prototipos, constructores y el objeto global base
@@ -206,6 +316,18 @@ pub struct Intrinsics {
     pub reference_error_proto: ObjectHandle,
     pub math_obj: ObjectHandle,
     pub json_obj: ObjectHandle,
+    // Capa 2 (`ADR-0022`)
+    pub symbol_proto: ObjectHandle,
+    pub map_proto: ObjectHandle,
+    pub set_proto: ObjectHandle,
+    pub weak_map_proto: ObjectHandle,
+    pub weak_set_proto: ObjectHandle,
+    pub bigint_proto: ObjectHandle,
+    pub array_buffer_proto: ObjectHandle,
+    pub data_view_proto: ObjectHandle,
+    pub typed_array_base_proto: ObjectHandle,
+    pub typed_array_protos: [ObjectHandle; 9],
+    pub regexp_proto: ObjectHandle,
 }
 
 impl TraceRoots for Intrinsics {
@@ -224,6 +346,19 @@ impl TraceRoots for Intrinsics {
         tracer.mark_object(self.reference_error_proto);
         tracer.mark_object(self.math_obj);
         tracer.mark_object(self.json_obj);
+        tracer.mark_object(self.symbol_proto);
+        tracer.mark_object(self.map_proto);
+        tracer.mark_object(self.set_proto);
+        tracer.mark_object(self.weak_map_proto);
+        tracer.mark_object(self.weak_set_proto);
+        tracer.mark_object(self.bigint_proto);
+        tracer.mark_object(self.array_buffer_proto);
+        tracer.mark_object(self.data_view_proto);
+        tracer.mark_object(self.typed_array_base_proto);
+        for &p in &self.typed_array_protos {
+            tracer.mark_object(p);
+        }
+        tracer.mark_object(self.regexp_proto);
     }
 }
 
@@ -271,8 +406,29 @@ pub fn bootstrap(heap: &mut Heap, atoms: &mut AtomTable) -> Result<Intrinsics, G
     let math_obj = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
     let json_obj = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
     let global_obj = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
+    let symbol_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
+    let map_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
+    let set_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
+    let weak_map_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
+    let weak_set_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
+    let bigint_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
+    let array_buffer_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
+    let data_view_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
+    let typed_array_base_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
+    let typed_array_protos = [
+        heap.alloc_ordinary(Some(typed_array_base_proto), &empty_roots)?,
+        heap.alloc_ordinary(Some(typed_array_base_proto), &empty_roots)?,
+        heap.alloc_ordinary(Some(typed_array_base_proto), &empty_roots)?,
+        heap.alloc_ordinary(Some(typed_array_base_proto), &empty_roots)?,
+        heap.alloc_ordinary(Some(typed_array_base_proto), &empty_roots)?,
+        heap.alloc_ordinary(Some(typed_array_base_proto), &empty_roots)?,
+        heap.alloc_ordinary(Some(typed_array_base_proto), &empty_roots)?,
+        heap.alloc_ordinary(Some(typed_array_base_proto), &empty_roots)?,
+        heap.alloc_ordinary(Some(typed_array_base_proto), &empty_roots)?,
+    ];
+    let regexp_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
 
-    let intrinsics = Intrinsics {
+    let mut intrinsics = Intrinsics {
         global_obj,
         object_proto,
         function_proto,
@@ -287,6 +443,17 @@ pub fn bootstrap(heap: &mut Heap, atoms: &mut AtomTable) -> Result<Intrinsics, G
         reference_error_proto,
         math_obj,
         json_obj,
+        symbol_proto,
+        map_proto,
+        set_proto,
+        weak_map_proto,
+        weak_set_proto,
+        bigint_proto,
+        array_buffer_proto,
+        data_view_proto,
+        typed_array_base_proto,
+        typed_array_protos,
+        regexp_proto,
     };
 
     // Globales básicas.
@@ -879,6 +1046,8 @@ pub fn bootstrap(heap: &mut Heap, atoms: &mut AtomTable) -> Result<Intrinsics, G
         native::ERROR_TO_STRING,
         0,
     )?;
+
+    layer2::bootstrap_layer2(heap, atoms, &mut intrinsics)?;
 
     Ok(intrinsics)
 }

@@ -36,6 +36,9 @@ pub fn keys(
     let key_atoms = heap.own_enumerable_keys(obj)?;
     let arr = heap.alloc_array(Some(intrinsics.array_proto), roots)?;
     for atom in key_atoms {
+        if atoms.is_symbol_atom(atom) {
+            continue;
+        }
         let s = atoms.get(atom).cloned().ok_or(BuiltinError::Throw(
             JsErrorKind::TypeError,
             "átomo inválido",
@@ -48,6 +51,7 @@ pub fn keys(
 
 pub fn values(
     heap: &mut Heap,
+    atoms: &AtomTable,
     intrinsics: &Intrinsics,
     obj: ObjectHandle,
     roots: &dyn TraceRoots,
@@ -55,6 +59,9 @@ pub fn values(
     let key_atoms = heap.own_enumerable_keys(obj)?;
     let arr = heap.alloc_array(Some(intrinsics.array_proto), roots)?;
     for atom in key_atoms {
+        if atoms.is_symbol_atom(atom) {
+            continue;
+        }
         let val = heap
             .get_own_property(obj, atom)?
             .unwrap_or(Value::UNDEFINED);

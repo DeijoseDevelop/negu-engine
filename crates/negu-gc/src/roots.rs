@@ -3,7 +3,7 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
-use negu_runtime::{ObjectHandle, StringHandle, Value};
+use negu_runtime::{BigIntHandle, ObjectHandle, StringHandle, Value};
 
 /// Marca de alcance sobre `RootStack` para proteger temporales a través de
 /// puntos de asignación sin requerir `unsafe` ni lifetimes complejos.
@@ -82,6 +82,7 @@ pub struct Tracer<'a> {
     pub(crate) str_worklist: &'a mut Vec<StringHandle>,
     pub(crate) obj_marks: &'a mut [bool],
     pub(crate) str_marks: &'a mut [bool],
+    pub(crate) bigint_marks: &'a mut [bool],
 }
 
 impl<'a> Tracer<'a> {
@@ -91,6 +92,16 @@ impl<'a> Tracer<'a> {
             self.mark_object(h);
         } else if let Some(s) = value.as_string() {
             self.mark_string(s);
+        } else if let Some(b) = value.as_bigint() {
+            self.mark_bigint(b);
+        }
+    }
+
+    #[inline]
+    pub fn mark_bigint(&mut self, handle: BigIntHandle) {
+        let idx = handle.0 as usize;
+        if let Some(flag) = self.bigint_marks.get_mut(idx) {
+            *flag = true;
         }
     }
 

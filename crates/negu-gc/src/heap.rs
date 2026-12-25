@@ -10,18 +10,60 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use negu_runtime::{
-    AtomId, INLINE_SLOTS, JsErrorKind, JsString, ObjectHandle, PropertyAttrs, ShapeId, ShapeTable,
-    StringHandle, Value,
+    AtomId, BigIntHandle, INLINE_SLOTS, JsBigInt, JsErrorKind, JsString, ObjectHandle,
+    PropertyAttrs, ShapeId, ShapeTable, StringHandle, Value,
 };
 
 use crate::roots::{TraceRoots, Tracer};
 
 const OBJECT_HEADER_BYTES: usize = 64;
 const STRING_HEADER_BYTES: usize = 24;
+const BIGINT_HEADER_BYTES: usize = 24;
 const CONS_NODE_BYTES: usize = 24;
 const CONS_MIN_LEN: usize = 32;
 const SPARSE_ARRAY_MIN_LEN: usize = 1024;
 const SPARSE_ARRAY_ENTRY_BYTES: usize = 24;
+
+/// Tipo elemental de una vista `TypedArray` (capa 2, `ADR-0022`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TypedArrayKind {
+    Int8,
+    Uint8,
+    Uint8Clamped,
+    Int16,
+    Uint16,
+    Int32,
+    Uint32,
+    Float32,
+    Float64,
+}
+
+impl TypedArrayKind {
+    #[inline]
+    pub const fn byte_width(self) -> usize {
+        match self {
+            Self::Int8 | Self::Uint8 | Self::Uint8Clamped => 1,
+            Self::Int16 | Self::Uint16 => 2,
+            Self::Int32 | Self::Uint32 | Self::Float32 => 4,
+            Self::Float64 => 8,
+        }
+    }
+
+    #[inline]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Int8 => "Int8Array",
+            Self::Uint8 => "Uint8Array",
+            Self::Uint8Clamped => "Uint8ClampedArray",
+            Self::Int16 => "Int16Array",
+            Self::Uint16 => "Uint16Array",
+            Self::Int32 => "Int32Array",
+            Self::Uint32 => "Uint32Array",
+            Self::Float32 => "Float32Array",
+            Self::Float64 => "Float64Array",
+        }
+    }
+}
 
 /// Entrada de cadena administrada: plana (`Flat`) o nodo rope diferido (`Cons`)
 /// para concatenación `O(1)` y aplanado iterativo en `ADR-0020`.
@@ -395,6 +437,63 @@ pub enum ObjectKind {
         getter: Option<Value>,
         setter: Option<Value>,
     },
+    /// Colecciones `Map`/`Set` con orden de inserción (`SameValueZero`, `ADR-0022`).
+    Map(Vec<(Value, Value)>),
+    Set(Vec<Value>),
+    /// Colecciones débiles rastreadas mediante ephemerons en `Heap::collect`.
+    WeakMap(Vec<(ObjectHandle, Value)>),
+    WeakSet(Vec<ObjectHandle>),
+    /// Búfer binario contiguo y vistas tipadas (`ADR-0022`).
+    ArrayBuffer(Vec<u8>),
+    TypedArray {
+        buffer: ObjectHandle,
+        kind: TypedArrayKind,
+        byte_offset: usize,
+        length: usize,
+    },
+    DataView {
+        buffer: ObjectHandle,
+        byte_offset: usize,
+        byte_length: usize,
+    },
+    /// Objeto `Proxy` con traps en `handler` (`ADR-0022`).
+    Proxy {
+        target: ObjectHandle,
+        handler: ObjectHandle,
+        revoked: bool,
+    },
+    /// Expresión regular compilada bajo demanda en `negu-builtins::regexp`.
+    RegExp {
+        pattern: StringHandle,
+        flags: StringHandle,
+        last_index: usize,
+    },
+}
+
+fn object_extra_bytes(kind: &ObjectKind) -> usize {
+    match kind {
+        ObjectKind::Ordinary
+        | ObjectKind::Error(_)
+        | ObjectKind::Upvalue(_)
+        | ObjectKind::PrimitiveWrapper(_)
+        | ObjectKind::Accessor { .. }
+        | ObjectKind::TypedArray { .. }
+        | ObjectKind::DataView { .. }
+        | ObjectKind::Proxy { .. }
+        | ObjectKind::RegExp { .. } => 0,
+        ObjectKind::Array(arr) => arr.byte_len(),
+        ObjectKind::Function(f) => f.upvalues.len() * core::mem::size_of::<Value>(),
+        ObjectKind::BoundFunction { bound_args, .. } => {
+            bound_args.len() * core::mem::size_of::<Value>()
+        }
+        ObjectKind::Map(entries) => entries.len() * (core::mem::size_of::<Value>() * 2),
+        ObjectKind::Set(values) => values.len() * core::mem::size_of::<Value>(),
+        ObjectKind::WeakMap(entries) => {
+            entries.len() * (core::mem::size_of::<ObjectHandle>() + core::mem::size_of::<Value>())
+        }
+        ObjectKind::WeakSet(keys) => keys.len() * core::mem::size_of::<ObjectHandle>(),
+        ObjectKind::ArrayBuffer(bytes) => bytes.len(),
+    }
 }
 
 #[derive(Debug)]
@@ -476,10 +575,13 @@ pub struct Heap {
     pub shapes: ShapeTable,
     objects: Vec<HandleSlot<HeapObject>>,
     strings: Vec<HandleSlot<StringEntry>>,
+    bigints: Vec<HandleSlot<JsBigInt>>,
     free_obj_head: u32,
     free_str_head: u32,
+    free_bigint_head: u32,
     live_objects: usize,
     live_strings: usize,
+    live_bigints: usize,
     allocated_bytes: usize,
     peak_bytes: usize,
     next_gc_threshold: usize,
@@ -496,10 +598,13 @@ impl Heap {
             shapes: ShapeTable::new(),
             objects: Vec::new(),
             strings: Vec::new(),
+            bigints: Vec::new(),
             free_obj_head: FREE_END,
             free_str_head: FREE_END,
+            free_bigint_head: FREE_END,
             live_objects: 0,
             live_strings: 0,
+            live_bigints: 0,
             allocated_bytes: 0,
             peak_bytes: 0,
             collections: 0,
@@ -605,12 +710,7 @@ impl Heap {
         kind: ObjectKind,
         roots: &dyn TraceRoots,
     ) -> Result<ObjectHandle, GcError> {
-        let extra = match &kind {
-            ObjectKind::Array(arr) => arr.byte_len(),
-            ObjectKind::Function(f) => f.upvalues.len() * core::mem::size_of::<Value>(),
-            _ => 0,
-        };
-        let size = OBJECT_HEADER_BYTES.saturating_add(extra);
+        let size = OBJECT_HEADER_BYTES.saturating_add(object_extra_bytes(&kind));
         self.charge_bytes(size, roots)?;
         let shape = if let Some(proto) = prototype {
             if let Some(HandleSlot::Occupied(p)) = self.objects.get_mut(proto.0 as usize) {
@@ -627,6 +727,180 @@ impl Heap {
                 Err(e)
             }
         }
+    }
+
+    pub fn alloc_bigint(
+        &mut self,
+        value: JsBigInt,
+        roots: &dyn TraceRoots,
+    ) -> Result<BigIntHandle, GcError> {
+        let size = BIGINT_HEADER_BYTES.saturating_add(value.byte_len());
+        self.charge_bytes(size, roots)?;
+        let res = if self.free_bigint_head != FREE_END {
+            let idx = self.free_bigint_head as usize;
+            let next = match &self.bigints[idx] {
+                HandleSlot::Free(next) => *next,
+                HandleSlot::Occupied(_) => {
+                    self.allocated_bytes = self.allocated_bytes.saturating_sub(size);
+                    return Err(GcError::InvalidHandle);
+                }
+            };
+            self.bigints[idx] = HandleSlot::Occupied(value);
+            self.free_bigint_head = next;
+            self.live_bigints += 1;
+            Ok(BigIntHandle(idx as u32))
+        } else {
+            let idx =
+                u32::try_from(self.bigints.len()).map_err(|_| GcError::HandleTableExhausted)?;
+            self.bigints
+                .try_reserve(1)
+                .map_err(|_| GcError::OutOfMemory)?;
+            self.bigints.push(HandleSlot::Occupied(value));
+            self.live_bigints += 1;
+            Ok(BigIntHandle(idx))
+        };
+        if res.is_err() {
+            self.allocated_bytes = self.allocated_bytes.saturating_sub(size);
+        }
+        res
+    }
+
+    #[inline]
+    pub fn get_bigint(&self, handle: BigIntHandle) -> Result<&JsBigInt, GcError> {
+        match self.bigints.get(handle.0 as usize) {
+            Some(HandleSlot::Occupied(b)) => Ok(b),
+            _ => Err(GcError::InvalidHandle),
+        }
+    }
+
+    pub fn alloc_map(
+        &mut self,
+        prototype: Option<ObjectHandle>,
+        roots: &dyn TraceRoots,
+    ) -> Result<ObjectHandle, GcError> {
+        self.alloc_object(prototype, ObjectKind::Map(Vec::new()), roots)
+    }
+
+    pub fn alloc_set(
+        &mut self,
+        prototype: Option<ObjectHandle>,
+        roots: &dyn TraceRoots,
+    ) -> Result<ObjectHandle, GcError> {
+        self.alloc_object(prototype, ObjectKind::Set(Vec::new()), roots)
+    }
+
+    pub fn alloc_weak_map(
+        &mut self,
+        prototype: Option<ObjectHandle>,
+        roots: &dyn TraceRoots,
+    ) -> Result<ObjectHandle, GcError> {
+        self.alloc_object(prototype, ObjectKind::WeakMap(Vec::new()), roots)
+    }
+
+    pub fn alloc_weak_set(
+        &mut self,
+        prototype: Option<ObjectHandle>,
+        roots: &dyn TraceRoots,
+    ) -> Result<ObjectHandle, GcError> {
+        self.alloc_object(prototype, ObjectKind::WeakSet(Vec::new()), roots)
+    }
+
+    pub fn alloc_array_buffer(
+        &mut self,
+        prototype: Option<ObjectHandle>,
+        byte_len: usize,
+        roots: &dyn TraceRoots,
+    ) -> Result<ObjectHandle, GcError> {
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(byte_len)
+            .map_err(|_| GcError::OutOfMemory)?;
+        buf.resize(byte_len, 0);
+        self.alloc_object(prototype, ObjectKind::ArrayBuffer(buf), roots)
+    }
+
+    pub fn alloc_typed_array(
+        &mut self,
+        prototype: Option<ObjectHandle>,
+        buffer: ObjectHandle,
+        kind: TypedArrayKind,
+        byte_offset: usize,
+        length: usize,
+        roots: &dyn TraceRoots,
+    ) -> Result<ObjectHandle, GcError> {
+        self.alloc_object(
+            prototype,
+            ObjectKind::TypedArray {
+                buffer,
+                kind,
+                byte_offset,
+                length,
+            },
+            roots,
+        )
+    }
+
+    pub fn alloc_data_view(
+        &mut self,
+        prototype: Option<ObjectHandle>,
+        buffer: ObjectHandle,
+        byte_offset: usize,
+        byte_length: usize,
+        roots: &dyn TraceRoots,
+    ) -> Result<ObjectHandle, GcError> {
+        self.alloc_object(
+            prototype,
+            ObjectKind::DataView {
+                buffer,
+                byte_offset,
+                byte_length,
+            },
+            roots,
+        )
+    }
+
+    pub fn alloc_proxy(
+        &mut self,
+        target: ObjectHandle,
+        handler: ObjectHandle,
+        roots: &dyn TraceRoots,
+    ) -> Result<ObjectHandle, GcError> {
+        self.alloc_object(
+            None,
+            ObjectKind::Proxy {
+                target,
+                handler,
+                revoked: false,
+            },
+            roots,
+        )
+    }
+
+    pub fn alloc_regexp(
+        &mut self,
+        prototype: Option<ObjectHandle>,
+        pattern: StringHandle,
+        flags: StringHandle,
+        roots: &dyn TraceRoots,
+    ) -> Result<ObjectHandle, GcError> {
+        self.alloc_object(
+            prototype,
+            ObjectKind::RegExp {
+                pattern,
+                flags,
+                last_index: 0,
+            },
+            roots,
+        )
+    }
+
+    /// Ajusta la contabilidad de bytes tras mutar internamente colecciones como
+    /// `Map`/`Set`/`WeakMap`/`WeakSet`.
+    pub fn charge_dynamic_bytes(
+        &mut self,
+        additional: usize,
+        roots: &dyn TraceRoots,
+    ) -> Result<(), GcError> {
+        self.charge_bytes(additional, roots)
     }
 
     pub fn alloc_ordinary(
@@ -1405,13 +1679,16 @@ impl Heap {
         Ok(())
     }
 
-    /// Ejecuta un ciclo completo de Mark-and-Sweep preciso e iterativo.
+    /// Ejecuta un ciclo completo de Mark-and-Sweep preciso, iterativo y con
+    /// punto fijo de ephemerons para `WeakMap`/`WeakSet` (`ADR-0009`, `ADR-0022`).
     pub fn collect(&mut self, roots: &dyn TraceRoots) -> usize {
         let before_bytes = self.allocated_bytes;
         let mut obj_marks = vec![false; self.objects.len()];
         let mut str_marks = vec![false; self.strings.len()];
+        let mut bigint_marks = vec![false; self.bigints.len()];
         let mut worklist = Vec::new();
         let mut str_worklist = Vec::new();
+        let mut live_weak_maps: Vec<ObjectHandle> = Vec::new();
 
         {
             let mut tracer = Tracer {
@@ -1419,128 +1696,199 @@ impl Heap {
                 str_worklist: &mut str_worklist,
                 obj_marks: &mut obj_marks,
                 str_marks: &mut str_marks,
+                bigint_marks: &mut bigint_marks,
             };
             roots.trace(&mut tracer);
         }
 
-        // Fase Mark iterativa (objetos y nodos rope sin recursión nativa).
-        while !worklist.is_empty() || !str_worklist.is_empty() {
-            while let Some(handle) = worklist.pop() {
-                let Some(HandleSlot::Occupied(obj)) = self.objects.get(handle.0 as usize) else {
-                    continue;
-                };
-                let mut tracer = Tracer {
-                    obj_worklist: &mut worklist,
-                    str_worklist: &mut str_worklist,
-                    obj_marks: &mut obj_marks,
-                    str_marks: &mut str_marks,
-                };
-                if let Some(shape) = self.shapes.get(obj.shape)
-                    && let Some(proto) = shape.prototype
-                {
-                    tracer.mark_object(proto);
-                }
-                for &slot in &obj.inline_slots {
-                    tracer.mark_value(slot);
-                }
-                if let Some(ov) = &obj.overflow {
-                    for &slot in ov.iter() {
+        // Bucle externo de punto fijo para ephemerons: mientras una clave `k`
+        // de un `WeakMap` vivo esté marcada, su valor `v` se vuelve alcanzable.
+        loop {
+            while !worklist.is_empty() || !str_worklist.is_empty() {
+                while let Some(handle) = worklist.pop() {
+                    let Some(HandleSlot::Occupied(obj)) = self.objects.get(handle.0 as usize)
+                    else {
+                        continue;
+                    };
+                    let mut tracer = Tracer {
+                        obj_worklist: &mut worklist,
+                        str_worklist: &mut str_worklist,
+                        obj_marks: &mut obj_marks,
+                        str_marks: &mut str_marks,
+                        bigint_marks: &mut bigint_marks,
+                    };
+                    if let Some(shape) = self.shapes.get(obj.shape)
+                        && let Some(proto) = shape.prototype
+                    {
+                        tracer.mark_object(proto);
+                    }
+                    for &slot in &obj.inline_slots {
                         tracer.mark_value(slot);
                     }
+                    if let Some(ov) = &obj.overflow {
+                        for &slot in ov.iter() {
+                            tracer.mark_value(slot);
+                        }
+                    }
+                    match &obj.kind {
+                        ObjectKind::Ordinary | ObjectKind::ArrayBuffer(_) => {}
+                        ObjectKind::Array(ArrayStorage::UnboxedI32(_)) => {}
+                        ObjectKind::Array(ArrayStorage::Compact64(vals)) => {
+                            for &v in vals {
+                                tracer.mark_value(v);
+                            }
+                        }
+                        ObjectKind::Array(ArrayStorage::Sparse { entries, .. }) => {
+                            for &v in entries.values() {
+                                tracer.mark_value(v);
+                            }
+                        }
+                        ObjectKind::Function(func) => {
+                            for &v in &func.upvalues {
+                                tracer.mark_value(v);
+                            }
+                        }
+                        ObjectKind::Error(err) => {
+                            tracer.mark_string(err.message);
+                        }
+                        ObjectKind::Upvalue(v) | ObjectKind::PrimitiveWrapper(v) => {
+                            tracer.mark_value(*v);
+                        }
+                        ObjectKind::BoundFunction {
+                            target,
+                            this_arg,
+                            bound_args,
+                        } => {
+                            tracer.mark_object(*target);
+                            tracer.mark_value(*this_arg);
+                            for &a in bound_args {
+                                tracer.mark_value(a);
+                            }
+                        }
+                        ObjectKind::Accessor { getter, setter } => {
+                            if let Some(g) = getter {
+                                tracer.mark_value(*g);
+                            }
+                            if let Some(s) = setter {
+                                tracer.mark_value(*s);
+                            }
+                        }
+                        ObjectKind::Map(entries) => {
+                            for &(k, v) in entries {
+                                tracer.mark_value(k);
+                                tracer.mark_value(v);
+                            }
+                        }
+                        ObjectKind::Set(values) => {
+                            for &v in values {
+                                tracer.mark_value(v);
+                            }
+                        }
+                        ObjectKind::WeakMap(_) => {
+                            live_weak_maps.push(handle);
+                        }
+                        ObjectKind::WeakSet(_) => {
+                            // Las claves débiles no mantienen vivos los objetos.
+                        }
+                        ObjectKind::TypedArray { buffer, .. }
+                        | ObjectKind::DataView { buffer, .. } => {
+                            tracer.mark_object(*buffer);
+                        }
+                        ObjectKind::Proxy {
+                            target,
+                            handler,
+                            revoked,
+                        } => {
+                            if !*revoked {
+                                tracer.mark_object(*target);
+                                tracer.mark_object(*handler);
+                            }
+                        }
+                        ObjectKind::RegExp { pattern, flags, .. } => {
+                            tracer.mark_string(*pattern);
+                            tracer.mark_string(*flags);
+                        }
+                    }
                 }
-                match &obj.kind {
-                    ObjectKind::Ordinary => {}
-                    ObjectKind::Array(ArrayStorage::UnboxedI32(_)) => {}
-                    ObjectKind::Array(ArrayStorage::Compact64(vals)) => {
-                        for &v in vals {
-                            tracer.mark_value(v);
+                while let Some(sh) = str_worklist.pop() {
+                    if let Some(HandleSlot::Occupied(StringEntry::Cons { left, right, .. })) =
+                        self.strings.get(sh.0 as usize)
+                    {
+                        let (l, r) = (*left, *right);
+                        let l_idx = l.0 as usize;
+                        if let Some(flag) = str_marks.get_mut(l_idx)
+                            && !*flag
+                        {
+                            *flag = true;
+                            str_worklist.push(l);
                         }
-                    }
-                    ObjectKind::Array(ArrayStorage::Sparse { entries, .. }) => {
-                        for &v in entries.values() {
-                            tracer.mark_value(v);
-                        }
-                    }
-                    ObjectKind::Function(func) => {
-                        for &v in &func.upvalues {
-                            tracer.mark_value(v);
-                        }
-                    }
-                    ObjectKind::Error(err) => {
-                        tracer.mark_string(err.message);
-                    }
-                    ObjectKind::Upvalue(v) | ObjectKind::PrimitiveWrapper(v) => {
-                        tracer.mark_value(*v);
-                    }
-                    ObjectKind::BoundFunction {
-                        target,
-                        this_arg,
-                        bound_args,
-                    } => {
-                        tracer.mark_object(*target);
-                        tracer.mark_value(*this_arg);
-                        for &a in bound_args {
-                            tracer.mark_value(a);
-                        }
-                    }
-                    ObjectKind::Accessor { getter, setter } => {
-                        if let Some(g) = getter {
-                            tracer.mark_value(*g);
-                        }
-                        if let Some(s) = setter {
-                            tracer.mark_value(*s);
+                        let r_idx = r.0 as usize;
+                        if let Some(flag) = str_marks.get_mut(r_idx)
+                            && !*flag
+                        {
+                            *flag = true;
+                            str_worklist.push(r);
                         }
                     }
                 }
             }
-            while let Some(sh) = str_worklist.pop() {
-                if let Some(HandleSlot::Occupied(StringEntry::Cons { left, right, .. })) =
-                    self.strings.get(sh.0 as usize)
-                {
-                    let (l, r) = (*left, *right);
-                    let l_idx = l.0 as usize;
-                    if let Some(flag) = str_marks.get_mut(l_idx)
-                        && !*flag
-                    {
-                        *flag = true;
-                        str_worklist.push(l);
-                    }
-                    let r_idx = r.0 as usize;
-                    if let Some(flag) = str_marks.get_mut(r_idx)
-                        && !*flag
-                    {
-                        *flag = true;
-                        str_worklist.push(r);
+
+            let mut discovered = false;
+            for &wm_handle in &live_weak_maps {
+                let Some(HandleSlot::Occupied(obj)) = self.objects.get(wm_handle.0 as usize) else {
+                    continue;
+                };
+                if let ObjectKind::WeakMap(entries) = &obj.kind {
+                    for &(k, v) in entries {
+                        if obj_marks.get(k.0 as usize).copied().unwrap_or(false) {
+                            let prev_w = worklist.len();
+                            let prev_s = str_worklist.len();
+                            let mut tracer = Tracer {
+                                obj_worklist: &mut worklist,
+                                str_worklist: &mut str_worklist,
+                                obj_marks: &mut obj_marks,
+                                str_marks: &mut str_marks,
+                                bigint_marks: &mut bigint_marks,
+                            };
+                            tracer.mark_value(v);
+                            if worklist.len() > prev_w || str_worklist.len() > prev_s {
+                                discovered = true;
+                            }
+                        }
                     }
                 }
+            }
+            if !discovered {
+                break;
             }
         }
 
-        // Fase Sweep: recicla handles muertos en la free-list y recalcula bytes.
+        // Fase Sweep: poda entradas débiles con claves muertas, recicla handles
+        // y recalcula bytes vivos.
         let mut live_bytes = 0usize;
         let mut live_objs = 0usize;
         for (idx, slot) in self.objects.iter_mut().enumerate() {
             if let HandleSlot::Occupied(obj) = slot {
                 if obj_marks[idx] {
                     live_objs += 1;
-                    let extra = match &obj.kind {
-                        ObjectKind::Ordinary
-                        | ObjectKind::Error(_)
-                        | ObjectKind::Upvalue(_)
-                        | ObjectKind::PrimitiveWrapper(_)
-                        | ObjectKind::Accessor { .. } => 0,
-                        ObjectKind::Array(arr) => arr.byte_len(),
-                        ObjectKind::Function(f) => f.upvalues.len() * core::mem::size_of::<Value>(),
-                        ObjectKind::BoundFunction { bound_args, .. } => {
-                            bound_args.len() * core::mem::size_of::<Value>()
+                    match &mut obj.kind {
+                        ObjectKind::WeakMap(entries) => {
+                            entries.retain(|&(k, _)| {
+                                obj_marks.get(k.0 as usize).copied().unwrap_or(false)
+                            });
                         }
-                    };
+                        ObjectKind::WeakSet(keys) => {
+                            keys.retain(|&k| obj_marks.get(k.0 as usize).copied().unwrap_or(false));
+                        }
+                        _ => {}
+                    }
+                    let extra = object_extra_bytes(&obj.kind);
                     let ov = obj
                         .overflow
                         .as_ref()
                         .map_or(0, |s| s.len() * core::mem::size_of::<Value>());
                     live_bytes = live_bytes
-                        .saturating_add(obj.size_bytes)
+                        .saturating_add(OBJECT_HEADER_BYTES)
                         .saturating_add(ov)
                         .saturating_add(extra);
                 } else {
@@ -1564,8 +1912,23 @@ impl Heap {
             }
         }
 
+        let mut live_bigs = 0usize;
+        for (idx, slot) in self.bigints.iter_mut().enumerate() {
+            if let HandleSlot::Occupied(b) = slot {
+                if bigint_marks[idx] {
+                    live_bigs += 1;
+                    live_bytes =
+                        live_bytes.saturating_add(BIGINT_HEADER_BYTES.saturating_add(b.byte_len()));
+                } else {
+                    *slot = HandleSlot::Free(self.free_bigint_head);
+                    self.free_bigint_head = idx as u32;
+                }
+            }
+        }
+
         self.live_objects = live_objs;
         self.live_strings = live_strs;
+        self.live_bigints = live_bigs;
         self.allocated_bytes = live_bytes;
         let reclaimed = before_bytes.saturating_sub(live_bytes);
         self.bytes_reclaimed = self.bytes_reclaimed.saturating_add(reclaimed as u64);

@@ -106,6 +106,11 @@ impl<'a> TraceRoots for VmRoots<'a> {
                         tracer.mark_value(k);
                     }
                 }
+                IterState::Values { items, .. } => {
+                    for &v in items {
+                        tracer.mark_value(v);
+                    }
+                }
                 IterState::Array { obj, .. } => tracer.mark_object(*obj),
                 IterState::String { str_h, .. } => tracer.mark_string(*str_h),
             }
@@ -117,6 +122,10 @@ impl<'a> TraceRoots for VmRoots<'a> {
 pub enum IterState {
     Keys {
         keys: Vec<Value>,
+        idx: usize,
+    },
+    Values {
+        items: Vec<Value>,
         idx: usize,
     },
     Array {

@@ -7,6 +7,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::SymbolId;
 use crate::string::JsString;
 
 /// Identificador opaco de 32 bits de una cadena internada.
@@ -78,6 +79,8 @@ pub fn fnv1a_bytes(bytes: &[u8]) -> u64 {
 pub struct AtomTable {
     entries: Vec<JsString>,
     by_hash: BTreeMap<u64, Vec<AtomId>>,
+    symbol_atoms: BTreeMap<SymbolId, AtomId>,
+    atom_symbol: Vec<Option<SymbolId>>,
     static_count: usize,
 }
 
@@ -123,17 +126,39 @@ impl AtomTable {
         self.intern_js(JsString::from_utf8(text))
     }
 
+    pub fn intern_symbol(&mut self, sym: SymbolId) -> AtomId {
+        if let Some(&id) = self.symbol_atoms.get(&sym) {
+            return id;
+        }
+        let id = AtomId(self.entries.len() as u32);
+        self.entries.push(JsString::from_utf8(""));
+        self.atom_symbol.push(Some(sym));
+        self.symbol_atoms.insert(sym, id);
+        id
+    }
+
+    #[inline]
+    pub fn symbol_of(&self, id: AtomId) -> Option<SymbolId> {
+        self.atom_symbol.get(id.0 as usize).copied().flatten()
+    }
+
+    #[inline]
+    pub fn is_symbol_atom(&self, id: AtomId) -> bool {
+        self.symbol_of(id).is_some()
+    }
+
     pub fn intern_js(&mut self, s: JsString) -> AtomId {
         let hash = s.hash_fnv1a();
         if let Some(bucket) = self.by_hash.get(&hash) {
             for &id in bucket {
-                if self.entries[id.0 as usize] == s {
+                if !self.is_symbol_atom(id) && self.entries[id.0 as usize] == s {
                     return id;
                 }
             }
         }
         let id = AtomId(self.entries.len() as u32);
         self.entries.push(s);
+        self.atom_symbol.push(None);
         self.by_hash.entry(hash).or_default().push(id);
         id
     }
@@ -149,7 +174,7 @@ impl AtomTable {
         bucket
             .iter()
             .copied()
-            .find(|&id| self.entries[id.0 as usize] == *s)
+            .find(|&id| !self.is_symbol_atom(id) && self.entries[id.0 as usize] == *s)
     }
 }
 

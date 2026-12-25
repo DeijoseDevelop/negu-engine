@@ -9,10 +9,12 @@
 #![no_std]
 
 pub mod atom;
+pub mod bigint;
 pub mod shape;
 pub mod string;
 
 pub use atom::{AtomId, AtomTable};
+pub use bigint::JsBigInt;
 pub use shape::{
     DICT_THRESHOLD, INLINE_SLOTS, PropertyAttrs, PropertyDescriptor, Shape, ShapeId, ShapeTable,
 };
@@ -50,6 +52,7 @@ const TAG_INT32: u64 = 0xfff9_0000_0000_0000;
 const TAG_OBJECT: u64 = 0xfffa_0000_0000_0000;
 const TAG_STRING: u64 = 0xfffb_0000_0000_0000;
 const TAG_SYMBOL: u64 = 0xfffc_0000_0000_0000;
+const TAG_BIGINT: u64 = 0xfffd_0000_0000_0000;
 
 const IMM_UNDEFINED: u64 = 0;
 const IMM_NULL: u64 = 1;
@@ -70,8 +73,13 @@ pub struct StringHandle(pub u32);
 
 /// Identificador opaco de 32 bits de un `Symbol`.
 #[repr(transparent)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SymbolId(pub u32);
+
+/// Referencia opaca de 32 bits a un `BigInt` administrado en el heap (`ADR-0022`).
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BigIntHandle(pub u32);
 
 /// Valor ECMAScript empaquetado en 64 bits (`Compact64`).
 ///
@@ -135,6 +143,11 @@ impl Value {
     }
 
     #[inline]
+    pub const fn from_bigint(handle: BigIntHandle) -> Self {
+        Self(TAG_BIGINT | handle.0 as u64)
+    }
+
+    #[inline]
     pub const fn raw_bits(self) -> u64 {
         self.0
     }
@@ -152,7 +165,7 @@ impl Value {
             }
         } else {
             match bits & TAG_MASK {
-                TAG_INT32 | TAG_OBJECT | TAG_STRING | TAG_SYMBOL => Some(Self(bits)),
+                TAG_INT32 | TAG_OBJECT | TAG_STRING | TAG_SYMBOL | TAG_BIGINT => Some(Self(bits)),
                 TAG_IMM => match bits & PAYLOAD_MASK {
                     IMM_UNDEFINED | IMM_NULL | IMM_FALSE | IMM_TRUE => Some(Self(bits)),
                     _ => None,
@@ -218,6 +231,11 @@ impl Value {
     }
 
     #[inline]
+    pub const fn is_bigint(self) -> bool {
+        (self.0 & TAG_MASK) == TAG_BIGINT
+    }
+
+    #[inline]
     pub const fn is_nan(self) -> bool {
         self.0 == CANONICAL_NAN_BITS
     }
@@ -280,6 +298,15 @@ impl Value {
     pub const fn as_symbol(self) -> Option<SymbolId> {
         if self.is_symbol() {
             Some(SymbolId((self.0 & PAYLOAD_MASK) as u32))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub const fn as_bigint(self) -> Option<BigIntHandle> {
+        if self.is_bigint() {
+            Some(BigIntHandle((self.0 & PAYLOAD_MASK) as u32))
         } else {
             None
         }
@@ -780,7 +807,12 @@ mod tests {
         );
         assert!(Value::from_raw_bits_checked(Value::UNINITIALIZED.raw_bits()).is_none());
         assert!(Value::from_raw_bits_checked(Value::HOLE.raw_bits()).is_none());
-        assert!(Value::from_raw_bits_checked(0xfffd_0000_0000_0000).is_none());
+        assert_eq!(
+            Value::from_raw_bits_checked(Value::from_bigint(BigIntHandle(7)).raw_bits())
+                .and_then(Value::as_bigint),
+            Some(BigIntHandle(7))
+        );
+        assert!(Value::from_raw_bits_checked(0xfffe_0000_0000_0000).is_none());
         assert!(Value::from_raw_bits_checked(0xffff_0000_0000_0001).is_none());
     }
 

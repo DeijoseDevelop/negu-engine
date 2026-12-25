@@ -1214,6 +1214,19 @@ impl<'a> Parser<'a> {
                     ExprKind::Undefined
                 }
             }
+            TokenKind::BigInt(_) => {
+                if let TokenKind::BigInt(raw) = self.bump()?.kind {
+                    ExprKind::BigInt(raw)
+                } else {
+                    ExprKind::Undefined
+                }
+            }
+            TokenKind::Slash | TokenKind::SlashEq => {
+                let slash_start = self.cur.span.start as usize;
+                let (pattern, flags) = self.lexer.scan_regex(slash_start)?;
+                self.cur = self.lexer.next_token()?;
+                ExprKind::RegExp { pattern, flags }
+            }
             TokenKind::String(_) => {
                 if let TokenKind::String(s) = self.bump()?.kind {
                     ExprKind::String(s)

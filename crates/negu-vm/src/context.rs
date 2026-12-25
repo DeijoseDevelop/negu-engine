@@ -4,9 +4,11 @@
 
 extern crate alloc;
 
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::rc::Rc;
+use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -15,7 +17,10 @@ use negu_bytecode::{AtomEntry, Constant, VerifiedModule};
 use negu_gc::{
     FunctionTarget, GcError, Heap, HeapConfig, HeapStats, HostFnId, ObjectKind, RootStack,
 };
-use negu_runtime::{AtomId, AtomTable, JsString, PropertyAttrs, StringHandle, Value};
+use negu_runtime::{
+    AtomId, AtomTable, BigIntHandle, JsBigInt, JsString, PropertyAttrs, StringHandle, SymbolId,
+    Value,
+};
 
 use crate::frame::ContextRoots;
 use crate::tier1::{DEFAULT_IC_BUDGET_BYTES, ExecutionTier, Tier1State};
@@ -54,6 +59,11 @@ impl InterruptHandle {
     #[inline]
     pub fn is_interrupted(&self) -> bool {
         self.0.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn as_atomic(&self) -> &AtomicBool {
+        &self.0
     }
 }
 
@@ -104,6 +114,7 @@ pub struct LoadedModule {
     pub module: Arc<VerifiedModule>,
     pub atom_map: Vec<AtomId>,
     pub string_consts: Vec<Option<StringHandle>>,
+    pub bigint_consts: Vec<Option<BigIntHandle>>,
 }
 
 /// Estado mutable aislado de una instancia de VM (§19).
@@ -123,6 +134,9 @@ pub struct VmContext {
     pub active_call_depth: usize,
     pub active_budget: Option<usize>,
     pub last_budget_left: usize,
+    pub symbol_descs: Vec<Option<String>>,
+    pub symbol_registry: BTreeMap<String, SymbolId>,
+    pub symbol_reverse: BTreeMap<SymbolId, String>,
 }
 
 impl VmContext {
@@ -130,6 +144,12 @@ impl VmContext {
         let mut heap = Heap::new(config);
         let mut atoms = AtomTable::with_builtins();
         let intrinsics = bootstrap(&mut heap, &mut atoms)?;
+        let symbol_descs = vec![
+            Some(String::from("Symbol.iterator")),
+            Some(String::from("Symbol.toStringTag")),
+            Some(String::from("Symbol.toPrimitive")),
+            Some(String::from("Symbol.hasInstance")),
+        ];
         Ok(Self {
             heap,
             atoms,
@@ -146,7 +166,23 @@ impl VmContext {
             active_call_depth: 0,
             active_budget: None,
             last_budget_left: 0,
+            symbol_descs,
+            symbol_registry: BTreeMap::new(),
+            symbol_reverse: BTreeMap::new(),
         })
+    }
+
+    pub fn alloc_symbol(&mut self, desc: Option<String>) -> SymbolId {
+        let id = SymbolId(self.symbol_descs.len() as u32);
+        self.symbol_descs.push(desc);
+        let _ = self.atoms.intern_symbol(id);
+        id
+    }
+
+    pub fn symbol_desc(&self, id: SymbolId) -> Option<&str> {
+        self.symbol_descs
+            .get(id.0 as usize)
+            .and_then(|d| d.as_deref())
     }
 
     pub fn with_max_call_depth(mut self, depth: usize) -> Self {
@@ -225,6 +261,8 @@ impl VmContext {
             let _ = self.heap.get_object(oh)?;
         } else if let Some(sh) = v.as_string() {
             let _ = self.heap.get_string(sh)?;
+        } else if let Some(bh) = v.as_bigint() {
+            let _ = self.heap.get_bigint(bh)?;
         }
         Ok(())
     }
@@ -292,6 +330,7 @@ impl VmContext {
         }
 
         let mut string_consts = Vec::with_capacity(module.constants().len());
+        let mut bigint_consts = Vec::with_capacity(module.constants().len());
         for c in module.constants() {
             match *c {
                 Constant::String(atom_idx) => {
@@ -303,8 +342,24 @@ impl VmContext {
                     // Raíz permanente para constantes string del módulo.
                     self.roots.push(Value::from_string(handle));
                     string_consts.push(Some(handle));
+                    bigint_consts.push(None);
                 }
-                _ => string_consts.push(None),
+                Constant::BigInt(atom_idx) => {
+                    let s = match &module.atoms()[atom_idx as usize] {
+                        AtomEntry::Latin1(bytes) => JsString::from_latin1(bytes.to_vec()),
+                        AtomEntry::Utf16(units) => JsString::from_utf16(units),
+                    };
+                    let raw = s.to_utf8_lossy();
+                    let bi = JsBigInt::parse_str(&raw).ok_or(VmError::InvalidBytecode)?;
+                    let handle = self.heap.alloc_bigint(bi, &self.intrinsics)?;
+                    self.roots.push(Value::from_bigint(handle));
+                    string_consts.push(None);
+                    bigint_consts.push(Some(handle));
+                }
+                _ => {
+                    string_consts.push(None);
+                    bigint_consts.push(None);
+                }
             }
         }
 
@@ -314,6 +369,7 @@ impl VmContext {
             module,
             atom_map,
             string_consts,
+            bigint_consts,
         });
         self.tier1.register_module(fn_count);
         Ok(id)

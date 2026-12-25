@@ -389,6 +389,11 @@ fn stringify_value(
         } else {
             out.push_str("null");
         }
+    } else if val.is_bigint() {
+        return Err(BuiltinError::Throw(
+            JsErrorKind::TypeError,
+            "no se puede serializar BigInt en JSON",
+        ));
     } else if let Some(sh) = val.as_string() {
         let s = heap.get_string(sh)?;
         push_escaped_str(out, &s.to_utf8_lossy());
@@ -418,13 +423,25 @@ fn stringify_value(
                 }
                 out.push(']');
             }
-            ObjectKind::Ordinary | ObjectKind::Error(_) => {
+            ObjectKind::Ordinary
+            | ObjectKind::Error(_)
+            | ObjectKind::Map(_)
+            | ObjectKind::Set(_)
+            | ObjectKind::WeakMap(_)
+            | ObjectKind::WeakSet(_)
+            | ObjectKind::ArrayBuffer(_)
+            | ObjectKind::TypedArray { .. }
+            | ObjectKind::DataView { .. }
+            | ObjectKind::RegExp { .. } => {
                 out.push('{');
                 let keys = heap.own_enumerable_keys(oh)?;
                 let mut first = true;
                 for atom in keys {
+                    if atoms.is_symbol_atom(atom) {
+                        continue;
+                    }
                     let prop_val = heap.get_own_property(oh, atom)?.unwrap_or(Value::UNDEFINED);
-                    if prop_val.is_undefined() {
+                    if prop_val.is_undefined() || prop_val.is_symbol() {
                         continue;
                     }
                     if !first {
@@ -440,6 +457,17 @@ fn stringify_value(
             }
             ObjectKind::PrimitiveWrapper(prim) => {
                 stringify_value(heap, atoms, *prim, stack, out, budget)?;
+            }
+            ObjectKind::Proxy {
+                target, revoked, ..
+            } => {
+                if *revoked {
+                    return Err(BuiltinError::Throw(
+                        JsErrorKind::TypeError,
+                        "Proxy revocado",
+                    ));
+                }
+                stringify_value(heap, atoms, Value::from_object(*target), stack, out, budget)?;
             }
             ObjectKind::Function(_)
             | ObjectKind::BoundFunction { .. }

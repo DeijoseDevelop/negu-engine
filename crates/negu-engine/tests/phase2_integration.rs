@@ -70,7 +70,7 @@ fn vm_context_executes_object_and_array_bytecodes_with_shapes_and_gc() {
 
 #[test]
 fn vm_context_enforces_oom_limit_without_panicking() {
-    let engine = Engine::new(10_000).with_heap_limit(16 * 1024);
+    let engine = Engine::new(10_000).with_heap_limit(64 * 1024);
     let mut ctx = engine.create_context().unwrap();
     // Intenta asignar muchos objetos hasta agotar el heap.
     let raw = wrap_nbc(

@@ -244,6 +244,19 @@ impl FnBuilder {
         }
     }
 
+    fn emit_atom_atom(&mut self, opcode: u8, a1: u32, a2: u32) {
+        if a1 <= u16::MAX as u32 && a2 <= u16::MAX as u32 {
+            self.code.push(opcode);
+            self.code.extend_from_slice(&(a1 as u16).to_le_bytes());
+            self.code.extend_from_slice(&(a2 as u16).to_le_bytes());
+        } else {
+            self.code.push(op::WIDE);
+            self.code.push(opcode);
+            self.code.extend_from_slice(&a1.to_le_bytes());
+            self.code.extend_from_slice(&a2.to_le_bytes());
+        }
+    }
+
     fn emit_def_method(&mut self, reg: u16, atom: u32, flags: u8) {
         if reg <= u8::MAX as u16 && atom <= u16::MAX as u32 {
             self.code.push(op::DEF_METHOD);
@@ -336,6 +349,7 @@ enum ConstKey {
     Float64(u64),
     Int32(i32),
     String(u32),
+    BigInt(u32),
     Function(u32),
     Null,
     Undefined,
@@ -355,6 +369,7 @@ impl ConstPool {
             Constant::Float64(b) => ConstKey::Float64(b),
             Constant::Int32(n) => ConstKey::Int32(n),
             Constant::String(a) => ConstKey::String(a),
+            Constant::BigInt(a) => ConstKey::BigInt(a),
             Constant::Function(f) => ConstKey::Function(f),
             Constant::Null => ConstKey::Null,
             Constant::Undefined => ConstKey::Undefined,
@@ -1491,10 +1506,20 @@ impl Compiler {
             ExprKind::Bool(false) => self.fns[fn_idx].emit_op(op::LD_FALSE),
             ExprKind::This => self.fns[fn_idx].emit_op(op::LD_THIS),
             ExprKind::Number(n) => self.fns[fn_idx].emit_number(*n, &mut self.consts)?,
+            ExprKind::BigInt(raw) => {
+                let atom = self.atoms.intern_str(raw)?;
+                let k = self.consts.intern(Constant::BigInt(atom))?;
+                self.fns[fn_idx].emit_u16_idx_op(op::LDK, k);
+            }
             ExprKind::String(s) => {
                 let atom = self.atoms.intern_utf16(&s.0)?;
                 let k = self.consts.intern(Constant::String(atom))?;
                 self.fns[fn_idx].emit_u16_idx_op(op::LDK, k);
+            }
+            ExprKind::RegExp { pattern, flags } => {
+                let pat_atom = self.atoms.intern_utf16(&pattern.0)?;
+                let flags_atom = self.atoms.intern_str(flags)?;
+                self.fns[fn_idx].emit_atom_atom(op::NEW_REGEXP, pat_atom, flags_atom);
             }
             ExprKind::Ident(name) => self.emit_load_binding(fn_idx, name)?,
             ExprKind::Array(elems) => {
