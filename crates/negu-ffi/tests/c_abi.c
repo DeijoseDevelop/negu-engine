@@ -190,20 +190,61 @@ static void interrupt_worker(void *raw) {
 int main(void) {
     /* 1. Versión, introspección, configuración por defecto y validación de nulos. */
     CHECK(negu_abi_version() == NEGU_ABI_VERSION);
+    CHECK(negu_abi_version() == ((1u << 24) | (1u << 16) | 0u));
     CHECK(negu_version_string() != NULL && strlen(negu_version_string()) > 0);
     CHECK(negu_has_compiler() == true);
+    bool has_intl = negu_has_intl();
+    (void)has_intl;
+
+    /* Compatibilidad retroactiva ABI 1.0.0 -> 1.1.0 sin lectura fuera de límites. */
+    typedef struct NeguEngineConfigV10 {
+        uint32_t struct_size;
+        uint32_t reserved;
+        size_t instruction_budget;
+        size_t heap_limit_bytes;
+        size_t stack_limit;
+        size_t max_jobs;
+        size_t max_modules;
+    } NeguEngineConfigV10;
+    NeguEngineConfigV10 v10_cfg;
+    memset(&v10_cfg, 0, sizeof(v10_cfg));
+    v10_cfg.struct_size = (uint32_t)sizeof(v10_cfg);
+    v10_cfg.instruction_budget = 50000u;
+    v10_cfg.heap_limit_bytes = 8u * 1024u * 1024u;
+    v10_cfg.stack_limit = 64u;
+    v10_cfg.max_jobs = 16u;
+    v10_cfg.max_modules = 16u;
+    NeguEngine *v10_eng = NULL;
+    CHECK(negu_engine_new((const NeguEngineConfig *)&v10_cfg, &v10_eng) == NEGU_OK);
+    NeguContext *v10_ctx = NULL;
+    CHECK(negu_context_new(v10_eng, &v10_ctx) == NEGU_OK);
+    NeguValue v10_val = negu_value_undefined();
+    double v10_num = 0.0;
+    CHECK(eval_cstr(v10_ctx, "20 + 22;", &v10_val) == NEGU_OK);
+    CHECK(negu_value_as_number(v10_val, &v10_num) == NEGU_OK && v10_num == 42.0);
+    CHECK(negu_context_free(v10_ctx) == NEGU_OK);
+    negu_engine_free(v10_eng);
+
+    NeguEngineConfig mid_cfg = negu_config_default();
+    mid_cfg.struct_size = (uint32_t)sizeof(NeguEngineConfigV10) + 4u;
+    NeguEngine *engine = NULL;
+    CHECK(negu_engine_new(&mid_cfg, &engine) == NEGU_ERR_INVALID_ARG);
 
     NeguEngineConfig bad_cfg = negu_config_default();
     bad_cfg.struct_size = 4u;
-    NeguEngine *engine = NULL;
+    CHECK(negu_engine_new(&bad_cfg, &engine) == NEGU_ERR_INVALID_ARG);
+    bad_cfg = negu_config_default();
+    bad_cfg.execution_tier = 99u;
     CHECK(negu_engine_new(&bad_cfg, &engine) == NEGU_ERR_INVALID_ARG);
     CHECK(negu_engine_new(NULL, NULL) == NEGU_ERR_INVALID_ARG);
     CHECK(negu_eval(NULL, "1", 1, NULL) == NEGU_ERR_INVALID_ARG);
 
     NeguEngineConfig cfg = negu_config_default();
     CHECK(cfg.struct_size == (uint32_t)sizeof(NeguEngineConfig));
+    CHECK(cfg.execution_tier == NEGU_TIER_T1);
     cfg.instruction_budget = 500000u;
     cfg.max_jobs = 3u;
+    cfg.ic_budget_bytes = 4096u;
     CHECK(negu_engine_new(&cfg, &engine) == NEGU_OK);
 
     NeguContext *ctx = NULL;
@@ -375,6 +416,26 @@ int main(void) {
     CHECK(negu_engine_new(&oom_cfg, &engine) == NEGU_OK);
     CHECK(negu_context_new(engine, &ctx) == NEGU_OK);
     CHECK(eval_cstr(ctx, "var a = []; while (true) { a.push({ x: 'payload-grande' }); }", &val) == NEGU_ERR_OOM);
+    CHECK(negu_context_free(ctx) == NEGU_OK);
+    negu_engine_free(engine);
+
+    /* 9. ABI 1.1.0: T0 vs T1, NEGU_VAL_BIGINT y Promise + negu_poll_jobs. */
+    NeguEngineConfig t0_cfg = negu_config_default();
+    t0_cfg.execution_tier = NEGU_TIER_T0;
+    t0_cfg.ic_budget_bytes = 4096u;
+    CHECK(negu_engine_new(&t0_cfg, &engine) == NEGU_OK);
+    CHECK(negu_context_new(engine, &ctx) == NEGU_OK);
+    CHECK(eval_cstr(ctx, "123456789012345678901234567890n;", &val) == NEGU_OK);
+    CHECK(negu_value_kind(val) == NEGU_VAL_BIGINT);
+    NeguBuffer bi_buf = {0};
+    CHECK(negu_value_to_string(ctx, val, &bi_buf) == NEGU_OK);
+    assert_buffer_eq(bi_buf, "123456789012345678901234567890");
+    negu_free_buffer(bi_buf);
+    CHECK(eval_cstr(ctx, "var out = 0; Promise.resolve(21).then(function(x) { out = x * 2; });", &val) == NEGU_OK);
+    size_t drained = 0;
+    CHECK(negu_poll_jobs(ctx, 100u, &drained) == NEGU_OK && drained >= 1u);
+    CHECK(negu_global_get(ctx, "out", &val) == NEGU_OK);
+    CHECK(negu_value_as_number(val, &num) == NEGU_OK && num == 42.0);
     CHECK(negu_context_free(ctx) == NEGU_OK);
     negu_engine_free(engine);
 

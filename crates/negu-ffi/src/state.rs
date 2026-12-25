@@ -13,10 +13,13 @@ use std::ptr;
 use std::sync::Arc;
 use std::thread::{self, ThreadId};
 
-use negu_engine::{Engine, Error, HeapStats, InterruptHandle, Value, VerifiedModule, VmContext};
+use negu_engine::{
+    DEFAULT_IC_BUDGET_BYTES, Engine, Error, ExecutionTier, HeapStats, InterruptHandle, Value,
+    VerifiedModule, VmContext,
+};
 
 pub const ABI_VERSION_MAJOR: u32 = 1;
-pub const ABI_VERSION_MINOR: u32 = 0;
+pub const ABI_VERSION_MINOR: u32 = 1;
 pub const ABI_VERSION_PATCH: u32 = 0;
 pub const ABI_VERSION: u32 =
     (ABI_VERSION_MAJOR << 24) | (ABI_VERSION_MINOR << 16) | ABI_VERSION_PATCH;
@@ -55,6 +58,7 @@ pub enum NeguValueKind {
     String = 4,
     Object = 5,
     Symbol = 6,
+    BigInt = 7,
     Invalid = 255,
 }
 
@@ -77,6 +81,8 @@ impl NeguValueKind {
             Self::Object
         } else if v.is_symbol() {
             Self::Symbol
+        } else if v.is_bigint() {
+            Self::BigInt
         } else {
             Self::Invalid
         }
@@ -141,6 +147,20 @@ impl NeguBuffer {
     }
 }
 
+/// Prefijo de configuración congelado de la ABI `1.0.0` (retrocompatibilidad
+/// binaria sin lectura fuera de límites cuando el llamador pasa `struct_size` v1.0).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct NeguEngineConfigV10 {
+    pub struct_size: u32,
+    pub reserved: u32,
+    pub instruction_budget: usize,
+    pub heap_limit_bytes: usize,
+    pub stack_limit: usize,
+    pub max_jobs: usize,
+    pub max_modules: usize,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct NeguEngineConfig {
@@ -151,6 +171,9 @@ pub struct NeguEngineConfig {
     pub stack_limit: usize,
     pub max_jobs: usize,
     pub max_modules: usize,
+    pub execution_tier: u32,
+    pub reserved2: u32,
+    pub ic_budget_bytes: usize,
 }
 
 impl NeguEngineConfig {
@@ -164,6 +187,24 @@ impl NeguEngineConfig {
             stack_limit: def.stack_limit(),
             max_jobs: def.max_jobs(),
             max_modules: def.max_modules(),
+            execution_tier: 1,
+            reserved2: 0,
+            ic_budget_bytes: def.ic_budget_bytes(),
+        }
+    }
+
+    pub fn from_v10(v10: NeguEngineConfigV10) -> Self {
+        Self {
+            struct_size: core::mem::size_of::<Self>() as u32,
+            reserved: v10.reserved,
+            instruction_budget: v10.instruction_budget,
+            heap_limit_bytes: v10.heap_limit_bytes,
+            stack_limit: v10.stack_limit,
+            max_jobs: v10.max_jobs,
+            max_modules: v10.max_modules,
+            execution_tier: 1,
+            reserved2: 0,
+            ic_budget_bytes: DEFAULT_IC_BUDGET_BYTES,
         }
     }
 
@@ -171,12 +212,19 @@ impl NeguEngineConfig {
         if (self.struct_size as usize) < core::mem::size_of::<Self>() {
             return Err(NeguStatus::InvalidArg);
         }
+        let tier = match self.execution_tier {
+            0 => ExecutionTier::T0,
+            1 => ExecutionTier::T1,
+            _ => return Err(NeguStatus::InvalidArg),
+        };
         Ok(Engine::builder()
             .instruction_budget(self.instruction_budget)
             .heap_limit(self.heap_limit_bytes)
             .stack_limit(self.stack_limit)
             .max_jobs(self.max_jobs)
             .max_modules(self.max_modules)
+            .execution_tier(tier)
+            .ic_budget_bytes(self.ic_budget_bytes)
             .build())
     }
 }

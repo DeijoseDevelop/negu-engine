@@ -7,7 +7,7 @@ use negu::negu_free_buffer;
 use negu::{
     ABI_VERSION, NeguBuffer, NeguStatus, NeguValue, negu_abi_version, negu_compile_nbc,
     negu_config_default, negu_context_free, negu_context_new, negu_engine_free, negu_engine_new,
-    negu_has_compiler, negu_module_free, negu_module_load_nbc, negu_run_module,
+    negu_has_compiler, negu_has_intl, negu_module_free, negu_module_load_nbc, negu_run_module,
     negu_value_as_number,
 };
 
@@ -15,6 +15,7 @@ use negu::{
 fn exposes_abi_version_and_executes_precompiled_nbc_in_all_feature_modes() {
     assert_eq!(negu_abi_version(), ABI_VERSION);
     assert_eq!(negu_has_compiler(), cfg!(feature = "compiler"));
+    assert_eq!(negu_has_intl(), cfg!(feature = "intl"));
 
     let mut cfg = negu_config_default();
     cfg.instruction_budget = 10_000;

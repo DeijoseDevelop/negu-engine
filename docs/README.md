@@ -95,3 +95,8 @@ ADRs existentes:
   `SectionKind::Modules` en `.nbc` v1.2 (compatible con v1.0 y v1.1) y
   `ModuleLoader` explícito, más feature aditiva `intl` desactivada por defecto
   (`#![no_std]`, tablas mínimas integradas, cero dependencias).
+- `0024-abi-c-1-1-y-sdks-cpp-python.md` — evolución retrocompatible de la
+  ABI C (`1.0.0 -> 1.1.0`): `NEGU_VAL_BIGINT = 7`, `execution_tier` e
+  `ic_budget_bytes` en `NeguEngineConfig` con lectura sin UB para llamadores
+  v1.0 (`NeguEngineConfigV10`), `negu_has_intl`, SDK oficial C++17 header-only
+  RAII (`sdk/cpp/`) y SDK oficial Python 3 `ctypes` (`sdk/python/`).

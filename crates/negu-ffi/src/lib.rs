@@ -6,5 +6,5 @@ pub mod state;
 pub use abi::*;
 pub use state::{
     ABI_VERSION, ABI_VERSION_MAJOR, ABI_VERSION_MINOR, ABI_VERSION_PATCH, NeguBuffer,
-    NeguEngineConfig, NeguHeapStats, NeguStatus, NeguValue, NeguValueKind,
+    NeguEngineConfig, NeguEngineConfigV10, NeguHeapStats, NeguStatus, NeguValue, NeguValueKind,
 };

@@ -43,7 +43,7 @@ extern "C" {
 #endif
 
 #define NEGU_ABI_VERSION_MAJOR 1u
-#define NEGU_ABI_VERSION_MINOR 0u
+#define NEGU_ABI_VERSION_MINOR 1u
 #define NEGU_ABI_VERSION_PATCH 0u
 #define NEGU_ABI_VERSION                                                       \
     ((NEGU_ABI_VERSION_MAJOR << 24) | (NEGU_ABI_VERSION_MINOR << 16) |         \
@@ -67,8 +67,12 @@ typedef enum NeguValueKind {
     NEGU_VAL_STRING = 4,
     NEGU_VAL_OBJECT = 5,
     NEGU_VAL_SYMBOL = 6,
+    NEGU_VAL_BIGINT = 7,
     NEGU_VAL_INVALID = 255
 } NeguValueKind;
+
+#define NEGU_TIER_T0 0u
+#define NEGU_TIER_T1 1u
 
 typedef enum NeguStatus {
     NEGU_OK = 0,
@@ -98,7 +102,9 @@ typedef struct NeguBuffer {
     size_t cap;
 } NeguBuffer;
 
-/* Configuración extensible del motor. Inicializar con `negu_config_default()`. */
+/* Configuración extensible del motor. Inicializar con `negu_config_default()`.
+ * ABI 1.1.0 añade `execution_tier`, `reserved2` e `ic_budget_bytes` al final;
+ * los llamadores ABI 1.0.0 siguen siendo aceptados vía `struct_size`. */
 typedef struct NeguEngineConfig {
     uint32_t struct_size;
     uint32_t reserved;
@@ -107,6 +113,9 @@ typedef struct NeguEngineConfig {
     size_t stack_limit;
     size_t max_jobs;
     size_t max_modules;
+    uint32_t execution_tier;
+    uint32_t reserved2;
+    size_t ic_budget_bytes;
 } NeguEngineConfig;
 
 /* Estadísticas del heap de un contexto. Establecer `struct_size = sizeof(...)`. */
@@ -140,6 +149,7 @@ typedef void (*NeguFinalizerFn)(void *user_data);
 NEGU_API uint32_t negu_abi_version(void);
 NEGU_API const char *negu_version_string(void);
 NEGU_API bool negu_has_compiler(void);
+NEGU_API bool negu_has_intl(void);
 
 /* --- Motor --- */
 NEGU_API NeguEngineConfig negu_config_default(void);

@@ -15,8 +15,8 @@ use negu_engine::{Engine, Error, Value, VmContext, disassemble};
 
 use crate::state::{
     ABI_VERSION, ContextHandle, EngineHandle, InterruptHandleWrapper, ModuleHandle, NeguBuffer,
-    NeguEngineConfig, NeguHeapStats, NeguStatus, NeguValue, NeguValueKind, VERSION_CSTR, ffi_guard,
-    map_error, status_to_vm_error,
+    NeguEngineConfig, NeguEngineConfigV10, NeguHeapStats, NeguStatus, NeguValue, NeguValueKind,
+    VERSION_CSTR, ffi_guard, map_error, status_to_vm_error,
 };
 
 pub type NeguNativeFn = Option<
@@ -145,6 +145,11 @@ pub extern "C" fn negu_has_compiler() -> bool {
     cfg!(feature = "compiler")
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn negu_has_intl() -> bool {
+    cfg!(feature = "intl")
+}
+
 // --- Motor ---
 
 #[unsafe(no_mangle)]
@@ -158,6 +163,9 @@ pub extern "C" fn negu_config_default() -> NeguEngineConfig {
             stack_limit: 0,
             max_jobs: 0,
             max_modules: 0,
+            execution_tier: 0,
+            reserved2: 0,
+            ic_budget_bytes: 0,
         },
         NeguEngineConfig::default_v1,
     )
@@ -175,9 +183,20 @@ pub extern "C" fn negu_engine_new(
         let cfg = if config.is_null() {
             NeguEngineConfig::default_v1()
         } else {
-            // SAFETY: comprobamos `!config.is_null()`; el llamador entrega un
-            // `NeguEngineConfig` válido inicializado con `struct_size`.
-            unsafe { *config }
+            // SAFETY: comprobamos `!config.is_null()`; primero leemos únicamente
+            // `struct_size` (4 bytes iniciales comunes a todas las versiones) para
+            // evitar leer más allá de un struct ABI 1.0.0 en la pila del llamador.
+            let sz = unsafe { ptr::read(config.cast::<u32>()) } as usize;
+            if sz == core::mem::size_of::<NeguEngineConfigV10>() {
+                // SAFETY: `struct_size` coincide exactamente con `NeguEngineConfigV10`.
+                let v10 = unsafe { ptr::read(config.cast::<NeguEngineConfigV10>()) };
+                NeguEngineConfig::from_v10(v10)
+            } else if sz == core::mem::size_of::<NeguEngineConfig>() {
+                // SAFETY: `struct_size` coincide exactamente con `NeguEngineConfig` v1.1.
+                unsafe { ptr::read(config) }
+            } else {
+                return NeguStatus::InvalidArg;
+            }
         };
         let engine = match cfg.build_engine() {
             Ok(e) => e,
