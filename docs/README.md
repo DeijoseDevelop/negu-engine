@@ -65,3 +65,6 @@ ADRs existentes:
   el host (`enqueue_job`/`poll_jobs`/`max_jobs`), cancelación asíncrona no
   capturable (`InterruptHandle`), límite `max_modules` y reentrada recursiva
   `JS -> host -> JS` segura frente al GC (`Rc<dyn Fn>` + `HostCallGuard`).
+- `0017-abi-c-libnegu-y-versionado.md` — ABI C estable (`negu.h` / `libnegu`),
+  SemVer ABI independiente (`1.0.0`), patrón baton sin UB para reentrada,
+  afinidad de hilo, `catch_unwind`, `unsafe` aislado en `abi.rs` y arnés C11.

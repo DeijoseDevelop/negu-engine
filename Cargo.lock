@@ -44,6 +44,7 @@ dependencies = [
 name = "negu-ffi"
 version = "0.1.0"
 dependencies = [
+ "negu-bytecode",
  "negu-engine",
 ]
 

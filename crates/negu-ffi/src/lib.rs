@@ -1,1 +1,10 @@
-//! Reserved for libnegu. No C ABI is exposed yet.
+//! Implementación de la ABI C estable (`libnegu` / `negu.h`, `ADR-0017`).
+
+pub mod abi;
+pub mod state;
+
+pub use abi::*;
+pub use state::{
+    ABI_VERSION, ABI_VERSION_MAJOR, ABI_VERSION_MINOR, ABI_VERSION_PATCH, NeguBuffer,
+    NeguEngineConfig, NeguHeapStats, NeguStatus, NeguValue, NeguValueKind,
+};

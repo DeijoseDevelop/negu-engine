@@ -139,7 +139,7 @@ parte del mensaje — nunca como firma.
 - [x] Política de evolución del GC (`ADR-0009`).
 - [ ] Alcance exacto de `Intl`.
 - [x] Formato binario de `.nbc` y su política de versionado (`ADR-0011`).
-- [ ] Versionado de la ABI C (`libnegu`).
+- [x] Versionado de la ABI C (`libnegu`) (`ADR-0017`).
 
 ## 5. Roadmap y puertas de fase
 

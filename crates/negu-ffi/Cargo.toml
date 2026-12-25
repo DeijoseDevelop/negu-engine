@@ -9,7 +9,14 @@ workspace = true
 
 [lib]
 name = "negu"
-crate-type = ["cdylib", "staticlib"]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[features]
+default = ["compiler"]
+compiler = ["negu-engine/compiler"]
 
 [dependencies]
-negu-engine = { path = "../negu-engine" }
+negu-engine = { path = "../negu-engine", default-features = false }
+
+[dev-dependencies]
+negu-bytecode = { path = "../negu-bytecode" }

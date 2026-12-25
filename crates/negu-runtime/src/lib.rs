@@ -139,6 +139,29 @@ impl Value {
         self.0
     }
 
+    /// Reconstruye un `Value` desde bits externos (por ejemplo `NeguValue` en FFI)
+    /// rechazando sentinels internos (`UNINITIALIZED`, `HOLE`) y etiquetas inválidas.
+    /// Cualquier NaN en el dominio IEEE 754 se normaliza al NaN canónico.
+    #[inline]
+    pub fn from_raw_bits_checked(bits: u64) -> Option<Self> {
+        if bits < TAG_BASE {
+            if f64::from_bits(bits).is_nan() {
+                Some(Self::NAN)
+            } else {
+                Some(Self(bits))
+            }
+        } else {
+            match bits & TAG_MASK {
+                TAG_INT32 | TAG_OBJECT | TAG_STRING | TAG_SYMBOL => Some(Self(bits)),
+                TAG_IMM => match bits & PAYLOAD_MASK {
+                    IMM_UNDEFINED | IMM_NULL | IMM_FALSE | IMM_TRUE => Some(Self(bits)),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+    }
+
     #[inline]
     pub const fn is_float(self) -> bool {
         self.0 < TAG_BASE
@@ -730,6 +753,35 @@ mod tests {
         assert!(Value::NAN.same_value(Value::NAN));
         assert!(!Value::UNDEFINED.strict_eq(Value::NULL));
         assert!(Value::UNDEFINED.strict_eq(Value::UNDEFINED));
+    }
+
+    #[test]
+    fn from_raw_bits_checked_accepts_public_values_and_rejects_sentinels() {
+        assert_eq!(
+            Value::from_raw_bits_checked(Value::UNDEFINED.raw_bits()).map(Value::is_undefined),
+            Some(true)
+        );
+        assert_eq!(
+            Value::from_raw_bits_checked(Value::NULL.raw_bits()).map(Value::is_null),
+            Some(true)
+        );
+        assert_eq!(
+            Value::from_raw_bits_checked(Value::TRUE.raw_bits()).and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            Value::from_raw_bits_checked(Value::from_int32(-42).raw_bits())
+                .and_then(Value::as_int32),
+            Some(-42)
+        );
+        assert_eq!(
+            Value::from_raw_bits_checked(0x7ff8_0000_0000_1234).map(Value::is_nan),
+            Some(true)
+        );
+        assert!(Value::from_raw_bits_checked(Value::UNINITIALIZED.raw_bits()).is_none());
+        assert!(Value::from_raw_bits_checked(Value::HOLE.raw_bits()).is_none());
+        assert!(Value::from_raw_bits_checked(0xfffd_0000_0000_0000).is_none());
+        assert!(Value::from_raw_bits_checked(0xffff_0000_0000_0001).is_none());
     }
 
     #[test]
