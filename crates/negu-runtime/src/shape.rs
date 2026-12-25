@@ -124,6 +124,16 @@ impl ShapeTable {
         ShapeId(0)
     }
 
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.shapes.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.shapes.is_empty()
+    }
+
     pub fn create_with_proto(&mut self, prototype: Option<ObjectHandle>) -> ShapeId {
         let key = prototype.map(|h| h.0);
         if let Some(&existing) = self.proto_roots.get(&key) {

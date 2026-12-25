@@ -36,6 +36,9 @@ fn deep_graph_marks_iteratively_without_stack_overflow() {
     });
     let mut roots = RootStack::new();
     let link = AtomId(1);
+    #[cfg(miri)]
+    const DEPTH: usize = 500;
+    #[cfg(not(miri))]
     const DEPTH: usize = 50_000;
 
     let mut head = heap.alloc_ordinary(None, &roots).unwrap();
@@ -57,7 +60,11 @@ fn deep_graph_marks_iteratively_without_stack_overflow() {
 #[test]
 fn oom_injection_never_panics_and_preserves_live_state() {
     let mut roots = RootStack::new();
-    for limit in (0..2048).step_by(64) {
+    #[cfg(miri)]
+    const OOM_STEP: usize = 256;
+    #[cfg(not(miri))]
+    const OOM_STEP: usize = 64;
+    for limit in (0..2048).step_by(OOM_STEP) {
         let mut heap = Heap::new(HeapConfig {
             heap_limit_bytes: limit,
             initial_gc_threshold: limit.max(1) / 2,
@@ -96,7 +103,11 @@ fn recycles_handles_without_unbounded_table_growth() {
         growth_factor_pct: 200,
     });
     let roots = RootStack::new();
-    for _ in 0..20_000 {
+    #[cfg(miri)]
+    const ITERS: usize = 500;
+    #[cfg(not(miri))]
+    const ITERS: usize = 20_000;
+    for _ in 0..ITERS {
         let _ = heap.alloc_ordinary(None, &roots).unwrap();
     }
     let stats = heap.stats();

@@ -15,10 +15,11 @@ pub use negu_bytecode::{
     NBC_MAGIC, Program, VerifiedHeader, VerifiedModule, VerifyError, decode_and_verify,
     decode_and_verify_arc, disassemble,
 };
-pub use negu_gc::{HeapConfig, HeapStats};
+pub use negu_gc::{GcCycleStats, HeapConfig, HeapDiagnostics, HeapStats};
 pub use negu_runtime::Value;
 pub use negu_vm::{
-    DEFAULT_IC_BUDGET_BYTES, ExecutionTier, HostCallback, InterruptHandle, Job, VmContext, VmError,
+    DEFAULT_IC_BUDGET_BYTES, ExecutionTier, HostCallback, InterruptHandle, Job, Observer,
+    VmContext, VmError,
 };
 
 #[cfg(feature = "compiler")]
@@ -368,6 +369,10 @@ impl Engine {
 
     /// Drena hasta `max_jobs` trabajos pendientes en orden FIFO bajo el presupuesto
     /// de instrucciones de este motor.
+    pub fn heap_diagnostics(ctx: &VmContext) -> HeapDiagnostics {
+        ctx.heap_diagnostics()
+    }
+
     pub fn poll_jobs(&self, ctx: &mut VmContext, max_jobs: usize) -> Result<usize, Error> {
         negu_vm::poll_jobs(ctx, max_jobs, self.instruction_budget).map_err(Error::from)
     }

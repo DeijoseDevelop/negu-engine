@@ -1,0 +1,37 @@
+[package]
+name = "negu-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+negu-bytecode = { path = "../crates/negu-bytecode" }
+negu-compiler = { path = "../crates/negu-compiler" }
+negu-engine = { path = "../crates/negu-engine" }
+
+[[bin]]
+name = "fuzz_parser"
+path = "fuzz_targets/fuzz_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_bytecode_verify"
+path = "fuzz_targets/fuzz_bytecode_verify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_eval_gc"
+path = "fuzz_targets/fuzz_eval_gc.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

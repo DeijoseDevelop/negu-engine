@@ -4,18 +4,21 @@
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use negu_builtins::{Intrinsics, bootstrap};
 use negu_bytecode::{AtomEntry, Constant, VerifiedModule};
 use negu_gc::{
-    FunctionTarget, GcError, Heap, HeapConfig, HeapStats, HostFnId, ObjectKind, RootStack,
+    FunctionTarget, GcCycleStats, GcError, Heap, HeapConfig, HeapDiagnostics, HeapStats, HostFnId,
+    ObjectKind, RootStack,
 };
 use negu_runtime::{
     AtomId, AtomTable, BigIntHandle, JsBigInt, JsString, ObjectHandle, PropertyAttrs, StringHandle,
@@ -108,6 +111,14 @@ impl From<GcError> for VmError {
 /// Usa `Rc<dyn Fn>` para permitir reentrada recursiva segura (`JS -> host -> JS -> host`).
 pub type HostCallback = Rc<dyn Fn(&mut VmContext, Value, &[Value]) -> Result<Value, VmError>>;
 
+/// Observador estructurado opcional para diagnóstico de GC y muestreo de VM
+/// (`ADR-0030`). Cuando `VmContext.observer` es `None`, no añade overhead al
+/// bucle caliente.
+pub trait Observer {
+    fn on_gc_cycle(&mut self, _stats: GcCycleStats) {}
+    fn on_sample(&mut self, _mod_id: u32, _fn_idx: u32, _pc: usize) {}
+}
+
 /// Compilador dinámico inyectado por `negu-engine` bajo feature `compiler` para
 /// `eval` y `new Function`, preservando el grafo unidireccional (`AGENTS.md` §3.1).
 pub type EvalCompiler = Rc<dyn Fn(&str) -> Result<Arc<VerifiedModule>, String>>;
@@ -146,6 +157,8 @@ pub struct VmContext {
     pub active_module_id: Option<u32>,
     pub last_star_import: Option<(ObjectHandle, u32)>,
     pub eval_compiler: Option<EvalCompiler>,
+    pub observer: Option<Rc<RefCell<Box<dyn Observer>>>>,
+    pub sample_interval: u64,
 }
 
 impl VmContext {
@@ -184,7 +197,23 @@ impl VmContext {
             active_module_id: None,
             last_star_import: None,
             eval_compiler: None,
+            observer: None,
+            sample_interval: 0,
         })
+    }
+
+    pub fn set_observer(&mut self, observer: Box<dyn Observer>, sample_interval: u64) {
+        let shared = Rc::new(RefCell::new(observer));
+        let for_gc = Rc::clone(&shared);
+        self.heap.set_gc_hook(Some(Box::new(move |stats| {
+            for_gc.borrow_mut().on_gc_cycle(stats);
+        })));
+        self.observer = Some(shared);
+        self.sample_interval = sample_interval;
+    }
+
+    pub fn heap_diagnostics(&self) -> HeapDiagnostics {
+        self.heap.diagnostics()
     }
 
     pub fn with_eval_compiler(mut self, compiler: EvalCompiler) -> Self {

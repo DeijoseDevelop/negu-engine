@@ -8,8 +8,9 @@ pub mod roots;
 
 pub use heap::{
     AccessorData, ArrayStorage, BoundFunctionData, DataViewData, ErrorData, FinalizationEntry,
-    FinalizationRegistryData, FunctionData, FunctionTarget, GcError, GeneratorData, GeneratorState,
-    Heap, HeapConfig, HeapObject, HeapStats, HostFnId, NativeFnId, ObjectKind, PromiseData,
-    PromiseReaction, PromiseState, RegExpData, TypedArrayData, TypedArrayKind,
+    FinalizationRegistryData, FunctionData, FunctionTarget, GcCycleStats, GcError, GeneratorData,
+    GeneratorState, Heap, HeapConfig, HeapDiagnostics, HeapObject, HeapStats, HostFnId, NativeFnId,
+    ObjectKind, PromiseData, PromiseReaction, PromiseState, RegExpData, TypedArrayData,
+    TypedArrayKind,
 };
 pub use roots::{RootScope, RootStack, TraceRoots, Tracer};

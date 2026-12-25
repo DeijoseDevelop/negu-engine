@@ -1,9 +1,12 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::Instant;
 use std::{env, fs, path::Path, path::PathBuf, process::ExitCode};
 
-use negu_engine::{Engine, Error, ExecutionTier, HeapStats, NBC_MAGIC, Value, disassemble};
+use negu_engine::{
+    Engine, Error, ExecutionTier, GcCycleStats, HeapStats, NBC_MAGIC, Observer, Value, disassemble,
+};
 
 const DEFAULT_BUDGET: usize = 500_000_000;
 const DEFAULT_BENCH_RUNS: usize = 15;
@@ -11,7 +14,7 @@ const DEFAULT_BENCH_WARMUP: usize = 3;
 
 const USAGE: &str = "\
 Uso:
-  negu run <archivo.js|archivo.mjs|archivo.nbc> [--module] [--heap-limit <bytes|K|M>] [--stack-limit <frames>] [--budget <instrucciones>] [--tier <t0|t1>]
+  negu run <archivo.js|archivo.mjs|archivo.nbc> [--module] [--heap-limit <bytes|K|M>] [--stack-limit <frames>] [--budget <instrucciones>] [--tier <t0|t1>] [--trace-gc] [--profile-json <salida.json>]
   negu build <archivo.js> --target <bytecode|native> [-o <salida.nbc>] [--strip-debug]
   negu inspect <archivo.nbc>
   negu benchmark <archivo.js|archivo.nbc> [--runs <N>] [--warmup <W>] [--mode <source|bytecode|both>] [--budget <instrucciones>] [--heap-limit <bytes|K|M>] [--tier <t0|t1>] [--json <salida.json>]
@@ -35,6 +38,8 @@ enum CliCmd {
         budget: usize,
         tier: ExecutionTier,
         is_module: bool,
+        trace_gc: bool,
+        profile_json: Option<PathBuf>,
     },
     Build {
         input: PathBuf,
@@ -121,12 +126,23 @@ fn parse_args(args: &[String]) -> Result<CliCmd, String> {
             let mut budget = DEFAULT_BUDGET;
             let mut tier = ExecutionTier::T1;
             let mut is_module = false;
+            let mut trace_gc = false;
+            let mut profile_json = None;
             let mut i = 2;
             while i < args.len() {
                 match args[i].as_str() {
                     "--module" => {
                         is_module = true;
                         i += 1;
+                    }
+                    "--trace-gc" => {
+                        trace_gc = true;
+                        i += 1;
+                    }
+                    "--profile-json" => {
+                        let val = args.get(i + 1).ok_or("falta ruta para --profile-json")?;
+                        profile_json = Some(PathBuf::from(val));
+                        i += 2;
                     }
                     "--heap-limit" => {
                         let val = args.get(i + 1).ok_or("falta valor para --heap-limit")?;
@@ -158,6 +174,8 @@ fn parse_args(args: &[String]) -> Result<CliCmd, String> {
                 budget,
                 tier,
                 is_module,
+                trace_gc,
+                profile_json,
             })
         }
         "build" => {
@@ -356,6 +374,44 @@ fn is_nbc_input(path: &Path, bytes: &[u8]) -> bool {
             .is_some_and(|ext| ext.eq_ignore_ascii_case("nbc"))
 }
 
+struct CliObsData {
+    gc_cycles: Vec<GcCycleStats>,
+    samples: BTreeMap<(u32, u32), u64>,
+}
+
+struct CliObserver {
+    trace_gc: bool,
+    data: Rc<RefCell<CliObsData>>,
+}
+
+impl Observer for CliObserver {
+    fn on_gc_cycle(&mut self, stats: GcCycleStats) {
+        if self.trace_gc {
+            eprintln!(
+                "[gc] cycle={} before={}B after={}B reclaimed={}B live_objs={} live_strs={} eph_passes={}",
+                stats.cycle,
+                stats.before_bytes,
+                stats.after_bytes,
+                stats.reclaimed_bytes,
+                stats.live_objects,
+                stats.live_strings,
+                stats.ephemeron_passes
+            );
+        }
+        self.data.borrow_mut().gc_cycles.push(stats);
+    }
+
+    fn on_sample(&mut self, mod_id: u32, fn_idx: u32, _pc: usize) {
+        *self
+            .data
+            .borrow_mut()
+            .samples
+            .entry((mod_id, fn_idx))
+            .or_insert(0) += 1;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_file(
     path: PathBuf,
     heap_limit: Option<usize>,
@@ -363,10 +419,29 @@ fn run_file(
     budget: usize,
     tier: ExecutionTier,
     is_module: bool,
+    trace_gc: bool,
+    profile_json: Option<PathBuf>,
 ) -> Result<(), String> {
     let bytes = fs::read(&path).map_err(|e| format!("{path:?}: {e}"))?;
     let engine = build_engine(budget, heap_limit, stack_limit, tier);
     let mut ctx = engine.create_context().map_err(format_error)?;
+    let obs_data = if trace_gc || profile_json.is_some() {
+        let data = Rc::new(RefCell::new(CliObsData {
+            gc_cycles: Vec::new(),
+            samples: BTreeMap::new(),
+        }));
+        let interval = if profile_json.is_some() { 256 } else { 0 };
+        ctx.set_observer(
+            Box::new(CliObserver {
+                trace_gc,
+                data: Rc::clone(&data),
+            }),
+            interval,
+        );
+        Some(data)
+    } else {
+        None
+    };
 
     // Inyección explícita de la capacidad `print` desde el host CLI (§1, §20).
     let printed = Rc::new(Cell::new(false));
@@ -437,6 +512,42 @@ fn run_file(
         } else {
             println!("{}", ctx.format_value(value));
         }
+    }
+    if let (Some(out_path), Some(data)) = (profile_json, obs_data) {
+        let diag = Engine::heap_diagnostics(&ctx);
+        let d = data.borrow();
+        let mut json = String::from("{\n  \"heap\": {\n");
+        json.push_str(&format!(
+            "    \"allocated_bytes\": {}, \"peak_bytes\": {}, \"live_objects\": {}, \"live_strings\": {}, \"shapes_count\": {}, \"total_collections\": {}, \"total_reclaimed_bytes\": {}\n  }},\n",
+            diag.allocated_bytes,
+            diag.peak_bytes,
+            diag.live_objects,
+            diag.live_strings,
+            diag.shapes_count,
+            diag.total_collections,
+            diag.total_reclaimed_bytes
+        ));
+        json.push_str("  \"gc_cycles\": [");
+        for (i, c) in d.gc_cycles.iter().enumerate() {
+            if i > 0 {
+                json.push(',');
+            }
+            json.push_str(&format!(
+                "{{\"cycle\":{},\"before_bytes\":{},\"after_bytes\":{},\"reclaimed_bytes\":{},\"ephemeron_passes\":{}}}",
+                c.cycle, c.before_bytes, c.after_bytes, c.reclaimed_bytes, c.ephemeron_passes
+            ));
+        }
+        json.push_str("],\n  \"samples\": [");
+        for (i, (&(m, f), &cnt)) in d.samples.iter().enumerate() {
+            if i > 0 {
+                json.push(',');
+            }
+            json.push_str(&format!(
+                "{{\"module_id\":{m},\"fn_idx\":{f},\"count\":{cnt}}}"
+            ));
+        }
+        json.push_str("]\n}\n");
+        fs::write(&out_path, json).map_err(|e| format!("{out_path:?}: {e}"))?;
     }
     Ok(())
 }
@@ -788,7 +899,18 @@ fn run() -> Result<(), String> {
             budget,
             tier,
             is_module,
-        } => run_file(path, heap_limit, stack_limit, budget, tier, is_module)?,
+            trace_gc,
+            profile_json,
+        } => run_file(
+            path,
+            heap_limit,
+            stack_limit,
+            budget,
+            tier,
+            is_module,
+            trace_gc,
+            profile_json,
+        )?,
         CliCmd::Build {
             input,
             target,
@@ -860,6 +982,8 @@ mod tests {
                 budget: 1000,
                 tier: ExecutionTier::T1,
                 is_module: false,
+                trace_gc: false,
+                profile_json: None,
             }
         );
 

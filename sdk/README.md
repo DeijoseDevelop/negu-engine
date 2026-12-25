@@ -70,3 +70,27 @@ with Engine(instruction_budget=500_000, execution_tier=ExecutionTier.T1) as eng:
         ctx.poll_jobs()
         print(ctx.global_get("out").as_number())  # 42.0
 ```
+
+## Go (`cgo`)
+
+Paquete: `sdk/go/` (`github.com/negu-engine/negu-go`). Cada goroutine que cree y
+use un `Context` debe fijar su hilo del SO con `runtime.LockOSThread()`.
+
+```sh
+cd sdk/go
+CGO_CFLAGS="-I$PWD/../../crates/negu-ffi/include" \
+CGO_LDFLAGS="-L$PWD/../../target/release -Wl,-rpath,$PWD/../../target/release -lnegu -lpthread -lm" \
+  go test -v ./...
+```
+
+```go
+runtime.LockOSThread()
+defer runtime.UnlockOSThread()
+
+eng, _ := negu.NewEngine(negu.DefaultConfig())
+defer eng.Close()
+ctx, _ := eng.NewContext()
+defer ctx.Close()
+v, _ := ctx.Eval("20 + 22;")
+n, _ := v.AsNumber() // 42
+```

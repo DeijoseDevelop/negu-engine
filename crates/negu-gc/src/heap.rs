@@ -142,6 +142,33 @@ pub struct HeapStats {
     pub free_handles: usize,
 }
 
+/// Estadísticas detalladas de un ciclo individual de recolección (`ADR-0030`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GcCycleStats {
+    pub cycle: u64,
+    pub before_bytes: usize,
+    pub after_bytes: usize,
+    pub reclaimed_bytes: usize,
+    pub live_objects: usize,
+    pub live_strings: usize,
+    pub ephemeron_passes: u32,
+}
+
+/// Instantánea estructurada de diagnóstico del heap (`ADR-0030`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HeapDiagnostics {
+    pub last_cycle: Option<GcCycleStats>,
+    pub total_collections: u64,
+    pub total_reclaimed_bytes: u64,
+    pub allocated_bytes: usize,
+    pub peak_bytes: usize,
+    pub live_objects: usize,
+    pub live_strings: usize,
+    pub shapes_count: usize,
+    pub handle_capacity: usize,
+    pub free_handles: usize,
+}
+
 /// Almacenamiento interno de arrays densos y dispersos (con ruta `UnboxedI32`
 /// conforme a la evidencia de `ADR-0006`).
 #[derive(Clone, Debug)]
@@ -682,6 +709,14 @@ enum HandleSlot<T> {
 
 const FREE_END: u32 = u32::MAX;
 
+struct GcHook(Box<dyn FnMut(GcCycleStats)>);
+
+impl core::fmt::Debug for GcHook {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("GcHook(..)")
+    }
+}
+
 /// Heap principal monohilo con tabla de handles indexados (`handle_raw`) y
 /// recolector Mark-and-Sweep preciso.
 #[derive(Debug)]
@@ -704,6 +739,8 @@ pub struct Heap {
     bytes_reclaimed: u64,
     proto_epoch: u64,
     pending_finalizers: Vec<(Value, Value)>,
+    last_cycle: Option<GcCycleStats>,
+    gc_hook: Option<GcHook>,
 }
 
 impl Heap {
@@ -727,6 +764,32 @@ impl Heap {
             bytes_reclaimed: 0,
             proto_epoch: 1,
             pending_finalizers: Vec::new(),
+            last_cycle: None,
+            gc_hook: None,
+        }
+    }
+
+    pub fn set_gc_hook(&mut self, hook: Option<Box<dyn FnMut(GcCycleStats)>>) {
+        self.gc_hook = hook.map(GcHook);
+    }
+
+    pub fn diagnostics(&self) -> HeapDiagnostics {
+        let free_handles = self
+            .objects
+            .iter()
+            .filter(|s| matches!(s, HandleSlot::Free(_)))
+            .count();
+        HeapDiagnostics {
+            last_cycle: self.last_cycle,
+            total_collections: self.collections,
+            total_reclaimed_bytes: self.bytes_reclaimed,
+            allocated_bytes: self.allocated_bytes,
+            peak_bytes: self.peak_bytes,
+            live_objects: self.live_objects,
+            live_strings: self.live_strings,
+            shapes_count: self.shapes.len(),
+            handle_capacity: self.objects.len(),
+            free_handles,
         }
     }
 
@@ -1887,6 +1950,7 @@ impl Heap {
         let mut worklist = Vec::new();
         let mut str_worklist = Vec::new();
         let mut live_weak_maps: Vec<ObjectHandle> = Vec::new();
+        let mut ephemeron_passes = 0u32;
 
         {
             let mut tracer = Tracer {
@@ -2079,6 +2143,7 @@ impl Heap {
             }
 
             let mut discovered = false;
+            ephemeron_passes = ephemeron_passes.saturating_add(1);
             for &wm_handle in &live_weak_maps {
                 let Some(HandleSlot::Occupied(obj)) = self.objects.get(wm_handle.0 as usize) else {
                     continue;
@@ -2204,6 +2269,19 @@ impl Heap {
         let reclaimed = before_bytes.saturating_sub(live_bytes);
         self.bytes_reclaimed = self.bytes_reclaimed.saturating_add(reclaimed as u64);
         self.collections = self.collections.saturating_add(1);
+        let cycle_stats = GcCycleStats {
+            cycle: self.collections,
+            before_bytes,
+            after_bytes: live_bytes,
+            reclaimed_bytes: reclaimed,
+            live_objects: live_objs,
+            live_strings: live_strs,
+            ephemeron_passes,
+        };
+        self.last_cycle = Some(cycle_stats);
+        if let Some(hook) = self.gc_hook.as_mut() {
+            (hook.0)(cycle_stats);
+        }
 
         let grown = live_bytes
             .saturating_mul(self.config.growth_factor_pct)

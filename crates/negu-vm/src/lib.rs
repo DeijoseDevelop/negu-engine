@@ -28,7 +28,9 @@ use negu_runtime::{
     AtomId, JsErrorKind, JsString, ObjectHandle, Value, atom::well_known, ops as num_ops,
 };
 
-pub use context::{HostCallback, InterruptHandle, Job, LoadedModule, VmContext, VmError};
+pub use context::{
+    EvalCompiler, HostCallback, InterruptHandle, Job, LoadedModule, Observer, VmContext, VmError,
+};
 use frame::{CallFrame, IterState, PendingCompletion, VmRoots};
 pub use tier1::{DEFAULT_IC_BUDGET_BYTES, ExecutionTier};
 
@@ -2003,10 +2005,21 @@ impl<'a> Runner<'a> {
             )
         };
         let tier1_on = self.ctx.tier1.is_enabled();
+        let has_observer = self.ctx.observer.is_some() && self.ctx.sample_interval > 0;
+        let mut sample_ctr = 0u64;
 
         loop {
             if (self.budget & 0xFF) == 0 {
                 self.check_interrupt()?;
+                if has_observer {
+                    sample_ctr = sample_ctr.wrapping_add(256);
+                    if sample_ctr >= self.ctx.sample_interval {
+                        sample_ctr = 0;
+                        if let Some(obs) = self.ctx.observer.as_ref() {
+                            obs.borrow_mut().on_sample(mod_id, fn_idx, pc);
+                        }
+                    }
+                }
             }
             if self.budget == 0 {
                 self.frames[top].pc = pc;

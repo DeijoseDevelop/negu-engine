@@ -124,3 +124,8 @@ ADRs existentes:
   `Object.prototype.toString` con `[Symbol.toStringTag]`, `toLocaleString`,
   `toFixed`/`toPrecision`/`toExponential`, `defineProperty` parcial y
   `Test262ModuleLoader` con `flags: [module]`.
+- `0030-sdk-go-observabilidad-y-fuzzing.md` — SDK oficial de Go (`cgo`) sobre
+  `negu.h` v1.1.0, observabilidad GC/VM (`GcCycleStats`, `HeapDiagnostics`,
+  `Heap::set_gc_hook`, `Observer`, `--trace-gc`/`--profile-json`), paquete
+  aislado `fuzz/` con `fuzz_smoke.rs` y trabajos `verify-go-sdk`/`verify-miri`
+  en CI.

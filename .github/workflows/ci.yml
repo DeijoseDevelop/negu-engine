@@ -110,3 +110,36 @@ jobs:
         run: |
           ./platforms/dist/package.sh target/release /tmp/negu-dist
           (cd /tmp/negu-dist && shasum -a 256 -c SHA256SUMS.txt)
+
+  verify-go-sdk:
+    name: SDK oficial Go (cgo)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.97.1
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+
+      - run: cargo build --release -p negu-ffi
+
+      - name: Ejecutar pruebas de sdk/go
+        working-directory: sdk/go
+        run: |
+          CGO_CFLAGS="-I$GITHUB_WORKSPACE/crates/negu-ffi/include" \
+          CGO_LDFLAGS="-L$GITHUB_WORKSPACE/target/release -Wl,-rpath,$GITHUB_WORKSPACE/target/release -lnegu -lpthread -lm" \
+            go test -v ./...
+
+  verify-miri:
+    name: Miri (runtime, bytecode y GC)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+
+      - run: cargo +nightly miri test -p negu-runtime -p negu-bytecode -p negu-gc
