@@ -94,7 +94,7 @@ fn differential_edge_cases_and_interpreter_fallback() {
     let cli = negu_cli_bin();
     let rt = rt_lib_path();
 
-    let cases: [(&str, &str, bool); 6] = [
+    let cases: [(&str, &str, bool); 7] = [
         (
             "num_edges",
             r#"
@@ -168,6 +168,41 @@ fn differential_edge_cases_and_interpreter_fallback() {
             "budget_uncatchable",
             "try { while (true) {} } catch (e) { print('bad'); }",
             false,
+        ),
+        (
+            "global_ic_invalidation",
+            r#"
+            var g = 1;
+            var hits = 0;
+            for (var i = 0; i < 10; i++) {
+                g = g + i;
+            }
+            print(g);
+            Object.defineProperty(globalThis, "g", {
+                get() { return 77; },
+                set(v) { hits += v; },
+                configurable: true
+            });
+            print(g);
+            g = 5;
+            g = 3;
+            print(hits);
+            Object.defineProperty(globalThis, "ro", {
+                value: 9,
+                writable: false,
+                configurable: true
+            });
+            for (var j = 0; j < 4; j++) {
+                ro = 99;
+            }
+            print(ro);
+            print(+("42"));
+            print(~5);
+            print(!"hi");
+            print("" + (+0));
+            print(Object.is(-0, +(-0)));
+            "#,
+            true,
         ),
     ];
 

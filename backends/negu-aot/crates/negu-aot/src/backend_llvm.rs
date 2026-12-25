@@ -10,8 +10,10 @@ use negu_aot_mir::{AotEligibility, MirFunction, MirInst, MirModule, MirOperands}
 use negu_bytecode::{Constant, VerifiedModule, op};
 
 use crate::{
-    AOT_OK, AOT_THROWN, CANONICAL_NAN, OptLevel, TAG_INT32, TAG_MASK, VAL_FALSE, VAL_HOLE,
-    VAL_NULL, VAL_TRUE, VAL_UNDEFINED, VAL_UNINIT,
+    AOT_OK, AOT_THROWN, CANONICAL_NAN, GLOBAL_IC_OFFSET_LOAD_SHAPE, GLOBAL_IC_OFFSET_OVF_SLOT,
+    GLOBAL_IC_OFFSET_STORE_SHAPE, GLOBAL_IC_STRIDE, OptLevel, RT_OFFSET_GLOBAL_IC_PTR,
+    RT_OFFSET_GLOBAL_OVF_PTR, RT_OFFSET_GLOBAL_SHAPE, TAG_BASE, TAG_INT32, TAG_MASK, VAL_FALSE,
+    VAL_HOLE, VAL_NULL, VAL_TRUE, VAL_UNDEFINED, VAL_UNINIT,
 };
 
 fn host_triple(clang: &str) -> Option<String> {
@@ -978,7 +980,85 @@ impl<'a> FnEmitter<'a> {
                 writeln!(self.out, "  br label %{}", &done[1..]).ok();
                 writeln!(self.out, "{}:", &done[1..]).ok();
             }
-            op::POS | op::BIT_NOT | op::LOG_NOT | op::TYPEOF => {
+            op::POS => {
+                let v = self.emit_load_acc();
+                let is_f64 = self.tmp("pf");
+                let tag = self.tmp("pt");
+                let is_i32 = self.tmp("pi");
+                let is_num = self.tmp("pn");
+                let slow = self.tmp("slow");
+                let done = self.tmp("done");
+                writeln!(self.out, "  {is_f64} = icmp ult i64 {v}, {TAG_BASE}").ok();
+                writeln!(self.out, "  {tag} = and i64 {v}, {TAG_MASK}").ok();
+                writeln!(self.out, "  {is_i32} = icmp eq i64 {tag}, {TAG_INT32}").ok();
+                writeln!(self.out, "  {is_num} = or i1 {is_f64}, {is_i32}").ok();
+                writeln!(
+                    self.out,
+                    "  br i1 {is_num}, label %{}, label %{}",
+                    &done[1..],
+                    &slow[1..]
+                )
+                .ok();
+                writeln!(self.out, "{}:", &slow[1..]).ok();
+                let st = self.tmp("st");
+                writeln!(
+                    self.out,
+                    "  {st} = call i32 @negu_aot_rt_unary(ptr %rt, i32 {fn_idx}, i32 {pc}, i8 {}, i64 {v}, ptr %acc)",
+                    op::POS
+                )
+                .ok();
+                self.emit_check_status(&st, pc);
+                writeln!(self.out, "  br label %{}", &done[1..]).ok();
+                writeln!(self.out, "{}:", &done[1..]).ok();
+            }
+            op::BIT_NOT => {
+                let v = self.emit_load_acc();
+                let tag = self.tmp("bt");
+                let is_i32 = self.tmp("bi");
+                let fast = self.tmp("fast");
+                let slow = self.tmp("slow");
+                let done = self.tmp("done");
+                writeln!(self.out, "  {tag} = and i64 {v}, {TAG_MASK}").ok();
+                writeln!(self.out, "  {is_i32} = icmp eq i64 {tag}, {TAG_INT32}").ok();
+                writeln!(
+                    self.out,
+                    "  br i1 {is_i32}, label %{}, label %{}",
+                    &fast[1..],
+                    &slow[1..]
+                )
+                .ok();
+                writeln!(self.out, "{}:", &fast[1..]).ok();
+                let i = self.tmp("i");
+                let inv = self.tmp("inv");
+                writeln!(self.out, "  {i} = trunc i64 {v} to i32").ok();
+                writeln!(self.out, "  {inv} = xor i32 {i}, -1").ok();
+                let boxed = self.box_i32(&inv);
+                self.emit_store_acc(&boxed);
+                writeln!(self.out, "  br label %{}", &done[1..]).ok();
+                writeln!(self.out, "{}:", &slow[1..]).ok();
+                let st = self.tmp("st");
+                writeln!(
+                    self.out,
+                    "  {st} = call i32 @negu_aot_rt_unary(ptr %rt, i32 {fn_idx}, i32 {pc}, i8 {}, i64 {v}, ptr %acc)",
+                    op::BIT_NOT
+                )
+                .ok();
+                self.emit_check_status(&st, pc);
+                writeln!(self.out, "  br label %{}", &done[1..]).ok();
+                writeln!(self.out, "{}:", &done[1..]).ok();
+            }
+            op::LOG_NOT => {
+                let v = self.emit_load_acc();
+                let is_true = self.emit_truthy(&v);
+                let sel = self.tmp("notv");
+                writeln!(
+                    self.out,
+                    "  {sel} = select i1 {is_true}, i64 {VAL_FALSE}, i64 {VAL_TRUE}"
+                )
+                .ok();
+                self.emit_store_acc(&sel);
+            }
+            op::TYPEOF => {
                 let v = self.emit_load_acc();
                 let st = self.tmp("st");
                 writeln!(
@@ -1017,6 +1097,79 @@ impl<'a> FnEmitter<'a> {
             }
             op::LOAD_GLOBAL => {
                 if let MirOperands::Atom(a) = inst.operands {
+                    let gsp = self.tmp("gsp");
+                    let gs = self.tmp("gs");
+                    let icpp = self.tmp("icpp");
+                    let icp = self.tmp("icp");
+                    let ic_byte_off = (a as i64) * (GLOBAL_IC_STRIDE as i64);
+                    let ice = self.tmp("ice");
+                    let ic_shp_off = ic_byte_off + (GLOBAL_IC_OFFSET_LOAD_SHAPE as i64);
+                    let ics = self.tmp("ics");
+                    let nz = self.tmp("gnz");
+                    let eq = self.tmp("geq");
+                    let hit = self.tmp("ghit");
+                    let fast = self.tmp("gfast");
+                    let slow = self.tmp("gslow");
+                    let done = self.tmp("gdone");
+                    writeln!(
+                        self.out,
+                        "  {gsp} = getelementptr inbounds i8, ptr %rt, i64 {RT_OFFSET_GLOBAL_SHAPE}"
+                    )
+                    .ok();
+                    writeln!(self.out, "  {gs} = load i32, ptr {gsp}, align 4").ok();
+                    writeln!(
+                        self.out,
+                        "  {icpp} = getelementptr inbounds i8, ptr %rt, i64 {RT_OFFSET_GLOBAL_IC_PTR}"
+                    )
+                    .ok();
+                    writeln!(self.out, "  {icp} = load ptr, ptr {icpp}, align 8").ok();
+                    writeln!(
+                        self.out,
+                        "  {ice} = getelementptr inbounds i8, ptr {icp}, i64 {ic_shp_off}"
+                    )
+                    .ok();
+                    writeln!(self.out, "  {ics} = load i32, ptr {ice}, align 4").ok();
+                    writeln!(self.out, "  {nz} = icmp ne i32 {gs}, 0").ok();
+                    writeln!(self.out, "  {eq} = icmp eq i32 {gs}, {ics}").ok();
+                    writeln!(self.out, "  {hit} = and i1 {nz}, {eq}").ok();
+                    writeln!(
+                        self.out,
+                        "  br i1 {hit}, label %{}, label %{}",
+                        &fast[1..],
+                        &slow[1..]
+                    )
+                    .ok();
+                    writeln!(self.out, "{}:", &fast[1..]).ok();
+                    let slotp = self.tmp("gslp");
+                    let slot32 = self.tmp("gsl");
+                    let slot64 = self.tmp("gsl64");
+                    let ovfpp = self.tmp("govpp");
+                    let ovfp = self.tmp("govp");
+                    let vp = self.tmp("gvp");
+                    let val = self.tmp("gv");
+                    let slot_off = ic_byte_off + (GLOBAL_IC_OFFSET_OVF_SLOT as i64);
+                    writeln!(
+                        self.out,
+                        "  {slotp} = getelementptr inbounds i8, ptr {icp}, i64 {slot_off}"
+                    )
+                    .ok();
+                    writeln!(self.out, "  {slot32} = load i32, ptr {slotp}, align 4").ok();
+                    writeln!(self.out, "  {slot64} = zext i32 {slot32} to i64").ok();
+                    writeln!(
+                        self.out,
+                        "  {ovfpp} = getelementptr inbounds i8, ptr %rt, i64 {RT_OFFSET_GLOBAL_OVF_PTR}"
+                    )
+                    .ok();
+                    writeln!(self.out, "  {ovfp} = load ptr, ptr {ovfpp}, align 8").ok();
+                    writeln!(
+                        self.out,
+                        "  {vp} = getelementptr inbounds i64, ptr {ovfp}, i64 {slot64}"
+                    )
+                    .ok();
+                    writeln!(self.out, "  {val} = load i64, ptr {vp}, align 8").ok();
+                    self.emit_store_acc(&val);
+                    writeln!(self.out, "  br label %{}", &done[1..]).ok();
+                    writeln!(self.out, "{}:", &slow[1..]).ok();
                     let st = self.tmp("st");
                     writeln!(
                         self.out,
@@ -1024,11 +1177,84 @@ impl<'a> FnEmitter<'a> {
                     )
                     .ok();
                     self.emit_check_status(&st, pc);
+                    writeln!(self.out, "  br label %{}", &done[1..]).ok();
+                    writeln!(self.out, "{}:", &done[1..]).ok();
                 }
             }
             op::STORE_GLOBAL => {
                 if let MirOperands::Atom(a) = inst.operands {
                     let v = self.emit_load_acc();
+                    let gsp = self.tmp("gsp");
+                    let gs = self.tmp("gs");
+                    let icpp = self.tmp("icpp");
+                    let icp = self.tmp("icp");
+                    let ic_byte_off = (a as i64) * (GLOBAL_IC_STRIDE as i64);
+                    let ice = self.tmp("ice");
+                    let ic_shp_off = ic_byte_off + (GLOBAL_IC_OFFSET_STORE_SHAPE as i64);
+                    let ics = self.tmp("ics");
+                    let nz = self.tmp("gnz");
+                    let eq = self.tmp("geq");
+                    let hit = self.tmp("ghit");
+                    let fast = self.tmp("gfast");
+                    let slow = self.tmp("gslow");
+                    let done = self.tmp("gdone");
+                    writeln!(
+                        self.out,
+                        "  {gsp} = getelementptr inbounds i8, ptr %rt, i64 {RT_OFFSET_GLOBAL_SHAPE}"
+                    )
+                    .ok();
+                    writeln!(self.out, "  {gs} = load i32, ptr {gsp}, align 4").ok();
+                    writeln!(
+                        self.out,
+                        "  {icpp} = getelementptr inbounds i8, ptr %rt, i64 {RT_OFFSET_GLOBAL_IC_PTR}"
+                    )
+                    .ok();
+                    writeln!(self.out, "  {icp} = load ptr, ptr {icpp}, align 8").ok();
+                    writeln!(
+                        self.out,
+                        "  {ice} = getelementptr inbounds i8, ptr {icp}, i64 {ic_shp_off}"
+                    )
+                    .ok();
+                    writeln!(self.out, "  {ics} = load i32, ptr {ice}, align 4").ok();
+                    writeln!(self.out, "  {nz} = icmp ne i32 {gs}, 0").ok();
+                    writeln!(self.out, "  {eq} = icmp eq i32 {gs}, {ics}").ok();
+                    writeln!(self.out, "  {hit} = and i1 {nz}, {eq}").ok();
+                    writeln!(
+                        self.out,
+                        "  br i1 {hit}, label %{}, label %{}",
+                        &fast[1..],
+                        &slow[1..]
+                    )
+                    .ok();
+                    writeln!(self.out, "{}:", &fast[1..]).ok();
+                    let slotp = self.tmp("gslp");
+                    let slot32 = self.tmp("gsl");
+                    let slot64 = self.tmp("gsl64");
+                    let ovfpp = self.tmp("govpp");
+                    let ovfp = self.tmp("govp");
+                    let vp = self.tmp("gvp");
+                    let slot_off = ic_byte_off + (GLOBAL_IC_OFFSET_OVF_SLOT as i64);
+                    writeln!(
+                        self.out,
+                        "  {slotp} = getelementptr inbounds i8, ptr {icp}, i64 {slot_off}"
+                    )
+                    .ok();
+                    writeln!(self.out, "  {slot32} = load i32, ptr {slotp}, align 4").ok();
+                    writeln!(self.out, "  {slot64} = zext i32 {slot32} to i64").ok();
+                    writeln!(
+                        self.out,
+                        "  {ovfpp} = getelementptr inbounds i8, ptr %rt, i64 {RT_OFFSET_GLOBAL_OVF_PTR}"
+                    )
+                    .ok();
+                    writeln!(self.out, "  {ovfp} = load ptr, ptr {ovfpp}, align 8").ok();
+                    writeln!(
+                        self.out,
+                        "  {vp} = getelementptr inbounds i64, ptr {ovfp}, i64 {slot64}"
+                    )
+                    .ok();
+                    writeln!(self.out, "  store i64 {v}, ptr {vp}, align 8").ok();
+                    writeln!(self.out, "  br label %{}", &done[1..]).ok();
+                    writeln!(self.out, "{}:", &slow[1..]).ok();
                     let st = self.tmp("st");
                     writeln!(
                         self.out,
@@ -1036,6 +1262,8 @@ impl<'a> FnEmitter<'a> {
                     )
                     .ok();
                     self.emit_check_status(&st, pc);
+                    writeln!(self.out, "  br label %{}", &done[1..]).ok();
+                    writeln!(self.out, "{}:", &done[1..]).ok();
                 }
             }
             op::DECL_GLOBAL => {

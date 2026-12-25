@@ -16,6 +16,28 @@ pub const AOT_MOTOR_ERR: i32 = 2;
 
 /// Desplazamiento del campo `budget` en `AotRtHeader` (siempre `0`).
 pub const RT_OFFSET_BUDGET: i32 = 0;
+/// Desplazamientos en bytes de la caché inline de globales en `AotRtHeader` (64 bits).
+pub const RT_OFFSET_GLOBAL_SHAPE: i32 = 32;
+pub const RT_OFFSET_GLOBAL_OVF_LEN: i32 = 36;
+pub const RT_OFFSET_GLOBAL_OVF_PTR: i32 = 40;
+pub const RT_OFFSET_GLOBAL_IC_PTR: i32 = 48;
+
+/// Geometría de cada entrada de la caché por átomo de globales.
+pub const GLOBAL_IC_STRIDE: i32 = 16;
+pub const GLOBAL_IC_OFFSET_LOAD_SHAPE: i32 = 0;
+pub const GLOBAL_IC_OFFSET_STORE_SHAPE: i32 = 4;
+pub const GLOBAL_IC_OFFSET_OVF_SLOT: i32 = 8;
+
+/// Entrada por átomo del módulo para acelerar `LOAD_GLOBAL`/`STORE_GLOBAL`
+/// sobre slots de `overflow` del objeto global sin cruzar la ABI C.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct GlobalIcSlot {
+    pub load_shape: u32,
+    pub store_shape: u32,
+    pub ovf_slot: u32,
+    pub _pad: u32,
+}
 
 /// Marco enlazado en la pila nativa para trazado preciso de GC (`AotRootTracer`).
 #[repr(C)]
@@ -38,6 +60,10 @@ pub struct AotRtHeader {
     pub top_frame: Cell<*mut AotFrame>,
     pub depth: u32,
     pub max_depth: u32,
+    pub global_shape: u32,
+    pub global_ovf_len: u32,
+    pub global_ovf_ptr: *mut u64,
+    pub global_ic_ptr: *mut GlobalIcSlot,
 }
 
 /// Firma ABI C de toda función compilada nativamente por `negu-aot`.
@@ -62,4 +88,24 @@ pub struct AotFnEntry {
 const _: () = {
     assert!(core::mem::offset_of!(AotRtHeader, budget) == RT_OFFSET_BUDGET as usize);
     assert!(core::mem::size_of::<AotFnEntry>() == 16);
+    assert!(core::mem::size_of::<GlobalIcSlot>() == GLOBAL_IC_STRIDE as usize);
+    assert!(
+        core::mem::offset_of!(GlobalIcSlot, load_shape) == GLOBAL_IC_OFFSET_LOAD_SHAPE as usize
+    );
+    assert!(
+        core::mem::offset_of!(GlobalIcSlot, store_shape) == GLOBAL_IC_OFFSET_STORE_SHAPE as usize
+    );
+    assert!(core::mem::offset_of!(GlobalIcSlot, ovf_slot) == GLOBAL_IC_OFFSET_OVF_SLOT as usize);
+};
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(core::mem::offset_of!(AotRtHeader, global_shape) == RT_OFFSET_GLOBAL_SHAPE as usize);
+    assert!(
+        core::mem::offset_of!(AotRtHeader, global_ovf_len) == RT_OFFSET_GLOBAL_OVF_LEN as usize
+    );
+    assert!(
+        core::mem::offset_of!(AotRtHeader, global_ovf_ptr) == RT_OFFSET_GLOBAL_OVF_PTR as usize
+    );
+    assert!(core::mem::offset_of!(AotRtHeader, global_ic_ptr) == RT_OFFSET_GLOBAL_IC_PTR as usize);
 };

@@ -21,10 +21,12 @@ use std::sync::atomic::AtomicBool;
 use negu_bytecode::{decode_and_verify, op};
 use negu_engine::{Engine, Error, ExecutionTier};
 use negu_gc::{FunctionTarget, ObjectKind, Tracer};
-use negu_runtime::{JsErrorKind, ObjectHandle, Value, format_number_js};
+use negu_runtime::{INLINE_SLOTS, JsErrorKind, ObjectHandle, Value, format_number_js};
 use negu_vm::{AotCallOutcome, AotDispatcher, AotRootTracer, VmContext, VmError, aot};
 
-use crate::{AOT_MOTOR_ERR, AOT_OK, AOT_THROWN, AotFnEntry, AotFrame, AotNativeFn, AotRtHeader};
+use crate::{
+    AOT_MOTOR_ERR, AOT_OK, AOT_THROWN, AotFnEntry, AotFrame, AotNativeFn, AotRtHeader, GlobalIcSlot,
+};
 
 const DEFAULT_BUDGET: usize = 500_000_000;
 
@@ -38,6 +40,7 @@ pub struct AotState {
     last_thrown: u64,
     last_err: Option<VmError>,
     fn_table: Vec<Option<AotNativeFn>>,
+    global_ic: Box<[GlobalIcSlot]>,
 }
 
 struct NativeRootTracer {
@@ -106,6 +109,7 @@ impl AotDispatcher for NativeDispatcher {
             let prev_thrown = (*self.state).last_thrown;
             (*self.state).ctx = ctx as *mut VmContext;
             (*self.state).header.budget = *budget;
+            refresh_global_header(self.state);
             let arg_bits: Vec<u64> = args.iter().map(|v| v.raw_bits()).collect();
             let cl_bits = closure
                 .map(|h| Value::from_object(h).raw_bits())
@@ -125,6 +129,7 @@ impl AotDispatcher for NativeDispatcher {
             (*self.state).last_thrown = prev_thrown;
             (*self.state).ctx = prev_ctx;
             (*self.state).header.budget = prev_budget;
+            refresh_global_header(self.state);
             Some(match st {
                 AOT_OK => AotCallOutcome::Ok(
                     Value::from_raw_bits_checked(out_ret).unwrap_or(Value::UNDEFINED),
@@ -139,10 +144,92 @@ impl AotDispatcher for NativeDispatcher {
 }
 
 #[inline]
+unsafe fn refresh_global_header(state: *mut AotState) {
+    // SAFETY: se ejecuta tras cualquier operación mutable sobre `VmContext`
+    // en el hilo activo; `Value` es `#[repr(transparent)]` sobre `u64` y el GC
+    // mark-and-sweep de `negu-gc` no es generacional ni relocaliza `overflow`.
+    // Cualquier cambio de shape o realojamiento de `overflow` se refleja aquí.
+    unsafe {
+        if (*state).ctx.is_null() {
+            (*state).header.global_shape = 0;
+            (*state).header.global_ovf_len = 0;
+            (*state).header.global_ovf_ptr = core::ptr::null_mut();
+            return;
+        }
+        let ctx = &mut *(*state).ctx;
+        let g = ctx.intrinsics.global_obj;
+        if let Ok(obj) = ctx.heap.get_object_mut(g)
+            && obj.shape.0 != 0
+            && let Some(ovf) = obj.overflow.as_deref_mut()
+        {
+            (*state).header.global_shape = obj.shape.0;
+            (*state).header.global_ovf_len = ovf.len() as u32;
+            (*state).header.global_ovf_ptr = ovf.as_mut_ptr().cast::<u64>();
+        } else {
+            (*state).header.global_shape = 0;
+            (*state).header.global_ovf_len = 0;
+            (*state).header.global_ovf_ptr = core::ptr::null_mut();
+        }
+    }
+}
+
+#[inline]
+unsafe fn populate_global_ic(state: *mut AotState, atom_idx: u32) {
+    // SAFETY: `state` y `(*state).ctx` son válidos y `refresh_global_header`
+    // acaba de actualizar `global_shape`/`global_ovf_len` tras la llamada.
+    unsafe {
+        let g_shape = (*state).header.global_shape;
+        let ovf_len = (*state).header.global_ovf_len as usize;
+        if g_shape == 0 || ovf_len == 0 {
+            return;
+        }
+        let ctx = &*(*state).ctx;
+        let Some(atom) = ctx
+            .modules
+            .get((*state).mod_id as usize)
+            .and_then(|m| m.atom_map.get(atom_idx as usize))
+            .copied()
+        else {
+            return;
+        };
+        let g = ctx.intrinsics.global_obj;
+        let Ok(obj) = ctx.heap.get_object(g) else {
+            return;
+        };
+        if obj.shape.0 != g_shape {
+            return;
+        }
+        let Some(shape) = ctx.heap.shapes.get(obj.shape) else {
+            return;
+        };
+        let Some(desc) = shape.lookup(atom) else {
+            return;
+        };
+        if desc.attrs.is_accessor() {
+            return;
+        }
+        let slot = desc.slot as usize;
+        if slot < INLINE_SLOTS {
+            return;
+        }
+        let ovf_idx = slot - INLINE_SLOTS;
+        if ovf_idx >= ovf_len {
+            return;
+        }
+        let ic_slice = &mut *(*state).global_ic;
+        if let Some(entry) = ic_slice.get_mut(atom_idx as usize) {
+            entry.load_shape = g_shape;
+            entry.store_shape = if desc.attrs.is_writable() { g_shape } else { 0 };
+            entry.ovf_slot = ovf_idx as u32;
+        }
+    }
+}
+
+#[inline]
 unsafe fn store_outcome(state: *mut AotState, out: *mut u64, outcome: AotCallOutcome) -> i32 {
     // SAFETY: el llamador garantiza que `state` y `out` son válidos en el hilo actual.
     unsafe {
-        match outcome {
+        let status = match outcome {
             AotCallOutcome::Ok(v) => {
                 if !out.is_null() {
                     *out = v.raw_bits();
@@ -157,7 +244,9 @@ unsafe fn store_outcome(state: *mut AotState, out: *mut u64, outcome: AotCallOut
                 (*state).last_err = Some(e);
                 AOT_MOTOR_ERR
             }
-        }
+        };
+        refresh_global_header(state);
+        status
     }
 }
 
@@ -328,6 +417,7 @@ fn run_main_inner(
     }
 
     let interrupt_dummy = AtomicBool::new(false);
+    let global_ic = vec![GlobalIcSlot::default(); verified.atoms().len().max(1)].into_boxed_slice();
     let mut state = Box::new(AotState {
         header: AotRtHeader {
             budget,
@@ -335,14 +425,25 @@ fn run_main_inner(
             top_frame: Cell::new(core::ptr::null_mut()),
             depth: 0,
             max_depth: stack_limit.unwrap_or(1024).min(u32::MAX as usize) as u32,
+            global_shape: 0,
+            global_ovf_len: 0,
+            global_ovf_ptr: core::ptr::null_mut(),
+            global_ic_ptr: core::ptr::null_mut(),
         },
         ctx: &mut ctx as *mut VmContext,
         mod_id,
         last_thrown: Value::UNDEFINED.raw_bits(),
         last_err: None,
         fn_table,
+        global_ic,
     });
+    state.header.global_ic_ptr = state.global_ic.as_mut_ptr();
     let state_ptr: *mut AotState = state.as_mut();
+    // SAFETY: `state_ptr` apunta al `AotState` vivo en heap y `ctx` está vivo
+    // durante toda la llamada a `run_main_inner`.
+    unsafe {
+        refresh_global_header(state_ptr);
+    }
     // SAFETY: `state` vive en heap (`Box`) y los hooks se limpian antes de salir.
     let tracer = Rc::new(NativeRootTracer {
         top_frame: &state.header.top_frame,
@@ -786,7 +887,11 @@ pub unsafe extern "C" fn negu_aot_rt_load_global(
             &mut b,
         );
         (*state).header.budget = b;
-        store_outcome(state, out, o)
+        let st = store_outcome(state, out, o);
+        if st == AOT_OK {
+            populate_global_ic(state, atom_idx);
+        }
+        st
     }
 }
 
@@ -817,7 +922,11 @@ pub unsafe extern "C" fn negu_aot_rt_store_global(
             &mut b,
         );
         (*state).header.budget = b;
-        store_outcome(state, out, o)
+        let st = store_outcome(state, out, o);
+        if st == AOT_OK {
+            populate_global_ic(state, atom_idx);
+        }
+        st
     }
 }
 

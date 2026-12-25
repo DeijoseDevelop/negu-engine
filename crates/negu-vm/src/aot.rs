@@ -556,7 +556,7 @@ fn try_set_prop_ic(
     atom: negu_runtime::AtomId,
     val: Value,
 ) -> bool {
-    if !ctx.tier1.is_enabled() || ctx.atoms.is_private_atom(atom) || ctx.heap.proto_epoch() != 1 {
+    if !ctx.tier1.is_enabled() || ctx.atoms.is_private_atom(atom) {
         return false;
     }
     let (recv_shape, is_fast_kind, is_proto, extensible) = match ctx.heap.get_object(obj) {
@@ -585,7 +585,10 @@ fn try_set_prop_ic(
             }
         }
         crate::tier1::SetIcHit::Transition { to_shape, slot } => {
-            if extensible && slot < negu_runtime::INLINE_SLOTS {
+            if ctx.heap.proto_epoch() == ctx.base_proto_epoch
+                && extensible
+                && slot < negu_runtime::INLINE_SLOTS
+            {
                 ctx.heap.write_barrier(obj, val);
                 if let Ok(o) = ctx.heap.get_object_mut(obj) {
                     o.shape = to_shape;
@@ -888,7 +891,10 @@ pub fn set_elem(
         && idx >= 0
         && let Ok(obj) = ctx.heap.get_object(oh)
         && let ObjectKind::Array(arr) = &obj.kind
-        && (idx as usize) < arr.len()
+        && ((idx as usize) < arr.len()
+            || ((idx as usize) == arr.len()
+                && obj.extensible
+                && ctx.heap.proto_epoch() == ctx.base_proto_epoch))
         && !matches!(arr.as_ref(), ArrayStorage::Sparse { .. })
     {
         let roots = ctx_roots!(ctx);

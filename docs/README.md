@@ -141,3 +141,8 @@ ADRs existentes:
   Cranelift `0.138.2` (feature `cranelift`) y LLVM IR textual (`.ll` +
   `clang`, 0 deps Rust), fast paths seguros en `negu-vm/src/aot.rs` y suite
   diferencial `T0 == Cranelift == LLVM` (8/8 cargas + 6/6 casos borde).
+- `0034-decision-backend-aot-cranelift-vs-llvm.md` — optimizaciones AOT
+  (`base_proto_epoch`, unarias inline y `GlobalIcSlot`), comparativa empírica
+  completa (`aot-compare.sh`), elección de LLVM (`clang -x ir`) como backend
+  por defecto manteniendo `--backend cranelift` opt-in y cierre de la última
+  decisión abierta de `AGENTS.md` §4.

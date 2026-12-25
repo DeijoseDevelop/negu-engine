@@ -22,12 +22,20 @@ pub const VAL_FALSE: u64 = 0xfff8_0000_0000_0002;
 pub const VAL_TRUE: u64 = 0xfff8_0000_0000_0003;
 pub const VAL_UNINIT: u64 = 0xfff8_0000_0000_0004;
 pub const VAL_HOLE: u64 = 0xfff8_0000_0000_0005;
+pub const TAG_BASE: u64 = 0xfff8_0000_0000_0000;
 pub const TAG_INT32: u64 = 0xfff9_0000_0000_0000;
 pub const TAG_MASK: u64 = 0xffff_0000_0000_0000;
 pub const CANONICAL_NAN: u64 = 0x7ff8_0000_0000_0000;
 pub const AOT_OK: i32 = 0;
 pub const AOT_THROWN: i32 = 1;
 pub const AOT_FRAME_BYTES: u32 = 48;
+pub const RT_OFFSET_GLOBAL_SHAPE: i32 = 32;
+pub const RT_OFFSET_GLOBAL_OVF_PTR: i32 = 40;
+pub const RT_OFFSET_GLOBAL_IC_PTR: i32 = 48;
+pub const GLOBAL_IC_STRIDE: i32 = 16;
+pub const GLOBAL_IC_OFFSET_LOAD_SHAPE: i32 = 0;
+pub const GLOBAL_IC_OFFSET_STORE_SHAPE: i32 = 4;
+pub const GLOBAL_IC_OFFSET_OVF_SLOT: i32 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AotBackend {

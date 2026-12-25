@@ -162,6 +162,7 @@ pub struct VmContext {
     pub sample_interval: u64,
     pub aot_root_tracer: Option<Rc<dyn AotRootTracer>>,
     pub aot_dispatcher: Option<Rc<dyn AotDispatcher>>,
+    pub base_proto_epoch: u64,
 }
 
 impl VmContext {
@@ -169,6 +170,7 @@ impl VmContext {
         let mut heap = Heap::new(config);
         let mut atoms = AtomTable::with_builtins();
         let intrinsics = bootstrap(&mut heap, &mut atoms)?;
+        let base_proto_epoch = heap.proto_epoch();
         let symbol_descs = vec![
             Some(String::from("Symbol.iterator")),
             Some(String::from("Symbol.toStringTag")),
@@ -204,6 +206,7 @@ impl VmContext {
             sample_interval: 0,
             aot_root_tracer: None,
             aot_dispatcher: None,
+            base_proto_epoch,
         })
     }
 

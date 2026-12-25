@@ -20,11 +20,10 @@ fn parse_backend(raw: &str) -> Result<AotBackend, String> {
 }
 
 fn default_backend() -> AotBackend {
-    if cfg!(feature = "cranelift") {
-        AotBackend::Cranelift
-    } else {
-        AotBackend::Llvm
-    }
+    // ADR-0034: LLVM (`clang -x ir`) lidera ejecución, tamaño de `.o`/binario
+    // y cero dependencias Rust; `--backend cranelift` sigue disponible para
+    // compilación ~6x más rápida en bundles grandes o entornos sin `clang`.
+    AotBackend::Llvm
 }
 
 fn run() -> Result<(), String> {

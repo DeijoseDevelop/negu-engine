@@ -21,8 +21,10 @@ use negu_bytecode::{Constant, VerifiedModule, op};
 use target_lexicon::Triple;
 
 use crate::{
-    AOT_FRAME_BYTES, AOT_OK, AOT_THROWN, CANONICAL_NAN, OptLevel, TAG_INT32, TAG_MASK, VAL_FALSE,
-    VAL_HOLE, VAL_NULL, VAL_TRUE, VAL_UNDEFINED, VAL_UNINIT,
+    AOT_FRAME_BYTES, AOT_OK, AOT_THROWN, CANONICAL_NAN, GLOBAL_IC_OFFSET_LOAD_SHAPE,
+    GLOBAL_IC_OFFSET_OVF_SLOT, GLOBAL_IC_OFFSET_STORE_SHAPE, GLOBAL_IC_STRIDE, OptLevel,
+    RT_OFFSET_GLOBAL_IC_PTR, RT_OFFSET_GLOBAL_OVF_PTR, RT_OFFSET_GLOBAL_SHAPE, TAG_BASE, TAG_INT32,
+    TAG_MASK, VAL_FALSE, VAL_HOLE, VAL_NULL, VAL_TRUE, VAL_UNDEFINED, VAL_UNINIT,
 };
 
 fn const_inline_bits(c: Constant) -> Option<u64> {
@@ -1021,7 +1023,67 @@ impl<'a, 'b> ClEmitter<'a, 'b> {
                 self.b.ins().jump(done, &[]);
                 self.b.switch_to_block(done);
             }
-            op::POS | op::BIT_NOT | op::LOG_NOT | op::TYPEOF => {
+            op::POS => {
+                let v = self.load_acc();
+                let is_f64 = self
+                    .b
+                    .ins()
+                    .icmp_imm(IntCC::UnsignedLessThan, v, TAG_BASE as i64);
+                let tag = self.b.ins().band_imm(v, TAG_MASK as i64);
+                let is_i32 = self.b.ins().icmp_imm(IntCC::Equal, tag, TAG_INT32 as i64);
+                let is_num = self.b.ins().bor(is_f64, is_i32);
+                let slow = self.b.create_block();
+                let done = self.b.create_block();
+                self.b.ins().brif(is_num, done, &[], slow, &[]);
+                self.b.switch_to_block(slow);
+                let opv = self.b.ins().iconst(types::I8, op::POS as i64);
+                let ap = self.acc_ptr();
+                let rf = self.rt_ref(self.rt.unary);
+                let c = self
+                    .b
+                    .ins()
+                    .call(rf, &[self.v_rt, fn_idx, pc_val, opv, v, ap]);
+                let st = self.b.inst_results(c)[0];
+                self.check_status(st, pc);
+                self.b.ins().jump(done, &[]);
+                self.b.switch_to_block(done);
+            }
+            op::BIT_NOT => {
+                let v = self.load_acc();
+                let tag = self.b.ins().band_imm(v, TAG_MASK as i64);
+                let is_i32 = self.b.ins().icmp_imm(IntCC::Equal, tag, TAG_INT32 as i64);
+                let fast = self.b.create_block();
+                let slow = self.b.create_block();
+                let done = self.b.create_block();
+                self.b.ins().brif(is_i32, fast, &[], slow, &[]);
+                self.b.switch_to_block(fast);
+                let i = self.b.ins().ireduce(types::I32, v);
+                let inv = self.b.ins().bxor_imm(i, -1);
+                let boxed = self.box_i32(inv);
+                self.store_acc(boxed);
+                self.b.ins().jump(done, &[]);
+                self.b.switch_to_block(slow);
+                let opv = self.b.ins().iconst(types::I8, op::BIT_NOT as i64);
+                let ap = self.acc_ptr();
+                let rf = self.rt_ref(self.rt.unary);
+                let c = self
+                    .b
+                    .ins()
+                    .call(rf, &[self.v_rt, fn_idx, pc_val, opv, v, ap]);
+                let st = self.b.inst_results(c)[0];
+                self.check_status(st, pc);
+                self.b.ins().jump(done, &[]);
+                self.b.switch_to_block(done);
+            }
+            op::LOG_NOT => {
+                let v = self.load_acc();
+                let is_true = self.emit_truthy(v);
+                let vf = self.b.ins().iconst(types::I64, VAL_FALSE as i64);
+                let vt = self.b.ins().iconst(types::I64, VAL_TRUE as i64);
+                let sel = self.b.ins().select(is_true, vf, vt);
+                self.store_acc(sel);
+            }
+            op::TYPEOF => {
                 let v = self.load_acc();
                 let opv = self.b.ins().iconst(types::I8, inst.opcode as i64);
                 let ap = self.acc_ptr();
@@ -1060,17 +1122,116 @@ impl<'a, 'b> ClEmitter<'a, 'b> {
             }
             op::LOAD_GLOBAL => {
                 if let MirOperands::Atom(a) = inst.operands {
+                    let gs = self.b.ins().load(
+                        types::I32,
+                        MemFlagsData::new(),
+                        self.v_rt,
+                        RT_OFFSET_GLOBAL_SHAPE,
+                    );
+                    let icp = self.b.ins().load(
+                        self.ptr,
+                        MemFlagsData::new(),
+                        self.v_rt,
+                        RT_OFFSET_GLOBAL_IC_PTR,
+                    );
+                    let entry = self
+                        .b
+                        .ins()
+                        .iadd_imm(icp, (a as i64) * (GLOBAL_IC_STRIDE as i64));
+                    let ics = self.b.ins().load(
+                        types::I32,
+                        MemFlagsData::new(),
+                        entry,
+                        GLOBAL_IC_OFFSET_LOAD_SHAPE,
+                    );
+                    let nz = self.b.ins().icmp_imm(IntCC::NotEqual, gs, 0);
+                    let eq = self.b.ins().icmp(IntCC::Equal, gs, ics);
+                    let hit = self.b.ins().band(nz, eq);
+                    let fast = self.b.create_block();
+                    let slow = self.b.create_block();
+                    let done = self.b.create_block();
+                    self.b.ins().brif(hit, fast, &[], slow, &[]);
+                    self.b.switch_to_block(fast);
+                    let slot32 = self.b.ins().load(
+                        types::I32,
+                        MemFlagsData::new(),
+                        entry,
+                        GLOBAL_IC_OFFSET_OVF_SLOT,
+                    );
+                    let slot64 = self.b.ins().uextend(types::I64, slot32);
+                    let byte_off = self.b.ins().ishl_imm(slot64, 3);
+                    let ovfp = self.b.ins().load(
+                        self.ptr,
+                        MemFlagsData::new(),
+                        self.v_rt,
+                        RT_OFFSET_GLOBAL_OVF_PTR,
+                    );
+                    let vp = self.b.ins().iadd(ovfp, byte_off);
+                    let val = self.b.ins().load(types::I64, MemFlagsData::new(), vp, 0);
+                    self.store_acc(val);
+                    self.b.ins().jump(done, &[]);
+                    self.b.switch_to_block(slow);
                     let av = self.b.ins().iconst(types::I32, a as i64);
                     let ap = self.acc_ptr();
                     let rf = self.rt_ref(self.rt.load_global);
                     let c = self.b.ins().call(rf, &[self.v_rt, fn_idx, pc_val, av, ap]);
                     let st = self.b.inst_results(c)[0];
                     self.check_status(st, pc);
+                    self.b.ins().jump(done, &[]);
+                    self.b.switch_to_block(done);
                 }
             }
             op::STORE_GLOBAL => {
                 if let MirOperands::Atom(a) = inst.operands {
                     let v = self.load_acc();
+                    let gs = self.b.ins().load(
+                        types::I32,
+                        MemFlagsData::new(),
+                        self.v_rt,
+                        RT_OFFSET_GLOBAL_SHAPE,
+                    );
+                    let icp = self.b.ins().load(
+                        self.ptr,
+                        MemFlagsData::new(),
+                        self.v_rt,
+                        RT_OFFSET_GLOBAL_IC_PTR,
+                    );
+                    let entry = self
+                        .b
+                        .ins()
+                        .iadd_imm(icp, (a as i64) * (GLOBAL_IC_STRIDE as i64));
+                    let ics = self.b.ins().load(
+                        types::I32,
+                        MemFlagsData::new(),
+                        entry,
+                        GLOBAL_IC_OFFSET_STORE_SHAPE,
+                    );
+                    let nz = self.b.ins().icmp_imm(IntCC::NotEqual, gs, 0);
+                    let eq = self.b.ins().icmp(IntCC::Equal, gs, ics);
+                    let hit = self.b.ins().band(nz, eq);
+                    let fast = self.b.create_block();
+                    let slow = self.b.create_block();
+                    let done = self.b.create_block();
+                    self.b.ins().brif(hit, fast, &[], slow, &[]);
+                    self.b.switch_to_block(fast);
+                    let slot32 = self.b.ins().load(
+                        types::I32,
+                        MemFlagsData::new(),
+                        entry,
+                        GLOBAL_IC_OFFSET_OVF_SLOT,
+                    );
+                    let slot64 = self.b.ins().uextend(types::I64, slot32);
+                    let byte_off = self.b.ins().ishl_imm(slot64, 3);
+                    let ovfp = self.b.ins().load(
+                        self.ptr,
+                        MemFlagsData::new(),
+                        self.v_rt,
+                        RT_OFFSET_GLOBAL_OVF_PTR,
+                    );
+                    let vp = self.b.ins().iadd(ovfp, byte_off);
+                    self.b.ins().store(MemFlagsData::new(), v, vp, 0);
+                    self.b.ins().jump(done, &[]);
+                    self.b.switch_to_block(slow);
                     let av = self.b.ins().iconst(types::I32, a as i64);
                     let ap = self.acc_ptr();
                     let rf = self.rt_ref(self.rt.store_global);
@@ -1080,6 +1241,8 @@ impl<'a, 'b> ClEmitter<'a, 'b> {
                         .call(rf, &[self.v_rt, fn_idx, pc_val, av, v, ap]);
                     let st = self.b.inst_results(c)[0];
                     self.check_status(st, pc);
+                    self.b.ins().jump(done, &[]);
+                    self.b.switch_to_block(done);
                 }
             }
             op::DECL_GLOBAL => {
