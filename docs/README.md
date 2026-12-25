@@ -79,3 +79,8 @@ ADRs existentes:
   acotadas con `proto_epoch`, rutas rápidas `Int32`/arrays densos), ropes
   iterativos en `negu-gc` (`str_worklist` + `flatten_string`), llamadas sin
   clonado (`USES_ARGS`) y flag `--tier t0|t1`.
+- `0021-conformidad-capa-1-y-descriptores.md` — constructores/callables reales
+  (`Object`/`Array`/`String`/`Number`/`Boolean`), `PrimitiveWrapper`,
+  `BoundFunction`, `ToPrimitive`, `get`/`set` (`op::DEF_METHOD`), descriptores
+  (`defineProperty`/`freeze`/`seal`) con `ShapeTable::alloc_shape` y métodos
+  de `Array`/`String`/`Math` `#![no_std]`.

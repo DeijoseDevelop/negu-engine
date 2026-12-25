@@ -1330,15 +1330,38 @@ impl<'a> Parser<'a> {
                             value: val,
                             is_method: false,
                             is_spread: true,
+                            accessor_kind: 0,
                             span: pstart.merge(self.cur.span),
                         });
                     } else {
                         let key = self.parse_prop_key()?;
-                        let (value, is_method) = if self.eat(&TokenKind::Colon)? {
-                            (self.parse_assign_expr(true)?, false)
+                        let mut accessor_kind = 0u8;
+                        let (final_key, value, is_method) = if let PropKey::Ident(ref kw) = key
+                            && (kw == "get" || kw == "set")
+                            && !matches!(
+                                self.cur.kind,
+                                TokenKind::Colon
+                                    | TokenKind::LParen
+                                    | TokenKind::Comma
+                                    | TokenKind::RBrace
+                            ) {
+                            accessor_kind = if kw == "get" { 1 } else { 2 };
+                            let acc_key = self.parse_prop_key()?;
+                            let f = self.parse_function(false, true)?;
+                            (
+                                acc_key,
+                                Expr {
+                                    span: f.span,
+                                    kind: ExprKind::Function(Box::new(f)),
+                                },
+                                true,
+                            )
+                        } else if self.eat(&TokenKind::Colon)? {
+                            (key, self.parse_assign_expr(true)?, false)
                         } else if matches!(self.cur.kind, TokenKind::LParen) {
                             let f = self.parse_function(false, true)?;
                             (
+                                key,
                                 Expr {
                                     span: f.span,
                                     kind: ExprKind::Function(Box::new(f)),
@@ -1347,6 +1370,7 @@ impl<'a> Parser<'a> {
                             )
                         } else if let PropKey::Ident(ref name) = key {
                             (
+                                key.clone(),
                                 Expr {
                                     span: pstart,
                                     kind: ExprKind::Ident(name.clone()),
@@ -1360,10 +1384,11 @@ impl<'a> Parser<'a> {
                             ));
                         };
                         props.push(ObjectProp {
-                            key,
+                            key: final_key,
                             value,
                             is_method,
                             is_spread: false,
+                            accessor_kind,
                             span: pstart.merge(self.cur.span),
                         });
                     }

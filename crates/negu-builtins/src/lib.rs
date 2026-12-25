@@ -45,6 +45,22 @@ pub mod native {
     pub const OBJECT_SET_PROTO: NativeFnId = NativeFnId(7);
     pub const OBJECT_HAS_OWN: NativeFnId = NativeFnId(8);
     pub const OBJECT_TO_STRING: NativeFnId = NativeFnId(9);
+    pub const OBJECT_CTOR: NativeFnId = NativeFnId(10);
+    pub const OBJECT_VALUE_OF: NativeFnId = NativeFnId(11);
+    pub const OBJECT_DEFINE_PROPERTY: NativeFnId = NativeFnId(12);
+    pub const OBJECT_GET_OWN_PROP_DESC: NativeFnId = NativeFnId(13);
+    pub const OBJECT_GET_OWN_PROP_NAMES: NativeFnId = NativeFnId(14);
+    pub const OBJECT_ENTRIES: NativeFnId = NativeFnId(15);
+    pub const OBJECT_FROM_ENTRIES: NativeFnId = NativeFnId(16);
+    pub const OBJECT_FREEZE: NativeFnId = NativeFnId(17);
+    pub const OBJECT_IS_FROZEN: NativeFnId = NativeFnId(18);
+    pub const OBJECT_SEAL: NativeFnId = NativeFnId(19);
+    pub const OBJECT_IS_SEALED: NativeFnId = NativeFnId(120);
+    pub const OBJECT_PREVENT_EXT: NativeFnId = NativeFnId(121);
+    pub const OBJECT_IS_EXTENSIBLE: NativeFnId = NativeFnId(122);
+    pub const OBJECT_PROP_IS_ENUM: NativeFnId = NativeFnId(123);
+    pub const OBJECT_IS_PROTO_OF: NativeFnId = NativeFnId(124);
+    pub const OBJECT_DEFINE_PROPERTIES: NativeFnId = NativeFnId(125);
 
     pub const ARRAY_IS_ARRAY: NativeFnId = NativeFnId(20);
     pub const ARRAY_PUSH: NativeFnId = NativeFnId(21);
@@ -59,6 +75,23 @@ pub mod native {
     pub const ARRAY_FILTER: NativeFnId = NativeFnId(30);
     pub const ARRAY_FOR_EACH: NativeFnId = NativeFnId(31);
     pub const ARRAY_REDUCE: NativeFnId = NativeFnId(32);
+    pub const ARRAY_CTOR: NativeFnId = NativeFnId(33);
+    pub const ARRAY_SHIFT: NativeFnId = NativeFnId(34);
+    pub const ARRAY_UNSHIFT: NativeFnId = NativeFnId(35);
+    pub const ARRAY_SPLICE: NativeFnId = NativeFnId(36);
+    pub const ARRAY_CONCAT: NativeFnId = NativeFnId(37);
+    pub const ARRAY_SOME: NativeFnId = NativeFnId(38);
+    pub const ARRAY_EVERY: NativeFnId = NativeFnId(39);
+    pub const ARRAY_FIND: NativeFnId = NativeFnId(130);
+    pub const ARRAY_FIND_INDEX: NativeFnId = NativeFnId(131);
+    pub const ARRAY_FLAT: NativeFnId = NativeFnId(132);
+    pub const ARRAY_FILL: NativeFnId = NativeFnId(133);
+    pub const ARRAY_AT: NativeFnId = NativeFnId(134);
+    pub const ARRAY_REDUCE_RIGHT: NativeFnId = NativeFnId(135);
+    pub const ARRAY_LAST_INDEX_OF: NativeFnId = NativeFnId(136);
+    pub const ARRAY_TO_STRING: NativeFnId = NativeFnId(137);
+    pub const ARRAY_FROM: NativeFnId = NativeFnId(138);
+    pub const ARRAY_OF: NativeFnId = NativeFnId(139);
 
     pub const STRING_CHAR_CODE_AT: NativeFnId = NativeFnId(40);
     pub const STRING_CHAR_AT: NativeFnId = NativeFnId(41);
@@ -70,12 +103,43 @@ pub mod native {
     pub const STRING_TO_UPPER: NativeFnId = NativeFnId(47);
     pub const STRING_SPLIT: NativeFnId = NativeFnId(48);
     pub const STRING_FROM_CHAR_CODE: NativeFnId = NativeFnId(49);
+    pub const STRING_CTOR: NativeFnId = NativeFnId(50);
+    pub const STRING_VALUE_OF: NativeFnId = NativeFnId(51);
+    pub const STRING_INCLUDES: NativeFnId = NativeFnId(52);
+    pub const STRING_STARTS_WITH: NativeFnId = NativeFnId(53);
+    pub const STRING_ENDS_WITH: NativeFnId = NativeFnId(54);
+    pub const STRING_SUBSTRING: NativeFnId = NativeFnId(55);
+    pub const STRING_PAD_START: NativeFnId = NativeFnId(56);
+    pub const STRING_PAD_END: NativeFnId = NativeFnId(57);
+    pub const STRING_TRIM_START: NativeFnId = NativeFnId(58);
+    pub const STRING_TRIM_END: NativeFnId = NativeFnId(59);
+    pub const STRING_LAST_INDEX_OF: NativeFnId = NativeFnId(140);
+    pub const STRING_CONCAT: NativeFnId = NativeFnId(141);
+    pub const STRING_REPLACE: NativeFnId = NativeFnId(142);
+    pub const STRING_REPLACE_ALL: NativeFnId = NativeFnId(143);
+    pub const STRING_AT: NativeFnId = NativeFnId(144);
+    pub const STRING_CODE_POINT_AT: NativeFnId = NativeFnId(145);
+    pub const STRING_FROM_CODE_POINT: NativeFnId = NativeFnId(146);
 
     pub const NUMBER_IS_NAN: NativeFnId = NativeFnId(60);
     pub const NUMBER_IS_FINITE: NativeFnId = NativeFnId(61);
     pub const NUMBER_IS_INTEGER: NativeFnId = NativeFnId(62);
     pub const NUMBER_IS_SAFE_INTEGER: NativeFnId = NativeFnId(63);
     pub const NUMBER_TO_STRING: NativeFnId = NativeFnId(64);
+    pub const NUMBER_CTOR: NativeFnId = NativeFnId(65);
+    pub const NUMBER_VALUE_OF: NativeFnId = NativeFnId(66);
+    pub const GLOBAL_IS_NAN: NativeFnId = NativeFnId(67);
+    pub const GLOBAL_IS_FINITE: NativeFnId = NativeFnId(68);
+    pub const GLOBAL_PARSE_INT: NativeFnId = NativeFnId(69);
+    pub const GLOBAL_PARSE_FLOAT: NativeFnId = NativeFnId(150);
+    pub const GLOBAL_ENCODE_URI: NativeFnId = NativeFnId(151);
+    pub const GLOBAL_DECODE_URI: NativeFnId = NativeFnId(152);
+    pub const GLOBAL_ENCODE_URI_COMP: NativeFnId = NativeFnId(153);
+    pub const GLOBAL_DECODE_URI_COMP: NativeFnId = NativeFnId(154);
+
+    pub const BOOLEAN_CTOR: NativeFnId = NativeFnId(155);
+    pub const BOOLEAN_TO_STRING: NativeFnId = NativeFnId(156);
+    pub const BOOLEAN_VALUE_OF: NativeFnId = NativeFnId(157);
 
     pub const MATH_ABS: NativeFnId = NativeFnId(70);
     pub const MATH_FLOOR: NativeFnId = NativeFnId(71);
@@ -89,6 +153,25 @@ pub mod native {
     pub const MATH_IMUL: NativeFnId = NativeFnId(79);
     pub const MATH_CLZ32: NativeFnId = NativeFnId(80);
     pub const MATH_POW: NativeFnId = NativeFnId(81);
+    pub const MATH_SIN: NativeFnId = NativeFnId(160);
+    pub const MATH_COS: NativeFnId = NativeFnId(161);
+    pub const MATH_TAN: NativeFnId = NativeFnId(162);
+    pub const MATH_ASIN: NativeFnId = NativeFnId(163);
+    pub const MATH_ACOS: NativeFnId = NativeFnId(164);
+    pub const MATH_ATAN: NativeFnId = NativeFnId(165);
+    pub const MATH_ATAN2: NativeFnId = NativeFnId(166);
+    pub const MATH_EXP: NativeFnId = NativeFnId(167);
+    pub const MATH_LOG: NativeFnId = NativeFnId(168);
+    pub const MATH_LOG2: NativeFnId = NativeFnId(169);
+    pub const MATH_LOG10: NativeFnId = NativeFnId(170);
+    pub const MATH_CBRT: NativeFnId = NativeFnId(171);
+    pub const MATH_HYPOT: NativeFnId = NativeFnId(172);
+    pub const MATH_FROUND: NativeFnId = NativeFnId(173);
+    pub const MATH_EXPM1: NativeFnId = NativeFnId(174);
+    pub const MATH_LOG1P: NativeFnId = NativeFnId(175);
+    pub const MATH_SINH: NativeFnId = NativeFnId(176);
+    pub const MATH_COSH: NativeFnId = NativeFnId(177);
+    pub const MATH_TANH: NativeFnId = NativeFnId(178);
 
     pub const JSON_PARSE: NativeFnId = NativeFnId(90);
     pub const JSON_STRINGIFY: NativeFnId = NativeFnId(91);
@@ -102,6 +185,7 @@ pub mod native {
 
     pub const FN_CALL: NativeFnId = NativeFnId(110);
     pub const FN_APPLY: NativeFnId = NativeFnId(111);
+    pub const FN_BIND: NativeFnId = NativeFnId(112);
 }
 
 /// Handles raíz de todos los prototipos, constructores y el objeto global base
@@ -243,7 +327,7 @@ pub fn bootstrap(heap: &mut Heap, atoms: &mut AtomTable) -> Result<Intrinsics, G
         &intrinsics,
         global_obj,
         "isNaN",
-        native::NUMBER_IS_NAN,
+        native::GLOBAL_IS_NAN,
         1,
     )?;
     def_native(
@@ -252,101 +336,124 @@ pub fn bootstrap(heap: &mut Heap, atoms: &mut AtomTable) -> Result<Intrinsics, G
         &intrinsics,
         global_obj,
         "isFinite",
-        native::NUMBER_IS_FINITE,
+        native::GLOBAL_IS_FINITE,
+        1,
+    )?;
+    def_native(
+        heap,
+        atoms,
+        &intrinsics,
+        global_obj,
+        "parseInt",
+        native::GLOBAL_PARSE_INT,
+        2,
+    )?;
+    def_native(
+        heap,
+        atoms,
+        &intrinsics,
+        global_obj,
+        "parseFloat",
+        native::GLOBAL_PARSE_FLOAT,
+        1,
+    )?;
+    def_native(
+        heap,
+        atoms,
+        &intrinsics,
+        global_obj,
+        "encodeURI",
+        native::GLOBAL_ENCODE_URI,
+        1,
+    )?;
+    def_native(
+        heap,
+        atoms,
+        &intrinsics,
+        global_obj,
+        "decodeURI",
+        native::GLOBAL_DECODE_URI,
+        1,
+    )?;
+    def_native(
+        heap,
+        atoms,
+        &intrinsics,
+        global_obj,
+        "encodeURIComponent",
+        native::GLOBAL_ENCODE_URI_COMP,
+        1,
+    )?;
+    def_native(
+        heap,
+        atoms,
+        &intrinsics,
+        global_obj,
+        "decodeURIComponent",
+        native::GLOBAL_DECODE_URI_COMP,
         1,
     )?;
 
     // `Object` y `Object.prototype`.
-    let object_ctor = heap.alloc_ordinary(Some(function_proto), &intrinsics)?;
     let a_proto = atoms.intern_str("prototype");
+    let a_ctor = atoms.intern_str("constructor");
     let a_obj = atoms.intern_str("Object");
+    let object_ctor = heap.alloc_function(
+        Some(function_proto),
+        a_obj,
+        1,
+        FunctionTarget::Native(native::OBJECT_CTOR),
+        Vec::new(),
+        &intrinsics,
+    )?;
     heap.set_property(
         object_ctor,
         a_proto,
         Value::from_object(object_proto),
         &intrinsics,
     )?;
-    def_native(
-        heap,
-        atoms,
-        &intrinsics,
-        object_ctor,
-        "is",
-        native::OBJECT_IS,
-        2,
-    )?;
-    def_native(
-        heap,
-        atoms,
-        &intrinsics,
-        object_ctor,
-        "keys",
-        native::OBJECT_KEYS,
-        1,
-    )?;
-    def_native(
-        heap,
-        atoms,
-        &intrinsics,
-        object_ctor,
-        "values",
-        native::OBJECT_VALUES,
-        1,
-    )?;
-    def_native(
-        heap,
-        atoms,
-        &intrinsics,
-        object_ctor,
-        "assign",
-        native::OBJECT_ASSIGN,
-        2,
-    )?;
-    def_native(
-        heap,
-        atoms,
-        &intrinsics,
-        object_ctor,
-        "create",
-        native::OBJECT_CREATE,
-        1,
-    )?;
-    def_native(
-        heap,
-        atoms,
-        &intrinsics,
-        object_ctor,
-        "getPrototypeOf",
-        native::OBJECT_GET_PROTO,
-        1,
-    )?;
-    def_native(
-        heap,
-        atoms,
-        &intrinsics,
-        object_ctor,
-        "setPrototypeOf",
-        native::OBJECT_SET_PROTO,
-        2,
-    )?;
-    def_native(
-        heap,
-        atoms,
-        &intrinsics,
+    heap.set_property(
         object_proto,
-        "hasOwnProperty",
-        native::OBJECT_HAS_OWN,
-        1,
-    )?;
-    def_native(
-        heap,
-        atoms,
+        a_ctor,
+        Value::from_object(object_ctor),
         &intrinsics,
-        object_proto,
-        "toString",
-        native::OBJECT_TO_STRING,
-        0,
     )?;
+    for (name, id, arity) in [
+        ("is", native::OBJECT_IS, 2),
+        ("keys", native::OBJECT_KEYS, 1),
+        ("values", native::OBJECT_VALUES, 1),
+        ("entries", native::OBJECT_ENTRIES, 1),
+        ("fromEntries", native::OBJECT_FROM_ENTRIES, 1),
+        ("assign", native::OBJECT_ASSIGN, 2),
+        ("create", native::OBJECT_CREATE, 1),
+        ("getPrototypeOf", native::OBJECT_GET_PROTO, 1),
+        ("setPrototypeOf", native::OBJECT_SET_PROTO, 2),
+        ("defineProperty", native::OBJECT_DEFINE_PROPERTY, 3),
+        ("defineProperties", native::OBJECT_DEFINE_PROPERTIES, 2),
+        (
+            "getOwnPropertyDescriptor",
+            native::OBJECT_GET_OWN_PROP_DESC,
+            2,
+        ),
+        ("getOwnPropertyNames", native::OBJECT_GET_OWN_PROP_NAMES, 1),
+        ("freeze", native::OBJECT_FREEZE, 1),
+        ("isFrozen", native::OBJECT_IS_FROZEN, 1),
+        ("seal", native::OBJECT_SEAL, 1),
+        ("isSealed", native::OBJECT_IS_SEALED, 1),
+        ("preventExtensions", native::OBJECT_PREVENT_EXT, 1),
+        ("isExtensible", native::OBJECT_IS_EXTENSIBLE, 1),
+    ] {
+        def_native(heap, atoms, &intrinsics, object_ctor, name, id, arity)?;
+    }
+    for (name, id, arity) in [
+        ("hasOwnProperty", native::OBJECT_HAS_OWN, 1),
+        ("propertyIsEnumerable", native::OBJECT_PROP_IS_ENUM, 1),
+        ("isPrototypeOf", native::OBJECT_IS_PROTO_OF, 1),
+        ("toString", native::OBJECT_TO_STRING, 0),
+        ("valueOf", native::OBJECT_VALUE_OF, 0),
+    ] {
+        def_native(heap, atoms, &intrinsics, object_proto, name, id, arity)?;
+    }
     heap.set_property(
         global_obj,
         a_obj,
@@ -373,133 +480,122 @@ pub fn bootstrap(heap: &mut Heap, atoms: &mut AtomTable) -> Result<Intrinsics, G
         native::FN_APPLY,
         2,
     )?;
+    def_native(
+        heap,
+        atoms,
+        &intrinsics,
+        function_proto,
+        "bind",
+        native::FN_BIND,
+        1,
+    )?;
+
+    // `Boolean` y `Boolean.prototype`.
+    let a_bool = atoms.intern_str("Boolean");
+    let bool_ctor = heap.alloc_function(
+        Some(function_proto),
+        a_bool,
+        1,
+        FunctionTarget::Native(native::BOOLEAN_CTOR),
+        Vec::new(),
+        &intrinsics,
+    )?;
+    heap.set_property(
+        bool_ctor,
+        a_proto,
+        Value::from_object(boolean_proto),
+        &intrinsics,
+    )?;
+    heap.set_property(
+        boolean_proto,
+        a_ctor,
+        Value::from_object(bool_ctor),
+        &intrinsics,
+    )?;
+    def_native(
+        heap,
+        atoms,
+        &intrinsics,
+        boolean_proto,
+        "toString",
+        native::BOOLEAN_TO_STRING,
+        0,
+    )?;
+    def_native(
+        heap,
+        atoms,
+        &intrinsics,
+        boolean_proto,
+        "valueOf",
+        native::BOOLEAN_VALUE_OF,
+        0,
+    )?;
+    heap.set_property(
+        global_obj,
+        a_bool,
+        Value::from_object(bool_ctor),
+        &intrinsics,
+    )?;
 
     // `Array` y `Array.prototype`.
-    let array_ctor = heap.alloc_ordinary(Some(function_proto), &intrinsics)?;
     let a_arr = atoms.intern_str("Array");
+    let array_ctor = heap.alloc_function(
+        Some(function_proto),
+        a_arr,
+        1,
+        FunctionTarget::Native(native::ARRAY_CTOR),
+        Vec::new(),
+        &intrinsics,
+    )?;
     heap.set_property(
         array_ctor,
         a_proto,
         Value::from_object(array_proto),
         &intrinsics,
     )?;
-    def_native(
-        heap,
-        atoms,
-        &intrinsics,
-        array_ctor,
-        "isArray",
-        native::ARRAY_IS_ARRAY,
-        1,
-    )?;
-    def_native(
-        heap,
-        atoms,
-        &intrinsics,
+    heap.set_property(
         array_proto,
-        "push",
-        native::ARRAY_PUSH,
-        1,
-    )?;
-    def_native(
-        heap,
-        atoms,
+        a_ctor,
+        Value::from_object(array_ctor),
         &intrinsics,
-        array_proto,
-        "pop",
-        native::ARRAY_POP,
-        0,
     )?;
-    def_native(
-        heap,
-        atoms,
-        &intrinsics,
-        array_proto,
-        "slice",
-        native::ARRAY_SLICE,
-        2,
-    )?;
-    def_native(
-        heap,
-        atoms,
-        &intrinsics,
-        array_proto,
-        "indexOf",
-        native::ARRAY_INDEX_OF,
-        1,
-    )?;
-    def_native(
-        heap,
-        atoms,
-        &intrinsics,
-        array_proto,
-        "includes",
-        native::ARRAY_INCLUDES,
-        1,
-    )?;
-    def_native(
-        heap,
-        atoms,
-        &intrinsics,
-        array_proto,
-        "join",
-        native::ARRAY_JOIN,
-        1,
-    )?;
-    def_native(
-        heap,
-        atoms,
-        &intrinsics,
-        array_proto,
-        "reverse",
-        native::ARRAY_REVERSE,
-        0,
-    )?;
-    def_native(
-        heap,
-        atoms,
-        &intrinsics,
-        array_proto,
-        "sort",
-        native::ARRAY_SORT,
-        1,
-    )?;
-    def_native(
-        heap,
-        atoms,
-        &intrinsics,
-        array_proto,
-        "map",
-        native::ARRAY_MAP,
-        1,
-    )?;
-    def_native(
-        heap,
-        atoms,
-        &intrinsics,
-        array_proto,
-        "filter",
-        native::ARRAY_FILTER,
-        1,
-    )?;
-    def_native(
-        heap,
-        atoms,
-        &intrinsics,
-        array_proto,
-        "forEach",
-        native::ARRAY_FOR_EACH,
-        1,
-    )?;
-    def_native(
-        heap,
-        atoms,
-        &intrinsics,
-        array_proto,
-        "reduce",
-        native::ARRAY_REDUCE,
-        1,
-    )?;
+    for (name, id, arity) in [
+        ("isArray", native::ARRAY_IS_ARRAY, 1),
+        ("from", native::ARRAY_FROM, 1),
+        ("of", native::ARRAY_OF, 0),
+    ] {
+        def_native(heap, atoms, &intrinsics, array_ctor, name, id, arity)?;
+    }
+    for (name, id, arity) in [
+        ("push", native::ARRAY_PUSH, 1),
+        ("pop", native::ARRAY_POP, 0),
+        ("shift", native::ARRAY_SHIFT, 0),
+        ("unshift", native::ARRAY_UNSHIFT, 1),
+        ("splice", native::ARRAY_SPLICE, 2),
+        ("concat", native::ARRAY_CONCAT, 1),
+        ("slice", native::ARRAY_SLICE, 2),
+        ("indexOf", native::ARRAY_INDEX_OF, 1),
+        ("lastIndexOf", native::ARRAY_LAST_INDEX_OF, 1),
+        ("includes", native::ARRAY_INCLUDES, 1),
+        ("join", native::ARRAY_JOIN, 1),
+        ("toString", native::ARRAY_TO_STRING, 0),
+        ("reverse", native::ARRAY_REVERSE, 0),
+        ("sort", native::ARRAY_SORT, 1),
+        ("map", native::ARRAY_MAP, 1),
+        ("filter", native::ARRAY_FILTER, 1),
+        ("forEach", native::ARRAY_FOR_EACH, 1),
+        ("reduce", native::ARRAY_REDUCE, 1),
+        ("reduceRight", native::ARRAY_REDUCE_RIGHT, 1),
+        ("some", native::ARRAY_SOME, 1),
+        ("every", native::ARRAY_EVERY, 1),
+        ("find", native::ARRAY_FIND, 1),
+        ("findIndex", native::ARRAY_FIND_INDEX, 1),
+        ("flat", native::ARRAY_FLAT, 0),
+        ("fill", native::ARRAY_FILL, 1),
+        ("at", native::ARRAY_AT, 1),
+    ] {
+        def_native(heap, atoms, &intrinsics, array_proto, name, id, arity)?;
+    }
     heap.set_property(
         global_obj,
         a_arr,
@@ -508,12 +604,25 @@ pub fn bootstrap(heap: &mut Heap, atoms: &mut AtomTable) -> Result<Intrinsics, G
     )?;
 
     // `String` y `String.prototype`.
-    let string_ctor = heap.alloc_ordinary(Some(function_proto), &intrinsics)?;
     let a_str = atoms.intern_str("String");
+    let string_ctor = heap.alloc_function(
+        Some(function_proto),
+        a_str,
+        1,
+        FunctionTarget::Native(native::STRING_CTOR),
+        Vec::new(),
+        &intrinsics,
+    )?;
     heap.set_property(
         string_ctor,
         a_proto,
         Value::from_object(string_proto),
+        &intrinsics,
+    )?;
+    heap.set_property(
+        string_proto,
+        a_ctor,
+        Value::from_object(string_ctor),
         &intrinsics,
     )?;
     def_native(
@@ -529,83 +638,40 @@ pub fn bootstrap(heap: &mut Heap, atoms: &mut AtomTable) -> Result<Intrinsics, G
         heap,
         atoms,
         &intrinsics,
-        string_proto,
-        "charCodeAt",
-        native::STRING_CHAR_CODE_AT,
+        string_ctor,
+        "fromCodePoint",
+        native::STRING_FROM_CODE_POINT,
         1,
     )?;
-    def_native(
-        heap,
-        atoms,
-        &intrinsics,
-        string_proto,
-        "charAt",
-        native::STRING_CHAR_AT,
-        1,
-    )?;
-    def_native(
-        heap,
-        atoms,
-        &intrinsics,
-        string_proto,
-        "slice",
-        native::STRING_SLICE,
-        2,
-    )?;
-    def_native(
-        heap,
-        atoms,
-        &intrinsics,
-        string_proto,
-        "indexOf",
-        native::STRING_INDEX_OF,
-        1,
-    )?;
-    def_native(
-        heap,
-        atoms,
-        &intrinsics,
-        string_proto,
-        "repeat",
-        native::STRING_REPEAT,
-        1,
-    )?;
-    def_native(
-        heap,
-        atoms,
-        &intrinsics,
-        string_proto,
-        "trim",
-        native::STRING_TRIM,
-        0,
-    )?;
-    def_native(
-        heap,
-        atoms,
-        &intrinsics,
-        string_proto,
-        "toLowerCase",
-        native::STRING_TO_LOWER,
-        0,
-    )?;
-    def_native(
-        heap,
-        atoms,
-        &intrinsics,
-        string_proto,
-        "toUpperCase",
-        native::STRING_TO_UPPER,
-        0,
-    )?;
-    def_native(
-        heap,
-        atoms,
-        &intrinsics,
-        string_proto,
-        "split",
-        native::STRING_SPLIT,
-        1,
-    )?;
+    for (name, id, arity) in [
+        ("charCodeAt", native::STRING_CHAR_CODE_AT, 1),
+        ("charAt", native::STRING_CHAR_AT, 1),
+        ("codePointAt", native::STRING_CODE_POINT_AT, 1),
+        ("at", native::STRING_AT, 1),
+        ("slice", native::STRING_SLICE, 2),
+        ("substring", native::STRING_SUBSTRING, 2),
+        ("indexOf", native::STRING_INDEX_OF, 1),
+        ("lastIndexOf", native::STRING_LAST_INDEX_OF, 1),
+        ("includes", native::STRING_INCLUDES, 1),
+        ("startsWith", native::STRING_STARTS_WITH, 1),
+        ("endsWith", native::STRING_ENDS_WITH, 1),
+        ("repeat", native::STRING_REPEAT, 1),
+        ("padStart", native::STRING_PAD_START, 1),
+        ("padEnd", native::STRING_PAD_END, 1),
+        ("trim", native::STRING_TRIM, 0),
+        ("trimStart", native::STRING_TRIM_START, 0),
+        ("trimEnd", native::STRING_TRIM_END, 0),
+        ("toLowerCase", native::STRING_TO_LOWER, 0),
+        ("toUpperCase", native::STRING_TO_UPPER, 0),
+        ("split", native::STRING_SPLIT, 1),
+        ("concat", native::STRING_CONCAT, 1),
+        ("replace", native::STRING_REPLACE, 2),
+        ("replaceAll", native::STRING_REPLACE_ALL, 2),
+        ("valueOf", native::STRING_VALUE_OF, 0),
+        ("toString", native::STRING_VALUE_OF, 0),
+    ] {
+        def_native(heap, atoms, &intrinsics, string_proto, name, id, arity)?;
+    }
     heap.set_property(
         global_obj,
         a_str,
@@ -614,50 +680,37 @@ pub fn bootstrap(heap: &mut Heap, atoms: &mut AtomTable) -> Result<Intrinsics, G
     )?;
 
     // `Number` y `Number.prototype`.
-    let number_ctor = heap.alloc_ordinary(Some(function_proto), &intrinsics)?;
     let a_num = atoms.intern_str("Number");
+    let number_ctor = heap.alloc_function(
+        Some(function_proto),
+        a_num,
+        1,
+        FunctionTarget::Native(native::NUMBER_CTOR),
+        Vec::new(),
+        &intrinsics,
+    )?;
     heap.set_property(
         number_ctor,
         a_proto,
         Value::from_object(number_proto),
         &intrinsics,
     )?;
-    def_native(
-        heap,
-        atoms,
+    heap.set_property(
+        number_proto,
+        a_ctor,
+        Value::from_object(number_ctor),
         &intrinsics,
-        number_ctor,
-        "isNaN",
-        native::NUMBER_IS_NAN,
-        1,
     )?;
-    def_native(
-        heap,
-        atoms,
-        &intrinsics,
-        number_ctor,
-        "isFinite",
-        native::NUMBER_IS_FINITE,
-        1,
-    )?;
-    def_native(
-        heap,
-        atoms,
-        &intrinsics,
-        number_ctor,
-        "isInteger",
-        native::NUMBER_IS_INTEGER,
-        1,
-    )?;
-    def_native(
-        heap,
-        atoms,
-        &intrinsics,
-        number_ctor,
-        "isSafeInteger",
-        native::NUMBER_IS_SAFE_INTEGER,
-        1,
-    )?;
+    for (name, id, arity) in [
+        ("isNaN", native::NUMBER_IS_NAN, 1),
+        ("isFinite", native::NUMBER_IS_FINITE, 1),
+        ("isInteger", native::NUMBER_IS_INTEGER, 1),
+        ("isSafeInteger", native::NUMBER_IS_SAFE_INTEGER, 1),
+        ("parseInt", native::GLOBAL_PARSE_INT, 2),
+        ("parseFloat", native::GLOBAL_PARSE_FLOAT, 1),
+    ] {
+        def_native(heap, atoms, &intrinsics, number_ctor, name, id, arity)?;
+    }
     def_native(
         heap,
         atoms,
@@ -667,9 +720,20 @@ pub fn bootstrap(heap: &mut Heap, atoms: &mut AtomTable) -> Result<Intrinsics, G
         native::NUMBER_TO_STRING,
         1,
     )?;
+    def_native(
+        heap,
+        atoms,
+        &intrinsics,
+        number_proto,
+        "valueOf",
+        native::NUMBER_VALUE_OF,
+        0,
+    )?;
     for (name, val) in [
         ("MAX_SAFE_INTEGER", number::MAX_SAFE_INTEGER),
         ("MIN_SAFE_INTEGER", number::MIN_SAFE_INTEGER),
+        ("MAX_VALUE", number::MAX_VALUE),
+        ("MIN_VALUE", number::MIN_VALUE),
         ("EPSILON", number::EPSILON),
         ("POSITIVE_INFINITY", f64::INFINITY),
         ("NEGATIVE_INFINITY", f64::NEG_INFINITY),
@@ -696,8 +760,11 @@ pub fn bootstrap(heap: &mut Heap, atoms: &mut AtomTable) -> Result<Intrinsics, G
         ("E", core::f64::consts::E),
         ("PI", core::f64::consts::PI),
         ("SQRT2", core::f64::consts::SQRT_2),
+        ("SQRT1_2", core::f64::consts::FRAC_1_SQRT_2),
         ("LN2", core::f64::consts::LN_2),
         ("LN10", core::f64::consts::LN_10),
+        ("LOG2E", core::f64::consts::LOG2_E),
+        ("LOG10E", core::f64::consts::LOG10_E),
     ];
     for (name, val) in constants {
         let atom = atoms.intern_str(name);
@@ -709,114 +776,41 @@ pub fn bootstrap(heap: &mut Heap, atoms: &mut AtomTable) -> Result<Intrinsics, G
             &intrinsics,
         )?;
     }
-    def_native(
-        heap,
-        atoms,
-        &intrinsics,
-        math_obj,
-        "abs",
-        native::MATH_ABS,
-        1,
-    )?;
-    def_native(
-        heap,
-        atoms,
-        &intrinsics,
-        math_obj,
-        "floor",
-        native::MATH_FLOOR,
-        1,
-    )?;
-    def_native(
-        heap,
-        atoms,
-        &intrinsics,
-        math_obj,
-        "ceil",
-        native::MATH_CEIL,
-        1,
-    )?;
-    def_native(
-        heap,
-        atoms,
-        &intrinsics,
-        math_obj,
-        "round",
-        native::MATH_ROUND,
-        1,
-    )?;
-    def_native(
-        heap,
-        atoms,
-        &intrinsics,
-        math_obj,
-        "trunc",
-        native::MATH_TRUNC,
-        1,
-    )?;
-    def_native(
-        heap,
-        atoms,
-        &intrinsics,
-        math_obj,
-        "sqrt",
-        native::MATH_SQRT,
-        1,
-    )?;
-    def_native(
-        heap,
-        atoms,
-        &intrinsics,
-        math_obj,
-        "min",
-        native::MATH_MIN,
-        2,
-    )?;
-    def_native(
-        heap,
-        atoms,
-        &intrinsics,
-        math_obj,
-        "max",
-        native::MATH_MAX,
-        2,
-    )?;
-    def_native(
-        heap,
-        atoms,
-        &intrinsics,
-        math_obj,
-        "sign",
-        native::MATH_SIGN,
-        1,
-    )?;
-    def_native(
-        heap,
-        atoms,
-        &intrinsics,
-        math_obj,
-        "imul",
-        native::MATH_IMUL,
-        2,
-    )?;
-    def_native(
-        heap,
-        atoms,
-        &intrinsics,
-        math_obj,
-        "clz32",
-        native::MATH_CLZ32,
-        1,
-    )?;
-    def_native(
-        heap,
-        atoms,
-        &intrinsics,
-        math_obj,
-        "pow",
-        native::MATH_POW,
-        2,
-    )?;
+    for (name, id, arity) in [
+        ("abs", native::MATH_ABS, 1),
+        ("floor", native::MATH_FLOOR, 1),
+        ("ceil", native::MATH_CEIL, 1),
+        ("round", native::MATH_ROUND, 1),
+        ("trunc", native::MATH_TRUNC, 1),
+        ("sqrt", native::MATH_SQRT, 1),
+        ("cbrt", native::MATH_CBRT, 1),
+        ("sin", native::MATH_SIN, 1),
+        ("cos", native::MATH_COS, 1),
+        ("tan", native::MATH_TAN, 1),
+        ("asin", native::MATH_ASIN, 1),
+        ("acos", native::MATH_ACOS, 1),
+        ("atan", native::MATH_ATAN, 1),
+        ("atan2", native::MATH_ATAN2, 2),
+        ("exp", native::MATH_EXP, 1),
+        ("expm1", native::MATH_EXPM1, 1),
+        ("log", native::MATH_LOG, 1),
+        ("log1p", native::MATH_LOG1P, 1),
+        ("log2", native::MATH_LOG2, 1),
+        ("log10", native::MATH_LOG10, 1),
+        ("sinh", native::MATH_SINH, 1),
+        ("cosh", native::MATH_COSH, 1),
+        ("tanh", native::MATH_TANH, 1),
+        ("hypot", native::MATH_HYPOT, 2),
+        ("fround", native::MATH_FROUND, 1),
+        ("min", native::MATH_MIN, 2),
+        ("max", native::MATH_MAX, 2),
+        ("sign", native::MATH_SIGN, 1),
+        ("imul", native::MATH_IMUL, 2),
+        ("clz32", native::MATH_CLZ32, 1),
+        ("pow", native::MATH_POW, 2),
+    ] {
+        def_native(heap, atoms, &intrinsics, math_obj, name, id, arity)?;
+    }
     let a_math = atoms.intern_str("Math");
     heap.set_property(
         global_obj,

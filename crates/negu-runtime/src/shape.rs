@@ -145,6 +145,13 @@ impl ShapeTable {
         self.shapes.get_mut(id.0 as usize)
     }
 
+    /// Registra una shape derivada nueva sin mutar entradas compartidas en `proto_roots`.
+    pub fn alloc_shape(&mut self, shape: Shape) -> ShapeId {
+        let id = ShapeId(self.shapes.len() as u32);
+        self.shapes.push(shape);
+        id
+    }
+
     pub fn set_prototype(&mut self, id: ShapeId, prototype: Option<ObjectHandle>) -> ShapeId {
         if let Some(s) = self.shapes.get(id.0 as usize)
             && s.prototype == prototype

@@ -10,7 +10,10 @@ use crate::context::VmError;
 
 pub fn to_boolean(heap: &Heap, v: Value) -> bool {
     if let Some(sh) = v.as_string() {
-        return heap.get_string(sh).is_ok_and(|s| !s.is_empty());
+        return heap.string_len(sh).is_ok_and(|l| l > 0);
+    }
+    if v.is_object() {
+        return true;
     }
     v.to_bool_primitive().unwrap_or(false)
 }
@@ -80,7 +83,10 @@ pub fn to_string_lossy(heap: &Heap, v: Value) -> String {
                 }
                 out
             }
-            ObjectKind::Function(_) => String::from("[Function]"),
+            ObjectKind::Function(_) | ObjectKind::BoundFunction { .. } => {
+                String::from("[Function]")
+            }
+            ObjectKind::PrimitiveWrapper(prim) => to_string_lossy(heap, *prim),
             ObjectKind::Error(e) => {
                 let msg = heap
                     .get_string(e.message)
@@ -128,7 +134,7 @@ pub fn typeof_str(heap: &Heap, v: Value) -> &'static str {
         "symbol"
     } else if let Some(oh) = v.as_object() {
         match heap.get_object(oh).map(|o| &o.kind) {
-            Ok(ObjectKind::Function(_)) => "function",
+            Ok(ObjectKind::Function(_) | ObjectKind::BoundFunction { .. }) => "function",
             _ => "object",
         }
     } else {

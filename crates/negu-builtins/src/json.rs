@@ -438,7 +438,13 @@ fn stringify_value(
                 }
                 out.push('}');
             }
-            ObjectKind::Function(_) | ObjectKind::Upvalue(_) => out.push_str("null"),
+            ObjectKind::PrimitiveWrapper(prim) => {
+                stringify_value(heap, atoms, *prim, stack, out, budget)?;
+            }
+            ObjectKind::Function(_)
+            | ObjectKind::BoundFunction { .. }
+            | ObjectKind::Accessor { .. }
+            | ObjectKind::Upvalue(_) => out.push_str("null"),
         }
         stack.pop();
     } else {

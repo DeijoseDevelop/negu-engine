@@ -1,0 +1,1301 @@
+//! Implementación de builtins extendidos de Capa 1 (`ADR-0021`).
+//! Mantiene `lib.rs` compacto y legible; `#![no_std]` + `alloc`, cero `unsafe`.
+
+extern crate alloc;
+
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
+use negu_builtins::native;
+use negu_gc::{NativeFnId, ObjectKind};
+use negu_runtime::{JsErrorKind, JsString, PropertyAttrs, Value, atom::well_known};
+
+use crate::{Runner, VmError, ops};
+
+macro_rules! roots {
+    ($s:expr) => {
+        crate::frame::VmRoots {
+            intrinsics: &$s.ctx.intrinsics,
+            extra: &$s.ctx.roots,
+            jobs: &$s.ctx.jobs,
+            regs: &$s.regs,
+            frames: &$s.frames,
+            acc: $s.acc,
+            temp: $s.temp,
+            iter_stack: &$s.iter_stack,
+        }
+    };
+}
+
+impl Runner<'_> {
+    pub(crate) fn call_native_ext(
+        &mut self,
+        id: NativeFnId,
+        this_val: Value,
+        args: &[Value],
+        is_construct: bool,
+        stop_depth: usize,
+    ) -> Option<Result<Value, VmError>> {
+        let arg0 = args.first().copied().unwrap_or(Value::UNDEFINED);
+        let arg1 = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+        let arg2 = args.get(2).copied().unwrap_or(Value::UNDEFINED);
+        let res =
+            match id {
+                // --- Constructores Capa 1 ---
+                native::OBJECT_CTOR => self.ctor_object(arg0),
+                native::ARRAY_CTOR => self.ctor_array(args),
+                native::STRING_CTOR => self.ctor_string(arg0, is_construct),
+                native::NUMBER_CTOR => self.ctor_number(arg0, is_construct),
+                native::BOOLEAN_CTOR => self.ctor_boolean(arg0, is_construct),
+                native::BOOLEAN_TO_STRING => self.prim_bool_to_string(this_val),
+                native::BOOLEAN_VALUE_OF => self.prim_value_of(this_val, true),
+                native::NUMBER_VALUE_OF => self.prim_value_of(this_val, false),
+                native::STRING_VALUE_OF => self.prim_string_value_of(this_val),
+                native::OBJECT_VALUE_OF => Ok(this_val),
+
+                // --- Globales ---
+                native::GLOBAL_IS_NAN => {
+                    let n = self.coerce_number(arg0, stop_depth);
+                    n.map(|v| Value::from_bool(v.is_nan()))
+                }
+                native::GLOBAL_IS_FINITE => {
+                    let n = self.coerce_number(arg0, stop_depth);
+                    n.map(|v| Value::from_bool(v.is_finite()))
+                }
+                native::GLOBAL_PARSE_INT => {
+                    let s = ops::to_string_lossy(&self.ctx.heap, arg0);
+                    let radix = ops::to_number(&self.ctx.heap, arg1);
+                    Ok(Value::from_f64(negu_builtins::number::parse_int(&s, radix)))
+                }
+                native::GLOBAL_PARSE_FLOAT => {
+                    let s = ops::to_string_lossy(&self.ctx.heap, arg0);
+                    Ok(Value::from_f64(negu_builtins::number::parse_float(&s)))
+                }
+                native::GLOBAL_ENCODE_URI | native::GLOBAL_ENCODE_URI_COMP => {
+                    let s = ops::to_string_lossy(&self.ctx.heap, arg0);
+                    let enc =
+                        negu_builtins::string::encode_uri(&s, id == native::GLOBAL_ENCODE_URI_COMP);
+                    self.ctx
+                        .heap
+                        .alloc_str(&enc, &roots!(self))
+                        .map(Value::from_string)
+                        .map_err(VmError::from)
+                }
+                native::GLOBAL_DECODE_URI | native::GLOBAL_DECODE_URI_COMP => {
+                    let s = ops::to_string_lossy(&self.ctx.heap, arg0);
+                    match negu_builtins::string::decode_uri(
+                        &s,
+                        id == native::GLOBAL_DECODE_URI_COMP,
+                    ) {
+                        Ok(dec) => self
+                            .ctx
+                            .heap
+                            .alloc_str(&dec, &roots!(self))
+                            .map(Value::from_string)
+                            .map_err(VmError::from),
+                        Err(_) => {
+                            return Some(
+                                self.throw_new_error(JsErrorKind::Error, "URIError", stop_depth)
+                                    .map(|_| Value::UNDEFINED),
+                            );
+                        }
+                    }
+                }
+
+                // --- Function.prototype.bind ---
+                native::FN_BIND => {
+                    let Some(target) = this_val.as_object() else {
+                        return Some(Err(VmError::TypeError));
+                    };
+                    let bound_args = if args.len() > 1 {
+                        args[1..].to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    self.ctx
+                        .heap
+                        .alloc_bound_function(
+                            Some(self.ctx.intrinsics.function_proto),
+                            target,
+                            arg0,
+                            bound_args,
+                            &roots!(self),
+                        )
+                        .map(Value::from_object)
+                        .map_err(VmError::from)
+                }
+
+                // --- Object.* ---
+                native::OBJECT_DEFINE_PROPERTY => {
+                    self.obj_define_property(arg0, arg1, arg2, stop_depth)
+                }
+                native::OBJECT_DEFINE_PROPERTIES => {
+                    self.obj_define_properties(arg0, arg1, stop_depth)
+                }
+                native::OBJECT_GET_OWN_PROP_DESC => self.obj_get_own_prop_desc(arg0, arg1),
+                native::OBJECT_GET_OWN_PROP_NAMES => self.obj_get_own_prop_names(arg0),
+                native::OBJECT_ENTRIES => self.obj_entries(arg0),
+                native::OBJECT_FROM_ENTRIES => self.obj_from_entries(arg0),
+                native::OBJECT_FREEZE => self.obj_freeze(arg0),
+                native::OBJECT_IS_FROZEN => Ok(Value::from_bool(
+                    arg0.as_object()
+                        .and_then(|o| self.ctx.heap.is_frozen(o).ok())
+                        .unwrap_or(true),
+                )),
+                native::OBJECT_SEAL => self.obj_seal(arg0),
+                native::OBJECT_IS_SEALED => Ok(Value::from_bool(
+                    arg0.as_object()
+                        .and_then(|o| self.ctx.heap.is_sealed(o).ok())
+                        .unwrap_or(true),
+                )),
+                native::OBJECT_PREVENT_EXT => {
+                    if let Some(o) = arg0.as_object() {
+                        let _ = self.ctx.heap.prevent_extensions(o);
+                    }
+                    Ok(arg0)
+                }
+                native::OBJECT_IS_EXTENSIBLE => Ok(Value::from_bool(
+                    arg0.as_object()
+                        .and_then(|o| self.ctx.heap.is_extensible(o).ok())
+                        .unwrap_or(false),
+                )),
+                native::OBJECT_PROP_IS_ENUM => self.obj_prop_is_enum(this_val, arg0),
+                native::OBJECT_IS_PROTO_OF => self.obj_is_proto_of(this_val, arg0),
+
+                // --- Array.* ---
+                native::ARRAY_SHIFT => self.arr_shift(this_val),
+                native::ARRAY_UNSHIFT => self.arr_unshift(this_val, args),
+                native::ARRAY_SPLICE => self.arr_splice(this_val, args),
+                native::ARRAY_CONCAT => self.arr_concat(this_val, args),
+                native::ARRAY_SOME => self.arr_some_every(this_val, arg0, false),
+                native::ARRAY_EVERY => self.arr_some_every(this_val, arg0, true),
+                native::ARRAY_FIND => self.arr_find(this_val, arg0, false),
+                native::ARRAY_FIND_INDEX => self.arr_find(this_val, arg0, true),
+                native::ARRAY_FLAT => self.arr_flat(this_val, arg0),
+                native::ARRAY_FILL => self.arr_fill(this_val, args),
+                native::ARRAY_AT => self.arr_at(this_val, arg0),
+                native::ARRAY_REDUCE_RIGHT => self.arr_reduce_right(this_val, args),
+                native::ARRAY_LAST_INDEX_OF => self.arr_last_index_of(this_val, args),
+                native::ARRAY_TO_STRING => self.arr_to_string(this_val),
+                native::ARRAY_FROM => self.arr_from(arg0, arg1),
+                native::ARRAY_OF => self.arr_of(args),
+
+                // --- String.* ---
+                native::STRING_INCLUDES => self.str_search_bool(this_val, arg0, arg1, 0),
+                native::STRING_STARTS_WITH => self.str_search_bool(this_val, arg0, arg1, 1),
+                native::STRING_ENDS_WITH => self.str_search_bool(this_val, arg0, arg1, 2),
+                native::STRING_SUBSTRING => self.str_substring(this_val, arg0, arg1),
+                native::STRING_PAD_START => self.str_pad(this_val, arg0, arg1, true),
+                native::STRING_PAD_END => self.str_pad(this_val, arg0, arg1, false),
+                native::STRING_TRIM_START => self.str_trim_side(this_val, true),
+                native::STRING_TRIM_END => self.str_trim_side(this_val, false),
+                native::STRING_LAST_INDEX_OF => self.str_last_index_of(this_val, arg0, arg1),
+                native::STRING_CONCAT => self.str_concat(this_val, args),
+                native::STRING_REPLACE => self.str_replace(this_val, arg0, arg1, false),
+                native::STRING_REPLACE_ALL => self.str_replace(this_val, arg0, arg1, true),
+                native::STRING_AT => self.str_at(this_val, arg0),
+                native::STRING_CODE_POINT_AT => self.str_code_point_at(this_val, arg0),
+                native::STRING_FROM_CODE_POINT => self.str_from_code_point(args),
+
+                // --- Math.* ---
+                native::MATH_SIN => Ok(Value::from_f64(negu_builtins::math::sin(ops::to_number(
+                    &self.ctx.heap,
+                    arg0,
+                )))),
+                native::MATH_COS => Ok(Value::from_f64(negu_builtins::math::cos(ops::to_number(
+                    &self.ctx.heap,
+                    arg0,
+                )))),
+                native::MATH_TAN => Ok(Value::from_f64(negu_builtins::math::tan(ops::to_number(
+                    &self.ctx.heap,
+                    arg0,
+                )))),
+                native::MATH_ASIN => Ok(Value::from_f64(negu_builtins::math::asin(
+                    ops::to_number(&self.ctx.heap, arg0),
+                ))),
+                native::MATH_ACOS => Ok(Value::from_f64(negu_builtins::math::acos(
+                    ops::to_number(&self.ctx.heap, arg0),
+                ))),
+                native::MATH_ATAN => Ok(Value::from_f64(negu_builtins::math::atan(
+                    ops::to_number(&self.ctx.heap, arg0),
+                ))),
+                native::MATH_ATAN2 => Ok(Value::from_f64(negu_builtins::math::atan2(
+                    ops::to_number(&self.ctx.heap, arg0),
+                    ops::to_number(&self.ctx.heap, arg1),
+                ))),
+                native::MATH_EXP => Ok(Value::from_f64(negu_builtins::math::exp(ops::to_number(
+                    &self.ctx.heap,
+                    arg0,
+                )))),
+                native::MATH_EXPM1 => Ok(Value::from_f64(negu_builtins::math::expm1(
+                    ops::to_number(&self.ctx.heap, arg0),
+                ))),
+                native::MATH_LOG => Ok(Value::from_f64(negu_builtins::math::log(ops::to_number(
+                    &self.ctx.heap,
+                    arg0,
+                )))),
+                native::MATH_LOG1P => Ok(Value::from_f64(negu_builtins::math::log1p(
+                    ops::to_number(&self.ctx.heap, arg0),
+                ))),
+                native::MATH_LOG2 => Ok(Value::from_f64(negu_builtins::math::log2(
+                    ops::to_number(&self.ctx.heap, arg0),
+                ))),
+                native::MATH_LOG10 => Ok(Value::from_f64(negu_builtins::math::log10(
+                    ops::to_number(&self.ctx.heap, arg0),
+                ))),
+                native::MATH_CBRT => Ok(Value::from_f64(negu_builtins::math::cbrt(
+                    ops::to_number(&self.ctx.heap, arg0),
+                ))),
+                native::MATH_HYPOT => {
+                    let vals: Vec<f64> = args
+                        .iter()
+                        .map(|&v| ops::to_number(&self.ctx.heap, v))
+                        .collect();
+                    Ok(Value::from_f64(negu_builtins::math::hypot(&vals)))
+                }
+                native::MATH_FROUND => Ok(Value::from_f64(negu_builtins::math::fround(
+                    ops::to_number(&self.ctx.heap, arg0),
+                ))),
+                native::MATH_SINH => Ok(Value::from_f64(negu_builtins::math::sinh(
+                    ops::to_number(&self.ctx.heap, arg0),
+                ))),
+                native::MATH_COSH => Ok(Value::from_f64(negu_builtins::math::cosh(
+                    ops::to_number(&self.ctx.heap, arg0),
+                ))),
+                native::MATH_TANH => Ok(Value::from_f64(negu_builtins::math::tanh(
+                    ops::to_number(&self.ctx.heap, arg0),
+                ))),
+                _ => return None,
+            };
+        Some(res)
+    }
+
+    pub(crate) fn coerce_primitive(
+        &mut self,
+        val: Value,
+        hint_string: bool,
+    ) -> Result<Value, VmError> {
+        let Some(oh) = val.as_object() else {
+            return Ok(val);
+        };
+        if let Ok(ObjectKind::PrimitiveWrapper(prim)) =
+            self.ctx.heap.get_object(oh).map(|o| &o.kind)
+        {
+            return Ok(*prim);
+        }
+        let methods = if hint_string {
+            ["toString", "valueOf"]
+        } else {
+            ["valueOf", "toString"]
+        };
+        for m in methods {
+            let atom = self.ctx.atoms.intern_str(m);
+            let func = self.ctx.heap.get_property(oh, atom)?;
+            if let Some(fh) = func.as_object()
+                && matches!(
+                    self.ctx.heap.get_object(fh)?.kind,
+                    ObjectKind::Function(_) | ObjectKind::BoundFunction { .. }
+                )
+            {
+                let out = self.invoke_callback(func, val, &[])?;
+                if !out.is_object() {
+                    return Ok(out);
+                }
+            }
+        }
+        Ok(Value::from_string(self.ctx.heap.alloc_str(
+            &ops::to_string_lossy(&self.ctx.heap, val),
+            &roots!(self),
+        )?))
+    }
+
+    fn coerce_number(&mut self, val: Value, _stop_depth: usize) -> Result<f64, VmError> {
+        let p = self.coerce_primitive(val, false)?;
+        Ok(ops::to_number(&self.ctx.heap, p))
+    }
+
+    fn ctor_object(&mut self, arg0: Value) -> Result<Value, VmError> {
+        if arg0.is_object() {
+            return Ok(arg0);
+        }
+        if arg0.is_null() || arg0.is_undefined() {
+            return Ok(Value::from_object(self.ctx.heap.alloc_ordinary(
+                Some(self.ctx.intrinsics.object_proto),
+                &roots!(self),
+            )?));
+        }
+        let proto = if arg0.is_bool() {
+            self.ctx.intrinsics.boolean_proto
+        } else if arg0.is_number() {
+            self.ctx.intrinsics.number_proto
+        } else if arg0.is_string() {
+            self.ctx.intrinsics.string_proto
+        } else {
+            self.ctx.intrinsics.object_proto
+        };
+        Ok(Value::from_object(self.ctx.heap.alloc_primitive_wrapper(
+            Some(proto),
+            arg0,
+            &roots!(self),
+        )?))
+    }
+
+    fn ctor_array(&mut self, args: &[Value]) -> Result<Value, VmError> {
+        let arr = self
+            .ctx
+            .heap
+            .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?;
+        if args.len() == 1
+            && let Some(n) = args[0].as_number()
+        {
+            if n.is_finite() && n >= 0.0 && negu_builtins::math::trunc(n) == n {
+                let len = n as usize;
+                for _ in 0..len.min(1_000_000) {
+                    self.ctx.heap.array_push(arr, Value::HOLE, &roots!(self))?;
+                }
+                return Ok(Value::from_object(arr));
+            }
+            return Err(VmError::UncaughtException {
+                name: String::from("RangeError"),
+                message: String::from("longitud de array inválida"),
+                stack: String::new(),
+            });
+        }
+        for &a in args {
+            self.ctx.heap.array_push(arr, a, &roots!(self))?;
+        }
+        Ok(Value::from_object(arr))
+    }
+
+    fn ctor_string(&mut self, arg0: Value, is_construct: bool) -> Result<Value, VmError> {
+        let s_val = if arg0.is_undefined() {
+            Value::from_string(self.ctx.heap.alloc_str("", &roots!(self))?)
+        } else {
+            let p = self.coerce_primitive(arg0, true)?;
+            Value::from_string(ops::to_js_string(&mut self.ctx.heap, p, &roots!(self))?)
+        };
+        if is_construct {
+            Ok(Value::from_object(self.ctx.heap.alloc_primitive_wrapper(
+                Some(self.ctx.intrinsics.string_proto),
+                s_val,
+                &roots!(self),
+            )?))
+        } else {
+            Ok(s_val)
+        }
+    }
+
+    fn ctor_number(&mut self, arg0: Value, is_construct: bool) -> Result<Value, VmError> {
+        let n = if arg0.is_undefined() {
+            0.0
+        } else {
+            let p = self.coerce_primitive(arg0, false)?;
+            ops::to_number(&self.ctx.heap, p)
+        };
+        let v = Value::from_f64(n);
+        if is_construct {
+            Ok(Value::from_object(self.ctx.heap.alloc_primitive_wrapper(
+                Some(self.ctx.intrinsics.number_proto),
+                v,
+                &roots!(self),
+            )?))
+        } else {
+            Ok(v)
+        }
+    }
+
+    fn ctor_boolean(&mut self, arg0: Value, is_construct: bool) -> Result<Value, VmError> {
+        let b = Value::from_bool(ops::to_boolean(&self.ctx.heap, arg0));
+        if is_construct {
+            Ok(Value::from_object(self.ctx.heap.alloc_primitive_wrapper(
+                Some(self.ctx.intrinsics.boolean_proto),
+                b,
+                &roots!(self),
+            )?))
+        } else {
+            Ok(b)
+        }
+    }
+
+    fn prim_bool_to_string(&mut self, this_val: Value) -> Result<Value, VmError> {
+        let b = if let Some(b) = this_val.as_bool() {
+            b
+        } else if let Some(oh) = this_val.as_object()
+            && let ObjectKind::PrimitiveWrapper(v) = self.ctx.heap.get_object(oh)?.kind
+            && let Some(b) = v.as_bool()
+        {
+            b
+        } else {
+            return Err(VmError::TypeError);
+        };
+        let txt = if b { "true" } else { "false" };
+        Ok(Value::from_string(
+            self.ctx.heap.alloc_str(txt, &roots!(self))?,
+        ))
+    }
+
+    fn prim_value_of(&self, this_val: Value, want_bool: bool) -> Result<Value, VmError> {
+        if (want_bool && this_val.is_bool()) || (!want_bool && this_val.is_number()) {
+            return Ok(this_val);
+        }
+        if let Some(oh) = this_val.as_object()
+            && let ObjectKind::PrimitiveWrapper(v) = self.ctx.heap.get_object(oh)?.kind
+            && ((want_bool && v.is_bool()) || (!want_bool && v.is_number()))
+        {
+            return Ok(v);
+        }
+        Err(VmError::TypeError)
+    }
+
+    fn prim_string_value_of(&self, this_val: Value) -> Result<Value, VmError> {
+        if this_val.is_string() {
+            return Ok(this_val);
+        }
+        if let Some(oh) = this_val.as_object()
+            && let ObjectKind::PrimitiveWrapper(v) = self.ctx.heap.get_object(oh)?.kind
+            && v.is_string()
+        {
+            return Ok(v);
+        }
+        Err(VmError::TypeError)
+    }
+
+    fn obj_define_property(
+        &mut self,
+        target: Value,
+        key: Value,
+        desc: Value,
+        _stop_depth: usize,
+    ) -> Result<Value, VmError> {
+        let obj = target.as_object().ok_or(VmError::TypeError)?;
+        let desc_obj = desc.as_object().ok_or(VmError::TypeError)?;
+        let key_s = ops::to_string_lossy(&self.ctx.heap, key);
+        let atom = self.ctx.atoms.intern_str(&key_s);
+
+        let a_get = self.ctx.atoms.intern_str("get");
+        let a_set = self.ctx.atoms.intern_str("set");
+        let a_val = self.ctx.atoms.intern_str("value");
+        let a_w = self.ctx.atoms.intern_str("writable");
+        let a_e = self.ctx.atoms.intern_str("enumerable");
+        let a_c = self.ctx.atoms.intern_str("configurable");
+
+        let has_get = self.ctx.heap.has_property(desc_obj, a_get)?;
+        let has_set = self.ctx.heap.has_property(desc_obj, a_set)?;
+        let is_accessor = has_get || has_set;
+
+        let mut flags = 0u8;
+        if ops::to_boolean(&self.ctx.heap, self.ctx.heap.get_property(desc_obj, a_e)?) {
+            flags |= PropertyAttrs::ENUMERABLE;
+        }
+        if ops::to_boolean(&self.ctx.heap, self.ctx.heap.get_property(desc_obj, a_c)?) {
+            flags |= PropertyAttrs::CONFIGURABLE;
+        }
+        let slot_val = if is_accessor {
+            flags |= PropertyAttrs::ACCESSOR;
+            let gv = self.ctx.heap.get_property(desc_obj, a_get)?;
+            let sv = self.ctx.heap.get_property(desc_obj, a_set)?;
+            let getter = if gv.is_object() { Some(gv) } else { None };
+            let setter = if sv.is_object() { Some(sv) } else { None };
+            Value::from_object(
+                self.ctx
+                    .heap
+                    .alloc_accessor(getter, setter, &roots!(self))?,
+            )
+        } else {
+            if ops::to_boolean(&self.ctx.heap, self.ctx.heap.get_property(desc_obj, a_w)?) {
+                flags |= PropertyAttrs::WRITABLE;
+            }
+            self.ctx.heap.get_property(desc_obj, a_val)?
+        };
+        let _ = self.ctx.heap.define_property(
+            obj,
+            atom,
+            slot_val,
+            PropertyAttrs(flags),
+            &roots!(self),
+        )?;
+        Ok(target)
+    }
+
+    fn obj_define_properties(
+        &mut self,
+        target: Value,
+        props: Value,
+        stop_depth: usize,
+    ) -> Result<Value, VmError> {
+        let props_obj = props.as_object().ok_or(VmError::TypeError)?;
+        let keys = self.ctx.heap.own_enumerable_keys(props_obj)?;
+        for atom in keys {
+            let desc = self
+                .ctx
+                .heap
+                .get_own_property(props_obj, atom)?
+                .unwrap_or(Value::UNDEFINED);
+            let k_str = self
+                .ctx
+                .atoms
+                .get(atom)
+                .cloned()
+                .unwrap_or_else(|| JsString::from_utf8(""));
+            let kh = self.ctx.heap.alloc_string(k_str, &roots!(self))?;
+            let _ = self.obj_define_property(target, Value::from_string(kh), desc, stop_depth)?;
+        }
+        Ok(target)
+    }
+
+    fn obj_get_own_prop_desc(&mut self, target: Value, key: Value) -> Result<Value, VmError> {
+        let Some(obj) = target.as_object() else {
+            return Ok(Value::UNDEFINED);
+        };
+        let key_s = ops::to_string_lossy(&self.ctx.heap, key);
+        let Some(atom) = self.ctx.atoms.lookup_str(&key_s) else {
+            return Ok(Value::UNDEFINED);
+        };
+        let Some((val, attrs)) = self.ctx.heap.get_own_property_descriptor_info(obj, atom)? else {
+            return Ok(Value::UNDEFINED);
+        };
+        let desc = self
+            .ctx
+            .heap
+            .alloc_ordinary(Some(self.ctx.intrinsics.object_proto), &roots!(self))?;
+        let a_e = self.ctx.atoms.intern_str("enumerable");
+        let a_c = self.ctx.atoms.intern_str("configurable");
+        if attrs.is_accessor() {
+            let a_get = self.ctx.atoms.intern_str("get");
+            let a_set = self.ctx.atoms.intern_str("set");
+            let (g, s) = if let Some(ah) = val.as_object()
+                && let ObjectKind::Accessor { getter, setter } = self.ctx.heap.get_object(ah)?.kind
+            {
+                (
+                    getter.unwrap_or(Value::UNDEFINED),
+                    setter.unwrap_or(Value::UNDEFINED),
+                )
+            } else {
+                (Value::UNDEFINED, Value::UNDEFINED)
+            };
+            self.ctx.heap.set_property(desc, a_get, g, &roots!(self))?;
+            self.ctx.heap.set_property(desc, a_set, s, &roots!(self))?;
+        } else {
+            let a_val = self.ctx.atoms.intern_str("value");
+            let a_w = self.ctx.atoms.intern_str("writable");
+            self.ctx
+                .heap
+                .set_property(desc, a_val, val, &roots!(self))?;
+            self.ctx.heap.set_property(
+                desc,
+                a_w,
+                Value::from_bool(attrs.is_writable()),
+                &roots!(self),
+            )?;
+        }
+        self.ctx.heap.set_property(
+            desc,
+            a_e,
+            Value::from_bool(attrs.is_enumerable()),
+            &roots!(self),
+        )?;
+        self.ctx.heap.set_property(
+            desc,
+            a_c,
+            Value::from_bool(attrs.is_configurable()),
+            &roots!(self),
+        )?;
+        Ok(Value::from_object(desc))
+    }
+
+    fn obj_get_own_prop_names(&mut self, target: Value) -> Result<Value, VmError> {
+        let obj = target.as_object().ok_or(VmError::TypeError)?;
+        let names = self.ctx.heap.own_property_names(obj)?;
+        let arr = self
+            .ctx
+            .heap
+            .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?;
+        for atom in names {
+            let s = self
+                .ctx
+                .atoms
+                .get(atom)
+                .cloned()
+                .unwrap_or_else(|| JsString::from_utf8(""));
+            let sh = self.ctx.heap.alloc_string(s, &roots!(self))?;
+            self.ctx
+                .heap
+                .array_push(arr, Value::from_string(sh), &roots!(self))?;
+        }
+        Ok(Value::from_object(arr))
+    }
+
+    fn obj_entries(&mut self, target: Value) -> Result<Value, VmError> {
+        let obj = target.as_object().ok_or(VmError::TypeError)?;
+        let keys = self.ctx.heap.own_enumerable_keys(obj)?;
+        let out = self
+            .ctx
+            .heap
+            .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?;
+        for atom in keys {
+            let val = self.ctx.heap.get_property(obj, atom)?;
+            let pair = self
+                .ctx
+                .heap
+                .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?;
+            let ks = self
+                .ctx
+                .atoms
+                .get(atom)
+                .cloned()
+                .unwrap_or_else(|| JsString::from_utf8(""));
+            let kh = self.ctx.heap.alloc_string(ks, &roots!(self))?;
+            self.ctx
+                .heap
+                .array_push(pair, Value::from_string(kh), &roots!(self))?;
+            self.ctx.heap.array_push(pair, val, &roots!(self))?;
+            self.ctx
+                .heap
+                .array_push(out, Value::from_object(pair), &roots!(self))?;
+        }
+        Ok(Value::from_object(out))
+    }
+
+    fn obj_from_entries(&mut self, iterable: Value) -> Result<Value, VmError> {
+        let arr = iterable.as_object().ok_or(VmError::TypeError)?;
+        let out = self
+            .ctx
+            .heap
+            .alloc_ordinary(Some(self.ctx.intrinsics.object_proto), &roots!(self))?;
+        let len = self.ctx.heap.array_len(arr)?;
+        for i in 0..len {
+            let entry = self.ctx.heap.array_get(arr, i)?;
+            let Some(pair) = entry.as_object() else {
+                continue;
+            };
+            let k = self.ctx.heap.array_get(pair, 0)?;
+            let v = self.ctx.heap.array_get(pair, 1)?;
+            let ks = ops::to_string_lossy(&self.ctx.heap, k);
+            let atom = self.ctx.atoms.intern_str(&ks);
+            self.ctx.heap.set_property(out, atom, v, &roots!(self))?;
+        }
+        Ok(Value::from_object(out))
+    }
+
+    fn obj_freeze(&mut self, target: Value) -> Result<Value, VmError> {
+        if let Some(o) = target.as_object() {
+            let _ = self.ctx.heap.freeze(o);
+        }
+        Ok(target)
+    }
+
+    fn obj_seal(&mut self, target: Value) -> Result<Value, VmError> {
+        if let Some(o) = target.as_object() {
+            let _ = self.ctx.heap.seal(o);
+        }
+        Ok(target)
+    }
+
+    fn obj_prop_is_enum(&mut self, this_val: Value, key: Value) -> Result<Value, VmError> {
+        let Some(obj) = this_val.as_object() else {
+            return Ok(Value::FALSE);
+        };
+        let key_s = ops::to_string_lossy(&self.ctx.heap, key);
+        let Some(atom) = self.ctx.atoms.lookup_str(&key_s) else {
+            return Ok(Value::FALSE);
+        };
+        let is_enum = self
+            .ctx
+            .heap
+            .get_own_property_descriptor_info(obj, atom)?
+            .is_some_and(|(_, a)| a.is_enumerable());
+        Ok(Value::from_bool(is_enum))
+    }
+
+    fn obj_is_proto_of(&self, this_val: Value, other: Value) -> Result<Value, VmError> {
+        let (Some(proto), Some(obj)) = (this_val.as_object(), other.as_object()) else {
+            return Ok(Value::FALSE);
+        };
+        Ok(Value::from_bool(self.ctx.heap.instance_of(obj, proto)?))
+    }
+
+    fn arr_shift(&mut self, this_val: Value) -> Result<Value, VmError> {
+        let arr = this_val.as_object().ok_or(VmError::TypeError)?;
+        let len = self.ctx.heap.array_len(arr)?;
+        if len == 0 {
+            return Ok(Value::UNDEFINED);
+        }
+        let first = self.ctx.heap.array_get(arr, 0)?;
+        for i in 1..len {
+            let v = self.ctx.heap.array_get(arr, i)?;
+            self.ctx.heap.array_set(arr, i - 1, v, &roots!(self))?;
+        }
+        let _ = self.ctx.heap.array_pop(arr)?;
+        Ok(first)
+    }
+
+    fn arr_unshift(&mut self, this_val: Value, args: &[Value]) -> Result<Value, VmError> {
+        let arr = this_val.as_object().ok_or(VmError::TypeError)?;
+        let len = self.ctx.heap.array_len(arr)?;
+        let k = args.len();
+        for _ in 0..k {
+            self.ctx
+                .heap
+                .array_push(arr, Value::UNDEFINED, &roots!(self))?;
+        }
+        for i in (0..len).rev() {
+            let v = self.ctx.heap.array_get(arr, i)?;
+            self.ctx.heap.array_set(arr, i + k, v, &roots!(self))?;
+        }
+        for (i, &val) in args.iter().enumerate() {
+            self.ctx.heap.array_set(arr, i, val, &roots!(self))?;
+        }
+        Ok(Value::from_f64((len + k) as f64))
+    }
+
+    fn arr_splice(&mut self, this_val: Value, args: &[Value]) -> Result<Value, VmError> {
+        let arr = this_val.as_object().ok_or(VmError::TypeError)?;
+        let len = self.ctx.heap.array_len(arr)?;
+        let start_raw = ops::to_number(
+            &self.ctx.heap,
+            args.first().copied().unwrap_or(Value::UNDEFINED),
+        ) as i64;
+        let start = if start_raw < 0 {
+            (len as i64 + start_raw).max(0) as usize
+        } else {
+            (start_raw as usize).min(len)
+        };
+        let del_count = if args.len() < 2 {
+            len - start
+        } else {
+            let dc = ops::to_number(&self.ctx.heap, args[1]) as i64;
+            (dc.max(0) as usize).min(len - start)
+        };
+        let items = if args.len() > 2 { &args[2..] } else { &[] };
+        let removed = self
+            .ctx
+            .heap
+            .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?;
+        let mut all = Vec::with_capacity(len);
+        for i in 0..len {
+            all.push(self.ctx.heap.array_get(arr, i)?);
+        }
+        for &v in &all[start..start + del_count] {
+            self.ctx.heap.array_push(removed, v, &roots!(self))?;
+        }
+        all.splice(start..start + del_count, items.iter().copied());
+        self.ctx.heap.array_set_len(arr, 0)?;
+        for v in all {
+            self.ctx.heap.array_push(arr, v, &roots!(self))?;
+        }
+        Ok(Value::from_object(removed))
+    }
+
+    fn arr_concat(&mut self, this_val: Value, args: &[Value]) -> Result<Value, VmError> {
+        let out = self
+            .ctx
+            .heap
+            .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?;
+        let push_item = |s: &mut Self, v: Value| -> Result<(), VmError> {
+            if let Some(oh) = v.as_object()
+                && matches!(s.ctx.heap.get_object(oh)?.kind, ObjectKind::Array(_))
+            {
+                let l = s.ctx.heap.array_len(oh)?;
+                for i in 0..l {
+                    let el = s.ctx.heap.array_get(oh, i)?;
+                    s.ctx.heap.array_push(out, el, &roots!(s))?;
+                }
+            } else {
+                s.ctx.heap.array_push(out, v, &roots!(s))?;
+            }
+            Ok(())
+        };
+        push_item(self, this_val)?;
+        for &a in args {
+            push_item(self, a)?;
+        }
+        Ok(Value::from_object(out))
+    }
+
+    fn arr_some_every(
+        &mut self,
+        this_val: Value,
+        cb: Value,
+        is_every: bool,
+    ) -> Result<Value, VmError> {
+        let arr = this_val.as_object().ok_or(VmError::TypeError)?;
+        let len = self.ctx.heap.array_len(arr)?;
+        for i in 0..len {
+            self.check_interrupt()?;
+            let v = self.ctx.heap.array_get(arr, i)?;
+            if v.is_hole() {
+                continue;
+            }
+            let r = self.invoke_callback(
+                cb,
+                Value::UNDEFINED,
+                &[v, Value::from_f64(i as f64), this_val],
+            )?;
+            let ok = ops::to_boolean(&self.ctx.heap, r);
+            if is_every && !ok {
+                return Ok(Value::FALSE);
+            }
+            if !is_every && ok {
+                return Ok(Value::TRUE);
+            }
+        }
+        Ok(Value::from_bool(is_every))
+    }
+
+    fn arr_find(&mut self, this_val: Value, cb: Value, want_index: bool) -> Result<Value, VmError> {
+        let arr = this_val.as_object().ok_or(VmError::TypeError)?;
+        let len = self.ctx.heap.array_len(arr)?;
+        for i in 0..len {
+            self.check_interrupt()?;
+            let v = self.ctx.heap.array_get(arr, i)?;
+            let eff = if v.is_hole() { Value::UNDEFINED } else { v };
+            let r = self.invoke_callback(
+                cb,
+                Value::UNDEFINED,
+                &[eff, Value::from_f64(i as f64), this_val],
+            )?;
+            if ops::to_boolean(&self.ctx.heap, r) {
+                return Ok(if want_index {
+                    Value::from_f64(i as f64)
+                } else {
+                    eff
+                });
+            }
+        }
+        Ok(if want_index {
+            Value::from_int32(-1)
+        } else {
+            Value::UNDEFINED
+        })
+    }
+
+    fn arr_flat(&mut self, this_val: Value, depth_val: Value) -> Result<Value, VmError> {
+        let arr = this_val.as_object().ok_or(VmError::TypeError)?;
+        let depth = if depth_val.is_undefined() {
+            1usize
+        } else {
+            (ops::to_number(&self.ctx.heap, depth_val) as i64).max(0) as usize
+        };
+        let out = self
+            .ctx
+            .heap
+            .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?;
+        let mut stack: Vec<(negu_runtime::ObjectHandle, usize, usize)> =
+            alloc::vec![(arr, 0, depth)];
+        while let Some((cur, idx, rem)) = stack.pop() {
+            let len = self.ctx.heap.array_len(cur)?;
+            if idx >= len {
+                continue;
+            }
+            stack.push((cur, idx + 1, rem));
+            let v = self.ctx.heap.array_get(cur, idx)?;
+            if v.is_hole() {
+                continue;
+            }
+            if rem > 0
+                && let Some(sub) = v.as_object()
+                && matches!(self.ctx.heap.get_object(sub)?.kind, ObjectKind::Array(_))
+            {
+                stack.push((sub, 0, rem - 1));
+            } else {
+                self.ctx.heap.array_push(out, v, &roots!(self))?;
+            }
+        }
+        Ok(Value::from_object(out))
+    }
+
+    fn arr_fill(&mut self, this_val: Value, args: &[Value]) -> Result<Value, VmError> {
+        let arr = this_val.as_object().ok_or(VmError::TypeError)?;
+        let len = self.ctx.heap.array_len(arr)? as i64;
+        let fill_v = args.first().copied().unwrap_or(Value::UNDEFINED);
+        let s_raw = args
+            .get(1)
+            .map(|&v| ops::to_number(&self.ctx.heap, v) as i64)
+            .unwrap_or(0);
+        let e_raw = args
+            .get(2)
+            .filter(|v| !v.is_undefined())
+            .map(|&v| ops::to_number(&self.ctx.heap, v) as i64)
+            .unwrap_or(len);
+        let s = if s_raw < 0 {
+            (len + s_raw).max(0)
+        } else {
+            s_raw.min(len)
+        } as usize;
+        let e = if e_raw < 0 {
+            (len + e_raw).max(0)
+        } else {
+            e_raw.min(len)
+        } as usize;
+        for i in s..e {
+            self.ctx.heap.array_set(arr, i, fill_v, &roots!(self))?;
+        }
+        Ok(this_val)
+    }
+
+    fn arr_at(&self, this_val: Value, idx_val: Value) -> Result<Value, VmError> {
+        let arr = this_val.as_object().ok_or(VmError::TypeError)?;
+        let len = self.ctx.heap.array_len(arr)? as i64;
+        let mut idx = ops::to_number(&self.ctx.heap, idx_val) as i64;
+        if idx < 0 {
+            idx += len;
+        }
+        if idx < 0 || idx >= len {
+            return Ok(Value::UNDEFINED);
+        }
+        let v = self.ctx.heap.array_get(arr, idx as usize)?;
+        Ok(if v.is_hole() { Value::UNDEFINED } else { v })
+    }
+
+    fn arr_reduce_right(&mut self, this_val: Value, args: &[Value]) -> Result<Value, VmError> {
+        let arr = this_val.as_object().ok_or(VmError::TypeError)?;
+        let cb = args.first().copied().unwrap_or(Value::UNDEFINED);
+        let len = self.ctx.heap.array_len(arr)?;
+        let (mut acc, start) = if args.len() >= 2 {
+            (args[1], len)
+        } else {
+            if len == 0 {
+                return Err(VmError::TypeError);
+            }
+            (self.ctx.heap.array_get(arr, len - 1)?, len - 1)
+        };
+        for i in (0..start).rev() {
+            self.check_interrupt()?;
+            let v = self.ctx.heap.array_get(arr, i)?;
+            if v.is_hole() {
+                continue;
+            }
+            acc = self.invoke_callback(
+                cb,
+                Value::UNDEFINED,
+                &[acc, v, Value::from_f64(i as f64), this_val],
+            )?;
+        }
+        Ok(acc)
+    }
+
+    fn arr_last_index_of(&self, this_val: Value, args: &[Value]) -> Result<Value, VmError> {
+        let arr = this_val.as_object().ok_or(VmError::TypeError)?;
+        let len = self.ctx.heap.array_len(arr)?;
+        if len == 0 {
+            return Ok(Value::from_int32(-1));
+        }
+        let needle = args.first().copied().unwrap_or(Value::UNDEFINED);
+        let from = if args.len() >= 2 {
+            let f = ops::to_number(&self.ctx.heap, args[1]) as i64;
+            if f < 0 {
+                (len as i64 + f).max(-1)
+            } else {
+                f.min(len as i64 - 1)
+            }
+        } else {
+            len as i64 - 1
+        };
+        if from < 0 {
+            return Ok(Value::from_int32(-1));
+        }
+        for i in (0..=from as usize).rev() {
+            if self.ctx.heap.array_get(arr, i)?.strict_eq(needle) {
+                return Ok(Value::from_f64(i as f64));
+            }
+        }
+        Ok(Value::from_int32(-1))
+    }
+
+    fn arr_to_string(&mut self, this_val: Value) -> Result<Value, VmError> {
+        let s = ops::to_string_lossy(&self.ctx.heap, this_val);
+        Ok(Value::from_string(
+            self.ctx.heap.alloc_str(&s, &roots!(self))?,
+        ))
+    }
+
+    fn arr_from(&mut self, src: Value, map_fn: Value) -> Result<Value, VmError> {
+        let out = self
+            .ctx
+            .heap
+            .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?;
+        let has_map = map_fn.is_object();
+        if let Some(sh) = src.as_string() {
+            let flat = self.ctx.heap.flatten_string(sh)?;
+            let units: Vec<u16> = (0..flat.len())
+                .filter_map(|i| flat.char_code_at(i))
+                .collect();
+            for (i, u) in units.into_iter().enumerate() {
+                let cs = Value::from_string(
+                    self.ctx
+                        .heap
+                        .alloc_string(JsString::from_utf16(&[u]), &roots!(self))?,
+                );
+                let val = if has_map {
+                    self.invoke_callback(
+                        map_fn,
+                        Value::UNDEFINED,
+                        &[cs, Value::from_f64(i as f64)],
+                    )?
+                } else {
+                    cs
+                };
+                self.ctx.heap.array_push(out, val, &roots!(self))?;
+            }
+        } else if let Some(oh) = src.as_object() {
+            let len = if matches!(self.ctx.heap.get_object(oh)?.kind, ObjectKind::Array(_)) {
+                self.ctx.heap.array_len(oh)?
+            } else {
+                ops::to_number(
+                    &self.ctx.heap,
+                    self.ctx.heap.get_property(oh, well_known::LENGTH)?,
+                )
+                .max(0.0) as usize
+            };
+            for i in 0..len {
+                let item = if matches!(self.ctx.heap.get_object(oh)?.kind, ObjectKind::Array(_)) {
+                    self.ctx.heap.array_get(oh, i)?
+                } else {
+                    let atom = self.ctx.atoms.intern_str(&i.to_string());
+                    self.ctx.heap.get_property(oh, atom)?
+                };
+                let val = if has_map {
+                    self.invoke_callback(
+                        map_fn,
+                        Value::UNDEFINED,
+                        &[item, Value::from_f64(i as f64)],
+                    )?
+                } else {
+                    item
+                };
+                self.ctx.heap.array_push(out, val, &roots!(self))?;
+            }
+        }
+        Ok(Value::from_object(out))
+    }
+
+    fn arr_of(&mut self, args: &[Value]) -> Result<Value, VmError> {
+        let out = self
+            .ctx
+            .heap
+            .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?;
+        for &a in args {
+            self.ctx.heap.array_push(out, a, &roots!(self))?;
+        }
+        Ok(Value::from_object(out))
+    }
+
+    fn str_search_bool(
+        &self,
+        this_val: Value,
+        search: Value,
+        pos_val: Value,
+        mode: u8,
+    ) -> Result<Value, VmError> {
+        let hay = ops::to_string_lossy(&self.ctx.heap, this_val);
+        let needle = ops::to_string_lossy(&self.ctx.heap, search);
+        let ok = match mode {
+            0 => {
+                let from = (ops::to_number(&self.ctx.heap, pos_val) as i64).max(0) as usize;
+                hay.get(from.min(hay.len())..)
+                    .is_some_and(|s| s.contains(&needle))
+            }
+            1 => {
+                let from = (ops::to_number(&self.ctx.heap, pos_val) as i64).max(0) as usize;
+                hay.get(from.min(hay.len())..)
+                    .is_some_and(|s| s.starts_with(&needle))
+            }
+            _ => {
+                let end = if pos_val.is_undefined() {
+                    hay.len()
+                } else {
+                    (ops::to_number(&self.ctx.heap, pos_val) as i64).max(0) as usize
+                };
+                hay.get(..end.min(hay.len()))
+                    .is_some_and(|s| s.ends_with(&needle))
+            }
+        };
+        Ok(Value::from_bool(ok))
+    }
+
+    fn str_substring(&mut self, this_val: Value, a0: Value, a1: Value) -> Result<Value, VmError> {
+        let sh = ops::to_js_string(&mut self.ctx.heap, this_val, &roots!(self))?;
+        let len = self.ctx.heap.string_len(sh)? as i64;
+        let clamp = |v: Value, default: i64| -> usize {
+            if v.is_undefined() {
+                default as usize
+            } else {
+                let n = ops::to_number(&self.ctx.heap, v);
+                if n.is_nan() {
+                    0
+                } else {
+                    (n as i64).clamp(0, len) as usize
+                }
+            }
+        };
+        let mut s = clamp(a0, 0);
+        let mut e = clamp(a1, len);
+        if s > e {
+            core::mem::swap(&mut s, &mut e);
+        }
+        let res = negu_builtins::string::slice(&mut self.ctx.heap, sh, s, e, &roots!(self))
+            .map_err(|_| VmError::OutOfMemory)?;
+        Ok(Value::from_string(res))
+    }
+
+    fn str_pad(
+        &mut self,
+        this_val: Value,
+        target_len_val: Value,
+        fill_val: Value,
+        start: bool,
+    ) -> Result<Value, VmError> {
+        let text = ops::to_string_lossy(&self.ctx.heap, this_val);
+        let cur = text.chars().count();
+        let target = (ops::to_number(&self.ctx.heap, target_len_val) as i64).max(0) as usize;
+        if target <= cur {
+            return Ok(Value::from_string(
+                self.ctx.heap.alloc_str(&text, &roots!(self))?,
+            ));
+        }
+        let fill = if fill_val.is_undefined() {
+            String::from(" ")
+        } else {
+            ops::to_string_lossy(&self.ctx.heap, fill_val)
+        };
+        if fill.is_empty() {
+            return Ok(Value::from_string(
+                self.ctx.heap.alloc_str(&text, &roots!(self))?,
+            ));
+        }
+        let needed = target - cur;
+        let mut pad = String::new();
+        while pad.chars().count() < needed {
+            for ch in fill.chars() {
+                if pad.chars().count() >= needed {
+                    break;
+                }
+                pad.push(ch);
+            }
+        }
+        let out = if start {
+            pad.push_str(&text);
+            pad
+        } else {
+            let mut s = text;
+            s.push_str(&pad);
+            s
+        };
+        Ok(Value::from_string(
+            self.ctx.heap.alloc_str(&out, &roots!(self))?,
+        ))
+    }
+
+    fn str_trim_side(&mut self, this_val: Value, start: bool) -> Result<Value, VmError> {
+        let text = ops::to_string_lossy(&self.ctx.heap, this_val);
+        let trimmed = if start {
+            text.trim_start().trim_start_matches('\u{feff}')
+        } else {
+            text.trim_end().trim_end_matches('\u{feff}')
+        };
+        Ok(Value::from_string(
+            self.ctx.heap.alloc_str(trimmed, &roots!(self))?,
+        ))
+    }
+
+    fn str_last_index_of(
+        &self,
+        this_val: Value,
+        search: Value,
+        pos_val: Value,
+    ) -> Result<Value, VmError> {
+        let hay = ops::to_string_lossy(&self.ctx.heap, this_val);
+        let needle = ops::to_string_lossy(&self.ctx.heap, search);
+        let limit = if pos_val.is_undefined() {
+            hay.len()
+        } else {
+            let n = ops::to_number(&self.ctx.heap, pos_val);
+            if n.is_nan() {
+                hay.len()
+            } else {
+                (n.max(0.0) as usize).min(hay.len())
+            }
+        };
+        let end = limit.saturating_add(needle.len()).min(hay.len());
+        let idx = hay[..end].rfind(&needle).map(|i| i as i32).unwrap_or(-1);
+        Ok(Value::from_int32(idx))
+    }
+
+    fn str_concat(&mut self, this_val: Value, args: &[Value]) -> Result<Value, VmError> {
+        let mut out = ops::to_string_lossy(&self.ctx.heap, this_val);
+        for &a in args {
+            out.push_str(&ops::to_string_lossy(&self.ctx.heap, a));
+        }
+        Ok(Value::from_string(
+            self.ctx.heap.alloc_str(&out, &roots!(self))?,
+        ))
+    }
+
+    fn str_replace(
+        &mut self,
+        this_val: Value,
+        search: Value,
+        replacement: Value,
+        all: bool,
+    ) -> Result<Value, VmError> {
+        let hay = ops::to_string_lossy(&self.ctx.heap, this_val);
+        let needle = ops::to_string_lossy(&self.ctx.heap, search);
+        let rep = ops::to_string_lossy(&self.ctx.heap, replacement);
+        let out = if all {
+            hay.replace(&needle, &rep)
+        } else {
+            hay.replacen(&needle, &rep, 1)
+        };
+        Ok(Value::from_string(
+            self.ctx.heap.alloc_str(&out, &roots!(self))?,
+        ))
+    }
+
+    fn str_at(&mut self, this_val: Value, idx_val: Value) -> Result<Value, VmError> {
+        let sh = ops::to_js_string(&mut self.ctx.heap, this_val, &roots!(self))?;
+        let mut idx = ops::to_number(&self.ctx.heap, idx_val) as i64;
+        let flat = self.ctx.heap.flatten_string(sh)?;
+        let len = flat.len() as i64;
+        if idx < 0 {
+            idx += len;
+        }
+        if idx < 0 || idx >= len {
+            return Ok(Value::UNDEFINED);
+        }
+        let Some(u) = flat.char_code_at(idx as usize) else {
+            return Ok(Value::UNDEFINED);
+        };
+        Ok(Value::from_string(
+            self.ctx
+                .heap
+                .alloc_string(JsString::from_utf16(&[u]), &roots!(self))?,
+        ))
+    }
+
+    fn str_code_point_at(&mut self, this_val: Value, idx_val: Value) -> Result<Value, VmError> {
+        let sh = ops::to_js_string(&mut self.ctx.heap, this_val, &roots!(self))?;
+        let idx = (ops::to_number(&self.ctx.heap, idx_val) as i64).max(0) as usize;
+        Ok(self
+            .ctx
+            .heap
+            .flatten_string(sh)?
+            .code_point_at(idx)
+            .map(|cp| Value::from_f64(cp as f64))
+            .unwrap_or(Value::UNDEFINED))
+    }
+
+    fn str_from_code_point(&mut self, args: &[Value]) -> Result<Value, VmError> {
+        let mut units = Vec::new();
+        for &a in args {
+            let cp = ops::to_number(&self.ctx.heap, a) as u32;
+            if let Some(ch) = char::from_u32(cp) {
+                let mut buf = [0u16; 2];
+                units.extend_from_slice(ch.encode_utf16(&mut buf));
+            }
+        }
+        Ok(Value::from_string(self.ctx.heap.alloc_string(
+            JsString::from_utf16(&units),
+            &roots!(self),
+        )?))
+    }
+}

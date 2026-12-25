@@ -10,6 +10,7 @@ extern crate alloc;
 pub mod context;
 pub mod frame;
 pub mod ops;
+mod stdlib1;
 pub mod tier1;
 
 use alloc::string::{String, ToString};
@@ -450,6 +451,32 @@ impl<'a> Runner<'a> {
             )?;
             return Ok(());
         };
+        let bound_call = match &self.ctx.heap.get_object(oh)?.kind {
+            ObjectKind::BoundFunction {
+                target,
+                this_arg,
+                bound_args,
+            } => Some((*target, *this_arg, bound_args.clone())),
+            _ => None,
+        };
+        if let Some((target, bound_this, mut combined)) = bound_call {
+            let end = args_start
+                .checked_add(argc)
+                .ok_or(VmError::InvalidBytecode)?;
+            let slice = self
+                .regs
+                .get(args_start..end)
+                .ok_or(VmError::InvalidBytecode)?;
+            combined.extend_from_slice(slice);
+            let effective_this = if is_construct { this_val } else { bound_this };
+            return self.push_call(
+                Value::from_object(target),
+                effective_this,
+                &combined,
+                is_construct,
+                stop_depth,
+            );
+        }
         let target = match &self.ctx.heap.get_object(oh)?.kind {
             ObjectKind::Function(fd) => fd.target,
             _ => {
@@ -549,6 +576,25 @@ impl<'a> Runner<'a> {
             )?;
             return Ok(());
         };
+        let bound_call = match &self.ctx.heap.get_object(oh)?.kind {
+            ObjectKind::BoundFunction {
+                target,
+                this_arg,
+                bound_args,
+            } => Some((*target, *this_arg, bound_args.clone())),
+            _ => None,
+        };
+        if let Some((target, bound_this, mut combined)) = bound_call {
+            combined.extend_from_slice(args);
+            let effective_this = if is_construct { this_val } else { bound_this };
+            return self.push_call(
+                Value::from_object(target),
+                effective_this,
+                &combined,
+                is_construct,
+                stop_depth,
+            );
+        }
         let target = match &self.ctx.heap.get_object(oh)?.kind {
             ObjectKind::Function(fd) => fd.target,
             _ => {
@@ -1269,7 +1315,15 @@ impl<'a> Runner<'a> {
                 }
                 self.invoke_callback(this_val, recv, &call_args)
             }
-            _ => Err(VmError::TypeError),
+            _ => {
+                if let Some(res) =
+                    self.call_native_ext(id, this_val, args, _is_construct, _stop_depth)
+                {
+                    res
+                } else {
+                    Err(VmError::TypeError)
+                }
+            }
         }
     }
 
@@ -1367,6 +1421,19 @@ impl<'a> Runner<'a> {
                         .ok_or(VmError::TypeError)?;
                     if let Some(desc) = shape.lookup(atom) {
                         let val = cur_obj.get_slot(desc.slot as usize);
+                        if desc.attrs.is_accessor() {
+                            if let Some(ah) = val.as_object()
+                                && let ObjectKind::Accessor { getter, .. } =
+                                    self.ctx.heap.get_object(ah)?.kind
+                            {
+                                return if let Some(g) = getter {
+                                    self.invoke_callback(g, obj_val, &[])
+                                } else {
+                                    Ok(Value::UNDEFINED)
+                                };
+                            }
+                            return Ok(Value::UNDEFINED);
+                        }
                         if let Ok(slot_u16) = u16::try_from(desc.slot) {
                             if h == oh {
                                 self.ctx
@@ -1395,6 +1462,45 @@ impl<'a> Runner<'a> {
         self.read_prop_value(obj_val, atom)
     }
 
+    fn find_accessor_setter(
+        &self,
+        obj: ObjectHandle,
+        atom: AtomId,
+    ) -> Result<Option<Option<Value>>, VmError> {
+        let mut cur = Some(obj);
+        let mut guard = 0usize;
+        while let Some(h) = cur {
+            if guard > 256 {
+                break;
+            }
+            guard += 1;
+            let o = self.ctx.heap.get_object(h)?;
+            let shape = self
+                .ctx
+                .heap
+                .shapes
+                .get(o.shape)
+                .ok_or(VmError::TypeError)?;
+            if let Some(desc) = shape.lookup(atom) {
+                if desc.attrs.is_accessor() {
+                    let slot_v = o.get_slot(desc.slot as usize);
+                    let setter = if let Some(ah) = slot_v.as_object()
+                        && let ObjectKind::Accessor { setter, .. } =
+                            self.ctx.heap.get_object(ah)?.kind
+                    {
+                        setter
+                    } else {
+                        None
+                    };
+                    return Ok(Some(setter));
+                }
+                return Ok(None);
+            }
+            cur = shape.prototype;
+        }
+        Ok(None)
+    }
+
     fn write_prop_cached(
         &mut self,
         obj: ObjectHandle,
@@ -1404,14 +1510,20 @@ impl<'a> Runner<'a> {
         fn_idx: u32,
         site_pc: usize,
     ) -> Result<(), VmError> {
+        if let Some(setter_opt) = self.find_accessor_setter(obj, atom)? {
+            if let Some(setter) = setter_opt {
+                let _ = self.invoke_callback(setter, Value::from_object(obj), &[val])?;
+            }
+            return Ok(());
+        }
         if self.ctx.tier1.is_enabled() {
-            let (recv_shape, is_fast_kind, is_proto) = {
+            let (recv_shape, is_fast_kind, is_proto, extensible) = {
                 let o = self.ctx.heap.get_object(obj)?;
                 let fast = matches!(
                     o.kind,
                     ObjectKind::Ordinary | ObjectKind::Array(_) | ObjectKind::Function(_)
                 );
-                (o.shape, fast, o.is_proto)
+                (o.shape, fast, o.is_proto, o.extensible)
             };
             if is_fast_kind && !is_proto {
                 if let Some(hit) = self
@@ -1428,7 +1540,7 @@ impl<'a> Runner<'a> {
                             }
                         }
                         tier1::SetIcHit::Transition { to_shape, slot } => {
-                            if slot < negu_runtime::INLINE_SLOTS {
+                            if extensible && slot < negu_runtime::INLINE_SLOTS {
                                 self.ctx.heap.write_barrier(obj, val);
                                 let o = self.ctx.heap.get_object_mut(obj)?;
                                 o.shape = to_shape;
@@ -1450,6 +1562,7 @@ impl<'a> Runner<'a> {
                     .get(after_shape)
                     .and_then(|s| s.lookup(atom))
                     && desc.attrs.is_writable()
+                    && !desc.attrs.is_accessor()
                     && let Ok(slot_u16) = u16::try_from(desc.slot)
                 {
                     if after_shape == recv_shape {
@@ -1502,12 +1615,53 @@ impl<'a> Runner<'a> {
         let Some(oh) = obj_val.as_object() else {
             return Err(VmError::TypeError);
         };
-        if atom == well_known::LENGTH
-            && matches!(self.ctx.heap.get_object(oh)?.kind, ObjectKind::Array(_))
-        {
-            return Ok(Value::from_f64(self.ctx.heap.array_len(oh)? as f64));
+        if atom == well_known::LENGTH {
+            match &self.ctx.heap.get_object(oh)?.kind {
+                ObjectKind::Array(_) => {
+                    return Ok(Value::from_f64(self.ctx.heap.array_len(oh)? as f64));
+                }
+                ObjectKind::PrimitiveWrapper(v) => {
+                    if let Some(sh) = v.as_string() {
+                        return Ok(Value::from_f64(self.ctx.heap.string_len(sh)? as f64));
+                    }
+                }
+                _ => {}
+            }
         }
-        Ok(self.ctx.heap.get_property(oh, atom)?)
+        let mut cur = Some(oh);
+        let mut guard = 0usize;
+        while let Some(h) = cur {
+            if guard > 256 {
+                break;
+            }
+            guard += 1;
+            let o = self.ctx.heap.get_object(h)?;
+            let shape = self
+                .ctx
+                .heap
+                .shapes
+                .get(o.shape)
+                .ok_or(VmError::TypeError)?;
+            if let Some(desc) = shape.lookup(atom) {
+                let v = o.get_slot(desc.slot as usize);
+                if desc.attrs.is_accessor() {
+                    if let Some(ah) = v.as_object()
+                        && let ObjectKind::Accessor { getter, .. } =
+                            self.ctx.heap.get_object(ah)?.kind
+                    {
+                        return if let Some(g) = getter {
+                            self.invoke_callback(g, obj_val, &[])
+                        } else {
+                            Ok(Value::UNDEFINED)
+                        };
+                    }
+                    return Ok(Value::UNDEFINED);
+                }
+                return Ok(v);
+            }
+            cur = shape.prototype;
+        }
+        Ok(Value::UNDEFINED)
     }
 
     fn run_until_depth(&mut self, stop_depth: usize) -> Result<Value, VmError> {
@@ -1705,25 +1859,36 @@ impl<'a> Runner<'a> {
                 }
                 op::ADD => {
                     let r = read_reg(self.ctx, &mut pc)?;
-                    let lhs = self.regs[r];
+                    let mut lhs = self.regs[r];
+                    let mut rhs = self.acc;
                     if tier1_on
-                        && let (Some(a), Some(b)) = (lhs.as_int32(), self.acc.as_int32())
+                        && let (Some(a), Some(b)) = (lhs.as_int32(), rhs.as_int32())
                         && let Some(sum) = a.checked_add(b)
                     {
                         self.acc = Value::from_int32(sum);
-                    } else if lhs.is_string() || self.acc.is_string() {
-                        let sa = ops::to_js_string(&mut self.ctx.heap, lhs, &vm_roots!(self))?;
-                        self.temp = Value::from_string(sa);
-                        let sb = ops::to_js_string(&mut self.ctx.heap, self.acc, &vm_roots!(self))?;
-                        let joined = self.ctx.heap.concat_strings(sa, sb, &vm_roots!(self))?;
-                        self.temp = Value::UNDEFINED;
-                        self.acc = Value::from_string(joined);
-                    } else if let Some(v) = num_ops::add(lhs, self.acc) {
-                        self.acc = v;
                     } else {
-                        let a = ops::to_number(&self.ctx.heap, lhs);
-                        let b = ops::to_number(&self.ctx.heap, self.acc);
-                        self.acc = Value::from_f64(a + b);
+                        if lhs.is_object() {
+                            lhs = self.coerce_primitive(lhs, false)?;
+                        }
+                        if rhs.is_object() {
+                            self.temp = lhs;
+                            rhs = self.coerce_primitive(rhs, false)?;
+                            self.temp = Value::UNDEFINED;
+                        }
+                        if lhs.is_string() || rhs.is_string() {
+                            let sa = ops::to_js_string(&mut self.ctx.heap, lhs, &vm_roots!(self))?;
+                            self.temp = Value::from_string(sa);
+                            let sb = ops::to_js_string(&mut self.ctx.heap, rhs, &vm_roots!(self))?;
+                            let joined = self.ctx.heap.concat_strings(sa, sb, &vm_roots!(self))?;
+                            self.temp = Value::UNDEFINED;
+                            self.acc = Value::from_string(joined);
+                        } else if let Some(v) = num_ops::add(lhs, rhs) {
+                            self.acc = v;
+                        } else {
+                            let a = ops::to_number(&self.ctx.heap, lhs);
+                            let b = ops::to_number(&self.ctx.heap, rhs);
+                            self.acc = Value::from_f64(a + b);
+                        }
                     }
                 }
                 op::SUB => {
@@ -2115,14 +2280,82 @@ impl<'a> Runner<'a> {
                 op::GET_PROP => {
                     let a_idx = read_u32w(self.ctx, &mut pc)? as usize;
                     let atom = self.ctx.modules[mod_id as usize].atom_map[a_idx];
-                    self.acc = self.read_prop_cached(self.acc, atom, mod_id, fn_idx, site_pc)?;
+                    if self.acc.is_null() || self.acc.is_undefined() {
+                        self.frames[top].pc = pc;
+                        self.throw_new_error(
+                            JsErrorKind::TypeError,
+                            "no se puede leer propiedad de null o undefined",
+                            stop_depth,
+                        )?;
+                        reload_frame = true;
+                    } else {
+                        self.acc =
+                            self.read_prop_cached(self.acc, atom, mod_id, fn_idx, site_pc)?;
+                    }
                 }
                 op::SET_PROP => {
                     let r_obj = read_reg(self.ctx, &mut pc)?;
                     let a_idx = read_u32w(self.ctx, &mut pc)? as usize;
                     let atom = self.ctx.modules[mod_id as usize].atom_map[a_idx];
+                    if let Some(obj) = self.regs[r_obj].as_object() {
+                        self.write_prop_cached(obj, atom, self.acc, mod_id, fn_idx, site_pc)?;
+                    } else {
+                        self.frames[top].pc = pc;
+                        self.throw_new_error(
+                            JsErrorKind::TypeError,
+                            "no se puede asignar propiedad a un valor no objeto",
+                            stop_depth,
+                        )?;
+                        reload_frame = true;
+                    }
+                }
+                op::DEF_METHOD => {
+                    let r_obj = read_reg(self.ctx, &mut pc)?;
+                    let a_idx = read_u32w(self.ctx, &mut pc)? as usize;
+                    let c = &self.ctx.modules[mod_id as usize].module.code()[code_start..code_end];
+                    let flags = read_u8(c, &mut pc)?;
+                    let atom = self.ctx.modules[mod_id as usize].atom_map[a_idx];
                     let obj = self.regs[r_obj].as_object().ok_or(VmError::TypeError)?;
-                    self.write_prop_cached(obj, atom, self.acc, mod_id, fn_idx, site_pc)?;
+                    if flags == 1 || flags == 2 {
+                        let (mut getter, mut setter) = (None, None);
+                        if let Some((prev_val, prev_attrs)) =
+                            self.ctx.heap.get_own_property_descriptor_info(obj, atom)?
+                            && prev_attrs.is_accessor()
+                            && let Some(ah) = prev_val.as_object()
+                            && let ObjectKind::Accessor {
+                                getter: g,
+                                setter: s,
+                            } = self.ctx.heap.get_object(ah)?.kind
+                        {
+                            getter = g;
+                            setter = s;
+                        }
+                        if flags == 1 {
+                            getter = Some(self.acc);
+                        } else {
+                            setter = Some(self.acc);
+                        }
+                        let acc_h =
+                            self.ctx
+                                .heap
+                                .alloc_accessor(getter, setter, &vm_roots!(self))?;
+                        let attrs = negu_runtime::PropertyAttrs(
+                            negu_runtime::PropertyAttrs::ENUMERABLE
+                                | negu_runtime::PropertyAttrs::CONFIGURABLE
+                                | negu_runtime::PropertyAttrs::ACCESSOR,
+                        );
+                        let _ = self.ctx.heap.define_property(
+                            obj,
+                            atom,
+                            Value::from_object(acc_h),
+                            attrs,
+                            &vm_roots!(self),
+                        )?;
+                    } else {
+                        self.ctx
+                            .heap
+                            .set_property(obj, atom, self.acc, &vm_roots!(self))?;
+                    }
                 }
                 op::DEL_PROP => {
                     let a_idx = read_u32w(self.ctx, &mut pc)? as usize;

@@ -91,3 +91,79 @@ pub fn trim(
     let trimmed = text.trim().trim_matches('\u{feff}');
     Ok(heap.alloc_str(trimmed, roots)?)
 }
+
+/// Codificación porcentual `encodeURI` / `encodeURIComponent` (`#![no_std]`).
+pub fn encode_uri(input: &str, component: bool) -> alloc::string::String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = alloc::string::String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        let unescaped = b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
+            )
+            || (!component
+                && matches!(
+                    b,
+                    b';' | b'/' | b'?' | b':' | b'@' | b'&' | b'=' | b'+' | b'$' | b',' | b'#'
+                ));
+        if unescaped {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Decodificación porcentual `decodeURI` / `decodeURIComponent` (`#![no_std]`).
+pub fn decode_uri(input: &str, component: bool) -> Result<alloc::string::String, BuiltinError> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    let hex_val = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(BuiltinError::Throw(
+                    JsErrorKind::Error,
+                    "URIError: secuencia porcentual incompleta",
+                ));
+            }
+            let hi = hex_val(bytes[i + 1]).ok_or(BuiltinError::Throw(
+                JsErrorKind::Error,
+                "URIError: carácter hexadecimal inválido",
+            ))?;
+            let lo = hex_val(bytes[i + 2]).ok_or(BuiltinError::Throw(
+                JsErrorKind::Error,
+                "URIError: carácter hexadecimal inválido",
+            ))?;
+            let decoded = (hi << 4) | lo;
+            if !component
+                && matches!(
+                    decoded,
+                    b';' | b'/' | b'?' | b':' | b'@' | b'&' | b'=' | b'+' | b'$' | b',' | b'#'
+                )
+            {
+                out.extend_from_slice(&bytes[i..i + 3]);
+            } else {
+                out.push(decoded);
+            }
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    alloc::string::String::from_utf8(out)
+        .map_err(|_| BuiltinError::Throw(JsErrorKind::Error, "URIError: secuencia UTF-8 inválida"))
+}

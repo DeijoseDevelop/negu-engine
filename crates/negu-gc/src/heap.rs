@@ -382,6 +382,19 @@ pub enum ObjectKind {
     Error(ErrorData),
     /// Celda mutable para variables capturadas por closures (`ADR-0013`).
     Upvalue(Value),
+    /// Envoltorio de primitivo (`new Boolean`, `new Number`, `new String`, `ADR-0021`).
+    PrimitiveWrapper(Value),
+    /// Función enlazada (`Function.prototype.bind`, `ADR-0021`).
+    BoundFunction {
+        target: ObjectHandle,
+        this_arg: Value,
+        bound_args: Vec<Value>,
+    },
+    /// Par getter/setter almacenado bajo `PropertyAttrs::ACCESSOR` (`ADR-0021`).
+    Accessor {
+        getter: Option<Value>,
+        setter: Option<Value>,
+    },
 }
 
 #[derive(Debug)]
@@ -392,6 +405,7 @@ pub struct HeapObject {
     pub kind: ObjectKind,
     pub size_bytes: usize,
     pub is_proto: bool,
+    pub extensible: bool,
 }
 
 impl HeapObject {
@@ -403,6 +417,7 @@ impl HeapObject {
             kind,
             size_bytes,
             is_proto: false,
+            extensible: true,
         }
     }
 
@@ -671,6 +686,43 @@ impl Heap {
         roots: &dyn TraceRoots,
     ) -> Result<ObjectHandle, GcError> {
         self.alloc_object(None, ObjectKind::Upvalue(initial), roots)
+    }
+
+    pub fn alloc_primitive_wrapper(
+        &mut self,
+        prototype: Option<ObjectHandle>,
+        primitive: Value,
+        roots: &dyn TraceRoots,
+    ) -> Result<ObjectHandle, GcError> {
+        self.alloc_object(prototype, ObjectKind::PrimitiveWrapper(primitive), roots)
+    }
+
+    pub fn alloc_bound_function(
+        &mut self,
+        prototype: Option<ObjectHandle>,
+        target: ObjectHandle,
+        this_arg: Value,
+        bound_args: Vec<Value>,
+        roots: &dyn TraceRoots,
+    ) -> Result<ObjectHandle, GcError> {
+        self.alloc_object(
+            prototype,
+            ObjectKind::BoundFunction {
+                target,
+                this_arg,
+                bound_args,
+            },
+            roots,
+        )
+    }
+
+    pub fn alloc_accessor(
+        &mut self,
+        getter: Option<Value>,
+        setter: Option<Value>,
+        roots: &dyn TraceRoots,
+    ) -> Result<ObjectHandle, GcError> {
+        self.alloc_object(None, ObjectKind::Accessor { getter, setter }, roots)
     }
 
     pub fn get_upvalue(&self, handle: ObjectHandle) -> Result<Value, GcError> {
@@ -999,28 +1051,135 @@ impl Heap {
         Ok(Value::UNDEFINED)
     }
 
-    pub fn set_property_attrs(
+    pub fn get_own_property_descriptor_info(
+        &self,
+        handle: ObjectHandle,
+        name: AtomId,
+    ) -> Result<Option<(Value, PropertyAttrs)>, GcError> {
+        let obj = self.get_object(handle)?;
+        let shape = self.shapes.get(obj.shape).ok_or(GcError::InvalidHandle)?;
+        Ok(shape
+            .lookup(name)
+            .map(|d| (obj.get_slot(d.slot as usize), d.attrs)))
+    }
+
+    pub fn own_property_names(&self, handle: ObjectHandle) -> Result<Vec<AtomId>, GcError> {
+        let obj = self.get_object(handle)?;
+        let shape = self.shapes.get(obj.shape).ok_or(GcError::InvalidHandle)?;
+        Ok(shape.properties.iter().map(|p| p.name).collect())
+    }
+
+    pub fn is_extensible(&self, handle: ObjectHandle) -> Result<bool, GcError> {
+        Ok(self.get_object(handle)?.extensible)
+    }
+
+    pub fn prevent_extensions(&mut self, handle: ObjectHandle) -> Result<(), GcError> {
+        self.get_object_mut(handle)?.extensible = false;
+        Ok(())
+    }
+
+    pub fn seal(&mut self, handle: ObjectHandle) -> Result<(), GcError> {
+        let old_shape_id = self.get_object(handle)?.shape;
+        let mut next = self
+            .shapes
+            .get(old_shape_id)
+            .ok_or(GcError::InvalidHandle)?
+            .clone();
+        next.transitions.clear();
+        for p in &mut next.properties {
+            p.attrs = PropertyAttrs(p.attrs.0 & !PropertyAttrs::CONFIGURABLE);
+        }
+        let new_shape_id = self.shapes.alloc_shape(next);
+        let obj = self.get_object_mut(handle)?;
+        obj.shape = new_shape_id;
+        obj.extensible = false;
+        if obj.is_proto {
+            self.bump_proto_epoch();
+        }
+        Ok(())
+    }
+
+    pub fn freeze(&mut self, handle: ObjectHandle) -> Result<(), GcError> {
+        let old_shape_id = self.get_object(handle)?.shape;
+        let mut next = self
+            .shapes
+            .get(old_shape_id)
+            .ok_or(GcError::InvalidHandle)?
+            .clone();
+        next.transitions.clear();
+        for p in &mut next.properties {
+            let mask = if p.attrs.is_accessor() {
+                !PropertyAttrs::CONFIGURABLE
+            } else {
+                !(PropertyAttrs::CONFIGURABLE | PropertyAttrs::WRITABLE)
+            };
+            p.attrs = PropertyAttrs(p.attrs.0 & mask);
+        }
+        let new_shape_id = self.shapes.alloc_shape(next);
+        let obj = self.get_object_mut(handle)?;
+        obj.shape = new_shape_id;
+        obj.extensible = false;
+        if obj.is_proto {
+            self.bump_proto_epoch();
+        }
+        Ok(())
+    }
+
+    pub fn is_sealed(&self, handle: ObjectHandle) -> Result<bool, GcError> {
+        let obj = self.get_object(handle)?;
+        if obj.extensible {
+            return Ok(false);
+        }
+        let shape = self.shapes.get(obj.shape).ok_or(GcError::InvalidHandle)?;
+        Ok(shape.properties.iter().all(|p| !p.attrs.is_configurable()))
+    }
+
+    pub fn is_frozen(&self, handle: ObjectHandle) -> Result<bool, GcError> {
+        let obj = self.get_object(handle)?;
+        if obj.extensible {
+            return Ok(false);
+        }
+        let shape = self.shapes.get(obj.shape).ok_or(GcError::InvalidHandle)?;
+        Ok(shape.properties.iter().all(|p| {
+            !p.attrs.is_configurable() && (p.attrs.is_accessor() || !p.attrs.is_writable())
+        }))
+    }
+
+    /// Define o redefine una propiedad (para `Object.defineProperty` y `get`/`set`).
+    pub fn define_property(
         &mut self,
         handle: ObjectHandle,
         name: AtomId,
         value: Value,
         attrs: PropertyAttrs,
         roots: &dyn TraceRoots,
-    ) -> Result<(), GcError> {
-        let shape_id = self.get_object(handle)?.shape;
-        let existing = self
+    ) -> Result<bool, GcError> {
+        let (shape_id, extensible) = {
+            let o = self.get_object(handle)?;
+            (o.shape, o.extensible)
+        };
+        let old_shape = self
             .shapes
             .get(shape_id)
             .ok_or(GcError::InvalidHandle)?
-            .lookup(name);
-        if let Some(desc) = existing {
-            if !desc.attrs.is_writable() {
-                return Ok(());
+            .clone();
+        if let Some(existing) = old_shape.lookup(name) {
+            if !existing.attrs.is_configurable() {
+                return Ok(false);
             }
+            let mut next = old_shape;
+            next.transitions.clear();
+            for p in &mut next.properties {
+                if p.name == name {
+                    p.attrs = attrs;
+                }
+            }
+            let new_shape_id = self.shapes.alloc_shape(next);
             self.write_barrier(handle, value);
             let (added, was_proto) = {
                 let obj = self.get_object_mut(handle)?;
-                (obj.set_slot(desc.slot as usize, value)?, obj.is_proto)
+                obj.shape = new_shape_id;
+                (obj.set_slot(existing.slot as usize, value)?, obj.is_proto)
             };
             if was_proto {
                 self.bump_proto_epoch();
@@ -1028,7 +1187,10 @@ impl Heap {
             if added > 0 {
                 self.charge_bytes(added, roots)?;
             }
-            return Ok(());
+            return Ok(true);
+        }
+        if !extensible {
+            return Ok(false);
         }
         let (new_shape, slot) = self
             .shapes
@@ -1046,7 +1208,75 @@ impl Heap {
         if added > 0 {
             self.charge_bytes(added, roots)?;
         }
+        Ok(true)
+    }
+
+    pub fn set_property_attrs(
+        &mut self,
+        handle: ObjectHandle,
+        name: AtomId,
+        value: Value,
+        attrs: PropertyAttrs,
+        roots: &dyn TraceRoots,
+    ) -> Result<(), GcError> {
+        let _ = self.set_property_attrs_checked(handle, name, value, attrs, roots)?;
         Ok(())
+    }
+
+    pub fn set_property_attrs_checked(
+        &mut self,
+        handle: ObjectHandle,
+        name: AtomId,
+        value: Value,
+        attrs: PropertyAttrs,
+        roots: &dyn TraceRoots,
+    ) -> Result<bool, GcError> {
+        let (shape_id, extensible) = {
+            let o = self.get_object(handle)?;
+            (o.shape, o.extensible)
+        };
+        let existing = self
+            .shapes
+            .get(shape_id)
+            .ok_or(GcError::InvalidHandle)?
+            .lookup(name);
+        if let Some(desc) = existing {
+            if !desc.attrs.is_writable() {
+                return Ok(false);
+            }
+            self.write_barrier(handle, value);
+            let (added, was_proto) = {
+                let obj = self.get_object_mut(handle)?;
+                (obj.set_slot(desc.slot as usize, value)?, obj.is_proto)
+            };
+            if was_proto {
+                self.bump_proto_epoch();
+            }
+            if added > 0 {
+                self.charge_bytes(added, roots)?;
+            }
+            return Ok(true);
+        }
+        if !extensible {
+            return Ok(false);
+        }
+        let (new_shape, slot) = self
+            .shapes
+            .transition_add(shape_id, name, attrs)
+            .ok_or(GcError::InvalidHandle)?;
+        self.write_barrier(handle, value);
+        let (added, was_proto) = {
+            let obj = self.get_object_mut(handle)?;
+            obj.shape = new_shape;
+            (obj.set_slot(slot as usize, value)?, obj.is_proto)
+        };
+        if was_proto {
+            self.bump_proto_epoch();
+        }
+        if added > 0 {
+            self.charge_bytes(added, roots)?;
+        }
+        Ok(true)
     }
 
     pub fn set_property(
@@ -1239,8 +1469,27 @@ impl Heap {
                     ObjectKind::Error(err) => {
                         tracer.mark_string(err.message);
                     }
-                    ObjectKind::Upvalue(v) => {
+                    ObjectKind::Upvalue(v) | ObjectKind::PrimitiveWrapper(v) => {
                         tracer.mark_value(*v);
+                    }
+                    ObjectKind::BoundFunction {
+                        target,
+                        this_arg,
+                        bound_args,
+                    } => {
+                        tracer.mark_object(*target);
+                        tracer.mark_value(*this_arg);
+                        for &a in bound_args {
+                            tracer.mark_value(a);
+                        }
+                    }
+                    ObjectKind::Accessor { getter, setter } => {
+                        if let Some(g) = getter {
+                            tracer.mark_value(*g);
+                        }
+                        if let Some(s) = setter {
+                            tracer.mark_value(*s);
+                        }
                     }
                 }
             }
@@ -1275,9 +1524,16 @@ impl Heap {
                 if obj_marks[idx] {
                     live_objs += 1;
                     let extra = match &obj.kind {
-                        ObjectKind::Ordinary | ObjectKind::Error(_) | ObjectKind::Upvalue(_) => 0,
+                        ObjectKind::Ordinary
+                        | ObjectKind::Error(_)
+                        | ObjectKind::Upvalue(_)
+                        | ObjectKind::PrimitiveWrapper(_)
+                        | ObjectKind::Accessor { .. } => 0,
                         ObjectKind::Array(arr) => arr.byte_len(),
                         ObjectKind::Function(f) => f.upvalues.len() * core::mem::size_of::<Value>(),
+                        ObjectKind::BoundFunction { bound_args, .. } => {
+                            bound_args.len() * core::mem::size_of::<Value>()
+                        }
                     };
                     let ov = obj
                         .overflow

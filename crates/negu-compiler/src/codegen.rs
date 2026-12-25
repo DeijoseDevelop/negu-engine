@@ -244,6 +244,21 @@ impl FnBuilder {
         }
     }
 
+    fn emit_def_method(&mut self, reg: u16, atom: u32, flags: u8) {
+        if reg <= u8::MAX as u16 && atom <= u16::MAX as u32 {
+            self.code.push(op::DEF_METHOD);
+            self.code.push(reg as u8);
+            self.code.extend_from_slice(&(atom as u16).to_le_bytes());
+            self.code.push(flags);
+        } else {
+            self.code.push(op::WIDE);
+            self.code.push(op::DEF_METHOD);
+            self.code.extend_from_slice(&reg.to_le_bytes());
+            self.code.extend_from_slice(&atom.to_le_bytes());
+            self.code.push(flags);
+        }
+    }
+
     fn emit_jump(&mut self, opcode: u8) -> usize {
         self.code.push(opcode);
         let patch = self.code.len();
@@ -1519,12 +1534,20 @@ impl Compiler {
                         PropKey::Ident(n) => {
                             self.emit_expr(fn_idx, &p.value)?;
                             let atom = self.atoms.intern_str(n)?;
-                            self.fns[fn_idx].emit_reg_atom(op::SET_PROP, obj_reg, atom);
+                            if p.accessor_kind != 0 {
+                                self.fns[fn_idx].emit_def_method(obj_reg, atom, p.accessor_kind);
+                            } else {
+                                self.fns[fn_idx].emit_reg_atom(op::SET_PROP, obj_reg, atom);
+                            }
                         }
                         PropKey::String(s) => {
                             self.emit_expr(fn_idx, &p.value)?;
                             let atom = self.atoms.intern_utf16(&s.0)?;
-                            self.fns[fn_idx].emit_reg_atom(op::SET_PROP, obj_reg, atom);
+                            if p.accessor_kind != 0 {
+                                self.fns[fn_idx].emit_def_method(obj_reg, atom, p.accessor_kind);
+                            } else {
+                                self.fns[fn_idx].emit_reg_atom(op::SET_PROP, obj_reg, atom);
+                            }
                         }
                         PropKey::Number(n) => {
                             let k_reg = self.fns[fn_idx].alloc_reg()?;
