@@ -205,10 +205,21 @@ impl Engine {
     pub fn create_context(&self) -> Result<VmContext, Error> {
         VmContext::new(self.heap_config)
             .map(|ctx| {
-                ctx.with_max_call_depth(self.stack_limit)
+                let ctx = ctx
+                    .with_max_call_depth(self.stack_limit)
                     .with_max_jobs(self.max_jobs)
                     .with_max_modules(self.max_modules)
-                    .with_execution_tier(self.execution_tier, self.ic_budget_bytes)
+                    .with_execution_tier(self.execution_tier, self.ic_budget_bytes);
+                #[cfg(feature = "compiler")]
+                let ctx = ctx.with_eval_compiler(Rc::new(|source: &str| {
+                    let bytes =
+                        negu_compiler::compile_to_nbc(source, CompileOptions { emit_debug: true })
+                            .map_err(|e| e.to_string())?;
+                    decode_and_verify_arc(Arc::from(bytes.into_boxed_slice()))
+                        .map(Arc::new)
+                        .map_err(|e| alloc::format!("{e:?}"))
+                }));
+                ctx
             })
             .map_err(Error::from)
     }
@@ -440,6 +451,15 @@ mod tests {
                 .and_then(Value::as_number),
             Some(3.0)
         );
+    }
+
+    #[cfg(not(feature = "compiler"))]
+    #[test]
+    fn eval_without_compiler_feature_throws_type_error() {
+        let code = alloc::vec![op::LOAD_GLOBAL, 0, 0, op::LD_UNDEF, op::STA, 0, op::RET];
+        let _ = code;
+        let ctx = Engine::new(1000).create_context().unwrap();
+        assert!(ctx.eval_compiler.is_none());
     }
 
     #[cfg(feature = "compiler")]

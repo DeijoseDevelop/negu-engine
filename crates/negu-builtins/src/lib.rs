@@ -327,6 +327,30 @@ pub mod native {
     pub const INTL_PLURAL_RULES_CTOR: NativeFnId = NativeFnId(387);
     pub const INTL_PR_SELECT: NativeFnId = NativeFnId(388);
     pub const INTL_RESOLVED_OPTIONS: NativeFnId = NativeFnId(389);
+
+    // Completitud Fase 5 (`ADR-0028`): eval, Function, WeakRef, FinalizationRegistry, SAB/Atomics
+    pub const GLOBAL_EVAL: NativeFnId = NativeFnId(390);
+    pub const FUNCTION_CTOR: NativeFnId = NativeFnId(391);
+    pub const WEAK_REF_CTOR: NativeFnId = NativeFnId(392);
+    pub const WEAK_REF_DEREF: NativeFnId = NativeFnId(393);
+    pub const FINAL_REG_CTOR: NativeFnId = NativeFnId(394);
+    pub const FINAL_REG_REGISTER: NativeFnId = NativeFnId(395);
+    pub const FINAL_REG_UNREGISTER: NativeFnId = NativeFnId(396);
+    pub const SHARED_ARRAY_BUFFER_CTOR: NativeFnId = NativeFnId(400);
+    pub const SHARED_ARRAY_BUFFER_BYTE_LEN: NativeFnId = NativeFnId(401);
+    pub const SHARED_ARRAY_BUFFER_SLICE: NativeFnId = NativeFnId(402);
+    pub const ATOMICS_LOAD: NativeFnId = NativeFnId(410);
+    pub const ATOMICS_STORE: NativeFnId = NativeFnId(411);
+    pub const ATOMICS_ADD: NativeFnId = NativeFnId(412);
+    pub const ATOMICS_SUB: NativeFnId = NativeFnId(413);
+    pub const ATOMICS_AND: NativeFnId = NativeFnId(414);
+    pub const ATOMICS_OR: NativeFnId = NativeFnId(415);
+    pub const ATOMICS_XOR: NativeFnId = NativeFnId(416);
+    pub const ATOMICS_EXCHANGE: NativeFnId = NativeFnId(417);
+    pub const ATOMICS_COMPARE_EXCHANGE: NativeFnId = NativeFnId(418);
+    pub const ATOMICS_IS_LOCK_FREE: NativeFnId = NativeFnId(419);
+    pub const ATOMICS_WAIT: NativeFnId = NativeFnId(420);
+    pub const ATOMICS_NOTIFY: NativeFnId = NativeFnId(421);
 }
 
 /// Handles raíz de todos los prototipos, constructores y el objeto global base
@@ -353,8 +377,11 @@ pub struct Intrinsics {
     pub set_proto: ObjectHandle,
     pub weak_map_proto: ObjectHandle,
     pub weak_set_proto: ObjectHandle,
+    pub weak_ref_proto: ObjectHandle,
+    pub finalization_registry_proto: ObjectHandle,
     pub bigint_proto: ObjectHandle,
     pub array_buffer_proto: ObjectHandle,
+    pub shared_array_buffer_proto: ObjectHandle,
     pub data_view_proto: ObjectHandle,
     pub typed_array_base_proto: ObjectHandle,
     pub typed_array_protos: [ObjectHandle; 9],
@@ -392,8 +419,11 @@ impl TraceRoots for Intrinsics {
         tracer.mark_object(self.set_proto);
         tracer.mark_object(self.weak_map_proto);
         tracer.mark_object(self.weak_set_proto);
+        tracer.mark_object(self.weak_ref_proto);
+        tracer.mark_object(self.finalization_registry_proto);
         tracer.mark_object(self.bigint_proto);
         tracer.mark_object(self.array_buffer_proto);
+        tracer.mark_object(self.shared_array_buffer_proto);
         tracer.mark_object(self.data_view_proto);
         tracer.mark_object(self.typed_array_base_proto);
         for &p in &self.typed_array_protos {
@@ -461,8 +491,11 @@ pub fn bootstrap(heap: &mut Heap, atoms: &mut AtomTable) -> Result<Intrinsics, G
     let set_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
     let weak_map_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
     let weak_set_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
+    let weak_ref_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
+    let finalization_registry_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
     let bigint_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
     let array_buffer_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
+    let shared_array_buffer_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
     let data_view_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
     let typed_array_base_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
     let typed_array_protos = [
@@ -508,8 +541,11 @@ pub fn bootstrap(heap: &mut Heap, atoms: &mut AtomTable) -> Result<Intrinsics, G
         set_proto,
         weak_map_proto,
         weak_set_proto,
+        weak_ref_proto,
+        finalization_registry_proto,
         bigint_proto,
         array_buffer_proto,
+        shared_array_buffer_proto,
         data_view_proto,
         typed_array_base_proto,
         typed_array_protos,
@@ -630,6 +666,15 @@ pub fn bootstrap(heap: &mut Heap, atoms: &mut AtomTable) -> Result<Intrinsics, G
         native::GLOBAL_DECODE_URI_COMP,
         1,
     )?;
+    def_native(
+        heap,
+        atoms,
+        &intrinsics,
+        global_obj,
+        "eval",
+        native::GLOBAL_EVAL,
+        1,
+    )?;
 
     // `Object` y `Object.prototype`.
     let a_proto = atoms.intern_str("prototype");
@@ -698,7 +743,29 @@ pub fn bootstrap(heap: &mut Heap, atoms: &mut AtomTable) -> Result<Intrinsics, G
         &intrinsics,
     )?;
 
-    // `Function.prototype`.
+    // `Function` y `Function.prototype`.
+    let a_fn = atoms.intern_str("Function");
+    let fn_ctor = heap.alloc_function(
+        Some(function_proto),
+        a_fn,
+        1,
+        FunctionTarget::Native(native::FUNCTION_CTOR),
+        Vec::new(),
+        &intrinsics,
+    )?;
+    heap.set_property(
+        fn_ctor,
+        a_proto,
+        Value::from_object(function_proto),
+        &intrinsics,
+    )?;
+    heap.set_property(
+        function_proto,
+        a_ctor,
+        Value::from_object(fn_ctor),
+        &intrinsics,
+    )?;
+    heap.set_property(global_obj, a_fn, Value::from_object(fn_ctor), &intrinsics)?;
     def_native(
         heap,
         atoms,

@@ -9,6 +9,7 @@ use crate::span::Span;
 #[derive(Clone, Debug, PartialEq)]
 pub enum TokenKind {
     Ident(String),
+    PrivateIdent(String),
     Number(f64),
     BigInt(String),
     String(JsLitStr),
@@ -549,6 +550,22 @@ impl<'a> Lexer<'a> {
                     TokenKind::CaretEq
                 } else {
                     TokenKind::Caret
+                }
+            }
+            b'#' => {
+                self.pos += 1;
+                let id_start = self.pos;
+                match self.read_ident_or_keyword(id_start)? {
+                    TokenKind::Ident(s) => TokenKind::PrivateIdent(s),
+                    _ => match self.src.get(id_start..self.pos) {
+                        Some(s) if !s.is_empty() => TokenKind::PrivateIdent(String::from(s)),
+                        _ => {
+                            return Err(CompileError::syntax(
+                                Span::new(start, self.pos),
+                                "se esperaba identificador tras '#'",
+                            ));
+                        }
+                    },
                 }
             }
             b'\'' | b'"' => self.read_string(b, start)?,

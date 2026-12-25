@@ -547,6 +547,13 @@ impl<'a> Parser<'a> {
 
     fn parse_for(&mut self) -> Result<StmtKind, CompileError> {
         self.bump()?;
+        let is_await =
+            if self.in_async > 0 && matches!(&self.cur.kind, TokenKind::Ident(s) if s == "await") {
+                self.bump()?;
+                true
+            } else {
+                false
+            };
         self.expect(&TokenKind::LParen)?;
         if self.eat(&TokenKind::Semi)? {
             return self.parse_for_tail(None);
@@ -580,10 +587,27 @@ impl<'a> Parser<'a> {
                 self.in_loop -= 1;
                 let body = Box::new(body?);
                 return Ok(if is_of {
-                    StmtKind::ForOf { left, right, body }
+                    StmtKind::ForOf {
+                        left,
+                        right,
+                        body,
+                        is_await,
+                    }
                 } else {
+                    if is_await {
+                        return Err(CompileError::syntax(
+                            self.cur.span,
+                            "'for await' solo se permite con 'of'",
+                        ));
+                    }
                     StmtKind::ForIn { left, right, body }
                 });
+            }
+            if is_await {
+                return Err(CompileError::syntax(
+                    self.cur.span,
+                    "'for await' solo se permite con 'of'",
+                ));
             }
             if kind == VarKind::Const && decls.iter().any(|d| d.init.is_none()) {
                 return Err(CompileError::syntax(
@@ -606,10 +630,27 @@ impl<'a> Parser<'a> {
             self.in_loop -= 1;
             let body = Box::new(body?);
             return Ok(if is_of {
-                StmtKind::ForOf { left, right, body }
+                StmtKind::ForOf {
+                    left,
+                    right,
+                    body,
+                    is_await,
+                }
             } else {
+                if is_await {
+                    return Err(CompileError::syntax(
+                        self.cur.span,
+                        "'for await' solo se permite con 'of'",
+                    ));
+                }
                 StmtKind::ForIn { left, right, body }
             });
+        }
+        if is_await {
+            return Err(CompileError::syntax(
+                self.cur.span,
+                "'for await' solo se permite con 'of'",
+            ));
         }
         self.expect(&TokenKind::Semi)?;
         self.parse_for_tail(Some(ForInit::Expr(expr)))
@@ -1002,21 +1043,100 @@ impl<'a> Parser<'a> {
         };
         self.expect(&TokenKind::LBrace)?;
         let mut methods = Vec::new();
+        let mut fields = Vec::new();
+        let mut static_blocks = Vec::new();
         while !matches!(self.cur.kind, TokenKind::RBrace | TokenKind::Eof) {
             if self.eat(&TokenKind::Semi)? {
                 continue;
             }
             let mstart = self.cur.span;
             let is_static = self.eat(&TokenKind::Static)?;
-            let key = self.parse_prop_key()?;
-            let is_constructor =
-                !is_static && matches!(&key, PropKey::Ident(n) if n == "constructor");
-            let mut func = self.parse_function(false, true, false)?;
+            if is_static && matches!(self.cur.kind, TokenKind::LBrace) {
+                let blk = self.parse_block()?;
+                static_blocks.push(blk);
+                continue;
+            }
+            let mut is_async = false;
+            let mut is_gen = false;
+            let mut accessor_kind = 0u8;
+            if matches!(&self.cur.kind, TokenKind::Ident(s) if s == "async") {
+                let rest = self.lexer_src_from(self.cur.span.end as usize);
+                let trimmed = rest.trim_start();
+                let next_ch = trimmed.chars().next();
+                if !matches!(next_ch, Some('(' | '=' | ';' | '}')) {
+                    self.bump()?;
+                    is_async = true;
+                }
+            }
+            if self.eat(&TokenKind::Star)? {
+                is_gen = true;
+            }
+            if !is_async
+                && !is_gen
+                && matches!(&self.cur.kind, TokenKind::Ident(s) if s == "get" || s == "set")
+            {
+                let rest = self.lexer_src_from(self.cur.span.end as usize);
+                let trimmed = rest.trim_start();
+                let next_ch = trimmed.chars().next();
+                if !matches!(next_ch, Some('(' | '=' | ';' | '}'))
+                    && let TokenKind::Ident(kw) = self.bump()?.kind
+                {
+                    accessor_kind = if kw == "get" { 1 } else { 2 };
+                }
+            }
+            let (is_private, key) = if let TokenKind::PrivateIdent(_) = &self.cur.kind {
+                if let TokenKind::PrivateIdent(name) = self.bump()?.kind {
+                    (true, PropKey::Ident(name))
+                } else {
+                    (false, PropKey::Ident(String::new()))
+                }
+            } else {
+                (false, self.parse_prop_key()?)
+            };
+            if !is_async
+                && !is_gen
+                && accessor_kind == 0
+                && !matches!(self.cur.kind, TokenKind::LParen)
+            {
+                let init = if self.eat(&TokenKind::Eq)? {
+                    Some(self.parse_assign_expr(true)?)
+                } else {
+                    None
+                };
+                let _ = self.eat(&TokenKind::Semi)?;
+                fields.push(ClassField {
+                    key,
+                    is_static,
+                    is_private,
+                    init,
+                    span: mstart.merge(self.cur.span),
+                });
+                continue;
+            }
+            let is_constructor = !is_static
+                && !is_private
+                && accessor_kind == 0
+                && matches!(&key, PropKey::Ident(n) if n == "constructor");
+            let saved_gen = self.in_generator;
+            let saved_async = self.in_async;
+            if is_gen {
+                self.in_generator += 1;
+            }
+            if is_async {
+                self.in_async += 1;
+            }
+            let mut func = self.parse_function(false, true, is_async)?;
+            self.in_generator = saved_gen;
+            self.in_async = saved_async;
+            func.is_generator = is_gen;
+            func.is_async = is_async;
             func.strict = true;
             methods.push(ClassMethod {
                 key,
                 is_static,
+                is_private,
                 is_constructor,
+                accessor_kind,
                 func,
                 span: mstart.merge(self.cur.span),
             });
@@ -1026,6 +1146,8 @@ impl<'a> Parser<'a> {
             name,
             super_class,
             methods,
+            fields,
+            static_blocks,
             span: start.merge(self.cur.span),
         })
     }
@@ -1370,14 +1492,26 @@ impl<'a> Parser<'a> {
             match self.cur.kind {
                 TokenKind::Dot => {
                     self.bump()?;
-                    let property = self.parse_prop_name()?;
-                    expr = Expr {
-                        span: start.merge(self.cur.span),
-                        kind: ExprKind::Member {
-                            object: Box::new(expr),
-                            property,
-                        },
-                    };
+                    if let TokenKind::PrivateIdent(_) = &self.cur.kind {
+                        if let TokenKind::PrivateIdent(name) = self.bump()?.kind {
+                            expr = Expr {
+                                span: start.merge(self.cur.span),
+                                kind: ExprKind::PrivateMember {
+                                    object: Box::new(expr),
+                                    name,
+                                },
+                            };
+                        }
+                    } else {
+                        let property = self.parse_prop_name()?;
+                        expr = Expr {
+                            span: start.merge(self.cur.span),
+                            kind: ExprKind::Member {
+                                object: Box::new(expr),
+                                property,
+                            },
+                        };
+                    }
                 }
                 TokenKind::LBracket => {
                     self.bump()?;
@@ -1414,14 +1548,26 @@ impl<'a> Parser<'a> {
             match self.cur.kind {
                 TokenKind::Dot => {
                     self.bump()?;
-                    let property = self.parse_prop_name()?;
-                    expr = Expr {
-                        span: start.merge(self.cur.span),
-                        kind: ExprKind::Member {
-                            object: Box::new(expr),
-                            property,
-                        },
-                    };
+                    if let TokenKind::PrivateIdent(_) = &self.cur.kind {
+                        if let TokenKind::PrivateIdent(name) = self.bump()?.kind {
+                            expr = Expr {
+                                span: start.merge(self.cur.span),
+                                kind: ExprKind::PrivateMember {
+                                    object: Box::new(expr),
+                                    name,
+                                },
+                            };
+                        }
+                    } else {
+                        let property = self.parse_prop_name()?;
+                        expr = Expr {
+                            span: start.merge(self.cur.span),
+                            kind: ExprKind::Member {
+                                object: Box::new(expr),
+                                property,
+                            },
+                        };
+                    }
                 }
                 TokenKind::LBracket => {
                     self.bump()?;
@@ -1595,6 +1741,24 @@ impl<'a> Parser<'a> {
                     ));
                 } else {
                     ExprKind::Ident(String::from("async"))
+                }
+            }
+            TokenKind::PrivateIdent(_) => {
+                if let TokenKind::PrivateIdent(name) = self.bump()?.kind {
+                    if self.eat(&TokenKind::In)? {
+                        let object = self.parse_binary_expr(9, true)?;
+                        ExprKind::PrivateIn {
+                            name,
+                            object: Box::new(object),
+                        }
+                    } else {
+                        return Err(CompileError::syntax(
+                            start,
+                            "identificador privado solo válido tras '.' o antes de 'in'",
+                        ));
+                    }
+                } else {
+                    ExprKind::Undefined
                 }
             }
             TokenKind::Ident(_) => {

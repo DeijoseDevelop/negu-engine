@@ -429,7 +429,10 @@ fn stringify_value(
             | ObjectKind::Set(_)
             | ObjectKind::WeakMap(_)
             | ObjectKind::WeakSet(_)
+            | ObjectKind::WeakRef(_)
+            | ObjectKind::FinalizationRegistry(_)
             | ObjectKind::ArrayBuffer(_)
+            | ObjectKind::SharedArrayBuffer(_)
             | ObjectKind::TypedArray(_)
             | ObjectKind::DataView(_)
             | ObjectKind::RegExp(_)
@@ -439,7 +442,7 @@ fn stringify_value(
                 let keys = heap.own_enumerable_keys(oh)?;
                 let mut first = true;
                 for atom in keys {
-                    if atoms.is_symbol_atom(atom) {
+                    if atoms.is_symbol_atom(atom) || atoms.is_private_atom(atom) {
                         continue;
                     }
                     let prop_val = heap.get_own_property(oh, atom)?.unwrap_or(Value::UNDEFINED);

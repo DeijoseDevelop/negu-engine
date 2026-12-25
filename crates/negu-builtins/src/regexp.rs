@@ -4,6 +4,7 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -26,7 +27,9 @@ pub struct RegexFlags {
     pub multiline: bool,
     pub dot_all: bool,
     pub unicode: bool,
+    pub unicode_sets: bool,
     pub sticky: bool,
+    pub has_indices: bool,
 }
 
 impl RegexFlags {
@@ -38,8 +41,10 @@ impl RegexFlags {
                 'i' if !flags.ignore_case => flags.ignore_case = true,
                 'm' if !flags.multiline => flags.multiline = true,
                 's' if !flags.dot_all => flags.dot_all = true,
-                'u' if !flags.unicode => flags.unicode = true,
+                'u' if !flags.unicode && !flags.unicode_sets => flags.unicode = true,
+                'v' if !flags.unicode_sets && !flags.unicode => flags.unicode_sets = true,
                 'y' if !flags.sticky => flags.sticky = true,
+                'd' if !flags.has_indices => flags.has_indices = true,
                 _ => return Err(RegexError::Syntax("bandera RegExp inválida o duplicada")),
             }
         }
@@ -52,6 +57,8 @@ pub struct RegexMatch {
     pub start: usize,
     pub end: usize,
     pub captures: Vec<Option<(usize, usize)>>,
+    pub groups: Vec<(String, Option<(usize, usize)>)>,
+    pub has_indices: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -64,11 +71,33 @@ enum ClassKind {
     NonSpace,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum UnicodeProp {
+    Ascii,
+    Letter,
+    Lower,
+    Upper,
+    DecimalNumber,
+    Number,
+    WhiteSpace,
+    HexDigit,
+    Punct,
+    ScriptLatin,
+}
+
 #[derive(Clone, Debug)]
 enum ClassItem {
     Single(u16),
     Range(u16, u16),
     Builtin(ClassKind),
+    Unicode {
+        prop: UnicodeProp,
+        negated: bool,
+    },
+    Nested {
+        negated: bool,
+        items: Vec<ClassItem>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -79,6 +108,10 @@ enum Node {
     Literal(u16),
     Any,
     Builtin(ClassKind),
+    Unicode {
+        prop: UnicodeProp,
+        negated: bool,
+    },
     CharClass {
         negated: bool,
         items: Vec<ClassItem>,
@@ -95,6 +128,10 @@ enum Node {
         negated: bool,
         body: Box<Node>,
     },
+    Lookbehind {
+        negated: bool,
+        body: Box<Node>,
+    },
     Repeat {
         body: Box<Node>,
         min: usize,
@@ -107,6 +144,7 @@ enum Node {
 pub struct CompiledRegex {
     root: Node,
     capture_count: usize,
+    group_names: Vec<(String, usize)>,
     pub flags: RegexFlags,
 }
 
@@ -114,7 +152,9 @@ struct Parser<'a> {
     units: &'a [u16],
     pos: usize,
     captures: usize,
+    group_names: Vec<(String, usize)>,
     depth: usize,
+    unicode_sets: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -205,6 +245,37 @@ impl<'a> Parser<'a> {
                     body: Box::new(body),
                 });
             }
+            if next == b'<' as u16 {
+                if self.peek() == Some(b'=' as u16) || self.peek() == Some(b'!' as u16) {
+                    let negated = self.bump() == Some(b'!' as u16);
+                    let body = self.parse_alt()?;
+                    if self.bump() != Some(b')' as u16) {
+                        return Err(RegexError::Syntax("falta ')' de cierre"));
+                    }
+                    return Ok(Node::Lookbehind {
+                        negated,
+                        body: Box::new(body),
+                    });
+                }
+                let gname = self.parse_angle_name()?;
+                if self.group_names.iter().any(|(n, _)| n == &gname) {
+                    return Err(RegexError::Syntax("nombre de grupo duplicado"));
+                }
+                if self.captures + 1 >= MAX_CAPTURES {
+                    return Err(RegexError::Syntax("demasiados grupos de captura"));
+                }
+                self.captures += 1;
+                let idx = self.captures;
+                self.group_names.push((gname, idx));
+                let body = self.parse_alt()?;
+                if self.bump() != Some(b')' as u16) {
+                    return Err(RegexError::Syntax("falta ')' de cierre"));
+                }
+                return Ok(Node::Group {
+                    capture: Some(idx),
+                    body: Box::new(body),
+                });
+            }
             return Err(RegexError::Syntax("grupo especial no soportado"));
         }
         if self.captures + 1 >= MAX_CAPTURES {
@@ -220,6 +291,52 @@ impl<'a> Parser<'a> {
             capture: Some(idx),
             body: Box::new(body),
         })
+    }
+
+    fn parse_angle_name(&mut self) -> Result<String, RegexError> {
+        let mut name = String::new();
+        while let Some(u) = self.bump() {
+            if u == b'>' as u16 {
+                if name.is_empty() {
+                    return Err(RegexError::Syntax("nombre de grupo vacío"));
+                }
+                return Ok(name);
+            }
+            let ch = char::from_u32(u as u32)
+                .ok_or(RegexError::Syntax("carácter inválido en nombre de grupo"))?;
+            name.push(ch);
+        }
+        Err(RegexError::Syntax("falta '>' en nombre de grupo"))
+    }
+
+    fn parse_unicode_prop(&mut self) -> Result<UnicodeProp, RegexError> {
+        if self.bump() != Some(b'{' as u16) {
+            return Err(RegexError::Syntax("se esperaba '{' tras \\p/\\P"));
+        }
+        let mut spec = String::new();
+        while let Some(u) = self.bump() {
+            if u == b'}' as u16 {
+                return match spec.as_str() {
+                    "ASCII" => Ok(UnicodeProp::Ascii),
+                    "Letter" | "L" => Ok(UnicodeProp::Letter),
+                    "Lowercase_Letter" | "Ll" => Ok(UnicodeProp::Lower),
+                    "Uppercase_Letter" | "Lu" => Ok(UnicodeProp::Upper),
+                    "Decimal_Number" | "Nd" => Ok(UnicodeProp::DecimalNumber),
+                    "Number" | "N" => Ok(UnicodeProp::Number),
+                    "White_Space" | "space" => Ok(UnicodeProp::WhiteSpace),
+                    "Hex_Digit" | "AHex" => Ok(UnicodeProp::HexDigit),
+                    "Punctuation" | "P" => Ok(UnicodeProp::Punct),
+                    "Script=Latin" | "sc=Latin" | "Script_Extensions=Latin" => {
+                        Ok(UnicodeProp::ScriptLatin)
+                    }
+                    _ => Err(RegexError::Syntax("propiedad Unicode desconocida")),
+                };
+            }
+            let ch = char::from_u32(u as u32)
+                .ok_or(RegexError::Syntax("carácter inválido en propiedad Unicode"))?;
+            spec.push(ch);
+        }
+        Err(RegexError::Syntax("falta '}' en \\p{...}"))
     }
 
     fn parse_escape(&mut self) -> Result<Node, RegexError> {
@@ -241,6 +358,20 @@ impl<'a> Parser<'a> {
             x if x == b'f' as u16 => Ok(Node::Literal(0x0C)),
             x if x == b'v' as u16 => Ok(Node::Literal(0x0B)),
             x if x == b'0' as u16 => Ok(Node::Literal(0)),
+            x if x == b'p' as u16 || x == b'P' as u16 => Ok(Node::Unicode {
+                prop: self.parse_unicode_prop()?,
+                negated: x == b'P' as u16,
+            }),
+            x if x == b'k' as u16 => {
+                if self.bump() != Some(b'<' as u16) {
+                    return Err(RegexError::Syntax("se esperaba '<' tras \\k"));
+                }
+                let name = self.parse_angle_name()?;
+                let Some((_, idx)) = self.group_names.iter().find(|(n, _)| n == &name) else {
+                    return Err(RegexError::Syntax("referencia \\k a grupo desconocido"));
+                };
+                Ok(Node::Backref(*idx))
+            }
             x if (b'1' as u16..=b'9' as u16).contains(&x) => {
                 Ok(Node::Backref((x - b'0' as u16) as usize))
             }
@@ -271,6 +402,12 @@ impl<'a> Parser<'a> {
         let u = self
             .bump()
             .ok_or(RegexError::Syntax("clase de caracteres sin cerrar"))?;
+        if self.unicode_sets && u == b'[' as u16 {
+            let nested = self.parse_char_class()?;
+            if let Node::CharClass { negated, items } = nested {
+                return Ok(ClassItem::Nested { negated, items });
+            }
+        }
         if u != b'\\' as u16 {
             return Ok(ClassItem::Single(u));
         }
@@ -284,6 +421,10 @@ impl<'a> Parser<'a> {
             x if x == b'W' as u16 => Ok(ClassItem::Builtin(ClassKind::NonWord)),
             x if x == b's' as u16 => Ok(ClassItem::Builtin(ClassKind::Space)),
             x if x == b'S' as u16 => Ok(ClassItem::Builtin(ClassKind::NonSpace)),
+            x if x == b'p' as u16 || x == b'P' as u16 => Ok(ClassItem::Unicode {
+                prop: self.parse_unicode_prop()?,
+                negated: x == b'P' as u16,
+            }),
             x if x == b'n' as u16 => Ok(ClassItem::Single(b'\n' as u16)),
             x if x == b'r' as u16 => Ok(ClassItem::Single(b'\r' as u16)),
             x if x == b't' as u16 => Ok(ClassItem::Single(b'\t' as u16)),
@@ -417,7 +558,9 @@ pub fn compile(pattern: &[u16], raw_flags: &str) -> Result<CompiledRegex, RegexE
         units: pattern,
         pos: 0,
         captures: 0,
+        group_names: Vec::new(),
         depth: 0,
+        unicode_sets: flags.unicode_sets,
     };
     let root = parser.parse_alt()?;
     if parser.pos != pattern.len() {
@@ -426,6 +569,7 @@ pub fn compile(pattern: &[u16], raw_flags: &str) -> Result<CompiledRegex, RegexE
     Ok(CompiledRegex {
         root,
         capture_count: parser.captures,
+        group_names: parser.group_names,
         flags,
     })
 }
@@ -489,43 +633,58 @@ fn unit_eq(a: u16, b: u16, ignore_case: bool) -> bool {
     }
 }
 
+fn match_unicode_prop(prop: UnicodeProp, u: u16) -> bool {
+    let Some(ch) = char::from_u32(u as u32) else {
+        return false;
+    };
+    match prop {
+        UnicodeProp::Ascii => u <= 0x7F,
+        UnicodeProp::Letter => ch.is_alphabetic(),
+        UnicodeProp::Lower => ch.is_lowercase(),
+        UnicodeProp::Upper => ch.is_uppercase(),
+        UnicodeProp::DecimalNumber => ch.is_ascii_digit(),
+        UnicodeProp::Number => ch.is_numeric(),
+        UnicodeProp::WhiteSpace => is_space(u),
+        UnicodeProp::HexDigit => ch.is_ascii_hexdigit(),
+        UnicodeProp::Punct => ch.is_ascii_punctuation(),
+        UnicodeProp::ScriptLatin => {
+            ch.is_ascii_alphabetic()
+                || (0x00C0..=0x024F).contains(&u)
+                || (0x1E00..=0x1EFF).contains(&u)
+        }
+    }
+}
+
+fn match_class_items(items: &[ClassItem], u: u16, flags: RegexFlags) -> bool {
+    for item in items {
+        let hit = match item {
+            ClassItem::Single(c) => unit_eq(u, *c, flags.ignore_case),
+            ClassItem::Range(lo, hi) => {
+                if flags.ignore_case {
+                    let fu = fold_case(u);
+                    fu >= fold_case(*lo) && fu <= fold_case(*hi)
+                } else {
+                    u >= *lo && u <= *hi
+                }
+            }
+            ClassItem::Builtin(kind) => match_builtin(*kind, u),
+            ClassItem::Unicode { prop, negated } => match_unicode_prop(*prop, u) ^ *negated,
+            ClassItem::Nested { negated, items } => match_class_items(items, u, flags) ^ *negated,
+        };
+        if hit {
+            return true;
+        }
+    }
+    false
+}
+
 fn match_single_unit(node: &Node, u: u16, flags: RegexFlags) -> Option<bool> {
     match node {
         Node::Literal(ch) => Some(unit_eq(u, *ch, flags.ignore_case)),
         Node::Any => Some(flags.dot_all || !is_line_term(u)),
         Node::Builtin(kind) => Some(match_builtin(*kind, u)),
-        Node::CharClass { negated, items } => {
-            let mut hit = false;
-            for item in items {
-                match *item {
-                    ClassItem::Single(c) => {
-                        if unit_eq(u, c, flags.ignore_case) {
-                            hit = true;
-                            break;
-                        }
-                    }
-                    ClassItem::Range(lo, hi) => {
-                        let matched = if flags.ignore_case {
-                            let fu = fold_case(u);
-                            fu >= fold_case(lo) && fu <= fold_case(hi)
-                        } else {
-                            u >= lo && u <= hi
-                        };
-                        if matched {
-                            hit = true;
-                            break;
-                        }
-                    }
-                    ClassItem::Builtin(kind) => {
-                        if match_builtin(kind, u) {
-                            hit = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            Some(hit ^ *negated)
-        }
+        Node::Unicode { prop, negated } => Some(match_unicode_prop(*prop, u) ^ *negated),
+        Node::CharClass { negated, items } => Some(match_class_items(items, u, flags) ^ *negated),
         _ => None,
     }
 }
@@ -637,7 +796,11 @@ impl<'a> Matcher<'a> {
         if count == 0
             && matches!(
                 body,
-                Node::Literal(_) | Node::Any | Node::Builtin(_) | Node::CharClass { .. }
+                Node::Literal(_)
+                    | Node::Any
+                    | Node::Builtin(_)
+                    | Node::Unicode { .. }
+                    | Node::CharClass { .. }
             )
         {
             return self.match_repeat_simple(body, min, max, lazy, pos, cont);
@@ -715,7 +878,11 @@ impl<'a> Matcher<'a> {
                 }
                 Ok(None)
             }
-            Node::Literal(_) | Node::Any | Node::Builtin(_) | Node::CharClass { .. } => {
+            Node::Literal(_)
+            | Node::Any
+            | Node::Builtin(_)
+            | Node::Unicode { .. }
+            | Node::CharClass { .. } => {
                 if let Some(&u) = self.input.get(pos)
                     && match_single_unit(node, u, self.flags) == Some(true)
                 {
@@ -796,6 +963,38 @@ impl<'a> Matcher<'a> {
                     Ok(None)
                 }
             }
+            Node::Lookbehind { negated, body } => {
+                let saved = self.captures.clone();
+                let mut hit = false;
+                let mut cand = pos;
+                loop {
+                    self.tick()?;
+                    let iter_saved = self.captures.clone();
+                    if self
+                        .match_node(body, cand, &|_, p| {
+                            Ok(if p == pos { Some(p) } else { None })
+                        })?
+                        .is_some()
+                    {
+                        hit = true;
+                        break;
+                    }
+                    self.captures = iter_saved;
+                    if cand == 0 {
+                        break;
+                    }
+                    cand -= 1;
+                }
+                if *negated {
+                    self.captures = saved.clone();
+                }
+                if hit ^ *negated {
+                    cont(self, pos)
+                } else {
+                    self.captures = saved;
+                    Ok(None)
+                }
+            }
             Node::Repeat {
                 body,
                 min,
@@ -835,10 +1034,17 @@ impl CompiledRegex {
                 if let Some(slot) = matcher.captures.get_mut(0) {
                     *slot = Some((start, end));
                 }
+                let groups = self
+                    .group_names
+                    .iter()
+                    .map(|(n, idx)| (n.clone(), matcher.captures.get(*idx).copied().flatten()))
+                    .collect();
                 return Ok(Some(RegexMatch {
                     start,
                     end,
                     captures: matcher.captures,
+                    groups,
+                    has_indices: self.flags.has_indices,
                 }));
             }
         }

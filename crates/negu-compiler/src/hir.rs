@@ -326,7 +326,10 @@ impl Analyzer {
                 }
                 self.visit_stmt(body);
             }
-            StmtKind::ForIn { left, right, body } | StmtKind::ForOf { left, right, body } => {
+            StmtKind::ForIn { left, right, body }
+            | StmtKind::ForOf {
+                left, right, body, ..
+            } => {
                 match left {
                     ForEachLeft::Var { pattern, .. } => {
                         let mut names = BTreeSet::new();
@@ -431,11 +434,30 @@ impl Analyzer {
         if let Some(sup) = &c.super_class {
             self.visit_expr(sup);
         }
+        for f in &c.fields {
+            if let PropKey::Computed(e) = &f.key {
+                self.visit_expr(e);
+            }
+            if let Some(init) = &f.init {
+                self.visit_expr(init);
+            }
+        }
+        if let Some(ctor) = c.methods.iter().find(|m| m.is_constructor) {
+            self.visit_function(&ctor.func);
+        }
         for m in &c.methods {
+            if m.is_constructor {
+                continue;
+            }
             if let PropKey::Computed(e) = &m.key {
                 self.visit_expr(e);
             }
             self.visit_function(&m.func);
+        }
+        for blk in &c.static_blocks {
+            for s in blk {
+                self.visit_stmt(s);
+            }
         }
     }
 
@@ -479,7 +501,9 @@ impl Analyzer {
                 }
             }
             ExprKind::Await(e) => self.visit_expr(e),
-            ExprKind::Member { object, .. } => self.visit_expr(object),
+            ExprKind::Member { object, .. }
+            | ExprKind::PrivateMember { object, .. }
+            | ExprKind::PrivateIn { object, .. } => self.visit_expr(object),
             ExprKind::Index { object, index } => {
                 self.visit_expr(object);
                 self.visit_expr(index);

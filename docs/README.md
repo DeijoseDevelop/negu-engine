@@ -113,3 +113,8 @@ ADRs existentes:
   real, restauración de opcodes calientes e IC inline con `reload_frame`
   condicional en T1, vista `CODE` zero-copy sobre `Arc<[u8]>`
   (`Engine::load_nbc_arc`) y nota T1 en `negu-lab`.
+- `0028-completitud-lenguaje-y-stdlib-fase-5.md` — `eval`/`new Function` con
+  `EvalCompiler` inyectado, clases con `#privados` y `static {}`,
+  `WeakRef`/`FinalizationRegistry`, `SharedArrayBuffer`/`Atomics` sin `unsafe`,
+  `async function*`/`for await..of`, `RegExp` extendido y propagación de
+  excepciones JS desde callbacks nativos.

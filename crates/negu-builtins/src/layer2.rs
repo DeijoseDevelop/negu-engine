@@ -18,7 +18,8 @@ pub mod sym {
     pub const TO_STRING_TAG: SymbolId = SymbolId(1);
     pub const TO_PRIMITIVE: SymbolId = SymbolId(2);
     pub const HAS_INSTANCE: SymbolId = SymbolId(3);
-    pub const FIRST_USER: u32 = 4;
+    pub const ASYNC_ITERATOR: SymbolId = SymbolId(4);
+    pub const FIRST_USER: u32 = 5;
 }
 
 pub const TYPED_ARRAY_KINDS: [TypedArrayKind; 9] = [
@@ -111,6 +112,7 @@ pub fn bootstrap_layer2(
     let _ = atoms.intern_symbol(sym::TO_STRING_TAG);
     let _ = atoms.intern_symbol(sym::TO_PRIMITIVE);
     let _ = atoms.intern_symbol(sym::HAS_INSTANCE);
+    let _ = atoms.intern_symbol(sym::ASYNC_ITERATOR);
 
     // `Symbol`
     let a_sym = atoms.intern_str("Symbol");
@@ -157,6 +159,7 @@ pub fn bootstrap_layer2(
         ("toStringTag", sym::TO_STRING_TAG),
         ("toPrimitive", sym::TO_PRIMITIVE),
         ("hasInstance", sym::HAS_INSTANCE),
+        ("asyncIterator", sym::ASYNC_ITERATOR),
     ] {
         let atom = atoms.intern_str(name);
         heap.set_property_attrs(
@@ -815,6 +818,158 @@ pub fn bootstrap_layer2(
         intrinsics.generator_proto,
         a_iter,
         Value::from_object(self_iter_fn),
+        intrinsics,
+    )?;
+    let a_aiter = atoms.intern_symbol(sym::ASYNC_ITERATOR);
+    let self_aiter_fn = heap.alloc_function(
+        Some(function_proto),
+        a_aiter,
+        0,
+        FunctionTarget::Native(native::GEN_SELF_ITER),
+        Vec::new(),
+        intrinsics,
+    )?;
+    heap.set_property(
+        intrinsics.generator_proto,
+        a_aiter,
+        Value::from_object(self_aiter_fn),
+        intrinsics,
+    )?;
+
+    // `WeakRef` (`ADR-0028`)
+    let a_wr = atoms.intern_str("WeakRef");
+    let wr_ctor = heap.alloc_function(
+        Some(function_proto),
+        a_wr,
+        1,
+        FunctionTarget::Native(native::WEAK_REF_CTOR),
+        Vec::new(),
+        intrinsics,
+    )?;
+    heap.set_property(
+        wr_ctor,
+        a_proto,
+        Value::from_object(intrinsics.weak_ref_proto),
+        intrinsics,
+    )?;
+    heap.set_property(
+        intrinsics.weak_ref_proto,
+        a_ctor,
+        Value::from_object(wr_ctor),
+        intrinsics,
+    )?;
+    def_native(
+        heap,
+        atoms,
+        intrinsics,
+        intrinsics.weak_ref_proto,
+        "deref",
+        native::WEAK_REF_DEREF,
+        0,
+    )?;
+    heap.set_property(global_obj, a_wr, Value::from_object(wr_ctor), intrinsics)?;
+
+    // `FinalizationRegistry` (`ADR-0028`)
+    let a_fr = atoms.intern_str("FinalizationRegistry");
+    let fr_ctor = heap.alloc_function(
+        Some(function_proto),
+        a_fr,
+        1,
+        FunctionTarget::Native(native::FINAL_REG_CTOR),
+        Vec::new(),
+        intrinsics,
+    )?;
+    heap.set_property(
+        fr_ctor,
+        a_proto,
+        Value::from_object(intrinsics.finalization_registry_proto),
+        intrinsics,
+    )?;
+    heap.set_property(
+        intrinsics.finalization_registry_proto,
+        a_ctor,
+        Value::from_object(fr_ctor),
+        intrinsics,
+    )?;
+    for (name, id, arity) in [
+        ("register", native::FINAL_REG_REGISTER, 2),
+        ("unregister", native::FINAL_REG_UNREGISTER, 1),
+    ] {
+        def_native(
+            heap,
+            atoms,
+            intrinsics,
+            intrinsics.finalization_registry_proto,
+            name,
+            id,
+            arity,
+        )?;
+    }
+    heap.set_property(global_obj, a_fr, Value::from_object(fr_ctor), intrinsics)?;
+
+    // `SharedArrayBuffer` y `Atomics` (`ADR-0028`)
+    let a_sab = atoms.intern_str("SharedArrayBuffer");
+    let sab_ctor = heap.alloc_function(
+        Some(function_proto),
+        a_sab,
+        1,
+        FunctionTarget::Native(native::SHARED_ARRAY_BUFFER_CTOR),
+        Vec::new(),
+        intrinsics,
+    )?;
+    heap.set_property(
+        sab_ctor,
+        a_proto,
+        Value::from_object(intrinsics.shared_array_buffer_proto),
+        intrinsics,
+    )?;
+    heap.set_property(
+        intrinsics.shared_array_buffer_proto,
+        a_ctor,
+        Value::from_object(sab_ctor),
+        intrinsics,
+    )?;
+    def_getter(
+        heap,
+        atoms,
+        intrinsics,
+        intrinsics.shared_array_buffer_proto,
+        "byteLength",
+        native::SHARED_ARRAY_BUFFER_BYTE_LEN,
+    )?;
+    def_native(
+        heap,
+        atoms,
+        intrinsics,
+        intrinsics.shared_array_buffer_proto,
+        "slice",
+        native::SHARED_ARRAY_BUFFER_SLICE,
+        2,
+    )?;
+    heap.set_property(global_obj, a_sab, Value::from_object(sab_ctor), intrinsics)?;
+
+    let a_atomics = atoms.intern_str("Atomics");
+    let atomics_obj = heap.alloc_ordinary(Some(intrinsics.object_proto), intrinsics)?;
+    for (name, id, arity) in [
+        ("load", native::ATOMICS_LOAD, 2),
+        ("store", native::ATOMICS_STORE, 3),
+        ("add", native::ATOMICS_ADD, 3),
+        ("sub", native::ATOMICS_SUB, 3),
+        ("and", native::ATOMICS_AND, 3),
+        ("or", native::ATOMICS_OR, 3),
+        ("xor", native::ATOMICS_XOR, 3),
+        ("exchange", native::ATOMICS_EXCHANGE, 3),
+        ("compareExchange", native::ATOMICS_COMPARE_EXCHANGE, 4),
+        ("isLockFree", native::ATOMICS_IS_LOCK_FREE, 1),
+        ("wait", native::ATOMICS_WAIT, 4),
+        ("notify", native::ATOMICS_NOTIFY, 3),
+    ] {
+        def_native(heap, atoms, intrinsics, atomics_obj, name, id, arity)?;
+    }
+    heap.set_property(
+        global_obj,
+        a_atomics,
+        Value::from_object(atomics_obj),
         intrinsics,
     )?;
 

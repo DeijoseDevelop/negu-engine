@@ -108,6 +108,10 @@ impl From<GcError> for VmError {
 /// Usa `Rc<dyn Fn>` para permitir reentrada recursiva segura (`JS -> host -> JS -> host`).
 pub type HostCallback = Rc<dyn Fn(&mut VmContext, Value, &[Value]) -> Result<Value, VmError>>;
 
+/// Compilador dinámico inyectado por `negu-engine` bajo feature `compiler` para
+/// `eval` y `new Function`, preservando el grafo unidireccional (`AGENTS.md` §3.1).
+pub type EvalCompiler = Rc<dyn Fn(&str) -> Result<Arc<VerifiedModule>, String>>;
+
 /// Módulo `.nbc` verificado enlazado a la tabla de átomos e strings de una
 /// instancia concreta (el `Arc<VerifiedModule>` es inmutable y compartible).
 pub struct LoadedModule {
@@ -141,6 +145,7 @@ pub struct VmContext {
     pub module_cache: BTreeMap<String, u32>,
     pub active_module_id: Option<u32>,
     pub last_star_import: Option<(ObjectHandle, u32)>,
+    pub eval_compiler: Option<EvalCompiler>,
 }
 
 impl VmContext {
@@ -153,6 +158,7 @@ impl VmContext {
             Some(String::from("Symbol.toStringTag")),
             Some(String::from("Symbol.toPrimitive")),
             Some(String::from("Symbol.hasInstance")),
+            Some(String::from("Symbol.asyncIterator")),
         ];
         Ok(Self {
             heap,
@@ -177,7 +183,32 @@ impl VmContext {
             module_cache: BTreeMap::new(),
             active_module_id: None,
             last_star_import: None,
+            eval_compiler: None,
         })
+    }
+
+    pub fn with_eval_compiler(mut self, compiler: EvalCompiler) -> Self {
+        self.eval_compiler = Some(compiler);
+        self
+    }
+
+    /// Mueve finalizadores pendientes del GC a la cola FIFO de `jobs` sin
+    /// ejecutarlos; el host decide cuándo drenarlos en `poll_jobs`.
+    pub fn drain_finalizers_to_jobs(&mut self) -> Result<usize, VmError> {
+        let pending = self.heap.take_pending_finalizers();
+        let mut count = 0usize;
+        for (callback, held) in pending {
+            if self.jobs.len() >= self.max_jobs {
+                return Err(VmError::JobQueueFull);
+            }
+            self.jobs.push_back(Job {
+                callee: callback,
+                this_val: Value::UNDEFINED,
+                args: vec![held],
+            });
+            count += 1;
+        }
+        Ok(count)
     }
 
     pub fn alloc_symbol(&mut self, desc: Option<String>) -> SymbolId {
@@ -260,7 +291,9 @@ impl VmContext {
             extra: &self.roots,
             jobs: &self.jobs,
         };
-        self.heap.collect(&roots)
+        let reclaimed = self.heap.collect(&roots);
+        let _ = self.drain_finalizers_to_jobs();
+        reclaimed
     }
 
     /// Valida que cualquier handle contenido en `v` exista en el heap de este contexto.

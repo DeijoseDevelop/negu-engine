@@ -147,6 +147,22 @@ impl AtomTable {
         self.symbol_of(id).is_some()
     }
 
+    /// Identifica átomos internos de campos/métodos `#privados` (`ADR-0028`).
+    /// Prefijo `"\0#"` para no colisionar con identificadores JS visibles.
+    #[inline]
+    pub fn is_private_atom(&self, id: AtomId) -> bool {
+        if self.is_symbol_atom(id) {
+            return false;
+        }
+        let Some(s) = self.entries.get(id.0 as usize) else {
+            return false;
+        };
+        match s {
+            JsString::Latin1(b) => b.len() >= 2 && b[0] == 0 && b[1] == b'#',
+            JsString::Utf16(u) => u.len() >= 2 && u[0] == 0 && u[1] == b'#' as u16,
+        }
+    }
+
     pub fn intern_js(&mut self, s: JsString) -> AtomId {
         let hash = s.hash_fnv1a();
         if let Some(bucket) = self.by_hash.get(&hash) {

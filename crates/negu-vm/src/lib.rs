@@ -127,6 +127,7 @@ fn execute_module_inner(
         iter_stack: Vec::new(),
         acc: Value::UNDEFINED,
         temp: Value::UNDEFINED,
+        last_thrown: None,
     };
     let result = runner.run_until_depth(0);
     let remaining = runner.budget;
@@ -163,6 +164,7 @@ pub fn call_function(
         iter_stack: Vec::new(),
         acc: Value::UNDEFINED,
         temp: Value::UNDEFINED,
+        last_thrown: None,
     };
     let result = runner.invoke_callback(callee, this_val, args);
     let remaining = runner.budget;
@@ -181,10 +183,12 @@ pub fn poll_jobs(ctx: &mut VmContext, max_jobs: usize, budget: usize) -> Result<
     }
     let mut remaining_budget = ctx.active_budget.map_or(budget, |b| b.min(budget));
     let mut executed = 0usize;
+    let _ = ctx.drain_finalizers_to_jobs();
     while executed < max_jobs {
         if ctx.interrupt.is_interrupted() {
             return Err(VmError::Interrupted);
         }
+        let _ = ctx.drain_finalizers_to_jobs();
         let Some(job) = ctx.jobs.pop_front() else {
             break;
         };
@@ -220,6 +224,7 @@ struct Runner<'a> {
     iter_stack: Vec<IterState>,
     acc: Value,
     temp: Value,
+    last_thrown: Option<Value>,
 }
 
 /// Restaura presupuesto, profundidad de llamada y raíces del marco externo incluso
@@ -447,11 +452,42 @@ impl<'a> Runner<'a> {
             )
         };
         let stack = self.build_stack_trace();
+        self.last_thrown = Some(exc_val);
         Err(VmError::UncaughtException {
             name,
             message,
             stack,
         })
+    }
+
+    fn handle_callback_err(
+        &mut self,
+        res: Result<Value, VmError>,
+        stop_depth: usize,
+    ) -> Result<Value, VmError> {
+        match res {
+            Ok(v) => Ok(v),
+            Err(VmError::UncaughtException { name, message, .. }) => {
+                if let Some(exc) = self.last_thrown.take() {
+                    self.unwind(exc, stop_depth)?;
+                } else {
+                    let kind = match name.as_str() {
+                        "TypeError" => JsErrorKind::TypeError,
+                        "RangeError" => JsErrorKind::RangeError,
+                        "SyntaxError" => JsErrorKind::SyntaxError,
+                        "ReferenceError" => JsErrorKind::ReferenceError,
+                        _ => JsErrorKind::Error,
+                    };
+                    self.throw_new_error(kind, &message, stop_depth)?;
+                }
+                Ok(Value::UNDEFINED)
+            }
+            Err(VmError::TypeError) => {
+                self.throw_new_error(JsErrorKind::TypeError, "TypeError", stop_depth)?;
+                Ok(Value::UNDEFINED)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn invoke_callback(
@@ -569,8 +605,9 @@ impl<'a> Runner<'a> {
                         .ok_or(VmError::InvalidBytecode)?
                         .to_vec();
                     let is_async = (flags & fn_flags::ASYNC) != 0;
+                    let is_gen = (flags & fn_flags::GENERATOR) != 0;
                     self.acc = self.start_generator_or_async(
-                        oh, module_id, fn_idx, this_val, &args, is_async,
+                        oh, module_id, fn_idx, this_val, &args, is_async, is_gen,
                     )?;
                     return Ok(());
                 }
@@ -718,8 +755,9 @@ impl<'a> Runner<'a> {
                 };
                 if (flags & (fn_flags::GENERATOR | fn_flags::ASYNC)) != 0 {
                     let is_async = (flags & fn_flags::ASYNC) != 0;
+                    let is_gen = (flags & fn_flags::GENERATOR) != 0;
                     self.acc = self.start_generator_or_async(
-                        oh, module_id, fn_idx, this_val, args, is_async,
+                        oh, module_id, fn_idx, this_val, args, is_async, is_gen,
                     )?;
                     return Ok(());
                 }
@@ -778,7 +816,10 @@ impl<'a> Runner<'a> {
                         self.acc = v;
                         Ok(())
                     }
-                    Err(e) => Err(e),
+                    Err(e) => {
+                        let _ = self.handle_callback_err(Err(e), stop_depth)?;
+                        Ok(())
+                    }
                 }
             }
         }
@@ -1479,6 +1520,16 @@ impl<'a> Runner<'a> {
         items.copy_from_slice(&merged);
     }
 
+    fn private_brand_atom(&mut self, atom: AtomId) -> Option<AtomId> {
+        if !self.ctx.atoms.is_private_atom(atom) {
+            return None;
+        }
+        let s = self.ctx.atoms.get_utf8_lossy(atom)?;
+        let colon = s.find(':')?;
+        let brand = alloc::format!("{}:__brand", &s[..colon]);
+        Some(self.ctx.atoms.intern_str(&brand))
+    }
+
     #[inline(never)]
     fn read_prop_cached(
         &mut self,
@@ -1492,6 +1543,9 @@ impl<'a> Runner<'a> {
         let Some(oh) = obj_val.as_object() else {
             return self.read_prop_value(obj_val, atom, stop_depth);
         };
+        if self.ctx.atoms.is_private_atom(atom) {
+            return self.read_prop_value(obj_val, atom, stop_depth);
+        }
         if self.is_proxy(oh) {
             return self.proxy_get(oh, atom, obj_val, stop_depth);
         }
@@ -1547,7 +1601,8 @@ impl<'a> Runner<'a> {
                             {
                                 let g = acc.getter;
                                 return if let Some(g) = g {
-                                    self.invoke_callback(g, obj_val, &[])
+                                    let r = self.invoke_callback(g, obj_val, &[]);
+                                    self.handle_callback_err(r, stop_depth)
                                 } else {
                                     Ok(Value::UNDEFINED)
                                 };
@@ -1635,9 +1690,41 @@ impl<'a> Runner<'a> {
             let _ = self.proxy_set(obj, atom, val, Value::from_object(obj), stop_depth)?;
             return Ok(());
         }
+        if let Some(brand) = self.private_brand_atom(atom) {
+            let has_own = self.ctx.heap.has_own_property(obj, atom)?;
+            if has_own {
+                if let Some(setter_opt) = self.find_accessor_setter(obj, atom)? {
+                    if let Some(setter) = setter_opt {
+                        let r = self.invoke_callback(setter, Value::from_object(obj), &[val]);
+                        let _ = self.handle_callback_err(r, stop_depth)?;
+                    }
+                    return Ok(());
+                }
+                self.ctx
+                    .heap
+                    .set_property(obj, atom, val, &vm_roots!(self))?;
+                return Ok(());
+            }
+            if self.ctx.heap.has_own_property(obj, brand)?
+                && let Some(setter_opt) = self.find_accessor_setter(obj, atom)?
+            {
+                if let Some(setter) = setter_opt {
+                    let r = self.invoke_callback(setter, Value::from_object(obj), &[val]);
+                    let _ = self.handle_callback_err(r, stop_depth)?;
+                }
+                return Ok(());
+            }
+            self.throw_new_error(
+                JsErrorKind::TypeError,
+                "no se puede asignar miembro privado inexistente",
+                stop_depth,
+            )?;
+            return Ok(());
+        }
         if let Some(setter_opt) = self.find_accessor_setter(obj, atom)? {
             if let Some(setter) = setter_opt {
-                let _ = self.invoke_callback(setter, Value::from_object(obj), &[val])?;
+                let r = self.invoke_callback(setter, Value::from_object(obj), &[val]);
+                let _ = self.handle_callback_err(r, stop_depth)?;
             }
             return Ok(());
         }
@@ -1761,6 +1848,26 @@ impl<'a> Runner<'a> {
         if self.is_proxy(oh) {
             return self.proxy_get(oh, atom, obj_val, stop_depth);
         }
+        if let Some(brand) = self.private_brand_atom(atom) {
+            let has_own = self.ctx.heap.has_own_property(oh, atom)?;
+            let has_brand = self.ctx.heap.has_own_property(oh, brand)?;
+            if !has_own && !has_brand {
+                self.throw_new_error(
+                    JsErrorKind::TypeError,
+                    "miembro privado inexistente en receptor",
+                    stop_depth,
+                )?;
+                return Ok(Value::UNDEFINED);
+            }
+            if !has_own && !self.ctx.heap.has_property(oh, atom)? {
+                self.throw_new_error(
+                    JsErrorKind::TypeError,
+                    "miembro privado inexistente en receptor",
+                    stop_depth,
+                )?;
+                return Ok(Value::UNDEFINED);
+            }
+        }
         if atom == well_known::LENGTH {
             match &self.ctx.heap.get_object(oh)?.kind {
                 ObjectKind::Array(_) => {
@@ -1796,7 +1903,8 @@ impl<'a> Runner<'a> {
                     {
                         let g = acc.getter;
                         return if let Some(g) = g {
-                            self.invoke_callback(g, obj_val, &[])
+                            let r = self.invoke_callback(g, obj_val, &[]);
+                            self.handle_callback_err(r, stop_depth)
                         } else {
                             Ok(Value::UNDEFINED)
                         };
@@ -2252,6 +2360,7 @@ impl<'a> Runner<'a> {
                         reload_frame = true;
                     } else if tier1_on
                         && atom != well_known::LENGTH
+                        && !self.ctx.atoms.is_private_atom(atom)
                         && let Some(oh) = self.acc.as_object()
                         && let Ok(obj) = self.ctx.heap.get_object(oh)
                         && matches!(
@@ -2818,6 +2927,10 @@ impl<'a> Runner<'a> {
                 let has = if self.is_proxy(obj) {
                     reload_frame = true;
                     self.proxy_has(obj, atom, s.stop_depth)?
+                } else if let Some(brand) = self.private_brand_atom(atom) {
+                    self.ctx.heap.has_own_property(obj, atom)?
+                        || (self.ctx.heap.has_own_property(obj, brand)?
+                            && self.ctx.heap.has_property(obj, atom)?)
                 } else {
                     self.ctx.heap.has_property(obj, atom)?
                 };
@@ -2916,7 +3029,9 @@ impl<'a> Runner<'a> {
                 let flags = read_u8(c, pc)?;
                 let atom = self.ctx.modules[s.mod_id as usize].atom_map[a_idx];
                 let obj = self.regs[r_obj].as_object().ok_or(VmError::TypeError)?;
-                if flags == 1 || flags == 2 {
+                if flags == 1 || flags == 2 || flags == 4 || flags == 5 {
+                    let is_private_acc = flags == 4 || flags == 5;
+                    let is_getter = flags == 1 || flags == 4;
                     let (mut getter, mut setter) = (None, None);
                     if let Some((prev_val, prev_attrs)) =
                         self.ctx.heap.get_own_property_descriptor_info(obj, atom)?
@@ -2927,7 +3042,7 @@ impl<'a> Runner<'a> {
                         getter = acc.getter;
                         setter = acc.setter;
                     }
-                    if flags == 1 {
+                    if is_getter {
                         getter = Some(self.acc);
                     } else {
                         setter = Some(self.acc);
@@ -2936,16 +3051,27 @@ impl<'a> Runner<'a> {
                         .ctx
                         .heap
                         .alloc_accessor(getter, setter, &vm_roots!(self))?;
-                    let attrs = negu_runtime::PropertyAttrs(
+                    let attr_bits = if is_private_acc {
+                        negu_runtime::PropertyAttrs::CONFIGURABLE
+                            | negu_runtime::PropertyAttrs::ACCESSOR
+                    } else {
                         negu_runtime::PropertyAttrs::ENUMERABLE
                             | negu_runtime::PropertyAttrs::CONFIGURABLE
-                            | negu_runtime::PropertyAttrs::ACCESSOR,
-                    );
+                            | negu_runtime::PropertyAttrs::ACCESSOR
+                    };
                     let _ = self.ctx.heap.define_property(
                         obj,
                         atom,
                         Value::from_object(acc_h),
-                        attrs,
+                        negu_runtime::PropertyAttrs(attr_bits),
+                        &vm_roots!(self),
+                    )?;
+                } else if flags == 3 {
+                    let _ = self.ctx.heap.define_property(
+                        obj,
+                        atom,
+                        self.acc,
+                        negu_runtime::PropertyAttrs(negu_runtime::PropertyAttrs::WRITABLE),
                         &vm_roots!(self),
                     )?;
                 } else {
@@ -3001,7 +3127,9 @@ impl<'a> Runner<'a> {
                 let mut keys = Vec::new();
                 if let Some(oh) = self.acc.as_object() {
                     for atom in self.ctx.heap.own_enumerable_keys(oh)? {
-                        if self.ctx.atoms.is_symbol_atom(atom) {
+                        if self.ctx.atoms.is_symbol_atom(atom)
+                            || self.ctx.atoms.is_private_atom(atom)
+                        {
                             continue;
                         }
                         let st = self
@@ -3195,7 +3323,9 @@ impl<'a> Runner<'a> {
                 reload_frame = true;
             }
             op::YIELD | op::AWAIT => {
-                let done = self.suspend_current_generator(s.top, *pc, self.acc, s.stop_depth)?;
+                let is_await = s.opcode == op::AWAIT;
+                let done =
+                    self.suspend_current_generator(s.top, *pc, self.acc, is_await, s.stop_depth)?;
                 return Ok(if done {
                     ColdOutcome::Return
                 } else {

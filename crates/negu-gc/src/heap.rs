@@ -6,8 +6,10 @@ extern crate alloc;
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::AtomicU8;
 
 use negu_runtime::{
     AtomId, BigIntHandle, INLINE_SLOTS, JsBigInt, JsErrorKind, JsString, ObjectHandle,
@@ -458,6 +460,19 @@ pub struct PromiseData {
     pub reactions: Vec<PromiseReaction>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct FinalizationEntry {
+    pub target: ObjectHandle,
+    pub held_value: Value,
+    pub unregister_token: Option<ObjectHandle>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FinalizationRegistryData {
+    pub callback: Value,
+    pub entries: Vec<FinalizationEntry>,
+}
+
 #[derive(Clone, Debug)]
 pub enum ObjectKind {
     Ordinary,
@@ -478,8 +493,12 @@ pub enum ObjectKind {
     /// Colecciones débiles rastreadas mediante ephemerons en `Heap::collect`.
     WeakMap(Box<Vec<(ObjectHandle, Value)>>),
     WeakSet(Box<Vec<ObjectHandle>>),
-    /// Búfer binario contiguo y vistas tipadas (`ADR-0022`).
+    /// Referencia débil y registro de finalización (`ADR-0028`).
+    WeakRef(Option<ObjectHandle>),
+    FinalizationRegistry(Box<FinalizationRegistryData>),
+    /// Búfer binario contiguo, compartido atómico y vistas tipadas (`ADR-0022`, `ADR-0028`).
     ArrayBuffer(Box<Vec<u8>>),
+    SharedArrayBuffer(Arc<Vec<AtomicU8>>),
     TypedArray(Box<TypedArrayData>),
     DataView(Box<DataViewData>),
     /// Objeto `Proxy` con traps en `handler` (`ADR-0022`).
@@ -532,6 +551,8 @@ pub struct GeneratorData {
     pub args: Option<Vec<Value>>,
     pub saved_iters: Vec<(u8, Vec<Value>, usize)>,
     pub async_promise: Option<ObjectHandle>,
+    pub is_async_gen: bool,
+    pub last_suspend_was_await: bool,
 }
 
 fn object_extra_bytes(kind: &ObjectKind) -> usize {
@@ -540,7 +561,13 @@ fn object_extra_bytes(kind: &ObjectKind) -> usize {
         | ObjectKind::Error(_)
         | ObjectKind::Upvalue(_)
         | ObjectKind::PrimitiveWrapper(_)
+        | ObjectKind::WeakRef(_)
         | ObjectKind::Proxy { .. } => 0,
+        ObjectKind::FinalizationRegistry(fr) => {
+            core::mem::size_of::<FinalizationRegistryData>()
+                + fr.entries.len() * core::mem::size_of::<FinalizationEntry>()
+        }
+        ObjectKind::SharedArrayBuffer(bytes) => core::mem::size_of::<Vec<AtomicU8>>() + bytes.len(),
         ObjectKind::Accessor(_) => core::mem::size_of::<AccessorData>(),
         ObjectKind::TypedArray(_) => core::mem::size_of::<TypedArrayData>(),
         ObjectKind::DataView(_) => core::mem::size_of::<DataViewData>(),
@@ -676,6 +703,7 @@ pub struct Heap {
     collections: u64,
     bytes_reclaimed: u64,
     proto_epoch: u64,
+    pending_finalizers: Vec<(Value, Value)>,
 }
 
 impl Heap {
@@ -698,7 +726,12 @@ impl Heap {
             collections: 0,
             bytes_reclaimed: 0,
             proto_epoch: 1,
+            pending_finalizers: Vec::new(),
         }
+    }
+
+    pub fn take_pending_finalizers(&mut self) -> Vec<(Value, Value)> {
+        core::mem::take(&mut self.pending_finalizers)
     }
 
     #[inline]
@@ -904,6 +937,50 @@ impl Heap {
             .map_err(|_| GcError::OutOfMemory)?;
         buf.resize(byte_len, 0);
         self.alloc_object(prototype, ObjectKind::ArrayBuffer(Box::new(buf)), roots)
+    }
+
+    pub fn alloc_shared_array_buffer(
+        &mut self,
+        prototype: Option<ObjectHandle>,
+        byte_len: usize,
+        roots: &dyn TraceRoots,
+    ) -> Result<ObjectHandle, GcError> {
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(byte_len)
+            .map_err(|_| GcError::OutOfMemory)?;
+        for _ in 0..byte_len {
+            buf.push(AtomicU8::new(0));
+        }
+        self.alloc_object(
+            prototype,
+            ObjectKind::SharedArrayBuffer(Arc::new(buf)),
+            roots,
+        )
+    }
+
+    pub fn alloc_weak_ref(
+        &mut self,
+        prototype: Option<ObjectHandle>,
+        target: ObjectHandle,
+        roots: &dyn TraceRoots,
+    ) -> Result<ObjectHandle, GcError> {
+        self.alloc_object(prototype, ObjectKind::WeakRef(Some(target)), roots)
+    }
+
+    pub fn alloc_finalization_registry(
+        &mut self,
+        prototype: Option<ObjectHandle>,
+        callback: Value,
+        roots: &dyn TraceRoots,
+    ) -> Result<ObjectHandle, GcError> {
+        self.alloc_object(
+            prototype,
+            ObjectKind::FinalizationRegistry(Box::new(FinalizationRegistryData {
+                callback,
+                entries: Vec::new(),
+            })),
+            roots,
+        )
     }
 
     pub fn alloc_typed_array(
@@ -1820,6 +1897,10 @@ impl Heap {
                 bigint_marks: &mut bigint_marks,
             };
             roots.trace(&mut tracer);
+            for &(cb, held) in &self.pending_finalizers {
+                tracer.mark_value(cb);
+                tracer.mark_value(held);
+            }
         }
 
         // Bucle externo de punto fijo para ephemerons: mientras una clave `k`
@@ -1852,7 +1933,16 @@ impl Heap {
                         }
                     }
                     match &obj.kind {
-                        ObjectKind::Ordinary | ObjectKind::ArrayBuffer(_) => {}
+                        ObjectKind::Ordinary
+                        | ObjectKind::ArrayBuffer(_)
+                        | ObjectKind::SharedArrayBuffer(_)
+                        | ObjectKind::WeakRef(_) => {}
+                        ObjectKind::FinalizationRegistry(fr) => {
+                            tracer.mark_value(fr.callback);
+                            for e in &fr.entries {
+                                tracer.mark_value(e.held_value);
+                            }
+                        }
                         ObjectKind::Array(arr) => match arr.as_ref() {
                             ArrayStorage::UnboxedI32(_) => {}
                             ArrayStorage::Compact64(vals) => {
@@ -2034,6 +2124,32 @@ impl Heap {
                         }
                         ObjectKind::WeakSet(keys) => {
                             keys.retain(|&k| obj_marks.get(k.0 as usize).copied().unwrap_or(false));
+                        }
+                        ObjectKind::WeakRef(target) => {
+                            if let Some(t) = *target
+                                && !obj_marks.get(t.0 as usize).copied().unwrap_or(false)
+                            {
+                                *target = None;
+                            }
+                        }
+                        ObjectKind::FinalizationRegistry(fr) => {
+                            let cb = fr.callback;
+                            let pending = &mut self.pending_finalizers;
+                            fr.entries.retain_mut(|e| {
+                                let target_alive =
+                                    obj_marks.get(e.target.0 as usize).copied().unwrap_or(false);
+                                if target_alive {
+                                    if let Some(tok) = e.unregister_token
+                                        && !obj_marks.get(tok.0 as usize).copied().unwrap_or(false)
+                                    {
+                                        e.unregister_token = None;
+                                    }
+                                    true
+                                } else {
+                                    pending.push((cb, e.held_value));
+                                    false
+                                }
+                            });
                         }
                         _ => {}
                     }

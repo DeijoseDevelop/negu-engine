@@ -36,7 +36,7 @@ pub fn keys(
     let key_atoms = heap.own_enumerable_keys(obj)?;
     let arr = heap.alloc_array(Some(intrinsics.array_proto), roots)?;
     for atom in key_atoms {
-        if atoms.is_symbol_atom(atom) {
+        if atoms.is_symbol_atom(atom) || atoms.is_private_atom(atom) {
             continue;
         }
         let s = atoms.get(atom).cloned().ok_or(BuiltinError::Throw(
@@ -59,7 +59,7 @@ pub fn values(
     let key_atoms = heap.own_enumerable_keys(obj)?;
     let arr = heap.alloc_array(Some(intrinsics.array_proto), roots)?;
     for atom in key_atoms {
-        if atoms.is_symbol_atom(atom) {
+        if atoms.is_symbol_atom(atom) || atoms.is_private_atom(atom) {
             continue;
         }
         let val = heap

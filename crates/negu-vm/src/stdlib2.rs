@@ -400,13 +400,24 @@ impl Runner<'_> {
         if idx >= length {
             return Ok(Value::UNDEFINED);
         }
-        let ObjectKind::ArrayBuffer(bytes) = &self.ctx.heap.get_object(buffer)?.kind else {
-            return Ok(Value::UNDEFINED);
-        };
-        Ok(
-            read_ta_elem(bytes, kind, byte_offset + idx * kind.byte_width())
-                .unwrap_or(Value::UNDEFINED),
-        )
+        let w = kind.byte_width();
+        let start = byte_offset + idx * w;
+        match &self.ctx.heap.get_object(buffer)?.kind {
+            ObjectKind::ArrayBuffer(bytes) => {
+                Ok(read_ta_elem(bytes, kind, start).unwrap_or(Value::UNDEFINED))
+            }
+            ObjectKind::SharedArrayBuffer(bytes) => {
+                let mut tmp = [0u8; 8];
+                if start + w > bytes.len() {
+                    return Ok(Value::UNDEFINED);
+                }
+                for (i, slot) in tmp[..w].iter_mut().enumerate() {
+                    *slot = bytes[start + i].load(core::sync::atomic::Ordering::SeqCst);
+                }
+                Ok(read_ta_elem(&tmp[..w], kind, 0).unwrap_or(Value::UNDEFINED))
+            }
+            _ => Ok(Value::UNDEFINED),
+        }
     }
 
     pub(crate) fn typed_array_set(
@@ -423,8 +434,20 @@ impl Runner<'_> {
             return Ok(true);
         }
         let n = ops::to_number(&self.ctx.heap, val);
-        if let ObjectKind::ArrayBuffer(bytes) = &mut self.ctx.heap.get_object_mut(buffer)?.kind {
-            let _ = write_ta_elem(bytes, kind, byte_offset + idx * kind.byte_width(), n);
+        let w = kind.byte_width();
+        let start = byte_offset + idx * w;
+        match &mut self.ctx.heap.get_object_mut(buffer)?.kind {
+            ObjectKind::ArrayBuffer(bytes) => {
+                let _ = write_ta_elem(bytes, kind, start, n);
+            }
+            ObjectKind::SharedArrayBuffer(bytes) if start + w <= bytes.len() => {
+                let mut tmp = [0u8; 8];
+                let _ = write_ta_elem(&mut tmp[..w], kind, 0, n);
+                for (i, &b) in tmp[..w].iter().enumerate() {
+                    bytes[start + i].store(b, core::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            _ => {}
         }
         Ok(true)
     }
@@ -927,6 +950,108 @@ impl Runner<'_> {
             Value::from_f64((base + m.start) as f64),
             &roots!(self),
         )?;
+        if !m.groups.is_empty() {
+            let g_obj = self
+                .ctx
+                .heap
+                .alloc_ordinary(Some(self.ctx.intrinsics.object_proto), &roots!(self))?;
+            for (name, cap) in &m.groups {
+                let ga = self.ctx.atoms.intern_str(name);
+                let val =
+                    match cap {
+                        Some((s, e)) => Value::from_string(self.ctx.heap.alloc_string(
+                            JsString::from_utf16(&input_units[*s..*e]),
+                            &roots!(self),
+                        )?),
+                        None => Value::UNDEFINED,
+                    };
+                self.ctx.heap.set_property(g_obj, ga, val, &roots!(self))?;
+            }
+            let a_groups = self.ctx.atoms.intern_str("groups");
+            self.ctx
+                .heap
+                .set_property(arr, a_groups, Value::from_object(g_obj), &roots!(self))?;
+        }
+        if m.has_indices {
+            let ind_arr = self
+                .ctx
+                .heap
+                .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?;
+            for cap in &m.captures {
+                match cap {
+                    Some((s, e)) => {
+                        let pair = self
+                            .ctx
+                            .heap
+                            .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?;
+                        self.ctx.heap.array_push(
+                            pair,
+                            Value::from_f64((base + s) as f64),
+                            &roots!(self),
+                        )?;
+                        self.ctx.heap.array_push(
+                            pair,
+                            Value::from_f64((base + e) as f64),
+                            &roots!(self),
+                        )?;
+                        self.ctx.heap.array_push(
+                            ind_arr,
+                            Value::from_object(pair),
+                            &roots!(self),
+                        )?;
+                    }
+                    None => {
+                        self.ctx
+                            .heap
+                            .array_push(ind_arr, Value::UNDEFINED, &roots!(self))?;
+                    }
+                }
+            }
+            if !m.groups.is_empty() {
+                let ig = self
+                    .ctx
+                    .heap
+                    .alloc_ordinary(Some(self.ctx.intrinsics.object_proto), &roots!(self))?;
+                for (name, cap) in &m.groups {
+                    let ga = self.ctx.atoms.intern_str(name);
+                    let val = match cap {
+                        Some((s, e)) => {
+                            let pair = self.ctx.heap.alloc_array(
+                                Some(self.ctx.intrinsics.array_proto),
+                                &roots!(self),
+                            )?;
+                            self.ctx.heap.array_push(
+                                pair,
+                                Value::from_f64((base + s) as f64),
+                                &roots!(self),
+                            )?;
+                            self.ctx.heap.array_push(
+                                pair,
+                                Value::from_f64((base + e) as f64),
+                                &roots!(self),
+                            )?;
+                            Value::from_object(pair)
+                        }
+                        None => Value::UNDEFINED,
+                    };
+                    self.ctx.heap.set_property(ig, ga, val, &roots!(self))?;
+                }
+                let a_groups = self.ctx.atoms.intern_str("groups");
+                self.ctx.heap.set_property(
+                    ind_arr,
+                    a_groups,
+                    Value::from_object(ig),
+                    &roots!(self),
+                )?;
+            }
+            let a_indices = self.ctx.atoms.intern_str("indices");
+            self.ctx.heap.set_property(
+                arr,
+                a_indices,
+                Value::from_object(ind_arr),
+                &roots!(self),
+            )?;
+        }
         Ok(Value::from_object(arr))
     }
 
@@ -946,6 +1071,9 @@ impl Runner<'_> {
             .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?;
         let mut syms = Vec::new();
         for atom in names {
+            if self.ctx.atoms.is_private_atom(atom) {
+                continue;
+            }
             if let Some(sym) = self.ctx.atoms.symbol_of(atom) {
                 syms.push(Value::from_symbol(sym));
             } else {
@@ -1381,6 +1509,117 @@ impl Runner<'_> {
                     .map(Value::from_string)
                     .map_err(VmError::from)
             }
+
+            // --- eval / Function (`ADR-0028`) ---
+            native::GLOBAL_EVAL => {
+                if !arg0.is_string() {
+                    Ok(arg0)
+                } else {
+                    let src = ops::to_string_lossy(&self.ctx.heap, arg0);
+                    self.eval_source(&src, stop_depth)
+                }
+            }
+            native::FUNCTION_CTOR => self.function_ctor(args, stop_depth),
+
+            // --- WeakRef / FinalizationRegistry (`ADR-0028`) ---
+            native::WEAK_REF_CTOR => {
+                let Some(target) = arg0.as_object() else {
+                    return Some(
+                        self.throw_new_error(
+                            JsErrorKind::TypeError,
+                            "WeakRef requiere un objeto",
+                            stop_depth,
+                        )
+                        .map(|_| Value::UNDEFINED),
+                    );
+                };
+                self.ctx
+                    .heap
+                    .alloc_weak_ref(
+                        Some(self.ctx.intrinsics.weak_ref_proto),
+                        target,
+                        &roots!(self),
+                    )
+                    .map(Value::from_object)
+                    .map_err(VmError::from)
+            }
+            native::WEAK_REF_DEREF => {
+                let Some(oh) = this_val.as_object() else {
+                    return Some(Err(VmError::TypeError));
+                };
+                match self.ctx.heap.get_object(oh).map(|o| &o.kind) {
+                    Ok(ObjectKind::WeakRef(t)) => {
+                        Ok(t.map(Value::from_object).unwrap_or(Value::UNDEFINED))
+                    }
+                    _ => Err(VmError::TypeError),
+                }
+            }
+            native::FINAL_REG_CTOR => {
+                let is_callable = arg0
+                    .as_object()
+                    .and_then(|o| self.ctx.heap.get_object(o).ok())
+                    .is_some_and(|o| {
+                        matches!(
+                            o.kind,
+                            ObjectKind::Function(_) | ObjectKind::BoundFunction(_)
+                        )
+                    });
+                if !is_callable {
+                    return Some(
+                        self.throw_new_error(
+                            JsErrorKind::TypeError,
+                            "FinalizationRegistry requiere una función callback",
+                            stop_depth,
+                        )
+                        .map(|_| Value::UNDEFINED),
+                    );
+                }
+                self.ctx
+                    .heap
+                    .alloc_finalization_registry(
+                        Some(self.ctx.intrinsics.finalization_registry_proto),
+                        arg0,
+                        &roots!(self),
+                    )
+                    .map(Value::from_object)
+                    .map_err(VmError::from)
+            }
+            native::FINAL_REG_REGISTER => {
+                self.final_reg_register(this_val, arg0, arg1, arg2, stop_depth)
+            }
+            native::FINAL_REG_UNREGISTER => self.final_reg_unregister(this_val, arg0, stop_depth),
+
+            // --- SharedArrayBuffer / Atomics (`ADR-0028`) ---
+            native::SHARED_ARRAY_BUFFER_CTOR => self.sab_ctor(arg0, stop_depth),
+            native::SHARED_ARRAY_BUFFER_BYTE_LEN => Ok(this_val
+                .as_object()
+                .and_then(|o| self.ctx.heap.get_object(o).ok())
+                .map(|o| match &o.kind {
+                    ObjectKind::SharedArrayBuffer(b) => Value::from_f64(b.len() as f64),
+                    _ => Value::from_int32(0),
+                })
+                .unwrap_or(Value::from_int32(0))),
+            native::SHARED_ARRAY_BUFFER_SLICE => self.sab_slice(this_val, arg0, arg1),
+            native::ATOMICS_LOAD => self.atomics_load(arg0, arg1, stop_depth),
+            native::ATOMICS_STORE => self.atomics_store(arg0, arg1, arg2, stop_depth),
+            native::ATOMICS_ADD
+            | native::ATOMICS_SUB
+            | native::ATOMICS_AND
+            | native::ATOMICS_OR
+            | native::ATOMICS_XOR
+            | native::ATOMICS_EXCHANGE => self.atomics_rmw(id, arg0, arg1, arg2, stop_depth),
+            native::ATOMICS_COMPARE_EXCHANGE => {
+                let rep = args.get(3).copied().unwrap_or(Value::UNDEFINED);
+                self.atomics_cmpxchg(arg0, arg1, arg2, rep, stop_depth)
+            }
+            native::ATOMICS_IS_LOCK_FREE => {
+                let n = ops::to_number(&self.ctx.heap, arg0);
+                Ok(Value::from_bool(
+                    matches!(n as i64, 1 | 2 | 4) && n == (n as i64 as f64),
+                ))
+            }
+            native::ATOMICS_WAIT => self.atomics_wait(arg0, arg1, arg2, stop_depth),
+            native::ATOMICS_NOTIFY => Ok(Value::from_int32(0)),
             _ => return None,
         };
         Some(res)
@@ -1393,6 +1632,9 @@ impl Runner<'_> {
             .heap
             .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?;
         for atom in names {
+            if self.ctx.atoms.is_private_atom(atom) {
+                continue;
+            }
             if let Some(sym) = self.ctx.atoms.symbol_of(atom) {
                 self.ctx
                     .heap
@@ -1967,6 +2209,7 @@ impl Runner<'_> {
         };
         let total = match &self.ctx.heap.get_object(buf_h)?.kind {
             ObjectKind::ArrayBuffer(b) => b.len(),
+            ObjectKind::SharedArrayBuffer(b) => b.len(),
             _ => {
                 self.throw_new_error(
                     JsErrorKind::TypeError,
@@ -2052,17 +2295,32 @@ impl Runner<'_> {
         if rel.saturating_add(w) > byte_length {
             return Err(VmError::TypeError);
         }
-        let ObjectKind::ArrayBuffer(bytes) = &self.ctx.heap.get_object(buffer)?.kind else {
-            return Err(VmError::TypeError);
-        };
-        let slice = &bytes[byte_offset + rel..byte_offset + rel + w];
         let mut le_buf = [0u8; 8];
-        if little_endian {
-            le_buf[..w].copy_from_slice(slice);
-        } else {
-            for (i, &b) in slice.iter().rev().enumerate() {
-                le_buf[i] = b;
+        match &self.ctx.heap.get_object(buffer)?.kind {
+            ObjectKind::ArrayBuffer(bytes) => {
+                let slice = &bytes[byte_offset + rel..byte_offset + rel + w];
+                if little_endian {
+                    le_buf[..w].copy_from_slice(slice);
+                } else {
+                    for (i, &b) in slice.iter().rev().enumerate() {
+                        le_buf[i] = b;
+                    }
+                }
             }
+            ObjectKind::SharedArrayBuffer(bytes) => {
+                if little_endian {
+                    for (i, slot) in le_buf[..w].iter_mut().enumerate() {
+                        *slot =
+                            bytes[byte_offset + rel + i].load(core::sync::atomic::Ordering::SeqCst);
+                    }
+                } else {
+                    for (i, slot) in le_buf[..w].iter_mut().enumerate() {
+                        *slot = bytes[byte_offset + rel + w - 1 - i]
+                            .load(core::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+            }
+            _ => return Err(VmError::TypeError),
         }
         Ok(read_ta_elem(&le_buf, kind, 0).unwrap_or(Value::UNDEFINED))
     }
@@ -2090,15 +2348,30 @@ impl Runner<'_> {
         let n = ops::to_number(&self.ctx.heap, val);
         let mut le_buf = [0u8; 8];
         let _ = write_ta_elem(&mut le_buf, kind, 0, n);
-        if let ObjectKind::ArrayBuffer(bytes) = &mut self.ctx.heap.get_object_mut(buffer)?.kind {
-            let dst = &mut bytes[byte_offset + rel..byte_offset + rel + w];
-            if little_endian {
-                dst.copy_from_slice(&le_buf[..w]);
-            } else {
-                for (i, slot) in dst.iter_mut().enumerate() {
-                    *slot = le_buf[w - 1 - i];
+        match &mut self.ctx.heap.get_object_mut(buffer)?.kind {
+            ObjectKind::ArrayBuffer(bytes) => {
+                let dst = &mut bytes[byte_offset + rel..byte_offset + rel + w];
+                if little_endian {
+                    dst.copy_from_slice(&le_buf[..w]);
+                } else {
+                    for (i, slot) in dst.iter_mut().enumerate() {
+                        *slot = le_buf[w - 1 - i];
+                    }
                 }
             }
+            ObjectKind::SharedArrayBuffer(bytes) => {
+                if little_endian {
+                    for (i, &b) in le_buf[..w].iter().enumerate() {
+                        bytes[byte_offset + rel + i].store(b, core::sync::atomic::Ordering::SeqCst);
+                    }
+                } else {
+                    for i in 0..w {
+                        bytes[byte_offset + rel + i]
+                            .store(le_buf[w - 1 - i], core::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+            }
+            _ => {}
         }
         Ok(Value::UNDEFINED)
     }
@@ -2117,11 +2390,12 @@ impl Runner<'_> {
         if let Some(oh) = arg0.as_object() {
             let is_ab = matches!(
                 self.ctx.heap.get_object(oh)?.kind,
-                ObjectKind::ArrayBuffer(_)
+                ObjectKind::ArrayBuffer(_) | ObjectKind::SharedArrayBuffer(_)
             );
             if is_ab {
                 let total = match &self.ctx.heap.get_object(oh)?.kind {
                     ObjectKind::ArrayBuffer(b) => b.len(),
+                    ObjectKind::SharedArrayBuffer(b) => b.len(),
                     _ => 0,
                 };
                 let offset = if arg1.is_undefined() {
@@ -2259,6 +2533,10 @@ impl Runner<'_> {
         let copy_len = (e - s) * w;
         let src_bytes = match &self.ctx.heap.get_object(buffer)?.kind {
             ObjectKind::ArrayBuffer(b) => b[byte_offset + s * w..byte_offset + e * w].to_vec(),
+            ObjectKind::SharedArrayBuffer(b) => b[byte_offset + s * w..byte_offset + e * w]
+                .iter()
+                .map(|a| a.load(core::sync::atomic::Ordering::SeqCst))
+                .collect(),
             _ => return Err(VmError::TypeError),
         };
         let new_buf = self.ctx.heap.alloc_array_buffer(
@@ -2627,6 +2905,449 @@ impl Runner<'_> {
                 None => Value::from_int32(-1),
             },
         )
+    }
+
+    fn eval_source(&mut self, source: &str, stop_depth: usize) -> Result<Value, VmError> {
+        let Some(compiler) = self.ctx.eval_compiler.clone() else {
+            self.throw_new_error(
+                JsErrorKind::TypeError,
+                "compilador deshabilitado",
+                stop_depth,
+            )?;
+            return Ok(Value::UNDEFINED);
+        };
+        let module = match compiler(source) {
+            Ok(m) => m,
+            Err(msg) => {
+                self.throw_new_error(JsErrorKind::SyntaxError, &msg, stop_depth)?;
+                return Ok(Value::UNDEFINED);
+            }
+        };
+        let budget = self.budget;
+        let scope = self.root_runner_state(Value::UNDEFINED, &[]);
+        let prev_depth = self.ctx.active_call_depth;
+        let prev_budget = self.ctx.active_budget;
+        self.ctx.active_call_depth = prev_depth + self.frames.len();
+        self.ctx.active_budget = Some(budget);
+        let guard = crate::HostCallGuard {
+            ctx: self.ctx,
+            scope,
+            prev_depth,
+            prev_budget,
+            budget_out: &mut self.budget,
+        };
+        let res = crate::execute_module(guard.ctx, module, budget);
+        drop(guard);
+        match res {
+            Ok(v) => Ok(v),
+            Err(VmError::UncaughtException { name, message, .. }) => {
+                let kind = match name.as_str() {
+                    "TypeError" => JsErrorKind::TypeError,
+                    "RangeError" => JsErrorKind::RangeError,
+                    "SyntaxError" => JsErrorKind::SyntaxError,
+                    "ReferenceError" => JsErrorKind::ReferenceError,
+                    _ => JsErrorKind::Error,
+                };
+                self.throw_new_error(kind, &message, stop_depth)?;
+                Ok(Value::UNDEFINED)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn function_ctor(&mut self, args: &[Value], stop_depth: usize) -> Result<Value, VmError> {
+        let mut src = String::from("(function anonymous(");
+        if args.len() > 1 {
+            for (i, &p) in args[..args.len() - 1].iter().enumerate() {
+                if i > 0 {
+                    src.push(',');
+                }
+                src.push_str(&ops::to_string_lossy(&self.ctx.heap, p));
+            }
+        }
+        src.push_str("){\n");
+        if let Some(&body) = args.last() {
+            src.push_str(&ops::to_string_lossy(&self.ctx.heap, body));
+        }
+        src.push_str("\n});");
+        self.eval_source(&src, stop_depth)
+    }
+
+    fn final_reg_register(
+        &mut self,
+        this_val: Value,
+        target_v: Value,
+        held: Value,
+        token_v: Value,
+        stop_depth: usize,
+    ) -> Result<Value, VmError> {
+        let Some(oh) = this_val.as_object() else {
+            return Err(VmError::TypeError);
+        };
+        let Some(target) = target_v.as_object() else {
+            self.throw_new_error(
+                JsErrorKind::TypeError,
+                "FinalizationRegistry.register requiere objeto objetivo",
+                stop_depth,
+            )?;
+            return Ok(Value::UNDEFINED);
+        };
+        let unregister_token = if token_v.is_undefined() {
+            None
+        } else {
+            let Some(tok) = token_v.as_object() else {
+                self.throw_new_error(
+                    JsErrorKind::TypeError,
+                    "unregisterToken debe ser objeto o undefined",
+                    stop_depth,
+                )?;
+                return Ok(Value::UNDEFINED);
+            };
+            Some(tok)
+        };
+        if let ObjectKind::FinalizationRegistry(fr) = &mut self.ctx.heap.get_object_mut(oh)?.kind {
+            fr.entries.push(negu_gc::FinalizationEntry {
+                target,
+                held_value: held,
+                unregister_token,
+            });
+        } else {
+            return Err(VmError::TypeError);
+        }
+        Ok(Value::UNDEFINED)
+    }
+
+    fn final_reg_unregister(
+        &mut self,
+        this_val: Value,
+        token_v: Value,
+        stop_depth: usize,
+    ) -> Result<Value, VmError> {
+        let Some(oh) = this_val.as_object() else {
+            return Err(VmError::TypeError);
+        };
+        let Some(tok) = token_v.as_object() else {
+            self.throw_new_error(
+                JsErrorKind::TypeError,
+                "FinalizationRegistry.unregister requiere objeto token",
+                stop_depth,
+            )?;
+            return Ok(Value::UNDEFINED);
+        };
+        let removed = if let ObjectKind::FinalizationRegistry(fr) =
+            &mut self.ctx.heap.get_object_mut(oh)?.kind
+        {
+            let before = fr.entries.len();
+            fr.entries.retain(|e| e.unregister_token != Some(tok));
+            fr.entries.len() != before
+        } else {
+            return Err(VmError::TypeError);
+        };
+        Ok(Value::from_bool(removed))
+    }
+
+    fn sab_ctor(&mut self, len_val: Value, stop_depth: usize) -> Result<Value, VmError> {
+        let n = ops::to_number(&self.ctx.heap, len_val);
+        if n < 0.0 || n.is_infinite() {
+            self.throw_new_error(
+                JsErrorKind::RangeError,
+                "longitud de SharedArrayBuffer inválida",
+                stop_depth,
+            )?;
+            return Ok(Value::UNDEFINED);
+        }
+        let len = if n.is_nan() { 0 } else { n as usize };
+        let sab = self.ctx.heap.alloc_shared_array_buffer(
+            Some(self.ctx.intrinsics.shared_array_buffer_proto),
+            len,
+            &roots!(self),
+        )?;
+        Ok(Value::from_object(sab))
+    }
+
+    fn sab_slice(
+        &mut self,
+        this_val: Value,
+        start_v: Value,
+        end_v: Value,
+    ) -> Result<Value, VmError> {
+        let Some(oh) = this_val.as_object() else {
+            return Err(VmError::TypeError);
+        };
+        let bytes: Vec<u8> = match &self.ctx.heap.get_object(oh)?.kind {
+            ObjectKind::SharedArrayBuffer(b) => b
+                .iter()
+                .map(|a| a.load(core::sync::atomic::Ordering::SeqCst))
+                .collect(),
+            _ => return Err(VmError::TypeError),
+        };
+        let len = bytes.len() as i64;
+        let norm = |v: Value, default: i64| -> usize {
+            if v.is_undefined() {
+                default as usize
+            } else {
+                let mut i = ops::to_number(&self.ctx.heap, v) as i64;
+                if i < 0 {
+                    i += len;
+                }
+                i.clamp(0, len) as usize
+            }
+        };
+        let s = norm(start_v, 0);
+        let e = norm(end_v, len).max(s);
+        let new_sab = self.ctx.heap.alloc_shared_array_buffer(
+            Some(self.ctx.intrinsics.shared_array_buffer_proto),
+            e - s,
+            &roots!(self),
+        )?;
+        if let ObjectKind::SharedArrayBuffer(dst) = &self.ctx.heap.get_object(new_sab)?.kind {
+            for (slot, &b) in dst.iter().zip(bytes[s..e].iter()) {
+                slot.store(b, core::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        Ok(Value::from_object(new_sab))
+    }
+
+    fn atomics_validate(
+        &mut self,
+        ta_v: Value,
+        idx_v: Value,
+        require_shared: bool,
+        stop_depth: usize,
+    ) -> Result<Option<(ObjectHandle, TypedArrayKind, usize)>, VmError> {
+        let Some(oh) = ta_v.as_object() else {
+            self.throw_new_error(
+                JsErrorKind::TypeError,
+                "Atomics requiere un TypedArray entero",
+                stop_depth,
+            )?;
+            return Ok(None);
+        };
+        let (buf, kind, byte_offset, length) = match &self.ctx.heap.get_object(oh)?.kind {
+            ObjectKind::TypedArray(ta) => (ta.buffer, ta.kind, ta.byte_offset, ta.length),
+            _ => {
+                self.throw_new_error(
+                    JsErrorKind::TypeError,
+                    "Atomics requiere un TypedArray entero",
+                    stop_depth,
+                )?;
+                return Ok(None);
+            }
+        };
+        if matches!(
+            kind,
+            TypedArrayKind::Uint8Clamped | TypedArrayKind::Float32 | TypedArrayKind::Float64
+        ) {
+            self.throw_new_error(
+                JsErrorKind::TypeError,
+                "Atomics no soporta Float/Uint8Clamped",
+                stop_depth,
+            )?;
+            return Ok(None);
+        }
+        let is_shared = matches!(
+            self.ctx.heap.get_object(buf)?.kind,
+            ObjectKind::SharedArrayBuffer(_)
+        );
+        if require_shared && !is_shared {
+            self.throw_new_error(
+                JsErrorKind::TypeError,
+                "Atomics requiere un SharedArrayBuffer",
+                stop_depth,
+            )?;
+            return Ok(None);
+        }
+        let idx_f = ops::to_number(&self.ctx.heap, idx_v);
+        if idx_f < 0.0 || idx_f as usize >= length {
+            self.throw_new_error(
+                JsErrorKind::RangeError,
+                "índice Atomics fuera de rango",
+                stop_depth,
+            )?;
+            return Ok(None);
+        }
+        Ok(Some((
+            buf,
+            kind,
+            byte_offset + (idx_f as usize) * kind.byte_width(),
+        )))
+    }
+
+    fn atomics_read_i64(
+        &self,
+        buf: ObjectHandle,
+        kind: TypedArrayKind,
+        start: usize,
+    ) -> Result<i64, VmError> {
+        let w = kind.byte_width();
+        let mut tmp = [0u8; 8];
+        match &self.ctx.heap.get_object(buf)?.kind {
+            ObjectKind::SharedArrayBuffer(b) => {
+                for (i, slot) in tmp[..w].iter_mut().enumerate() {
+                    *slot = b[start + i].load(core::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            ObjectKind::ArrayBuffer(b) => tmp[..w].copy_from_slice(&b[start..start + w]),
+            _ => return Err(VmError::TypeError),
+        }
+        Ok(match kind {
+            TypedArrayKind::Int8 => tmp[0] as i8 as i64,
+            TypedArrayKind::Uint8 => tmp[0] as i64,
+            TypedArrayKind::Int16 => i16::from_le_bytes([tmp[0], tmp[1]]) as i64,
+            TypedArrayKind::Uint16 => u16::from_le_bytes([tmp[0], tmp[1]]) as i64,
+            TypedArrayKind::Int32 => i32::from_le_bytes([tmp[0], tmp[1], tmp[2], tmp[3]]) as i64,
+            TypedArrayKind::Uint32 => u32::from_le_bytes([tmp[0], tmp[1], tmp[2], tmp[3]]) as i64,
+            _ => 0,
+        })
+    }
+
+    fn atomics_write_i64(
+        &mut self,
+        buf: ObjectHandle,
+        kind: TypedArrayKind,
+        start: usize,
+        val: i64,
+    ) -> Result<(), VmError> {
+        let w = kind.byte_width();
+        let tmp = (val as u64).to_le_bytes();
+        match &mut self.ctx.heap.get_object_mut(buf)?.kind {
+            ObjectKind::SharedArrayBuffer(b) => {
+                for (i, &byte) in tmp[..w].iter().enumerate() {
+                    b[start + i].store(byte, core::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            ObjectKind::ArrayBuffer(b) => b[start..start + w].copy_from_slice(&tmp[..w]),
+            _ => return Err(VmError::TypeError),
+        }
+        Ok(())
+    }
+
+    fn atomics_load(
+        &mut self,
+        ta_v: Value,
+        idx_v: Value,
+        stop_depth: usize,
+    ) -> Result<Value, VmError> {
+        let Some((buf, kind, start)) = self.atomics_validate(ta_v, idx_v, false, stop_depth)?
+        else {
+            return Ok(Value::UNDEFINED);
+        };
+        Ok(Value::from_f64(
+            self.atomics_read_i64(buf, kind, start)? as f64
+        ))
+    }
+
+    fn atomics_store(
+        &mut self,
+        ta_v: Value,
+        idx_v: Value,
+        val_v: Value,
+        stop_depth: usize,
+    ) -> Result<Value, VmError> {
+        let Some((buf, kind, start)) = self.atomics_validate(ta_v, idx_v, false, stop_depth)?
+        else {
+            return Ok(Value::UNDEFINED);
+        };
+        let v = negu_runtime::to_int32_bits(ops::to_number(&self.ctx.heap, val_v)) as i64;
+        self.atomics_write_i64(buf, kind, start, v)?;
+        Ok(Value::from_f64(v as f64))
+    }
+
+    fn atomics_rmw(
+        &mut self,
+        id: NativeFnId,
+        ta_v: Value,
+        idx_v: Value,
+        val_v: Value,
+        stop_depth: usize,
+    ) -> Result<Value, VmError> {
+        let Some((buf, kind, start)) = self.atomics_validate(ta_v, idx_v, false, stop_depth)?
+        else {
+            return Ok(Value::UNDEFINED);
+        };
+        let old = self.atomics_read_i64(buf, kind, start)?;
+        let arg = negu_runtime::to_int32_bits(ops::to_number(&self.ctx.heap, val_v)) as i64;
+        let next = match id {
+            native::ATOMICS_ADD => old.wrapping_add(arg),
+            native::ATOMICS_SUB => old.wrapping_sub(arg),
+            native::ATOMICS_AND => old & arg,
+            native::ATOMICS_OR => old | arg,
+            native::ATOMICS_XOR => old ^ arg,
+            _ => arg,
+        };
+        self.atomics_write_i64(buf, kind, start, next)?;
+        Ok(Value::from_f64(old as f64))
+    }
+
+    fn atomics_cmpxchg(
+        &mut self,
+        ta_v: Value,
+        idx_v: Value,
+        expected_v: Value,
+        replacement_v: Value,
+        stop_depth: usize,
+    ) -> Result<Value, VmError> {
+        let Some((buf, kind, start)) = self.atomics_validate(ta_v, idx_v, false, stop_depth)?
+        else {
+            return Ok(Value::UNDEFINED);
+        };
+        let old = self.atomics_read_i64(buf, kind, start)?;
+        let expected =
+            negu_runtime::to_int32_bits(ops::to_number(&self.ctx.heap, expected_v)) as i64;
+        let replacement =
+            negu_runtime::to_int32_bits(ops::to_number(&self.ctx.heap, replacement_v)) as i64;
+        let old_cmp = match kind {
+            TypedArrayKind::Int8 => old as i8 as i64,
+            TypedArrayKind::Uint8 => old as u8 as i64,
+            TypedArrayKind::Int16 => old as i16 as i64,
+            TypedArrayKind::Uint16 => old as u16 as i64,
+            TypedArrayKind::Int32 => old as i32 as i64,
+            TypedArrayKind::Uint32 => old as u32 as i64,
+            _ => old,
+        };
+        let exp_cmp = match kind {
+            TypedArrayKind::Int8 => expected as i8 as i64,
+            TypedArrayKind::Uint8 => expected as u8 as i64,
+            TypedArrayKind::Int16 => expected as i16 as i64,
+            TypedArrayKind::Uint16 => expected as u16 as i64,
+            TypedArrayKind::Int32 => expected as i32 as i64,
+            TypedArrayKind::Uint32 => expected as u32 as i64,
+            _ => expected,
+        };
+        if old_cmp == exp_cmp {
+            self.atomics_write_i64(buf, kind, start, replacement)?;
+        }
+        Ok(Value::from_f64(old as f64))
+    }
+
+    fn atomics_wait(
+        &mut self,
+        ta_v: Value,
+        idx_v: Value,
+        expected_v: Value,
+        stop_depth: usize,
+    ) -> Result<Value, VmError> {
+        let Some((buf, kind, start)) = self.atomics_validate(ta_v, idx_v, true, stop_depth)? else {
+            return Ok(Value::UNDEFINED);
+        };
+        if kind != TypedArrayKind::Int32 {
+            self.throw_new_error(
+                JsErrorKind::TypeError,
+                "Atomics.wait requiere Int32Array",
+                stop_depth,
+            )?;
+            return Ok(Value::UNDEFINED);
+        }
+        let cur = self.atomics_read_i64(buf, kind, start)? as i32;
+        let expected = negu_runtime::to_int32_bits(ops::to_number(&self.ctx.heap, expected_v));
+        let label = if cur != expected {
+            "not-equal"
+        } else {
+            "timed-out"
+        };
+        Ok(Value::from_string(
+            self.ctx.heap.alloc_str(label, &roots!(self))?,
+        ))
     }
 }
 

@@ -460,6 +460,7 @@ fn restore_iters(snaps: &[(u8, Vec<Value>, usize)]) -> Vec<IterState> {
 
 impl Runner<'_> {
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn start_generator_or_async(
         &mut self,
         fn_obj: ObjectHandle,
@@ -468,6 +469,7 @@ impl Runner<'_> {
         this_val: Value,
         args: &[Value],
         is_async: bool,
+        is_gen: bool,
     ) -> Result<Value, VmError> {
         let (frame_size, arity) = {
             let fd = &self.ctx.modules[module_id as usize].module.functions()[fn_idx as usize];
@@ -479,7 +481,8 @@ impl Runner<'_> {
                 *slot = a;
             }
         }
-        let async_promise = if is_async {
+        let is_async_gen = is_async && is_gen;
+        let async_promise = if is_async && !is_gen {
             Some(
                 self.ctx
                     .heap
@@ -499,6 +502,8 @@ impl Runner<'_> {
             args: Some(args.to_vec()),
             saved_iters: Vec::new(),
             async_promise,
+            is_async_gen,
+            last_suspend_was_await: false,
         };
         let gen_h = self.ctx.heap.alloc_generator(
             Some(self.ctx.intrinsics.generator_proto),
@@ -511,6 +516,144 @@ impl Runner<'_> {
         } else {
             Ok(Value::from_object(gen_h))
         }
+    }
+
+    #[inline(never)]
+    fn drive_async_gen(
+        &mut self,
+        gen_h: ObjectHandle,
+        promise_h: ObjectHandle,
+        sent: Value,
+        is_throw: bool,
+    ) -> Result<(), VmError> {
+        let scope = self.ctx.roots.open_scope();
+        self.ctx.roots.push(Value::from_object(gen_h));
+        self.ctx.roots.push(Value::from_object(promise_h));
+        let res = (|| {
+            let step_res = self.resume_generator_raw(gen_h, sent, is_throw);
+            let was_await = match &self.ctx.heap.get_object(gen_h)?.kind {
+                ObjectKind::Generator(g) => g.last_suspend_was_await,
+                _ => false,
+            };
+            match step_res {
+                Ok((val, true)) => {
+                    self.ctx.roots.push(val);
+                    let s = snap!(self);
+                    let iter_res = make_iter_result(self.ctx, val, true, Some(&s))?;
+                    self.ctx.roots.push(iter_res);
+                    let s = snap!(self);
+                    resolve_promise_in_ctx(self.ctx, promise_h, iter_res, Some(&s))?;
+                }
+                Ok((val, false)) if !was_await => {
+                    self.ctx.roots.push(val);
+                    let s = snap!(self);
+                    let iter_res = make_iter_result(self.ctx, val, false, Some(&s))?;
+                    self.ctx.roots.push(iter_res);
+                    let s = snap!(self);
+                    resolve_promise_in_ctx(self.ctx, promise_h, iter_res, Some(&s))?;
+                }
+                Ok((awaited, false)) => {
+                    self.ctx.roots.push(awaited);
+                    let p_obj = if let Some(oh) = awaited.as_object()
+                        && matches!(self.ctx.heap.get_object(oh)?.kind, ObjectKind::Promise(_))
+                    {
+                        oh
+                    } else {
+                        let p = self.ctx.heap.alloc_promise(
+                            Some(self.ctx.intrinsics.promise_proto),
+                            &roots!(self),
+                        )?;
+                        self.ctx.roots.push(Value::from_object(p));
+                        let s = snap!(self);
+                        resolve_promise_in_ctx(self.ctx, p, awaited, Some(&s))?;
+                        p
+                    };
+                    self.ctx.roots.push(Value::from_object(p_obj));
+                    let s = snap!(self);
+                    let ok_cb = push_host_fn(
+                        self.ctx,
+                        "asyncGenResumeOk",
+                        1,
+                        vec![Value::from_object(gen_h), Value::from_object(promise_h)],
+                        Some(&s),
+                        Rc::new(move |ctx: &mut VmContext, _this, args| {
+                            let v = args.first().copied().unwrap_or(Value::UNDEFINED);
+                            let mut runner = Runner {
+                                ctx,
+                                budget: 500_000,
+                                regs: Vec::new(),
+                                frames: Vec::new(),
+                                iter_stack: Vec::new(),
+                                acc: Value::UNDEFINED,
+                                temp: Value::UNDEFINED,
+                                last_thrown: None,
+                            };
+                            runner.drive_async_gen(gen_h, promise_h, v, false)?;
+                            Ok(Value::UNDEFINED)
+                        }),
+                    )?;
+                    self.ctx.roots.push(ok_cb);
+                    let s = snap!(self);
+                    let err_cb = push_host_fn(
+                        self.ctx,
+                        "asyncGenResumeErr",
+                        1,
+                        vec![Value::from_object(gen_h), Value::from_object(promise_h)],
+                        Some(&s),
+                        Rc::new(move |ctx: &mut VmContext, _this, args| {
+                            let v = args.first().copied().unwrap_or(Value::UNDEFINED);
+                            let mut runner = Runner {
+                                ctx,
+                                budget: 500_000,
+                                regs: Vec::new(),
+                                frames: Vec::new(),
+                                iter_stack: Vec::new(),
+                                acc: Value::UNDEFINED,
+                                temp: Value::UNDEFINED,
+                                last_thrown: None,
+                            };
+                            runner.drive_async_gen(gen_h, promise_h, v, true)?;
+                            Ok(Value::UNDEFINED)
+                        }),
+                    )?;
+                    self.ctx.roots.push(err_cb);
+                    let s = snap!(self);
+                    let _ =
+                        attach_then_in_ctx(self.ctx, p_obj, Some(ok_cb), Some(err_cb), Some(&s))?;
+                }
+                Err(VmError::UncaughtException { name, message, .. }) => {
+                    let kind = match name.as_str() {
+                        "TypeError" => JsErrorKind::TypeError,
+                        "RangeError" => JsErrorKind::RangeError,
+                        "SyntaxError" => JsErrorKind::SyntaxError,
+                        "ReferenceError" => JsErrorKind::ReferenceError,
+                        _ => JsErrorKind::Error,
+                    };
+                    let eo = negu_builtins::error::create(
+                        &mut self.ctx.heap,
+                        &self.ctx.atoms,
+                        &self.ctx.intrinsics,
+                        kind,
+                        &message,
+                        &roots!(self),
+                    )
+                    .map_err(|_| VmError::OutOfMemory)?;
+                    self.ctx.roots.push(Value::from_object(eo));
+                    let s = snap!(self);
+                    settle_promise_in_ctx(
+                        self.ctx,
+                        promise_h,
+                        PromiseState::Rejected,
+                        Value::from_object(eo),
+                        Some(&s),
+                    )?;
+                }
+                Err(e) => return Err(e),
+            }
+            Ok(())
+        })();
+        self.ctx.roots.close_scope(scope);
+        res
     }
 
     #[inline(never)]
@@ -571,6 +714,7 @@ impl Runner<'_> {
                                 iter_stack: Vec::new(),
                                 acc: Value::UNDEFINED,
                                 temp: Value::UNDEFINED,
+                                last_thrown: None,
                             };
                             runner.drive_async(gen_h, v, false)?;
                             Ok(Value::UNDEFINED)
@@ -594,6 +738,7 @@ impl Runner<'_> {
                                 iter_stack: Vec::new(),
                                 acc: Value::UNDEFINED,
                                 temp: Value::UNDEFINED,
+                                last_thrown: None,
                             };
                             runner.drive_async(gen_h, v, true)?;
                             Ok(Value::UNDEFINED)
@@ -709,6 +854,7 @@ impl Runner<'_> {
         top: usize,
         pc: usize,
         yielded: Value,
+        is_await: bool,
         stop_depth: usize,
     ) -> Result<bool, VmError> {
         let Some(gen_h) = self.frames[top].generator_obj else {
@@ -724,6 +870,7 @@ impl Runner<'_> {
             gd.regs = regs_slice;
             gd.args = popped.args;
             gd.saved_iters = iter_snaps;
+            gd.last_suspend_was_await = is_await;
         }
         self.acc = yielded;
         Ok(self.frames.len() == stop_depth)
@@ -931,6 +1078,21 @@ impl Runner<'_> {
                 let Some(gh) = this_val.as_object() else {
                     return Some(Err(VmError::TypeError));
                 };
+                let is_async_gen = matches!(
+                    &self.ctx.heap.get_object(gh).map(|o| &o.kind),
+                    Ok(ObjectKind::Generator(gd)) if gd.is_async_gen
+                );
+                if is_async_gen {
+                    let res = (|| {
+                        let p = self.ctx.heap.alloc_promise(
+                            Some(self.ctx.intrinsics.promise_proto),
+                            &roots!(self),
+                        )?;
+                        self.drive_async_gen(gh, p, arg0, false)?;
+                        Ok(Value::from_object(p))
+                    })();
+                    return Some(res);
+                }
                 match self.resume_generator_raw(gh, arg0, false) {
                     Ok((v, done)) => {
                         let s = snap!(self);
@@ -954,18 +1116,51 @@ impl Runner<'_> {
                 let Some(gh) = this_val.as_object() else {
                     return Some(Err(VmError::TypeError));
                 };
+                let is_async_gen = matches!(
+                    &self.ctx.heap.get_object(gh).map(|o| &o.kind),
+                    Ok(ObjectKind::Generator(gd)) if gd.is_async_gen
+                );
                 if let Ok(ObjectKind::Generator(gd)) =
                     self.ctx.heap.get_object_mut(gh).map(|o| &mut o.kind)
                 {
                     gd.state = GeneratorState::Completed;
                 }
                 let s = snap!(self);
-                make_iter_result(self.ctx, arg0, true, Some(&s))
+                let iter_res = make_iter_result(self.ctx, arg0, true, Some(&s));
+                if is_async_gen {
+                    let res = (|| {
+                        let v = iter_res?;
+                        let p = self.ctx.heap.alloc_promise(
+                            Some(self.ctx.intrinsics.promise_proto),
+                            &roots!(self),
+                        )?;
+                        let s = snap!(self);
+                        resolve_promise_in_ctx(self.ctx, p, v, Some(&s))?;
+                        Ok(Value::from_object(p))
+                    })();
+                    return Some(res);
+                }
+                iter_res
             }
             native::GEN_THROW => {
                 let Some(gh) = this_val.as_object() else {
                     return Some(Err(VmError::TypeError));
                 };
+                let is_async_gen = matches!(
+                    &self.ctx.heap.get_object(gh).map(|o| &o.kind),
+                    Ok(ObjectKind::Generator(gd)) if gd.is_async_gen
+                );
+                if is_async_gen {
+                    let res = (|| {
+                        let p = self.ctx.heap.alloc_promise(
+                            Some(self.ctx.intrinsics.promise_proto),
+                            &roots!(self),
+                        )?;
+                        self.drive_async_gen(gh, p, arg0, true)?;
+                        Ok(Value::from_object(p))
+                    })();
+                    return Some(res);
+                }
                 match self.resume_generator_raw(gh, arg0, true) {
                     Ok((v, done)) => {
                         let s = snap!(self);

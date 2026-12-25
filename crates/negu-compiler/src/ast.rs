@@ -53,6 +53,7 @@ pub enum StmtKind {
         left: ForEachLeft,
         right: Expr,
         body: Box<Stmt>,
+        is_await: bool,
     },
     Switch {
         discriminant: Expr,
@@ -167,6 +168,17 @@ pub struct ClassDef {
     pub name: Option<String>,
     pub super_class: Option<Box<Expr>>,
     pub methods: Vec<ClassMethod>,
+    pub fields: Vec<ClassField>,
+    pub static_blocks: Vec<Vec<Stmt>>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct ClassField {
+    pub key: PropKey,
+    pub is_static: bool,
+    pub is_private: bool,
+    pub init: Option<Expr>,
     pub span: Span,
 }
 
@@ -174,7 +186,10 @@ pub struct ClassDef {
 pub struct ClassMethod {
     pub key: PropKey,
     pub is_static: bool,
+    pub is_private: bool,
     pub is_constructor: bool,
+    /// `0` = método, `1` = getter, `2` = setter.
+    pub accessor_kind: u8,
     pub func: Function,
     pub span: Span,
 }
@@ -344,6 +359,14 @@ pub enum ExprKind {
     Member {
         object: Box<Expr>,
         property: String,
+    },
+    PrivateMember {
+        object: Box<Expr>,
+        name: String,
+    },
+    PrivateIn {
+        name: String,
+        object: Box<Expr>,
     },
     Index {
         object: Box<Expr>,

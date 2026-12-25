@@ -613,7 +613,7 @@ impl Runner<'_> {
             .heap
             .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?;
         for atom in names {
-            if self.ctx.atoms.is_symbol_atom(atom) {
+            if self.ctx.atoms.is_symbol_atom(atom) || self.ctx.atoms.is_private_atom(atom) {
                 continue;
             }
             let s = self
@@ -638,7 +638,7 @@ impl Runner<'_> {
             .heap
             .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?;
         for atom in keys {
-            if self.ctx.atoms.is_symbol_atom(atom) {
+            if self.ctx.atoms.is_symbol_atom(atom) || self.ctx.atoms.is_private_atom(atom) {
                 continue;
             }
             let val = self.ctx.heap.get_property(obj, atom)?;
