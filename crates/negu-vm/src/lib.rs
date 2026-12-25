@@ -19,12 +19,12 @@ use core::fmt::Write;
 
 use negu_builtins::{BuiltinError, native};
 use negu_bytecode::{Constant, HandlerKind, VerifiedModule, op};
-use negu_gc::{FunctionTarget, HeapStats, NativeFnId, ObjectKind};
+use negu_gc::{FunctionTarget, HeapStats, NativeFnId, ObjectKind, RootScope};
 use negu_runtime::{
     AtomId, JsErrorKind, JsString, ObjectHandle, Value, atom::well_known, ops as num_ops,
 };
 
-pub use context::{HostCallback, LoadedModule, VmContext, VmError};
+pub use context::{HostCallback, InterruptHandle, Job, LoadedModule, VmContext, VmError};
 use frame::{CallFrame, IterState, PendingCompletion, VmRoots};
 
 #[inline]
@@ -71,6 +71,10 @@ pub fn execute_module(
     module: Arc<VerifiedModule>,
     budget: usize,
 ) -> Result<Value, VmError> {
+    if ctx.interrupt.is_interrupted() {
+        return Err(VmError::Interrupted);
+    }
+    let effective_budget = ctx.active_budget.map_or(budget, |b| b.min(budget));
     let mod_id = ctx.load_module(module)?;
     let entry_fn = ctx.modules[mod_id as usize].module.entry_fn();
     let frame_size =
@@ -78,7 +82,7 @@ pub fn execute_module(
     let this_val = Value::from_object(ctx.intrinsics.global_obj);
     let mut runner = Runner {
         ctx,
-        budget,
+        budget: effective_budget,
         regs: vec![Value::UNDEFINED; frame_size],
         frames: vec![CallFrame {
             module_id: mod_id,
@@ -97,8 +101,82 @@ pub fn execute_module(
         temp: Value::UNDEFINED,
     };
     let result = runner.run_until_depth(0);
-    runner.ctx.last_budget_left = runner.budget;
+    let remaining = runner.budget;
+    if runner.ctx.active_budget.is_some() {
+        runner.ctx.active_budget = Some(remaining);
+    }
+    runner.ctx.last_budget_left = remaining;
     result
+}
+
+/// Invoca un valor callable JS o nativo desde el host respetando presupuesto,
+/// profundidad de pila e interrupciones asíncronas.
+pub fn call_function(
+    ctx: &mut VmContext,
+    callee: Value,
+    this_val: Value,
+    args: &[Value],
+    budget: usize,
+) -> Result<Value, VmError> {
+    if ctx.interrupt.is_interrupted() {
+        return Err(VmError::Interrupted);
+    }
+    ctx.validate_value(callee)?;
+    ctx.validate_value(this_val)?;
+    for &arg in args {
+        ctx.validate_value(arg)?;
+    }
+    let effective_budget = ctx.active_budget.map_or(budget, |b| b.min(budget));
+    let mut runner = Runner {
+        ctx,
+        budget: effective_budget,
+        regs: Vec::new(),
+        frames: Vec::new(),
+        iter_stack: Vec::new(),
+        acc: Value::UNDEFINED,
+        temp: Value::UNDEFINED,
+    };
+    let result = runner.invoke_callback(callee, this_val, args);
+    let remaining = runner.budget;
+    if runner.ctx.active_budget.is_some() {
+        runner.ctx.active_budget = Some(remaining);
+    }
+    runner.ctx.last_budget_left = remaining;
+    result
+}
+
+/// Drena hasta `max_jobs` trabajos encolados en orden FIFO bajo el presupuesto dado.
+/// El host controla explícitamente cuándo ejecutar este ciclo (`AGENTS.md` §3.8).
+pub fn poll_jobs(ctx: &mut VmContext, max_jobs: usize, budget: usize) -> Result<usize, VmError> {
+    if ctx.interrupt.is_interrupted() {
+        return Err(VmError::Interrupted);
+    }
+    let mut remaining_budget = ctx.active_budget.map_or(budget, |b| b.min(budget));
+    let mut executed = 0usize;
+    while executed < max_jobs {
+        if ctx.interrupt.is_interrupted() {
+            return Err(VmError::Interrupted);
+        }
+        let Some(job) = ctx.jobs.pop_front() else {
+            break;
+        };
+        let scope = ctx.roots.open_scope();
+        ctx.roots.push(job.callee);
+        ctx.roots.push(job.this_val);
+        for &arg in &job.args {
+            ctx.roots.push(arg);
+        }
+        let res = call_function(ctx, job.callee, job.this_val, &job.args, remaining_budget);
+        ctx.roots.close_scope(scope);
+        remaining_budget = ctx.last_budget_left;
+        res?;
+        executed += 1;
+    }
+    if ctx.active_budget.is_some() {
+        ctx.active_budget = Some(remaining_budget);
+    }
+    ctx.last_budget_left = remaining_budget;
+    Ok(executed)
 }
 
 /// Información de depuración/auditoría rápida.
@@ -116,11 +194,33 @@ struct Runner<'a> {
     temp: Value,
 }
 
+/// Restaura presupuesto, profundidad de llamada y raíces del marco externo incluso
+/// si un callback del host falla o hace unwind.
+struct HostCallGuard<'r> {
+    ctx: &'r mut VmContext,
+    scope: RootScope,
+    prev_depth: usize,
+    prev_budget: Option<usize>,
+    budget_out: &'r mut usize,
+}
+
+impl Drop for HostCallGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(remaining) = self.ctx.active_budget {
+            *self.budget_out = remaining;
+        }
+        self.ctx.active_call_depth = self.prev_depth;
+        self.ctx.active_budget = self.prev_budget;
+        self.ctx.roots.close_scope(self.scope);
+    }
+}
+
 macro_rules! vm_roots {
     ($s:expr) => {
         VmRoots {
             intrinsics: &$s.ctx.intrinsics,
             extra: &$s.ctx.roots,
+            jobs: &$s.ctx.jobs,
             regs: &$s.regs,
             frames: &$s.frames,
             acc: $s.acc,
@@ -139,6 +239,55 @@ fn map_builtin_err(err: BuiltinError) -> VmError {
 }
 
 impl<'a> Runner<'a> {
+    #[inline]
+    fn check_interrupt(&self) -> Result<(), VmError> {
+        if self.ctx.interrupt.is_interrupted() {
+            Err(VmError::Interrupted)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn root_runner_state(&mut self, this_val: Value, args: &[Value]) -> RootScope {
+        let scope = self.ctx.roots.open_scope();
+        self.ctx.roots.push(self.acc);
+        self.ctx.roots.push(self.temp);
+        self.ctx.roots.push(this_val);
+        for &arg in args {
+            self.ctx.roots.push(arg);
+        }
+        for &reg in &self.regs {
+            self.ctx.roots.push(reg);
+        }
+        for frame in &self.frames {
+            if let Some(c) = frame.closure {
+                self.ctx.roots.push(Value::from_object(c));
+            }
+            self.ctx.roots.push(frame.this_val);
+            if let Some(co) = frame.construct_obj {
+                self.ctx.roots.push(Value::from_object(co));
+            }
+            if let Some(PendingCompletion::Throw(v)) = frame.pending {
+                self.ctx.roots.push(v);
+            }
+            for &a in &frame.args {
+                self.ctx.roots.push(a);
+            }
+        }
+        for it in &self.iter_stack {
+            match it {
+                IterState::Keys { keys, .. } => {
+                    for &k in keys {
+                        self.ctx.roots.push(k);
+                    }
+                }
+                IterState::Array { obj, .. } => self.ctx.roots.push(Value::from_object(*obj)),
+                IterState::String { str_h, .. } => self.ctx.roots.push(Value::from_string(*str_h)),
+            }
+        }
+        scope
+    }
+
     fn throw_new_error(
         &mut self,
         kind: JsErrorKind,
@@ -286,6 +435,7 @@ impl<'a> Runner<'a> {
         is_construct: bool,
         stop_depth: usize,
     ) -> Result<(), VmError> {
+        self.check_interrupt()?;
         let Some(oh) = callee.as_object() else {
             self.throw_new_error(
                 JsErrorKind::TypeError,
@@ -308,7 +458,7 @@ impl<'a> Runner<'a> {
 
         match target {
             FunctionTarget::Bytecode { module_id, fn_idx } => {
-                if self.frames.len() >= self.ctx.max_call_depth {
+                if self.ctx.active_call_depth + self.frames.len() >= self.ctx.max_call_depth {
                     return Err(VmError::StackOverflow);
                 }
                 let frame_size = self.ctx.modules[module_id as usize].module.functions()
@@ -353,12 +503,21 @@ impl<'a> Runner<'a> {
                 Ok(())
             }
             FunctionTarget::Host(host_id) => {
-                let mut cb = core::mem::replace(
-                    &mut self.ctx.host_fns[host_id.0 as usize],
-                    alloc::boxed::Box::new(|_, _, _| Ok(Value::UNDEFINED)),
-                );
-                let res = cb(self.ctx, this_val, args);
-                self.ctx.host_fns[host_id.0 as usize] = cb;
+                let cb = alloc::rc::Rc::clone(&self.ctx.host_fns[host_id.0 as usize]);
+                let scope = self.root_runner_state(this_val, args);
+                let prev_depth = self.ctx.active_call_depth;
+                let prev_budget = self.ctx.active_budget;
+                self.ctx.active_call_depth = prev_depth + self.frames.len();
+                self.ctx.active_budget = Some(self.budget);
+                let guard = HostCallGuard {
+                    ctx: self.ctx,
+                    scope,
+                    prev_depth,
+                    prev_budget,
+                    budget_out: &mut self.budget,
+                };
+                let res = cb(guard.ctx, this_val, args);
+                drop(guard);
                 match res {
                     Ok(v) => {
                         self.acc = v;
@@ -588,13 +747,17 @@ impl<'a> Runner<'a> {
                 Ok(this_val)
             }
             native::ARRAY_SORT => {
+                self.check_interrupt()?;
                 let arr = this_val.as_object().ok_or(VmError::TypeError)?;
                 let len = self.ctx.heap.array_len(arr)?;
                 let mut items = Vec::with_capacity(len);
                 for i in 0..len {
+                    if (i & 0xFF) == 0 {
+                        self.check_interrupt()?;
+                    }
                     items.push(self.ctx.heap.array_get(arr, i)?);
                 }
-                // Mergesort iterativo/estable respetando presupuesto.
+                // Mergesort iterativo/estable respetando presupuesto e interrupciones.
                 if arg0.is_object() {
                     let mut err_out: Option<VmError> = None;
                     self.merge_sort(&mut items, arg0, &mut err_out);
@@ -602,6 +765,7 @@ impl<'a> Runner<'a> {
                         return Err(e);
                     }
                 } else {
+                    self.check_interrupt()?;
                     items.sort_by(|&a, &b| {
                         let sa = ops::to_string_lossy(&self.ctx.heap, a);
                         let sb = ops::to_string_lossy(&self.ctx.heap, b);
@@ -609,6 +773,9 @@ impl<'a> Runner<'a> {
                     });
                 }
                 for (i, v) in items.into_iter().enumerate() {
+                    if (i & 0xFF) == 0 {
+                        self.check_interrupt()?;
+                    }
                     self.ctx.heap.array_set(arr, i, v, &vm_roots!(self))?;
                 }
                 Ok(this_val)
@@ -621,6 +788,7 @@ impl<'a> Runner<'a> {
                     .heap
                     .alloc_array(Some(self.ctx.intrinsics.array_proto), &vm_roots!(self))?;
                 for i in 0..len {
+                    self.check_interrupt()?;
                     let v = self.ctx.heap.array_get(arr, i)?;
                     if v.is_hole() {
                         self.ctx
@@ -645,6 +813,7 @@ impl<'a> Runner<'a> {
                     .heap
                     .alloc_array(Some(self.ctx.intrinsics.array_proto), &vm_roots!(self))?;
                 for i in 0..len {
+                    self.check_interrupt()?;
                     let v = self.ctx.heap.array_get(arr, i)?;
                     if v.is_hole() {
                         continue;
@@ -664,6 +833,7 @@ impl<'a> Runner<'a> {
                 let arr = this_val.as_object().ok_or(VmError::TypeError)?;
                 let len = self.ctx.heap.array_len(arr)?;
                 for i in 0..len {
+                    self.check_interrupt()?;
                     let v = self.ctx.heap.array_get(arr, i)?;
                     if v.is_hole() {
                         continue;
@@ -688,6 +858,7 @@ impl<'a> Runner<'a> {
                     (self.ctx.heap.array_get(arr, 0)?, 1)
                 };
                 for i in start..len {
+                    self.check_interrupt()?;
                     let v = self.ctx.heap.array_get(arr, i)?;
                     if v.is_hole() {
                         continue;
@@ -762,6 +933,7 @@ impl<'a> Runner<'a> {
                 Ok(Value::from_int32(idx as i32))
             }
             native::STRING_REPEAT => {
+                self.check_interrupt()?;
                 let sh = this_val.as_string().ok_or(VmError::TypeError)?;
                 let count = ops::to_number(&self.ctx.heap, arg0) as usize;
                 let mut budget = self.budget;
@@ -774,6 +946,7 @@ impl<'a> Runner<'a> {
                 )
                 .map_err(map_builtin_err)?;
                 self.budget = budget;
+                self.check_interrupt()?;
                 Ok(Value::from_string(res))
             }
             native::STRING_TRIM => {
@@ -904,6 +1077,7 @@ impl<'a> Runner<'a> {
                 Ok(Value::from_f64(m))
             }
             native::JSON_PARSE => {
+                self.check_interrupt()?;
                 let text = ops::to_string_lossy(&self.ctx.heap, arg0);
                 let mut budget = self.budget;
                 let res = negu_builtins::json::parse(
@@ -916,9 +1090,11 @@ impl<'a> Runner<'a> {
                 )
                 .map_err(map_builtin_err)?;
                 self.budget = budget;
+                self.check_interrupt()?;
                 Ok(res)
             }
             native::JSON_STRINGIFY => {
+                self.check_interrupt()?;
                 let mut budget = self.budget;
                 let res = negu_builtins::json::stringify(
                     &self.ctx.heap,
@@ -928,6 +1104,7 @@ impl<'a> Runner<'a> {
                 )
                 .map_err(map_builtin_err)?;
                 self.budget = budget;
+                self.check_interrupt()?;
                 Ok(Value::from_string(
                     self.ctx.heap.alloc_str(&res, &vm_roots!(self))?,
                 ))
@@ -1000,6 +1177,10 @@ impl<'a> Runner<'a> {
         let mut merged = Vec::with_capacity(items.len());
         let (mut i, mut j) = (0, mid);
         while i < mid && j < items.len() {
+            if let Err(e) = self.check_interrupt() {
+                *err_out = Some(e);
+                return;
+            }
             let res = self.invoke_callback(cmp, Value::UNDEFINED, &[items[i], items[j]]);
             let diff = match res {
                 Ok(v) => ops::to_number(&self.ctx.heap, v),
@@ -1057,6 +1238,9 @@ impl<'a> Runner<'a> {
 
     fn run_until_depth(&mut self, stop_depth: usize) -> Result<Value, VmError> {
         loop {
+            if (self.budget & 0xFF) == 0 {
+                self.check_interrupt()?;
+            }
             if self.budget == 0 {
                 return Err(VmError::BudgetExceeded);
             }

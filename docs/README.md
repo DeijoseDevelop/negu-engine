@@ -61,3 +61,7 @@ ADRs existentes:
   Fase 3: caché `proto_roots` en `ShapeTable` (−87.3% RSS en `object-shapes`),
   `const`/`finally`, primera corrida real de `tc39/test262` (`3874/18316`,
   0 crashes) y comparativa completa de 4 motores en `negu-lab`.
+- `0016-jobs-interrupciones-y-reentrada.md` — cola FIFO de jobs controlada por
+  el host (`enqueue_job`/`poll_jobs`/`max_jobs`), cancelación asíncrona no
+  capturable (`InterruptHandle`), límite `max_modules` y reentrada recursiva
+  `JS -> host -> JS` segura frente al GC (`Rc<dyn Fn>` + `HostCallGuard`).

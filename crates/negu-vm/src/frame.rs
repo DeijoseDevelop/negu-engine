@@ -2,11 +2,14 @@
 
 extern crate alloc;
 
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 use negu_builtins::Intrinsics;
 use negu_gc::{RootStack, TraceRoots, Tracer};
 use negu_runtime::{ObjectHandle, Value};
+
+use crate::context::Job;
 
 /// Estado pendiente al ejecutar un bloque `finally`.
 #[derive(Clone, Copy, Debug)]
@@ -30,10 +33,32 @@ pub struct CallFrame {
     pub args: Vec<Value>,
 }
 
+/// Trazador de raíces de un `VmContext` fuera de un ciclo de intérprete activo.
+pub struct ContextRoots<'a> {
+    pub intrinsics: &'a Intrinsics,
+    pub extra: &'a RootStack,
+    pub jobs: &'a VecDeque<Job>,
+}
+
+impl<'a> TraceRoots for ContextRoots<'a> {
+    fn trace(&self, tracer: &mut Tracer<'_>) {
+        self.intrinsics.trace(tracer);
+        self.extra.trace(tracer);
+        for job in self.jobs {
+            tracer.mark_value(job.callee);
+            tracer.mark_value(job.this_val);
+            for &arg in &job.args {
+                tracer.mark_value(arg);
+            }
+        }
+    }
+}
+
 /// Trazador completo de raíces activas durante un ciclo de GC.
 pub struct VmRoots<'a> {
     pub intrinsics: &'a Intrinsics,
     pub extra: &'a RootStack,
+    pub jobs: &'a VecDeque<Job>,
     pub regs: &'a [Value],
     pub frames: &'a [CallFrame],
     pub acc: Value,
@@ -45,6 +70,13 @@ impl<'a> TraceRoots for VmRoots<'a> {
     fn trace(&self, tracer: &mut Tracer<'_>) {
         self.intrinsics.trace(tracer);
         self.extra.trace(tracer);
+        for job in self.jobs {
+            tracer.mark_value(job.callee);
+            tracer.mark_value(job.this_val);
+            for &arg in &job.args {
+                tracer.mark_value(arg);
+            }
+        }
         tracer.mark_value(self.acc);
         tracer.mark_value(self.temp);
         for &v in self.regs {

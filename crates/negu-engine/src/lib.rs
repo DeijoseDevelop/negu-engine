@@ -3,12 +3,11 @@
 
 extern crate alloc;
 
-use alloc::boxed::Box;
+use alloc::rc::Rc;
 use alloc::string::String;
 #[cfg(feature = "compiler")]
 use alloc::string::ToString;
 use alloc::sync::Arc;
-#[cfg(feature = "compiler")]
 use alloc::vec::Vec;
 
 pub use negu_builtins as builtins;
@@ -17,7 +16,7 @@ pub use negu_bytecode::{
 };
 pub use negu_gc::{HeapConfig, HeapStats};
 pub use negu_runtime::Value;
-pub use negu_vm::{HostCallback, VmContext, VmError};
+pub use negu_vm::{HostCallback, InterruptHandle, Job, VmContext, VmError};
 
 #[cfg(feature = "compiler")]
 pub use negu_compiler::CompileOptions;
@@ -28,6 +27,9 @@ pub enum Error {
     VerifyError(VerifyError),
     BudgetExceeded,
     StackOverflow,
+    Interrupted,
+    JobQueueFull,
+    ModuleLimitExceeded,
     TypeError,
     InvalidBytecode,
     OutOfMemory,
@@ -43,6 +45,9 @@ impl From<VmError> for Error {
         match err {
             VmError::BudgetExceeded => Self::BudgetExceeded,
             VmError::StackOverflow => Self::StackOverflow,
+            VmError::Interrupted => Self::Interrupted,
+            VmError::JobQueueFull => Self::JobQueueFull,
+            VmError::ModuleLimitExceeded => Self::ModuleLimitExceeded,
             VmError::TypeError => Self::TypeError,
             VmError::InvalidBytecode => Self::InvalidBytecode,
             VmError::OutOfMemory => Self::OutOfMemory,
@@ -64,6 +69,8 @@ pub struct EngineBuilder {
     instruction_budget: usize,
     heap_config: HeapConfig,
     stack_limit: usize,
+    max_jobs: usize,
+    max_modules: usize,
 }
 
 impl Default for EngineBuilder {
@@ -72,6 +79,8 @@ impl Default for EngineBuilder {
             instruction_budget: 10_000_000,
             heap_config: HeapConfig::default(),
             stack_limit: 1024,
+            max_jobs: negu_vm::context::DEFAULT_MAX_JOBS,
+            max_modules: negu_vm::context::DEFAULT_MAX_MODULES,
         }
     }
 }
@@ -92,11 +101,23 @@ impl EngineBuilder {
         self
     }
 
+    pub fn max_jobs(mut self, max_jobs: usize) -> Self {
+        self.max_jobs = max_jobs;
+        self
+    }
+
+    pub fn max_modules(mut self, max_modules: usize) -> Self {
+        self.max_modules = max_modules;
+        self
+    }
+
     pub fn build(self) -> Engine {
         Engine {
             instruction_budget: self.instruction_budget,
             heap_config: self.heap_config,
             stack_limit: self.stack_limit,
+            max_jobs: self.max_jobs,
+            max_modules: self.max_modules,
         }
     }
 }
@@ -105,6 +126,8 @@ pub struct Engine {
     instruction_budget: usize,
     heap_config: HeapConfig,
     stack_limit: usize,
+    max_jobs: usize,
+    max_modules: usize,
 }
 
 impl Engine {
@@ -118,6 +141,26 @@ impl Engine {
         EngineBuilder::default()
     }
 
+    pub fn instruction_budget(&self) -> usize {
+        self.instruction_budget
+    }
+
+    pub fn heap_config(&self) -> HeapConfig {
+        self.heap_config
+    }
+
+    pub fn stack_limit(&self) -> usize {
+        self.stack_limit
+    }
+
+    pub fn max_jobs(&self) -> usize {
+        self.max_jobs
+    }
+
+    pub fn max_modules(&self) -> usize {
+        self.max_modules
+    }
+
     pub fn with_heap_limit(mut self, heap_limit_bytes: usize) -> Self {
         self.heap_config.heap_limit_bytes = heap_limit_bytes;
         self
@@ -125,7 +168,11 @@ impl Engine {
 
     pub fn create_context(&self) -> Result<VmContext, Error> {
         VmContext::new(self.heap_config)
-            .map(|ctx| ctx.with_max_call_depth(self.stack_limit))
+            .map(|ctx| {
+                ctx.with_max_call_depth(self.stack_limit)
+                    .with_max_jobs(self.max_jobs)
+                    .with_max_modules(self.max_modules)
+            })
             .map_err(Error::from)
     }
 
@@ -176,6 +223,34 @@ impl Engine {
         self.run_module(ctx, module)
     }
 
+    /// Invoca una función JS o nativa dentro de un `VmContext`.
+    pub fn call_function(
+        &self,
+        ctx: &mut VmContext,
+        callee: Value,
+        this_val: Value,
+        args: &[Value],
+    ) -> Result<Value, Error> {
+        negu_vm::call_function(ctx, callee, this_val, args, self.instruction_budget)
+            .map_err(Error::from)
+    }
+
+    /// Encola un trabajo/microtarea en la cola del contexto (`AGENTS.md` §3.8).
+    pub fn enqueue_job(
+        ctx: &mut VmContext,
+        callee: Value,
+        this_val: Value,
+        args: Vec<Value>,
+    ) -> Result<(), Error> {
+        ctx.enqueue_job(callee, this_val, args).map_err(Error::from)
+    }
+
+    /// Drena hasta `max_jobs` trabajos pendientes en orden FIFO bajo el presupuesto
+    /// de instrucciones de este motor.
+    pub fn poll_jobs(&self, ctx: &mut VmContext, max_jobs: usize) -> Result<usize, Error> {
+        negu_vm::poll_jobs(ctx, max_jobs, self.instruction_budget).map_err(Error::from)
+    }
+
     /// Atajo para registrar una función nativa del host en un `VmContext`.
     pub fn register_native(
         ctx: &mut VmContext,
@@ -187,12 +262,12 @@ impl Engine {
             .map_err(Error::from)
     }
 
-    /// Helper interno para crear un callback de host desde cualquier closure `FnMut`.
+    /// Helper interno para crear un callback de host compartible y reentrante.
     pub fn make_host_callback<F>(f: F) -> HostCallback
     where
-        F: FnMut(&mut VmContext, Value, &[Value]) -> Result<Value, VmError> + 'static,
+        F: Fn(&mut VmContext, Value, &[Value]) -> Result<Value, VmError> + 'static,
     {
-        Box::new(f)
+        Rc::new(f)
     }
 }
 

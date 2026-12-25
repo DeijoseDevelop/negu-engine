@@ -4,20 +4,75 @@
 
 extern crate alloc;
 
-use alloc::boxed::Box;
+use alloc::collections::VecDeque;
+use alloc::rc::Rc;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use negu_builtins::{Intrinsics, bootstrap};
 use negu_bytecode::{AtomEntry, Constant, VerifiedModule};
-use negu_gc::{FunctionTarget, GcError, Heap, HeapConfig, HeapStats, HostFnId, RootStack};
+use negu_gc::{
+    FunctionTarget, GcError, Heap, HeapConfig, HeapStats, HostFnId, ObjectKind, RootStack,
+};
 use negu_runtime::{AtomId, AtomTable, JsString, PropertyAttrs, StringHandle, Value};
+
+use crate::frame::ContextRoots;
+
+/// Límite por defecto de trabajos encolados por contexto.
+pub const DEFAULT_MAX_JOBS: usize = 4096;
+/// Límite por defecto de módulos `.nbc` enlazados por contexto.
+pub const DEFAULT_MAX_MODULES: usize = 1024;
+
+/// Manejador compartible entre hilos para solicitar cancelación asíncrona
+/// (`VmError::Interrupted`, no capturable por `try`/`catch` en JS).
+#[derive(Clone, Debug)]
+pub struct InterruptHandle(Arc<AtomicBool>);
+
+impl Default for InterruptHandle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InterruptHandle {
+    pub fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(false)))
+    }
+
+    #[inline]
+    pub fn request_interrupt(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn clear(&self) {
+        self.0.store(false, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn is_interrupted(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+/// Trabajo/microtarea ECMAScript encolada para drenarse cuando el host invoque
+/// `poll_jobs` (`AGENTS.md` §3.8).
+#[derive(Clone, Debug)]
+pub struct Job {
+    pub callee: Value,
+    pub this_val: Value,
+    pub args: Vec<Value>,
+}
 
 /// Error de tiempo de ejecución en la VM T0.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VmError {
     BudgetExceeded,
     StackOverflow,
+    Interrupted,
+    JobQueueFull,
+    ModuleLimitExceeded,
     TypeError,
     InvalidBytecode,
     OutOfMemory,
@@ -37,9 +92,10 @@ impl From<GcError> for VmError {
     }
 }
 
-/// Callback de host inyectado explícitamente (p. ej. `print` en `negu-cli` o
-/// `$262` en `test262-runner`).
-pub type HostCallback = Box<dyn FnMut(&mut VmContext, Value, &[Value]) -> Result<Value, VmError>>;
+/// Callback de host inyectado explícitamente (p. ej. `print` en `negu-cli`,
+/// `$262` en `test262-runner` o callbacks C en `negu-ffi`).
+/// Usa `Rc<dyn Fn>` para permitir reentrada recursiva segura (`JS -> host -> JS -> host`).
+pub type HostCallback = Rc<dyn Fn(&mut VmContext, Value, &[Value]) -> Result<Value, VmError>>;
 
 /// Módulo `.nbc` verificado enlazado a la tabla de átomos e strings de una
 /// instancia concreta (el `Arc<VerifiedModule>` es inmutable y compartible).
@@ -57,7 +113,13 @@ pub struct VmContext {
     pub roots: RootStack,
     pub modules: Vec<LoadedModule>,
     pub host_fns: Vec<HostCallback>,
+    pub interrupt: InterruptHandle,
+    pub jobs: VecDeque<Job>,
+    pub max_jobs: usize,
+    pub max_modules: usize,
     pub max_call_depth: usize,
+    pub active_call_depth: usize,
+    pub active_budget: Option<usize>,
     pub last_budget_left: usize,
 }
 
@@ -73,7 +135,13 @@ impl VmContext {
             roots: RootStack::new(),
             modules: Vec::new(),
             host_fns: Vec::new(),
+            interrupt: InterruptHandle::new(),
+            jobs: VecDeque::new(),
+            max_jobs: DEFAULT_MAX_JOBS,
+            max_modules: DEFAULT_MAX_MODULES,
             max_call_depth: 1024,
+            active_call_depth: 0,
+            active_budget: None,
             last_budget_left: 0,
         })
     }
@@ -83,6 +151,119 @@ impl VmContext {
         self
     }
 
+    pub fn with_max_jobs(mut self, max_jobs: usize) -> Self {
+        self.max_jobs = max_jobs;
+        self
+    }
+
+    pub fn with_max_modules(mut self, max_modules: usize) -> Self {
+        self.max_modules = max_modules;
+        self
+    }
+
+    pub fn interrupt_handle(&self) -> InterruptHandle {
+        self.interrupt.clone()
+    }
+
+    pub fn enqueue_job(
+        &mut self,
+        callee: Value,
+        this_val: Value,
+        args: Vec<Value>,
+    ) -> Result<(), VmError> {
+        if self.jobs.len() >= self.max_jobs {
+            return Err(VmError::JobQueueFull);
+        }
+        let Some(oh) = callee.as_object() else {
+            return Err(VmError::TypeError);
+        };
+        if !matches!(self.heap.get_object(oh)?.kind, ObjectKind::Function(_)) {
+            return Err(VmError::TypeError);
+        }
+        self.validate_value(this_val)?;
+        for &arg in &args {
+            self.validate_value(arg)?;
+        }
+        self.jobs.push_back(Job {
+            callee,
+            this_val,
+            args,
+        });
+        Ok(())
+    }
+
+    pub fn pending_jobs(&self) -> usize {
+        self.jobs.len()
+    }
+
+    pub fn clear_jobs(&mut self) {
+        self.jobs.clear();
+    }
+
+    /// Ejecuta un ciclo explícito de GC usando las raíces del contexto (`intrinsics`,
+    /// `RootStack` y cola de `jobs`).
+    pub fn collect_garbage(&mut self) -> usize {
+        let roots = ContextRoots {
+            intrinsics: &self.intrinsics,
+            extra: &self.roots,
+            jobs: &self.jobs,
+        };
+        self.heap.collect(&roots)
+    }
+
+    /// Valida que cualquier handle contenido en `v` exista en el heap de este contexto.
+    pub fn validate_value(&self, v: Value) -> Result<(), VmError> {
+        if let Some(oh) = v.as_object() {
+            let _ = self.heap.get_object(oh)?;
+        } else if let Some(sh) = v.as_string() {
+            let _ = self.heap.get_string(sh)?;
+        }
+        Ok(())
+    }
+
+    /// Lee una propiedad global sin internar el átomo si no existe.
+    pub fn get_global(&self, name: &str) -> Result<Value, VmError> {
+        let Some(atom) = self.atoms.lookup_str(name) else {
+            return Ok(Value::UNDEFINED);
+        };
+        Ok(self.heap.get_property(self.intrinsics.global_obj, atom)?)
+    }
+
+    /// Asigna una propiedad global enraizando temporalmente `value` durante un posible GC.
+    pub fn set_global(&mut self, name: &str, value: Value) -> Result<(), VmError> {
+        self.validate_value(value)?;
+        let atom = self.atoms.intern_str(name);
+        let scope = self.roots.open_scope();
+        self.roots.push(value);
+        let res = {
+            let roots = ContextRoots {
+                intrinsics: &self.intrinsics,
+                extra: &self.roots,
+                jobs: &self.jobs,
+            };
+            self.heap.set_property_attrs(
+                self.intrinsics.global_obj,
+                atom,
+                value,
+                PropertyAttrs::DATA_DEFAULT,
+                &roots,
+            )
+        };
+        self.roots.close_scope(scope);
+        Ok(res?)
+    }
+
+    /// Asigna una cadena UTF-8 en el heap de este contexto respetando las raíces vivas.
+    pub fn alloc_string_utf8(&mut self, text: &str) -> Result<Value, VmError> {
+        let roots = ContextRoots {
+            intrinsics: &self.intrinsics,
+            extra: &self.roots,
+            jobs: &self.jobs,
+        };
+        let handle = self.heap.alloc_str(text, &roots)?;
+        Ok(Value::from_string(handle))
+    }
+
     pub fn heap_stats(&self) -> HeapStats {
         self.heap.stats()
     }
@@ -90,6 +271,9 @@ impl VmContext {
     /// Registra un `Arc<VerifiedModule>` en esta instancia, remapeando sus
     /// átomos locales a los `AtomId` de esta instancia.
     pub fn load_module(&mut self, module: Arc<VerifiedModule>) -> Result<u32, VmError> {
+        if self.modules.len() >= self.max_modules {
+            return Err(VmError::ModuleLimitExceeded);
+        }
         let mut atom_map = Vec::with_capacity(module.atoms().len());
         for entry in module.atoms() {
             let js = match entry {
