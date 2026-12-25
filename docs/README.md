@@ -146,3 +146,7 @@ ADRs existentes:
   completa (`aot-compare.sh`), elección de LLVM (`clang -x ir`) como backend
   por defecto manteniendo `--backend cranelift` opt-in y cierre de la última
   decisión abierta de `AGENTS.md` §4.
+- `0035-cierre-fase-6-aot-y-comparativa.md` — integración CLI
+  `negu build --target native` delegando al binario acompañante `negu-aot`,
+  trabajo opcional `verify-aot` en CI, comparativa unificada `T1 @nbc` vs.
+  AOT vs. motores de `ADR-0031` y cierre formal de Fase 6.

@@ -32,7 +32,7 @@ Negu Engine es un motor ECMAScript independiente y biblioteca embebible escrita 
 | --- | --- |
 | **Cero dependencias externas** | `Cargo.lock` no contiene ningún crate de terceros (`0` entradas `source =`). |
 | **Núcleo `no_std` + `alloc`** | `runtime`, `gc`, `builtins`, `bytecode` y `vm` compilan sin `std` (verificado en `wasm32-unknown-unknown`, con y sin `intl`). |
-| **Seguridad de memoria aislada** | `unsafe_code = "deny"` a nivel de workspace; el único bloque con `unsafe` permitido vive en la frontera C ([`crates/negu-ffi/src/abi.rs`](crates/negu-ffi/src/abi.rs)). |
+| **Seguridad de memoria aislada** | `unsafe_code = "deny"` a nivel de workspace; `unsafe` está aislado exclusivamente en [`crates/negu-ffi/src/abi.rs`](crates/negu-ffi/src/abi.rs) y, en el backend AOT opcional, en [`backends/negu-aot/crates/negu-aot-rt/src/abi.rs`](backends/negu-aot/crates/negu-aot-rt/src/abi.rs). |
 | **Compilador separable** | `negu-engine` y `negu-ffi` pueden compilarse sin `compiler` para ejecutar solo bytecode `.nbc` precompilado y verificado. |
 | **Bytecode portátil y verificado** | Contenedor `.nbc` v1.2 en bytes little-endian con CRC-64/XZ, independiente del layout interno de structs de Rust y validado antes de ejecutarse. |
 | **Control explícito del host** | El host gestiona el bucle de eventos (`poll_jobs`), presupuestos de instrucciones/pila/heap/jobs/módulos/ICs y cancelación asíncrona (`InterruptHandle`). |
@@ -41,7 +41,7 @@ Negu Engine es un motor ECMAScript independiente y biblioteca embebible escrita 
 
 ## Estado actual
 
-**Versión `0.1.0` — Fases 0 a 5 cerradas sin deudas pendientes** ([`ADR-0001`](docs/adr/0001-esqueleto-inicial.md)–[`ADR-0031`](docs/adr/0031-cierre-deudas-fases-1-5.md)).
+**Versión `0.1.0` — Fases 0 a 6 cerradas sin deudas pendientes** ([`ADR-0001`](docs/adr/0001-esqueleto-inicial.md)–[`ADR-0035`](docs/adr/0035-cierre-fase-6-aot-y-comparativa.md)).
 
 **Disponible hoy:**
 
@@ -49,11 +49,12 @@ Negu Engine es un motor ECMAScript independiente y biblioteca embebible escrita 
 - **Lenguaje y biblioteca estándar:** ES5 + núcleo ES6+, `eval`/`new Function` (opcional vía `compiler`), clases con `#privados` y bloques `static {}`, accesores, `Symbol`, `Map`, `Set`, `WeakMap`/`WeakSet` (con *ephemerons* iterativos), `WeakRef`/`FinalizationRegistry`, `BigInt`, `ArrayBuffer`/`SharedArrayBuffer`/`Atomics` (sin `unsafe`), `DataView`/9 `TypedArray`, `Proxy`/`Reflect`, `RegExp` extendido acotado (`d`, `v`, grupos nombrados, lookbehind, `\p{...}`, índices), `Promise`, generadores síncronos y asíncronos, `async`/`await`, `for await..of` y módulos ES con *live bindings*.
 - **Internacionalización opcional:** feature aditiva `intl` (`#![no_std]`, tablas mínimas integradas para `getCanonicalLocales`, `Locale`, `NumberFormat`, `Collator` y `PluralRules`, `+23 840 B` en `negu` `release-size` y `+26 176 B` en `libnegu.so`).
 - **Ejecución adaptativa, memoria y observabilidad:** VM T0 (oráculo de referencia) y T1 (ICs acotadas e inline con `proto_epoch`, `reload_frame` condicional y rutas rápidas `Int32`/arrays densos), `Compact64`, handles indexados, `ObjectKind` comprimido (`16 B`), ropes iterativos, GC mark-and-sweep preciso con OOM controlado, observabilidad estructurada (`GcCycleStats`, `HeapDiagnostics`, `Observer`, `--trace-gc`, `--profile-json`) y paquete aislado `fuzz/` + humo determinista `fuzz_smoke.rs`.
-- **Integración embebible:** ABI C estable `libnegu` v1.1.0 (retrocompatible con v1.0.0), SDKs oficiales C++17 header-only RAII, Python 3 `ctypes` y Go `cgo`, CLI `negu` y empaquetado P0 (Linux, Windows MSVC y macOS).
+- **Integración embebible:** ABI C estable `libnegu` v1.1.0 (retrocompatible con v1.0.0), SDKs oficiales C++17 header-only RAII, Python 3 `ctypes` y Go `cgo`, CLI `negu` (incl. `build --target native`) y empaquetado P0 (Linux, Windows MSVC y macOS).
+- **Compilación nativa AOT opcional (`backends/negu-aot/`):** backend por defecto **LLVM IR + `clang`** (`0` crates Rust en modo LLVM-only, `1.30 MiB`) y alternativa **`--backend cranelift`** (`cranelift-* =0.138.2`, compilación ~6× más rápida en bundles grandes), caché inline `GlobalIcSlot`, fallback interpretado transparente (`function*`, `async`, `finally`, `eval`) y paridad diferencial `T0 == Cranelift == LLVM` (`8/8` cargas + `7/7` casos borde). Hasta **8.96×** en `arithmetic-loop` y **8.81×** en `fibonacci` frente a `T1 @nbc` ([`ADR-0034`](docs/adr/0034-decision-backend-aot-cranelift-vs-llvm.md), [`ADR-0035`](docs/adr/0035-cierre-fase-6-aot-y-comparativa.md)).
 
-**Todavía no implementado** (alcance de Fase 6+, sin afirmar que exista):
+**Todavía no implementado** (alcance de Fase 7+, sin afirmar que exista):
 
-- Backend AOT (`--target native`, Cranelift vs. LLVM) y JIT T3.
+- **T2 Baseline JIT**, **GC generacional** y **T3 Optimizing JIT**.
 - `Intl` con CLDR completo y conformidad ECMAScript completa (ver desglose transparente en [Test262](#resultados-reproducibles)).
 
 ---
@@ -95,7 +96,8 @@ flowchart LR
 | [`platforms/`](platforms/README.md) | `pkg-config`, `CMake` (`Negu::negu`, `Negu::negu_static`) y empaquetado P0. | — |
 | [`benchmarks/`](benchmarks/README.md) | Laboratorio comparativo `negu-lab` con `rss-run` y motores de referencia fijados. | — |
 | [`conformance/`](conformance/README.md) | Corredor `negu-test262` (con `flags: [async]` y `flags: [module]`) sobre `tc39/test262`. | — |
-| [`docs/`](docs/README.md) | ADRs (`0001`–`0031`), guías técnicas y recursos visuales. | — |
+| [`docs/`](docs/README.md) | ADRs (`0001`–`0035`), guías técnicas y recursos visuales. | — |
+| [`backends/negu-aot/`](backends/negu-aot/README.md) | Workspace aislado de compilación nativa AOT opcional (LLVM IR por defecto y Cranelift opt-in). | — |
 
 ---
 
@@ -122,6 +124,11 @@ cargo run -- run ruta/al/modulo.mjs --tier t1
 cargo run -- build benchmarks/workloads/closures.js --target bytecode --strip-debug -o /tmp/closures.nbc
 cargo run -- inspect /tmp/closures.nbc
 cargo run -- run /tmp/closures.nbc
+
+# Compilar a ejecutable nativo (requiere compilar el backend opcional negu-aot)
+cargo build --release --manifest-path backends/negu-aot/Cargo.toml
+cargo run --release -- build benchmarks/workloads/fibonacci.js --target native -o /tmp/fib
+/tmp/fib   # 317811
 
 # Microbenchmark fuente vs. bytecode con salida JSON
 cargo run --release -- benchmark benchmarks/workloads/closures.js --tier t1 --runs 15 --warmup 3 --json /tmp/bench.json
@@ -226,6 +233,20 @@ Los directorios se ejecutan completos sin *cherry-picking*.
 | `array-ops.js` | 984.689 ms | **707.733 ms** | **1.39×** |
 | `fibonacci.js` | 156.822 ms | **125.713 ms** | **1.25×** |
 
+### Comparativa AOT opcional vs. T1 `@nbc` (`ADR-0034` / `ADR-0035`)
+
+Medido con `benchmarks/experiments/aot-compare.sh` usando `rss-run` (`n=30` en `startup`, `n=10` en el resto; detalles completos en [`ADR-0034`](docs/adr/0034-decision-backend-aot-cranelift-vs-llvm.md)):
+
+| Carga | T1 `@nbc` | Cranelift `-O2` | LLVM `-O2` (def.) | LLVM `-O3` | Factor máx. |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `fibonacci` | 122.26 ms | 16.17 ms | 16.43 ms | **13.87 ms** | **8.81×** |
+| `arithmetic-loop` | 2 776.83 ms | 347.64 ms | 310.01 ms | **309.99 ms** | **8.96×** |
+| `string-build` | 29.78 ms | 10.91 ms | 10.84 ms | **10.11 ms** | **2.95×** |
+| `array-ops` | 721.51 ms | 547.78 ms | 548.48 ms | **534.90 ms** | **1.35×** |
+| `object-shapes` | 199.66 ms | 84.34 ms | **83.35 ms** | 84.33 ms | **2.40×** |
+| `closures` | 194.83 ms | 35.25 ms | 34.51 ms | **32.25 ms** | **6.04×** |
+| `app-bundle` | 2.82 ms | 3.88 ms | 2.93 ms | **2.69 ms** | **1.05×** |
+
 ### Tamaños de artefactos (Linux `x86_64`)
 
 | Artefacto | `release` (`panic=unwind`) | `release-size` (`panic=abort`) |
@@ -249,10 +270,9 @@ cargo build --release -p negu-lab -p negu-cli
 
 ## Hoja de ruta
 
-Próximas prioridades para **Fase 6+**:
+Próximas prioridades para **Fase 7+**:
 
-- Resolver mediante ADR la elección de **backend AOT** (`Cranelift` vs. `LLVM`, única decisión abierta en [`AGENTS.md`](AGENTS.md) §4).
-- Evaluar un JIT T3 solo cuando la evidencia empírica justifique cerrar la brecha en bucles interpretados puros frente a motores en C/C++.
+- Diseñar y evaluar **T2 Baseline JIT**, **GC generacional** y **T3 Optimizing JIT** solo cuando la evidencia empírica justifique su coste frente al intérprete T1 y al backend AOT opcional.
 - Seguir elevando la conformidad ECMAScript en Test262 (`11 151` aprobadas en la suite ampliada de 30 directorios) y evaluar un adaptador externo opcional para `Intl` con CLDR completo.
 
 ---
@@ -260,7 +280,7 @@ Próximas prioridades para **Fase 6+**:
 ## Documentación y gobernanza
 
 - [`AGENTS.md`](AGENTS.md) — invariantes arquitectónicos, convenciones de código y disciplina obligatoria de ADRs.
-- [`docs/README.md`](docs/README.md) — índice completo de decisiones (`ADR-0001`–`ADR-0031`) y guías técnicas.
+- [`docs/README.md`](docs/README.md) — índice completo de decisiones (`ADR-0001`–`ADR-0035`) y guías técnicas.
 - `Negu Engine — Especificación Técnica de Arquitectura v4.0.pdf` — fuente de verdad normativa del proyecto.
 
 ---

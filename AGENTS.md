@@ -26,7 +26,7 @@ este archivo.
 
 ## 2. Estado actual (actualizar al cambiar)
 
-Versión 0.1.0 — Fases 0, 1, 2, 3, 4 y 5 cerradas sin deudas pendientes
+Versión 0.1.0 — Fases 0, 1, 2, 3, 4, 5 y 6 cerradas sin deudas pendientes
 (laboratorio + `Compact64` + handles indexados + VM de acumulador T0/T1
 adaptativo con ICs acotadas e inline + heap/GC mark-and-sweep con *ephemerons*
 y `ObjectKind` comprimido a `16 B` + ropes iterativos + shapes con caché
@@ -38,10 +38,13 @@ y `ObjectKind` comprimido a `16 B` + ropes iterativos + shapes con caché
 aditiva `intl` + formato `.nbc` v1.2 verificable zero-copy compatible con
 v1.0/v1.1 + frontend ECMAScript + ABI C estable `libnegu`/`negu.h` v1.1.0
 retrocompatible + SDKs oficiales C++17, Python 3 y Go + CLI `negu benchmark`,
-`--trace-gc` y `--profile-json` + observabilidad estructurada `Observer`/
-`HeapDiagnostics` + paquete aislado `fuzz/` + humo determinista + jobs
-`verify-go-sdk`/`verify-miri` en CI + perfiles `release-size`/`release-fast`
-+ empaquetado P0).
+`--trace-gc`, `--profile-json` y `build --target native` + observabilidad
+estructurada `Observer`/`HeapDiagnostics` + paquete aislado `fuzz/` + humo
+determinista + backend AOT opcional aislado `backends/negu-aot/` (LLVM IR +
+`clang` por defecto y `--backend cranelift` opt-in, con caché `GlobalIcSlot`,
+fallback interpretado transparente y paridad diferencial `8/8 + 7/7`) + jobs
+`verify-go-sdk`/`verify-miri`/`verify-aot` en CI + perfiles
+`release-size`/`release-fast` + empaquetado P0).
 
 Existe: pipeline end-to-end completo (`Lexer → Parser/AST → HIR → Codegen →
 .nbc v1.2 verificable zero-copy vía Arc<[u8]> → VM T0/T1 de acumulador sobre
@@ -77,16 +80,18 @@ y validación cruzada 8/8 en los 4 motores, corrida real `tc39/test262`
 (`3bdf15a6e251`, incl. `flags: [async]` y `flags: [module]`):
 `10366 passed / 19845 failed / 1051 skipped / 0 crashed` en los 17 directorios
 base y `11151 passed / 25383 failed / 1052 skipped / 0 crashed` en la suite
-ampliada de 30 directorios, cero dependencias externas, `unsafe` aislado
-exclusivamente en `crates/negu-ffi/src/abi.rs` (0 `unsafe` en el resto del
-workspace), medición de RSS vía `rss-run` (incluyendo estudio multi-instancia
-en `ADR-0018`), y decisiones `ADR-0001`..`ADR-0031`.
+ampliada de 30 directorios, cero dependencias externas en el workspace raíz,
+`unsafe` aislado exclusivamente en `crates/negu-ffi/src/abi.rs` (y en el
+workspace opcional aislado `backends/negu-aot/` únicamente en
+`crates/negu-aot-rt/src/abi.rs`), medición de RSS vía `rss-run` (incluyendo
+estudio multi-instancia en `ADR-0018` y comparativa AOT en `ADR-0034`), y
+decisiones `ADR-0001`..`ADR-0035`.
 
 **No existe todavía** (no fingir que existe):
 
-- Backend AOT (`--target native`, Cranelift vs. LLVM — Fase 6), JIT T3,
-  `Intl` con CLDR completo ni conformidad ECMAScript completa (ver desglose
-  Test262 actual en `ADR-0031`).
+- T2 Baseline JIT, GC generacional, T3 Optimizing JIT, `Intl` con CLDR
+  completo ni conformidad ECMAScript completa (ver desglose Test262 actual en
+  `ADR-0031`).
 
 ## 3. Invariantes arquitectónicos (no negociables)
 

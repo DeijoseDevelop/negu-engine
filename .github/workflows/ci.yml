@@ -143,3 +143,33 @@ jobs:
           components: miri
 
       - run: cargo +nightly miri test -p negu-runtime -p negu-bytecode -p negu-gc
+
+  verify-aot:
+    name: Backend AOT opcional (LLVM y Cranelift)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          components: clippy, rustfmt
+
+      - name: Verificar disponibilidad de clang
+        run: |
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y clang
+          fi
+          clang --version
+
+      - run: cargo fmt --manifest-path backends/negu-aot/Cargo.toml --all --check
+      - run: cargo clippy --manifest-path backends/negu-aot/Cargo.toml --workspace --all-targets -- -D warnings
+      - run: cargo check --manifest-path backends/negu-aot/Cargo.toml -p negu-aot --no-default-features
+      - run: cargo build --release -p negu-cli
+      - run: cargo build --release --manifest-path backends/negu-aot/Cargo.toml
+      - run: cargo test --release --manifest-path backends/negu-aot/Cargo.toml --workspace
+
+      - name: Smoke test CLI --target native
+        run: |
+          ./target/release/negu build benchmarks/workloads/fibonacci.js --target native -o /tmp/fib_aot
+          test "$(/tmp/fib_aot)" = "317811"
+          rm -f /tmp/fib_aot

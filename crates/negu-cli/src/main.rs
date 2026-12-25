@@ -1,7 +1,8 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::process::Command;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use std::{env, fs, path::Path, path::PathBuf, process::ExitCode};
 
 use negu_engine::{
@@ -15,7 +16,7 @@ const DEFAULT_BENCH_WARMUP: usize = 3;
 const USAGE: &str = "\
 Uso:
   negu run <archivo.js|archivo.mjs|archivo.nbc> [--module] [--heap-limit <bytes|K|M>] [--stack-limit <frames>] [--budget <instrucciones>] [--tier <t0|t1>] [--trace-gc] [--profile-json <salida.json>]
-  negu build <archivo.js> --target <bytecode|native> [-o <salida.nbc>] [--strip-debug]
+  negu build <archivo.js|archivo.nbc> --target <bytecode|native> [-o <salida>] [--strip-debug] [--backend <cranelift|llvm>] [--opt <0|2|3|z>]
   negu inspect <archivo.nbc>
   negu benchmark <archivo.js|archivo.nbc> [--runs <N>] [--warmup <W>] [--mode <source|bytecode|both>] [--budget <instrucciones>] [--heap-limit <bytes|K|M>] [--tier <t0|t1>] [--json <salida.json>]
   negu --help | --version";
@@ -46,6 +47,8 @@ enum CliCmd {
         target: String,
         output: Option<PathBuf>,
         strip_debug: bool,
+        backend: Option<String>,
+        opt: Option<String>,
     },
     Inspect {
         path: PathBuf,
@@ -186,6 +189,8 @@ fn parse_args(args: &[String]) -> Result<CliCmd, String> {
             let mut target = None;
             let mut output = None;
             let mut strip_debug = false;
+            let mut backend = None;
+            let mut opt = None;
             let mut i = 2;
             while i < args.len() {
                 match args[i].as_str() {
@@ -203,6 +208,16 @@ fn parse_args(args: &[String]) -> Result<CliCmd, String> {
                         strip_debug = true;
                         i += 1;
                     }
+                    "--backend" => {
+                        let val = args.get(i + 1).ok_or("falta valor para --backend")?;
+                        backend = Some(val.clone());
+                        i += 2;
+                    }
+                    "--opt" => {
+                        let val = args.get(i + 1).ok_or("falta valor para --opt")?;
+                        opt = Some(val.clone());
+                        i += 2;
+                    }
                     other => return Err(format!("opción desconocida en build: {other}\n{USAGE}")),
                 }
             }
@@ -212,6 +227,8 @@ fn parse_args(args: &[String]) -> Result<CliCmd, String> {
                 target,
                 output,
                 strip_debug,
+                backend,
+                opt,
             })
         }
         "inspect" => {
@@ -552,14 +569,71 @@ fn run_file(
     Ok(())
 }
 
-fn build_bytecode(
+fn find_negu_aot_bin() -> Option<PathBuf> {
+    let exe_name = if cfg!(windows) {
+        "negu-aot.exe"
+    } else {
+        "negu-aot"
+    };
+    if let Some(raw) = env::var_os("NEGU_AOT_BIN") {
+        let p = PathBuf::from(raw);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(cur) = env::current_exe() {
+        if let Some(dir) = cur.parent() {
+            let sibling = dir.join(exe_name);
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+        for anc in cur.ancestors().skip(1) {
+            for prof in ["release", "debug"] {
+                let cand = anc
+                    .join("backends/negu-aot/target")
+                    .join(prof)
+                    .join(exe_name);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    for prof in ["release", "debug"] {
+        let cand = PathBuf::from("backends/negu-aot/target")
+            .join(prof)
+            .join(exe_name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    if let Some(path_var) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_var) {
+            let cand = dir.join(exe_name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+fn build_target(
     input: PathBuf,
     target: String,
     output: Option<PathBuf>,
     strip_debug: bool,
+    backend: Option<String>,
+    opt: Option<String>,
 ) -> Result<(), String> {
     match target.as_str() {
         "bytecode" => {
+            if backend.is_some() || opt.is_some() {
+                return Err(
+                    "las opciones --backend y --opt solo aplican con --target native".into(),
+                );
+            }
             let source = fs::read_to_string(&input).map_err(|e| format!("{input:?}: {e}"))?;
             let engine = Engine::builder().build();
             let nbc = if strip_debug {
@@ -574,10 +648,71 @@ fn build_bytecode(
             fs::write(&out_path, &nbc).map_err(|e| format!("{out_path:?}: {e}"))?;
             Ok(())
         }
-        "native" => Err(
-            "el backend AOT nativo (`--target native`) no está disponible todavía; corresponde a Fase 6."
-                .into(),
-        ),
+        "native" => {
+            if let Some(b) = backend.as_deref()
+                && !matches!(b, "cranelift" | "llvm")
+            {
+                return Err(format!(
+                    "backend inválido para --backend: {b} (esperado: cranelift|llvm)"
+                ));
+            }
+            if let Some(o) = opt.as_deref()
+                && !matches!(o, "0" | "O0" | "2" | "O2" | "3" | "O3" | "z" | "s" | "Oz")
+            {
+                return Err(format!(
+                    "nivel inválido para --opt: {o} (esperado: 0|2|3|z)"
+                ));
+            }
+            let aot_bin = find_negu_aot_bin().ok_or_else(|| {
+                "no se encontró el compilador opcional `negu-aot`. Compílalo con:\n  cargo build --release --manifest-path backends/negu-aot/Cargo.toml\no especifica su ruta en la variable de entorno NEGU_AOT_BIN.".to_string()
+            })?;
+            let raw = fs::read(&input).map_err(|e| format!("{input:?}: {e}"))?;
+            let engine = Engine::builder().build();
+            let mut temp_nbc: Option<PathBuf> = None;
+            let nbc_input = if raw.starts_with(&NBC_MAGIC) {
+                let _ = engine.load_nbc(&raw).map_err(format_error)?;
+                input.clone()
+            } else {
+                let source = String::from_utf8(raw)
+                    .map_err(|e| format!("{input:?}: UTF-8 inválido: {e}"))?;
+                let nbc = if strip_debug {
+                    engine.compile_to_nbc_compact(&source)
+                } else {
+                    engine.compile_to_nbc(&source)
+                }
+                .map_err(format_error)?;
+                let _ = engine.load_nbc(&nbc).map_err(format_error)?;
+                let nanos = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let tmp =
+                    env::temp_dir().join(format!("negu_build_{}_{nanos}.nbc", std::process::id()));
+                fs::write(&tmp, &nbc).map_err(|e| format!("{tmp:?}: {e}"))?;
+                temp_nbc = Some(tmp.clone());
+                tmp
+            };
+            let out_path = output
+                .unwrap_or_else(|| input.with_extension(if cfg!(windows) { "exe" } else { "" }));
+            let mut cmd = Command::new(&aot_bin);
+            cmd.arg("build").arg(&nbc_input).arg("-o").arg(&out_path);
+            if let Some(b) = backend.as_deref() {
+                cmd.arg("--backend").arg(b);
+            }
+            if let Some(o) = opt.as_deref() {
+                cmd.arg("--opt").arg(o);
+            }
+            let status_res = cmd.status();
+            if let Some(tmp) = temp_nbc {
+                let _ = fs::remove_file(tmp);
+            }
+            let status = status_res
+                .map_err(|e| format!("no se pudo ejecutar {}: {e}", aot_bin.display()))?;
+            if !status.success() {
+                return Err(format!("negu-aot falló ({status})"));
+            }
+            Ok(())
+        }
         other => Err(format!(
             "target desconocido: {other} (esperado: bytecode|native)"
         )),
@@ -916,7 +1051,9 @@ fn run() -> Result<(), String> {
             target,
             output,
             strip_debug,
-        } => build_bytecode(input, target, output, strip_debug)?,
+            backend,
+            opt,
+        } => build_target(input, target, output, strip_debug, backend, opt)?,
         CliCmd::Inspect { path } => inspect_nbc(path)?,
         CliCmd::Benchmark {
             path,
@@ -1004,7 +1141,45 @@ mod tests {
                 target: "bytecode".into(),
                 output: Some(PathBuf::from("a.nbc")),
                 strip_debug: true,
+                backend: None,
+                opt: None,
             }
+        );
+
+        let build_native = parse_args(&[
+            "build".into(),
+            "a.js".into(),
+            "--target".into(),
+            "native".into(),
+            "--backend".into(),
+            "cranelift".into(),
+            "--opt".into(),
+            "3".into(),
+            "-o".into(),
+            "a_bin".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            build_native,
+            CliCmd::Build {
+                input: PathBuf::from("a.js"),
+                target: "native".into(),
+                output: Some(PathBuf::from("a_bin")),
+                strip_debug: false,
+                backend: Some("cranelift".into()),
+                opt: Some("3".into()),
+            }
+        );
+        assert!(
+            build_target(
+                PathBuf::from("a.js"),
+                "bytecode".into(),
+                None,
+                false,
+                Some("llvm".into()),
+                None,
+            )
+            .is_err()
         );
 
         let bench = parse_args(&[
