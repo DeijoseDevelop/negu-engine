@@ -145,7 +145,7 @@ parte del mensaje — nunca como firma.
 - [x] Codificación interna de strings (UTF-8, UTF-16, ropes, compartición) (`ADR-0008`).
 - [ ] Backend AOT: Cranelift vs. LLVM — Fase 6.
 - [x] Política de evolución del GC (`ADR-0009`).
-- [ ] Alcance exacto de `Intl`.
+- [x] Alcance exacto de `Intl` (`ADR-0023`).
 - [x] Formato binario de `.nbc` y su política de versionado (`ADR-0011`).
 - [x] Versionado de la ABI C (`libnegu`) (`ADR-0017`).
 

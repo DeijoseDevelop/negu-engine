@@ -16,9 +16,9 @@ use alloc::boxed::Box;
 pub use disasm::disassemble;
 pub use format::{
     AtomEntry, CHECKSUM_END, CHECKSUM_OFFSET, Constant, DebugEntry, EncodeError, ExceptionHandler,
-    FunctionDesc, HEADER_SIZE, HandlerKind, MAX_NBC_BYTES, MAX_SECTION_COUNT, Module, NBC_MAGIC,
-    NBC_MAJOR, NBC_MINOR, NO_ATOM, NO_PARENT_FN, SECTION_ENTRY_SIZE, SUPPORTED_FEATURES,
-    SectionKind, UpvalueDesc, encode, fn_flags,
+    FunctionDesc, HEADER_SIZE, HandlerKind, MAX_NBC_BYTES, MAX_SECTION_COUNT, Module, ModuleExport,
+    ModuleImport, NBC_MAGIC, NBC_MAJOR, NBC_MINOR, NO_ATOM, NO_PARENT_FN, SECTION_ENTRY_SIZE,
+    SUPPORTED_FEATURES, SectionKind, UpvalueDesc, encode, fn_flags,
 };
 pub use opcodes::{OpSpec, OperandKind, can_widen, is_terminator, op, operands_len, spec};
 pub use verify::{SectionSummary, VerifiedHeader, VerifiedModule, VerifyError, decode_and_verify};

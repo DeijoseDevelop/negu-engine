@@ -11,7 +11,7 @@ const DEFAULT_BENCH_WARMUP: usize = 3;
 
 const USAGE: &str = "\
 Uso:
-  negu run <archivo.js|archivo.nbc> [--heap-limit <bytes|K|M>] [--stack-limit <frames>] [--budget <instrucciones>] [--tier <t0|t1>]
+  negu run <archivo.js|archivo.mjs|archivo.nbc> [--module] [--heap-limit <bytes|K|M>] [--stack-limit <frames>] [--budget <instrucciones>] [--tier <t0|t1>]
   negu build <archivo.js> --target <bytecode|native> [-o <salida.nbc>] [--strip-debug]
   negu inspect <archivo.nbc>
   negu benchmark <archivo.js|archivo.nbc> [--runs <N>] [--warmup <W>] [--mode <source|bytecode|both>] [--budget <instrucciones>] [--heap-limit <bytes|K|M>] [--tier <t0|t1>] [--json <salida.json>]
@@ -34,6 +34,7 @@ enum CliCmd {
         stack_limit: Option<usize>,
         budget: usize,
         tier: ExecutionTier,
+        is_module: bool,
     },
     Build {
         input: PathBuf,
@@ -119,9 +120,14 @@ fn parse_args(args: &[String]) -> Result<CliCmd, String> {
             let mut stack_limit = None;
             let mut budget = DEFAULT_BUDGET;
             let mut tier = ExecutionTier::T1;
+            let mut is_module = false;
             let mut i = 2;
             while i < args.len() {
                 match args[i].as_str() {
+                    "--module" => {
+                        is_module = true;
+                        i += 1;
+                    }
                     "--heap-limit" => {
                         let val = args.get(i + 1).ok_or("falta valor para --heap-limit")?;
                         heap_limit = Some(parse_size_bytes(val)?);
@@ -151,6 +157,7 @@ fn parse_args(args: &[String]) -> Result<CliCmd, String> {
                 stack_limit,
                 budget,
                 tier,
+                is_module,
             })
         }
         "build" => {
@@ -355,6 +362,7 @@ fn run_file(
     stack_limit: Option<usize>,
     budget: usize,
     tier: ExecutionTier,
+    is_module: bool,
 ) -> Result<(), String> {
     let bytes = fs::read(&path).map_err(|e| format!("{path:?}: {e}"))?;
     let engine = build_engine(budget, heap_limit, stack_limit, tier);
@@ -384,6 +392,39 @@ fn run_file(
     let value = if is_nbc_input(&path, &bytes) {
         let module = engine.load_nbc(&bytes).map_err(format_error)?;
         engine.run_module(&mut ctx, module).map_err(format_error)?
+    } else if is_module || path.extension().is_some_and(|e| e == "mjs") {
+        struct FsModuleLoader;
+        impl negu_engine::ModuleLoader for FsModuleLoader {
+            fn resolve(
+                &mut self,
+                specifier: &str,
+                referrer: Option<&str>,
+            ) -> Result<String, Error> {
+                let p = if let Some(r) = referrer {
+                    Path::new(r)
+                        .parent()
+                        .unwrap_or_else(|| Path::new("."))
+                        .join(specifier)
+                } else {
+                    PathBuf::from(specifier)
+                };
+                fs::canonicalize(&p)
+                    .map(|c| c.to_string_lossy().into_owned())
+                    .map_err(|e| Error::SyntaxError(format!("{specifier}: {e}")))
+            }
+
+            fn load(&mut self, resolved_id: &str) -> Result<String, Error> {
+                fs::read_to_string(resolved_id)
+                    .map_err(|e| Error::SyntaxError(format!("{resolved_id}: {e}")))
+            }
+        }
+        let canon = fs::canonicalize(&path)
+            .map(|c| c.to_string_lossy().into_owned())
+            .map_err(|e| format!("{path:?}: {e}"))?;
+        let mut loader = FsModuleLoader;
+        engine
+            .eval_module(&mut ctx, &canon, &mut loader)
+            .map_err(format_error)?
     } else {
         let source =
             String::from_utf8(bytes).map_err(|e| format!("{path:?}: UTF-8 inválido: {e}"))?;
@@ -746,7 +787,8 @@ fn run() -> Result<(), String> {
             stack_limit,
             budget,
             tier,
-        } => run_file(path, heap_limit, stack_limit, budget, tier)?,
+            is_module,
+        } => run_file(path, heap_limit, stack_limit, budget, tier, is_module)?,
         CliCmd::Build {
             input,
             target,
@@ -817,6 +859,7 @@ mod tests {
                 stack_limit: Some(256),
                 budget: 1000,
                 tier: ExecutionTier::T1,
+                is_module: false,
             }
         );
 

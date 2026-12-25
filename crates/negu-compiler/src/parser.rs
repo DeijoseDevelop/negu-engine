@@ -14,8 +14,11 @@ pub struct Parser<'a> {
     cur: Token,
     depth: usize,
     in_function: usize,
+    in_generator: usize,
+    in_async: usize,
     in_loop: usize,
     in_switch: usize,
+    is_module: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -27,9 +30,21 @@ impl<'a> Parser<'a> {
             cur,
             depth: 0,
             in_function: 0,
+            in_generator: 0,
+            in_async: 0,
             in_loop: 0,
             in_switch: 0,
+            is_module: false,
         })
+    }
+
+    pub fn parse_module(&mut self) -> Result<Script, CompileError> {
+        self.is_module = true;
+        let mut body = Vec::new();
+        while !matches!(self.cur.kind, TokenKind::Eof) {
+            body.push(self.parse_stmt()?);
+        }
+        Ok(Script { strict: true, body })
     }
 
     pub fn parse_script(&mut self) -> Result<Script, CompileError> {
@@ -184,8 +199,31 @@ impl<'a> Parser<'a> {
                 }
             }
             TokenKind::Function => {
-                let f = self.parse_function(true, false)?;
+                let f = self.parse_function(true, false, false)?;
                 StmtKind::FunctionDecl(f)
+            }
+            TokenKind::Ident(s) if s == "async" && self.peek_starts_function() => {
+                self.bump()?;
+                let f = self.parse_function(true, false, true)?;
+                StmtKind::FunctionDecl(f)
+            }
+            TokenKind::Ident(s) if s == "import" => {
+                if !self.is_module {
+                    return Err(CompileError::syntax(
+                        start,
+                        "'import' solo se permite en módulos ES",
+                    ));
+                }
+                self.parse_import()?
+            }
+            TokenKind::Ident(s) if s == "export" => {
+                if !self.is_module {
+                    return Err(CompileError::syntax(
+                        start,
+                        "'export' solo se permite en módulos ES",
+                    ));
+                }
+                self.parse_export()?
             }
             TokenKind::Class => {
                 let c = self.parse_class(true)?;
@@ -687,15 +725,175 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn peek_starts_function(&self) -> bool {
+        let pos = self.cur.span.end as usize;
+        let rest = self.lexer_src_from(pos);
+        let trimmed = rest.trim_start();
+        let ws = &rest[..rest.len() - trimmed.len()];
+        !ws.contains(['\n', '\r'])
+            && trimmed.starts_with("function")
+            && trimmed
+                .as_bytes()
+                .get(8)
+                .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_' && *b != b'$')
+    }
+
+    fn lexer_src_from(&self, byte_pos: usize) -> &str {
+        self.lexer.remaining_from(byte_pos)
+    }
+
+    fn parse_string_lit_utf8(&mut self) -> Result<String, CompileError> {
+        let tok = self.bump()?;
+        match tok.kind {
+            TokenKind::String(JsLitStr(units)) => Ok(String::from_utf16_lossy(&units)),
+            other => Err(CompileError::syntax(
+                tok.span,
+                format!("se esperaba string literal, se encontró {other:?}"),
+            )),
+        }
+    }
+
+    fn expect_ctx_kw(&mut self, kw: &str) -> Result<(), CompileError> {
+        if let TokenKind::Ident(s) = &self.cur.kind
+            && s == kw
+        {
+            self.bump()?;
+            Ok(())
+        } else {
+            Err(CompileError::syntax(
+                self.cur.span,
+                format!("se esperaba '{kw}', se encontró {:?}", self.cur.kind),
+            ))
+        }
+    }
+
+    fn parse_import(&mut self) -> Result<StmtKind, CompileError> {
+        self.bump()?; // import
+        let mut specifiers = Vec::new();
+        if matches!(self.cur.kind, TokenKind::String(_)) {
+            let source = self.parse_string_lit_utf8()?;
+            self.eat_semi()?;
+            return Ok(StmtKind::Import { specifiers, source });
+        }
+        if let TokenKind::Ident(_) = &self.cur.kind {
+            let local = self.parse_prop_name()?;
+            specifiers.push(ImportSpec::Default(local));
+            if self.eat(&TokenKind::Comma)? {
+                self.parse_import_clause(&mut specifiers)?;
+            }
+        } else {
+            self.parse_import_clause(&mut specifiers)?;
+        }
+        self.expect_ctx_kw("from")?;
+        let source = self.parse_string_lit_utf8()?;
+        self.eat_semi()?;
+        Ok(StmtKind::Import { specifiers, source })
+    }
+
+    fn parse_import_clause(&mut self, out: &mut Vec<ImportSpec>) -> Result<(), CompileError> {
+        if self.eat(&TokenKind::Star)? {
+            self.expect_ctx_kw("as")?;
+            let local = self.parse_prop_name()?;
+            out.push(ImportSpec::Namespace(local));
+            return Ok(());
+        }
+        self.expect(&TokenKind::LBrace)?;
+        while !matches!(self.cur.kind, TokenKind::RBrace | TokenKind::Eof) {
+            let imported = self.parse_prop_name()?;
+            let local = if let TokenKind::Ident(s) = &self.cur.kind
+                && s == "as"
+            {
+                self.bump()?;
+                self.parse_prop_name()?
+            } else {
+                imported.clone()
+            };
+            out.push(ImportSpec::Named { imported, local });
+            if !self.eat(&TokenKind::Comma)? {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RBrace)?;
+        Ok(())
+    }
+
+    fn parse_export(&mut self) -> Result<StmtKind, CompileError> {
+        self.bump()?; // export
+        if self.eat(&TokenKind::Default)? {
+            if matches!(self.cur.kind, TokenKind::Function) {
+                let f = self.parse_function(false, false, false)?;
+                return Ok(StmtKind::Export(ExportKind::DefaultFn(f)));
+            }
+            if let TokenKind::Ident(s) = &self.cur.kind
+                && s == "async"
+                && self.peek_starts_function()
+            {
+                self.bump()?;
+                let f = self.parse_function(false, false, true)?;
+                return Ok(StmtKind::Export(ExportKind::DefaultFn(f)));
+            }
+            let expr = self.parse_assign_expr(true)?;
+            self.eat_semi()?;
+            return Ok(StmtKind::Export(ExportKind::DefaultExpr(expr)));
+        }
+        if self.eat(&TokenKind::Star)? {
+            self.expect_ctx_kw("from")?;
+            let source = self.parse_string_lit_utf8()?;
+            self.eat_semi()?;
+            return Ok(StmtKind::Export(ExportKind::AllFrom(source)));
+        }
+        if self.eat(&TokenKind::LBrace)? {
+            let mut specifiers = Vec::new();
+            while !matches!(self.cur.kind, TokenKind::RBrace | TokenKind::Eof) {
+                let local = self.parse_prop_name()?;
+                let exported = if let TokenKind::Ident(s) = &self.cur.kind
+                    && s == "as"
+                {
+                    self.bump()?;
+                    self.parse_prop_name()?
+                } else {
+                    local.clone()
+                };
+                specifiers.push((local, exported));
+                if !self.eat(&TokenKind::Comma)? {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::RBrace)?;
+            let source = if let TokenKind::Ident(s) = &self.cur.kind
+                && s == "from"
+            {
+                self.bump()?;
+                Some(self.parse_string_lit_utf8()?)
+            } else {
+                None
+            };
+            self.eat_semi()?;
+            return Ok(StmtKind::Export(ExportKind::Named {
+                decl: None,
+                specifiers,
+                source,
+            }));
+        }
+        let decl = self.parse_stmt()?;
+        Ok(StmtKind::Export(ExportKind::Named {
+            decl: Some(Box::new(decl)),
+            specifiers: Vec::new(),
+            source: None,
+        }))
+    }
+
     fn parse_function(
         &mut self,
         require_name: bool,
         is_method: bool,
+        is_async: bool,
     ) -> Result<Function, CompileError> {
         let start = self.cur.span;
         if !is_method {
             self.expect(&TokenKind::Function)?;
         }
+        let is_generator = !is_method && self.eat(&TokenKind::Star)?;
         let name = if let TokenKind::Ident(_) = &self.cur.kind {
             if let TokenKind::Ident(s) = self.bump()?.kind {
                 Some(s)
@@ -714,7 +912,19 @@ impl<'a> Parser<'a> {
         let saved_loop = core::mem::take(&mut self.in_loop);
         let saved_switch = core::mem::take(&mut self.in_switch);
         self.in_function += 1;
+        if is_generator {
+            self.in_generator += 1;
+        }
+        if is_async {
+            self.in_async += 1;
+        }
         let body = self.parse_block();
+        if is_generator {
+            self.in_generator -= 1;
+        }
+        if is_async {
+            self.in_async -= 1;
+        }
         self.in_function -= 1;
         self.in_loop = saved_loop;
         self.in_switch = saved_switch;
@@ -726,6 +936,8 @@ impl<'a> Parser<'a> {
             body,
             is_arrow: false,
             is_expr_body: false,
+            is_generator,
+            is_async,
             strict,
             span: start.merge(self.cur.span),
         })
@@ -799,7 +1011,7 @@ impl<'a> Parser<'a> {
             let key = self.parse_prop_key()?;
             let is_constructor =
                 !is_static && matches!(&key, PropKey::Ident(n) if n == "constructor");
-            let mut func = self.parse_function(false, true)?;
+            let mut func = self.parse_function(false, true, false)?;
             func.strict = true;
             methods.push(ClassMethod {
                 key,
@@ -890,9 +1102,22 @@ impl<'a> Parser<'a> {
         params: Vec<Param>,
         allow_in: bool,
     ) -> Result<Expr, CompileError> {
+        self.parse_arrow_body_async(start, params, allow_in, false)
+    }
+
+    fn parse_arrow_body_async(
+        &mut self,
+        start: Span,
+        params: Vec<Param>,
+        allow_in: bool,
+        is_async: bool,
+    ) -> Result<Expr, CompileError> {
         let saved_loop = core::mem::take(&mut self.in_loop);
         let saved_switch = core::mem::take(&mut self.in_switch);
         self.in_function += 1;
+        if is_async {
+            self.in_async += 1;
+        }
         let result = if matches!(self.cur.kind, TokenKind::LBrace) {
             self.parse_block().map(|b| (b, false))
         } else {
@@ -907,6 +1132,9 @@ impl<'a> Parser<'a> {
                 )
             })
         };
+        if is_async {
+            self.in_async -= 1;
+        }
         self.in_function -= 1;
         self.in_loop = saved_loop;
         self.in_switch = saved_switch;
@@ -920,6 +1148,8 @@ impl<'a> Parser<'a> {
                 body,
                 is_arrow: true,
                 is_expr_body,
+                is_generator: false,
+                is_async,
                 strict,
                 span: start.merge(self.cur.span),
             })),
@@ -928,6 +1158,41 @@ impl<'a> Parser<'a> {
 
     fn parse_cond_expr(&mut self, allow_in: bool) -> Result<Expr, CompileError> {
         let start = self.cur.span;
+        if self.in_generator > 0
+            && let TokenKind::Ident(s) = &self.cur.kind
+            && s == "yield"
+        {
+            self.bump()?;
+            if self.cur.had_newline_before
+                || matches!(
+                    self.cur.kind,
+                    TokenKind::Semi
+                        | TokenKind::RBrace
+                        | TokenKind::RParen
+                        | TokenKind::RBracket
+                        | TokenKind::Comma
+                        | TokenKind::Colon
+                        | TokenKind::Eof
+                )
+            {
+                return Ok(Expr {
+                    span: start.merge(self.cur.span),
+                    kind: ExprKind::Yield {
+                        value: None,
+                        delegate: false,
+                    },
+                });
+            }
+            let delegate = self.eat(&TokenKind::Star)?;
+            let arg = self.parse_assign_expr(allow_in)?;
+            return Ok(Expr {
+                span: start.merge(arg.span),
+                kind: ExprKind::Yield {
+                    value: Some(Box::new(arg)),
+                    delegate,
+                },
+            });
+        }
         let cond = self.parse_binary_expr(0, allow_in)?;
         if self.eat(&TokenKind::Question)? {
             let then_expr = self.parse_assign_expr(true)?;
@@ -1012,6 +1277,17 @@ impl<'a> Parser<'a> {
 
     fn parse_unary_expr(&mut self) -> Result<Expr, CompileError> {
         let start = self.cur.span;
+        if self.in_async > 0
+            && let TokenKind::Ident(s) = &self.cur.kind
+            && s == "await"
+        {
+            self.bump()?;
+            let arg = self.parse_unary_expr()?;
+            return Ok(Expr {
+                span: start.merge(arg.span),
+                kind: ExprKind::Await(Box::new(arg)),
+            });
+        }
         let unary = match self.cur.kind {
             TokenKind::Minus => Some(UnaryOp::Neg),
             TokenKind::Plus => Some(UnaryOp::Pos),
@@ -1280,6 +1556,47 @@ impl<'a> Parser<'a> {
                 }
                 ExprKind::Template { quasis, exprs }
             }
+            TokenKind::Ident(s) if s == "async" => {
+                self.bump()?;
+                if matches!(self.cur.kind, TokenKind::Function) {
+                    let f = self.parse_function(false, false, true)?;
+                    ExprKind::Function(Box::new(f))
+                } else if matches!(self.cur.kind, TokenKind::LParen) {
+                    self.bump()?;
+                    if matches!(self.cur.kind, TokenKind::RParen) {
+                        self.bump()?;
+                        self.expect(&TokenKind::Arrow)?;
+                        return self.parse_arrow_body_async(start, Vec::new(), true, true);
+                    }
+                    let inner = self.parse_expr(true)?;
+                    self.expect(&TokenKind::RParen)?;
+                    self.expect(&TokenKind::Arrow)?;
+                    let params = expr_to_arrow_params(inner)?;
+                    return self.parse_arrow_body_async(start, params, true, true);
+                } else if let TokenKind::Ident(param_name) = self.cur.kind.clone() {
+                    let pspan = self.cur.span;
+                    self.bump()?;
+                    if matches!(self.cur.kind, TokenKind::Arrow) && !self.cur.had_newline_before {
+                        self.bump()?;
+                        let param = Param {
+                            pattern: Pattern {
+                                kind: PatternKind::Ident(param_name),
+                                span: pspan,
+                            },
+                            default: None,
+                            is_rest: false,
+                            span: pspan,
+                        };
+                        return self.parse_arrow_body_async(start, vec![param], true, true);
+                    }
+                    return Err(CompileError::syntax(
+                        start,
+                        "se esperaba '=>' tras parámetro de función async",
+                    ));
+                } else {
+                    ExprKind::Ident(String::from("async"))
+                }
+            }
             TokenKind::Ident(_) => {
                 if let TokenKind::Ident(s) = self.bump()?.kind {
                     ExprKind::Ident(s)
@@ -1360,7 +1677,7 @@ impl<'a> Parser<'a> {
                             ) {
                             accessor_kind = if kw == "get" { 1 } else { 2 };
                             let acc_key = self.parse_prop_key()?;
-                            let f = self.parse_function(false, true)?;
+                            let f = self.parse_function(false, true, false)?;
                             (
                                 acc_key,
                                 Expr {
@@ -1372,7 +1689,7 @@ impl<'a> Parser<'a> {
                         } else if self.eat(&TokenKind::Colon)? {
                             (key, self.parse_assign_expr(true)?, false)
                         } else if matches!(self.cur.kind, TokenKind::LParen) {
-                            let f = self.parse_function(false, true)?;
+                            let f = self.parse_function(false, true, false)?;
                             (
                                 key,
                                 Expr {
@@ -1414,7 +1731,7 @@ impl<'a> Parser<'a> {
                 ExprKind::Object(props)
             }
             TokenKind::Function => {
-                let f = self.parse_function(false, false)?;
+                let f = self.parse_function(false, false, false)?;
                 ExprKind::Function(Box::new(f))
             }
             TokenKind::Class => {

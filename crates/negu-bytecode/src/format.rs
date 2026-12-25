@@ -10,7 +10,7 @@ use crate::checksum::crc64_xz_with_zero_range;
 
 pub const NBC_MAGIC: [u8; 4] = *b"NEGU";
 pub const NBC_MAJOR: u16 = 1;
-pub const NBC_MINOR: u16 = 1;
+pub const NBC_MINOR: u16 = 2;
 pub const SUPPORTED_FEATURES: u64 = 0;
 
 pub const HEADER_SIZE: usize = 34;
@@ -31,6 +31,8 @@ pub mod fn_flags {
     pub const CONSTRUCTOR: u16 = 1 << 3;
     pub const HAS_REST: u16 = 1 << 4;
     pub const USES_ARGS: u16 = 1 << 5;
+    pub const GENERATOR: u16 = 1 << 6;
+    pub const ASYNC: u16 = 1 << 7;
 }
 
 /// Identificadores de sección del contenedor `.nbc`.
@@ -137,6 +139,19 @@ pub struct DebugEntry {
     pub col: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModuleImport {
+    pub module_atom: u32,
+    pub export_atom: u32,
+    pub local_atom: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModuleExport {
+    pub export_atom: u32,
+    pub local_atom: u32,
+}
+
 /// Módulo `.nbc` completo en memoria (aún sin verificar cuando se construye
 /// directamente; solo `VerifiedModule` puede pasarse a `negu-vm`).
 #[derive(Clone, Debug)]
@@ -149,6 +164,8 @@ pub struct Module {
     pub upvalues: Vec<UpvalueDesc>,
     pub code: Vec<u8>,
     pub exceptions: Vec<ExceptionHandler>,
+    pub imports: Vec<ModuleImport>,
+    pub exports: Vec<ModuleExport>,
     pub debug: Vec<DebugEntry>,
 }
 
@@ -282,13 +299,34 @@ pub fn encode(module: &Module) -> Result<Vec<u8>, EncodeError> {
         exc_sec.push(0); // flags reservado
     }
 
+    let mut mods_sec = Vec::new();
+    if !module.imports.is_empty() || !module.exports.is_empty() {
+        push_u32(
+            &mut mods_sec,
+            u32::try_from(module.imports.len()).map_err(|_| EncodeError::TooLarge)?,
+        );
+        for imp in &module.imports {
+            push_u32(&mut mods_sec, imp.module_atom);
+            push_u32(&mut mods_sec, imp.export_atom);
+            push_u32(&mut mods_sec, imp.local_atom);
+        }
+        push_u32(
+            &mut mods_sec,
+            u32::try_from(module.exports.len()).map_err(|_| EncodeError::TooLarge)?,
+        );
+        for exp in &module.exports {
+            push_u32(&mut mods_sec, exp.export_atom);
+            push_u32(&mut mods_sec, exp.local_atom);
+        }
+    }
+
     let mut sections: Vec<(SectionKind, Vec<u8>)> = Vec::with_capacity(7);
     sections.push((SectionKind::Atoms, atoms_sec));
     sections.push((SectionKind::Constants, consts_sec));
     sections.push((SectionKind::Functions, funcs_sec));
     sections.push((SectionKind::Code, module.code.clone()));
     sections.push((SectionKind::Exceptions, exc_sec));
-    sections.push((SectionKind::Modules, Vec::new()));
+    sections.push((SectionKind::Modules, mods_sec));
 
     if !module.debug.is_empty() {
         let mut dbg_sec = Vec::new();

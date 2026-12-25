@@ -11,5 +11,9 @@ workspace = true
 name = "negu"
 path = "src/main.rs"
 
+[features]
+default = []
+intl = ["negu-engine/intl"]
+
 [dependencies]
 negu-engine = { path = "../negu-engine" }

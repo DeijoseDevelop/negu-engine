@@ -732,6 +732,92 @@ pub fn bootstrap_layer2(
     }
     heap.set_property(global_obj, a_re, Value::from_object(re_ctor), intrinsics)?;
 
+    // `Promise` (`ADR-0023`)
+    let a_prom = atoms.intern_str("Promise");
+    let prom_ctor = heap.alloc_function(
+        Some(function_proto),
+        a_prom,
+        1,
+        FunctionTarget::Native(native::PROMISE_CTOR),
+        Vec::new(),
+        intrinsics,
+    )?;
+    heap.set_property(
+        prom_ctor,
+        a_proto,
+        Value::from_object(intrinsics.promise_proto),
+        intrinsics,
+    )?;
+    heap.set_property(
+        intrinsics.promise_proto,
+        a_ctor,
+        Value::from_object(prom_ctor),
+        intrinsics,
+    )?;
+    for (name, id, arity) in [
+        ("resolve", native::PROMISE_RESOLVE, 1),
+        ("reject", native::PROMISE_REJECT, 1),
+        ("all", native::PROMISE_ALL, 1),
+        ("race", native::PROMISE_RACE, 1),
+        ("allSettled", native::PROMISE_ALL_SETTLED, 1),
+        ("any", native::PROMISE_ANY, 1),
+    ] {
+        def_native(heap, atoms, intrinsics, prom_ctor, name, id, arity)?;
+    }
+    for (name, id, arity) in [
+        ("then", native::PROMISE_THEN, 2),
+        ("catch", native::PROMISE_CATCH, 1),
+        ("finally", native::PROMISE_FINALLY, 1),
+    ] {
+        def_native(
+            heap,
+            atoms,
+            intrinsics,
+            intrinsics.promise_proto,
+            name,
+            id,
+            arity,
+        )?;
+    }
+    heap.set_property(
+        global_obj,
+        a_prom,
+        Value::from_object(prom_ctor),
+        intrinsics,
+    )?;
+
+    // `Generator.prototype` (`ADR-0023`)
+    for (name, id, arity) in [
+        ("next", native::GEN_NEXT, 1),
+        ("return", native::GEN_RETURN, 1),
+        ("throw", native::GEN_THROW, 1),
+    ] {
+        def_native(
+            heap,
+            atoms,
+            intrinsics,
+            intrinsics.generator_proto,
+            name,
+            id,
+            arity,
+        )?;
+    }
+    let a_iter = atoms.intern_symbol(sym::ITERATOR);
+    let self_iter_fn = heap.alloc_function(
+        Some(function_proto),
+        a_iter,
+        0,
+        FunctionTarget::Native(native::GEN_SELF_ITER),
+        Vec::new(),
+        intrinsics,
+    )?;
+    heap.set_property(
+        intrinsics.generator_proto,
+        a_iter,
+        Value::from_object(self_iter_fn),
+        intrinsics,
+    )?;
+
     // Silencia warning de import si `SymbolId` no se menciona directamente.
     let _: SymbolId = sym::ITERATOR;
 

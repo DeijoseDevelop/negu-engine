@@ -7,6 +7,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+intl = ["negu-builtins/intl"]
+
 [dependencies]
 negu-builtins = { path = "../negu-builtins" }
 negu-bytecode = { path = "../negu-bytecode" }

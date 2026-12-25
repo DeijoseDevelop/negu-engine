@@ -71,7 +71,31 @@ pub enum StmtKind {
         label: String,
         body: Box<Stmt>,
     },
+    Import {
+        specifiers: Vec<ImportSpec>,
+        source: String,
+    },
+    Export(ExportKind),
     Debugger,
+}
+
+#[derive(Clone, Debug)]
+pub enum ImportSpec {
+    Default(String),
+    Named { imported: String, local: String },
+    Namespace(String),
+}
+
+#[derive(Clone, Debug)]
+pub enum ExportKind {
+    Named {
+        decl: Option<Box<Stmt>>,
+        specifiers: Vec<(String, String)>,
+        source: Option<String>,
+    },
+    DefaultExpr(Expr),
+    DefaultFn(Function),
+    AllFrom(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,6 +148,8 @@ pub struct Function {
     pub body: Vec<Stmt>,
     pub is_arrow: bool,
     pub is_expr_body: bool,
+    pub is_generator: bool,
+    pub is_async: bool,
     pub strict: bool,
     pub span: Span,
 }
@@ -360,5 +386,10 @@ pub enum ExprKind {
         left: Box<Expr>,
         right: Box<Expr>,
     },
+    Yield {
+        value: Option<Box<Expr>>,
+        delegate: bool,
+    },
+    Await(Box<Expr>),
     Sequence(Vec<Expr>),
 }

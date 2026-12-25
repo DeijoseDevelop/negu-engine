@@ -25,6 +25,8 @@ fn wrap_nbc(code: Vec<u8>, atoms: Vec<AtomEntry>, frame_size: u16) -> Vec<u8> {
         upvalues: vec![],
         code,
         exceptions: vec![],
+        imports: vec![],
+        exports: vec![],
         debug: vec![],
     })
     .unwrap()

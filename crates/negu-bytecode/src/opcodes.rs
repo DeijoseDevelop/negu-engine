@@ -103,6 +103,10 @@ pub mod op {
     pub const SET_PROTO: u8 = 0x66;
     pub const TYPEOF_GLOBAL: u8 = 0x67;
     pub const NEW_REGEXP: u8 = 0x68;
+    pub const YIELD: u8 = 0x69;
+    pub const AWAIT: u8 = 0x6A;
+    pub const EXPORT_BINDING: u8 = 0x6B;
+    pub const IMPORT_BINDING: u8 = 0x6C;
 
     /// Prefijo que ensancha operandos `r8 -> r16` y `u16 -> u32` en la
     /// instrucción inmediatamente siguiente (estilo V8 Ignition).
@@ -281,6 +285,10 @@ pub const fn spec(opcode: u8) -> Option<OpSpec> {
         op::CALL_SPREAD => ("CALL_SPREAD", REG_REG),
         op::CONSTRUCT_SPREAD => ("CONSTRUCT_SPREAD", REG_REG),
         op::NEW_REGEXP => ("NEW_REGEXP", ATOM_ATOM),
+        op::YIELD => ("YIELD", NONE),
+        op::AWAIT => ("AWAIT", NONE),
+        op::EXPORT_BINDING => ("EXPORT_BINDING", ATOM),
+        op::IMPORT_BINDING => ("IMPORT_BINDING", ATOM_ATOM),
 
         _ => return None,
     };

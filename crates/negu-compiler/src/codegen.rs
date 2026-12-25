@@ -13,8 +13,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use negu_bytecode::{
-    AtomEntry, Constant, DebugEntry, ExceptionHandler, FunctionDesc, HandlerKind, Module, NO_ATOM,
-    NO_PARENT_FN, UpvalueDesc, encode, fn_flags, op,
+    AtomEntry, Constant, DebugEntry, ExceptionHandler, FunctionDesc, HandlerKind, Module,
+    ModuleExport, ModuleImport, NO_ATOM, NO_PARENT_FN, UpvalueDesc, encode, fn_flags, op,
 };
 
 use crate::ast::*;
@@ -392,7 +392,114 @@ pub fn compile_script_to_nbc(
     analysis: ScopeAnalysis,
     opts: CompileOptions,
 ) -> Result<Vec<u8>, CompileError> {
+    compile_inner(source, script, analysis, opts, false)
+}
+
+pub fn compile_module_to_nbc(
+    source: &str,
+    script: &Script,
+    analysis: ScopeAnalysis,
+    opts: CompileOptions,
+) -> Result<Vec<u8>, CompileError> {
+    compile_inner(source, script, analysis, opts, true)
+}
+
+fn collect_module_meta(
+    stmts: &[Stmt],
+    exported_locals: &mut BTreeMap<String, Vec<String>>,
+    extra_captured: &mut BTreeSet<String>,
+) {
+    for s in stmts {
+        match &s.kind {
+            StmtKind::Import { specifiers, .. } => {
+                for sp in specifiers {
+                    match sp {
+                        ImportSpec::Default(n)
+                        | ImportSpec::Named { local: n, .. }
+                        | ImportSpec::Namespace(n) => {
+                            extra_captured.insert(n.clone());
+                        }
+                    }
+                }
+            }
+            StmtKind::Export(exp) => match exp {
+                ExportKind::Named {
+                    decl: Some(d),
+                    source: None,
+                    ..
+                } => match &d.kind {
+                    StmtKind::VarDecl { decls, .. } => {
+                        for decl in decls {
+                            let mut names = BTreeSet::new();
+                            hir::collect_pattern_names(&decl.pattern, &mut names);
+                            for n in names {
+                                extra_captured.insert(n.clone());
+                                exported_locals.entry(n.clone()).or_default().push(n);
+                            }
+                        }
+                    }
+                    StmtKind::FunctionDecl(f) => {
+                        if let Some(n) = &f.name {
+                            extra_captured.insert(n.clone());
+                            exported_locals
+                                .entry(n.clone())
+                                .or_default()
+                                .push(n.clone());
+                        }
+                    }
+                    StmtKind::ClassDecl(c) => {
+                        if let Some(n) = &c.name {
+                            extra_captured.insert(n.clone());
+                            exported_locals
+                                .entry(n.clone())
+                                .or_default()
+                                .push(n.clone());
+                        }
+                    }
+                    _ => {}
+                },
+                ExportKind::Named {
+                    decl: None,
+                    specifiers,
+                    source: None,
+                } => {
+                    for (local, exported) in specifiers {
+                        extra_captured.insert(local.clone());
+                        exported_locals
+                            .entry(local.clone())
+                            .or_default()
+                            .push(exported.clone());
+                    }
+                }
+                ExportKind::DefaultFn(f) => {
+                    if let Some(n) = &f.name {
+                        extra_captured.insert(n.clone());
+                        exported_locals
+                            .entry(n.clone())
+                            .or_default()
+                            .push(String::from("default"));
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+}
+
+fn compile_inner(
+    source: &str,
+    script: &Script,
+    analysis: ScopeAnalysis,
+    opts: CompileOptions,
+    is_module: bool,
+) -> Result<Vec<u8>, CompileError> {
     let lines = LineIndex::new(source);
+    let mut exported_locals: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut root_cap = analysis.fn_captured.first().cloned().unwrap_or_default();
+    if is_module {
+        collect_module_meta(&script.body, &mut exported_locals, &mut root_cap);
+    }
     let mut compiler = Compiler {
         atoms: AtomPool::new(),
         consts: ConstPool::new(),
@@ -400,16 +507,22 @@ pub fn compile_script_to_nbc(
         fn_order: analysis.fn_captured,
         next_fn_cursor: 1,
         lines: if opts.emit_debug { Some(lines) } else { None },
+        imports: Vec::new(),
+        exports: Vec::new(),
+        exported_locals,
     };
 
-    let root_cap = compiler.fn_order.first().cloned().unwrap_or_default();
     compiler.fns.push(FnBuilder::new(
         NO_ATOM,
         0,
-        if script.strict { fn_flags::STRICT } else { 0 },
+        if script.strict || is_module {
+            fn_flags::STRICT
+        } else {
+            0
+        },
         None,
-        true,
-        script.strict,
+        !is_module,
+        script.strict || is_module,
         root_cap,
     ));
 
@@ -417,6 +530,15 @@ pub fn compile_script_to_nbc(
     compiler.fns[0].script_result_reg = Some(res_reg);
     compiler.fns[0].emit_op(op::LD_UNDEF);
     compiler.fns[0].emit_reg_op(op::STA, res_reg);
+
+    if is_module {
+        // Primero resolvemos y enlazamos todas las importaciones (hoisting ESM).
+        for s in &script.body {
+            if let StmtKind::Import { specifiers, source } = &s.kind {
+                compiler.emit_import_stmt(0, specifiers, source)?;
+            }
+        }
+    }
 
     compiler.emit_script_or_fn_body(0, &script.body, true)?;
     let r = compiler.fns[0].script_result_reg.unwrap_or(0);
@@ -476,6 +598,8 @@ pub fn compile_script_to_nbc(
         upvalues,
         code,
         exceptions,
+        imports: compiler.imports,
+        exports: compiler.exports,
         debug,
     };
 
@@ -490,6 +614,9 @@ struct Compiler {
     fn_order: Vec<BTreeSet<String>>,
     next_fn_cursor: usize,
     lines: Option<LineIndex>,
+    imports: Vec<ModuleImport>,
+    exports: Vec<ModuleExport>,
+    exported_locals: BTreeMap<String, Vec<String>>,
 }
 
 impl Compiler {
@@ -669,7 +796,91 @@ impl Compiler {
                 scope.consts.insert(name.to_string());
             }
         }
+        if fn_idx == 0
+            && let Binding::Cell(cell_r) = binding
+            && let Some(export_names) = self.exported_locals.get(name).cloned()
+        {
+            for ename in export_names {
+                let ea = self.atoms.intern_str(&ename)?;
+                let la = self.atoms.intern_str(name)?;
+                self.exports.push(ModuleExport {
+                    export_atom: ea,
+                    local_atom: la,
+                });
+                self.fns[0].emit_reg_op(op::LDA, cell_r);
+                self.fns[0].emit_u16_idx_op(op::EXPORT_BINDING, ea);
+            }
+        }
         Ok(binding)
+    }
+
+    fn emit_import_stmt(
+        &mut self,
+        fn_idx: usize,
+        specifiers: &[ImportSpec],
+        source: &str,
+    ) -> Result<(), CompileError> {
+        let mod_atom = self.atoms.intern_str(source)?;
+        if specifiers.is_empty() {
+            let star_atom = self.atoms.intern_str("")?;
+            self.imports.push(ModuleImport {
+                module_atom: mod_atom,
+                export_atom: NO_ATOM,
+                local_atom: NO_ATOM,
+            });
+            self.fns[fn_idx].emit_atom_atom(op::IMPORT_BINDING, mod_atom, star_atom);
+            return Ok(());
+        }
+        for sp in specifiers {
+            match sp {
+                ImportSpec::Default(local) => {
+                    let exp_atom = self.atoms.intern_str("default")?;
+                    let loc_atom = self.atoms.intern_str(local)?;
+                    self.imports.push(ModuleImport {
+                        module_atom: mod_atom,
+                        export_atom: exp_atom,
+                        local_atom: loc_atom,
+                    });
+                    let r = self.fns[fn_idx].alloc_reg()?;
+                    self.fns[fn_idx].emit_atom_atom(op::IMPORT_BINDING, mod_atom, exp_atom);
+                    self.fns[fn_idx].emit_reg_op(op::STA, r);
+                    if let Some(scope) = self.fns[fn_idx].scopes.last_mut() {
+                        scope.bindings.insert(local.clone(), Binding::Cell(r));
+                    }
+                }
+                ImportSpec::Named { imported, local } => {
+                    let exp_atom = self.atoms.intern_str(imported)?;
+                    let loc_atom = self.atoms.intern_str(local)?;
+                    self.imports.push(ModuleImport {
+                        module_atom: mod_atom,
+                        export_atom: exp_atom,
+                        local_atom: loc_atom,
+                    });
+                    let r = self.fns[fn_idx].alloc_reg()?;
+                    self.fns[fn_idx].emit_atom_atom(op::IMPORT_BINDING, mod_atom, exp_atom);
+                    self.fns[fn_idx].emit_reg_op(op::STA, r);
+                    if let Some(scope) = self.fns[fn_idx].scopes.last_mut() {
+                        scope.bindings.insert(local.clone(), Binding::Cell(r));
+                    }
+                }
+                ImportSpec::Namespace(local) => {
+                    let exp_atom = self.atoms.intern_str("*")?;
+                    let loc_atom = self.atoms.intern_str(local)?;
+                    self.imports.push(ModuleImport {
+                        module_atom: mod_atom,
+                        export_atom: exp_atom,
+                        local_atom: loc_atom,
+                    });
+                    let r = self.fns[fn_idx].alloc_reg()?;
+                    self.fns[fn_idx].emit_atom_atom(op::IMPORT_BINDING, mod_atom, exp_atom);
+                    self.fns[fn_idx].emit_reg_op(op::STA, r);
+                    if let Some(scope) = self.fns[fn_idx].scopes.last_mut() {
+                        scope.bindings.insert(local.clone(), Binding::Local(r));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn init_binding(&mut self, fn_idx: usize, name: &str, binding: Binding) {
@@ -733,6 +944,12 @@ impl Compiler {
         }
         if func.is_arrow {
             flags |= fn_flags::ARROW;
+        }
+        if func.is_generator {
+            flags |= fn_flags::GENERATOR;
+        }
+        if func.is_async {
+            flags |= fn_flags::ASYNC;
         }
         let has_rest = func.params.iter().any(|p| p.is_rest);
         if has_rest {
@@ -962,7 +1179,80 @@ impl Compiler {
     ) -> Result<(), CompileError> {
         self.record_debug(fn_idx, stmt.span);
         match &stmt.kind {
-            StmtKind::Empty | StmtKind::Debugger => {}
+            StmtKind::Empty | StmtKind::Debugger | StmtKind::Import { .. } => {}
+            StmtKind::Export(exp) => match exp {
+                ExportKind::Named { decl: Some(d), .. } => self.emit_stmt(fn_idx, d, false)?,
+                ExportKind::Named {
+                    decl: None,
+                    specifiers,
+                    source: Some(src),
+                } => {
+                    let mod_atom = self.atoms.intern_str(src)?;
+                    for (local, exported) in specifiers {
+                        let exp_a = self.atoms.intern_str(exported)?;
+                        let loc_a = self.atoms.intern_str(local)?;
+                        self.imports.push(ModuleImport {
+                            module_atom: mod_atom,
+                            export_atom: loc_a,
+                            local_atom: NO_ATOM,
+                        });
+                        self.exports.push(ModuleExport {
+                            export_atom: exp_a,
+                            local_atom: loc_a,
+                        });
+                        self.fns[fn_idx].emit_atom_atom(op::IMPORT_BINDING, mod_atom, loc_a);
+                        self.fns[fn_idx].emit_u16_idx_op(op::EXPORT_BINDING, exp_a);
+                    }
+                }
+                ExportKind::Named {
+                    decl: None,
+                    source: None,
+                    ..
+                } => {}
+                ExportKind::AllFrom(src) => {
+                    let mod_atom = self.atoms.intern_str(src)?;
+                    let star_a = self.atoms.intern_str("*")?;
+                    self.imports.push(ModuleImport {
+                        module_atom: mod_atom,
+                        export_atom: star_a,
+                        local_atom: NO_ATOM,
+                    });
+                    self.fns[fn_idx].emit_atom_atom(op::IMPORT_BINDING, mod_atom, star_a);
+                    self.fns[fn_idx].emit_u16_idx_op(op::EXPORT_BINDING, star_a);
+                }
+                ExportKind::DefaultExpr(e) => {
+                    self.emit_expr(fn_idx, e)?;
+                    let r = self.fns[fn_idx].alloc_reg()?;
+                    self.fns[fn_idx].emit_reg_op(op::MAKE_CELL, r);
+                    let da = self.atoms.intern_str("default")?;
+                    self.exports.push(ModuleExport {
+                        export_atom: da,
+                        local_atom: da,
+                    });
+                    self.fns[fn_idx].emit_reg_op(op::LDA, r);
+                    self.fns[fn_idx].emit_u16_idx_op(op::EXPORT_BINDING, da);
+                }
+                ExportKind::DefaultFn(f) => {
+                    if let Some(name) = &f.name {
+                        let b = self.declare_var(fn_idx, name, VarKind::Let)?;
+                        let child = self.compile_function(fn_idx, f, 0)?;
+                        self.fns[fn_idx].emit_u16_idx_op(op::MAKE_CLOSURE, child as u32);
+                        self.init_binding(fn_idx, name, b);
+                    } else {
+                        let child = self.compile_function(fn_idx, f, 0)?;
+                        self.fns[fn_idx].emit_u16_idx_op(op::MAKE_CLOSURE, child as u32);
+                        let r = self.fns[fn_idx].alloc_reg()?;
+                        self.fns[fn_idx].emit_reg_op(op::MAKE_CELL, r);
+                        let da = self.atoms.intern_str("default")?;
+                        self.exports.push(ModuleExport {
+                            export_atom: da,
+                            local_atom: da,
+                        });
+                        self.fns[fn_idx].emit_reg_op(op::LDA, r);
+                        self.fns[fn_idx].emit_u16_idx_op(op::EXPORT_BINDING, da);
+                    }
+                }
+            },
             StmtKind::Block(stmts) => {
                 self.fns[fn_idx].push_scope();
                 for s in stmts {
@@ -1432,6 +1722,8 @@ impl Compiler {
                 body: Vec::new(),
                 is_arrow: false,
                 is_expr_body: false,
+                is_generator: false,
+                is_async: false,
                 strict: true,
                 span: c.span,
             };
@@ -1520,6 +1812,40 @@ impl Compiler {
                 let pat_atom = self.atoms.intern_utf16(&pattern.0)?;
                 let flags_atom = self.atoms.intern_str(flags)?;
                 self.fns[fn_idx].emit_atom_atom(op::NEW_REGEXP, pat_atom, flags_atom);
+            }
+            ExprKind::Yield { value, delegate } => {
+                if *delegate {
+                    if let Some(e) = value {
+                        self.emit_expr(fn_idx, e)?;
+                    } else {
+                        self.fns[fn_idx].emit_op(op::LD_UNDEF);
+                    }
+                    let iter_r = self.fns[fn_idx].alloc_reg()?;
+                    let val_r = self.fns[fn_idx].alloc_reg()?;
+                    self.fns[fn_idx].emit_reg_op(op::FOR_OF_INIT, iter_r);
+                    let loop_start = self.fns[fn_idx].pc();
+                    self.fns[fn_idx].emit_reg_reg(op::FOR_OF_NEXT, iter_r, val_r);
+                    let exit_jmp = self.fns[fn_idx].emit_jump(op::JMP_FALSE);
+                    self.fns[fn_idx].emit_reg_op(op::LDA, val_r);
+                    self.fns[fn_idx].emit_op(op::YIELD);
+                    let back = self.fns[fn_idx].emit_jump(op::JMP);
+                    self.fns[fn_idx].patch_jump(back, loop_start);
+                    let end = self.fns[fn_idx].pc();
+                    self.fns[fn_idx].patch_jump(exit_jmp, end);
+                    self.fns[fn_idx].emit_op(op::LD_UNDEF);
+                    self.fns[fn_idx].free_to(iter_r);
+                } else {
+                    if let Some(e) = value {
+                        self.emit_expr(fn_idx, e)?;
+                    } else {
+                        self.fns[fn_idx].emit_op(op::LD_UNDEF);
+                    }
+                    self.fns[fn_idx].emit_op(op::YIELD);
+                }
+            }
+            ExprKind::Await(e) => {
+                self.emit_expr(fn_idx, e)?;
+                self.fns[fn_idx].emit_op(op::AWAIT);
             }
             ExprKind::Ident(name) => self.emit_load_binding(fn_idx, name)?,
             ExprKind::Array(elems) => {

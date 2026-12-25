@@ -23,6 +23,13 @@ pub use negu_vm::{
 #[cfg(feature = "compiler")]
 pub use negu_compiler::CompileOptions;
 
+/// Cargador de módulos ES inyectado por el host (`AGENTS.md` §1 y §3.1).
+/// El núcleo jamás accede directamente al sistema de archivos ni a la red.
+pub trait ModuleLoader {
+    fn resolve(&mut self, specifier: &str, referrer: Option<&str>) -> Result<String, Error>;
+    fn load(&mut self, resolved_id: &str) -> Result<String, Error>;
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     SyntaxError(String),
@@ -252,6 +259,72 @@ impl Engine {
         self.run_module(ctx, module)
     }
 
+    /// Compila código fuente de módulo ES (`import`/`export`) a `.nbc` v1.2.
+    #[cfg(feature = "compiler")]
+    pub fn compile_module_to_nbc(&self, source: &str) -> Result<Vec<u8>, Error> {
+        negu_compiler::compile_module_to_nbc(source, CompileOptions { emit_debug: true })
+            .map_err(|e| Error::SyntaxError(e.to_string()))
+    }
+
+    /// Resuelve, compila, verifica y ejecuta un grafo de módulos ES usando el
+    /// `ModuleLoader` explícito del host (sin acceso al sistema de archivos en el núcleo).
+    #[cfg(feature = "compiler")]
+    pub fn eval_module(
+        &self,
+        ctx: &mut VmContext,
+        entry_id: &str,
+        loader: &mut dyn ModuleLoader,
+    ) -> Result<Value, Error> {
+        let mut visiting = alloc::collections::BTreeSet::new();
+        self.load_and_exec_module(ctx, entry_id, loader, &mut visiting)
+    }
+
+    #[cfg(feature = "compiler")]
+    fn load_and_exec_module(
+        &self,
+        ctx: &mut VmContext,
+        resolved_id: &str,
+        loader: &mut dyn ModuleLoader,
+        visiting: &mut alloc::collections::BTreeSet<String>,
+    ) -> Result<Value, Error> {
+        if ctx.module_cache.contains_key(resolved_id) || visiting.contains(resolved_id) {
+            return Ok(Value::UNDEFINED);
+        }
+        visiting.insert(String::from(resolved_id));
+        let source = loader.load(resolved_id)?;
+        let nbc = self.compile_module_to_nbc(&source)?;
+        let verified = self.load_nbc(&nbc)?;
+        // Reescribimos `module_atom` -> resolved_id en la caché vía mapa de átomos en `ctx`.
+        let deps: Vec<(String, String)> = verified
+            .imports()
+            .iter()
+            .map(|imp| {
+                let spec = match &verified.atoms()[imp.module_atom as usize] {
+                    negu_bytecode::AtomEntry::Latin1(b) => {
+                        b.iter().map(|&c| c as char).collect::<String>()
+                    }
+                    negu_bytecode::AtomEntry::Utf16(u) => String::from_utf16_lossy(u),
+                };
+                let target = loader.resolve(&spec, Some(resolved_id))?;
+                Ok((spec, target))
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        for (spec, dep_id) in deps {
+            let _ = self.load_and_exec_module(ctx, &dep_id, loader, visiting)?;
+            if let Some(&dep_mod_id) = ctx.module_cache.get(&dep_id) {
+                ctx.module_cache.insert(spec, dep_mod_id);
+            }
+        }
+        visiting.remove(resolved_id);
+        negu_vm::execute_named_module(
+            ctx,
+            String::from(resolved_id),
+            verified,
+            self.instruction_budget,
+        )
+        .map_err(Error::from)
+    }
+
     /// Invoca una función JS o nativa dentro de un `VmContext`.
     pub fn call_function(
         &self,
@@ -329,6 +402,8 @@ mod tests {
             upvalues: alloc::vec![],
             code,
             exceptions: alloc::vec![],
+            imports: alloc::vec![],
+            exports: alloc::vec![],
             debug: alloc::vec![],
         })
         .unwrap();

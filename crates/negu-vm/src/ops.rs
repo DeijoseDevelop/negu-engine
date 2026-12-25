@@ -119,6 +119,8 @@ pub fn to_string_lossy(heap: &Heap, v: Value) -> String {
             ObjectKind::WeakSet(_) => String::from("[object WeakSet]"),
             ObjectKind::ArrayBuffer(_) => String::from("[object ArrayBuffer]"),
             ObjectKind::DataView { .. } => String::from("[object DataView]"),
+            ObjectKind::Promise { .. } => String::from("[object Promise]"),
+            ObjectKind::Generator(_) => String::from("[object Generator]"),
             ObjectKind::TypedArray { kind, .. } => {
                 let mut s = String::from("[object ");
                 s.push_str(kind.name());

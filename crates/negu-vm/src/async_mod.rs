@@ -1,0 +1,1763 @@
+//! `Promise`, `Generator`/`async`/`await`, iteradores `[Symbol.iterator]`,
+//! módulos ES con live bindings (`UpvalueCell`) y despacho opcional de `Intl`
+//! (`ADR-0023`). `#![no_std]` + `alloc`, cero `unsafe`.
+
+extern crate alloc;
+
+use alloc::rc::Rc;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use negu_builtins::layer2::sym;
+use negu_builtins::native;
+use negu_gc::{
+    FunctionTarget, GeneratorData, GeneratorState, HostFnId, NativeFnId, ObjectKind,
+    PromiseReaction, PromiseState,
+};
+use negu_runtime::{AtomId, JsErrorKind, ObjectHandle, PropertyAttrs, Value};
+
+use crate::frame::{CallFrame, IterState};
+use crate::{Job, Runner, VmContext, VmError, ops};
+
+macro_rules! roots {
+    ($s:expr) => {
+        crate::frame::VmRoots {
+            intrinsics: &$s.ctx.intrinsics,
+            extra: &$s.ctx.roots,
+            jobs: &$s.ctx.jobs,
+            regs: &$s.regs,
+            frames: &$s.frames,
+            acc: $s.acc,
+            temp: $s.temp,
+            iter_stack: &$s.iter_stack,
+        }
+    };
+}
+
+macro_rules! ctx_roots {
+    ($ctx:expr) => {
+        crate::frame::ContextRoots {
+            intrinsics: &$ctx.intrinsics,
+            extra: &$ctx.roots,
+            jobs: &$ctx.jobs,
+        }
+    };
+}
+
+macro_rules! snap {
+    ($s:expr) => {
+        RunnerSnapshot {
+            regs: &$s.regs,
+            frames: &$s.frames,
+            acc: $s.acc,
+            temp: $s.temp,
+            iter_stack: &$s.iter_stack,
+        }
+    };
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct RunnerSnapshot<'a> {
+    regs: &'a [Value],
+    frames: &'a [CallFrame],
+    acc: Value,
+    temp: Value,
+    iter_stack: &'a [IterState],
+}
+
+struct CombinedRoots<'a> {
+    intrinsics: &'a negu_builtins::Intrinsics,
+    extra: &'a negu_gc::RootStack,
+    jobs: &'a alloc::collections::VecDeque<Job>,
+    runner: Option<RunnerSnapshot<'a>>,
+}
+
+impl negu_gc::TraceRoots for CombinedRoots<'_> {
+    fn trace(&self, tracer: &mut negu_gc::Tracer<'_>) {
+        if let Some(r) = self.runner {
+            crate::frame::VmRoots {
+                intrinsics: self.intrinsics,
+                extra: self.extra,
+                jobs: self.jobs,
+                regs: r.regs,
+                frames: r.frames,
+                acc: r.acc,
+                temp: r.temp,
+                iter_stack: r.iter_stack,
+            }
+            .trace(tracer);
+        } else {
+            crate::frame::ContextRoots {
+                intrinsics: self.intrinsics,
+                extra: self.extra,
+                jobs: self.jobs,
+            }
+            .trace(tracer);
+        }
+    }
+}
+
+fn push_host_fn(
+    ctx: &mut VmContext,
+    name: &str,
+    arity: u8,
+    upvalues: Vec<Value>,
+    runner: Option<&RunnerSnapshot<'_>>,
+    cb: crate::HostCallback,
+) -> Result<Value, VmError> {
+    let scope = ctx.roots.open_scope();
+    for &u in &upvalues {
+        ctx.roots.push(u);
+    }
+    let res = (|| {
+        let id = u16::try_from(ctx.host_fns.len()).map_err(|_| VmError::OutOfMemory)?;
+        ctx.host_fns.push(cb);
+        let atom = ctx.atoms.intern_str(name);
+        let roots = CombinedRoots {
+            intrinsics: &ctx.intrinsics,
+            extra: &ctx.roots,
+            jobs: &ctx.jobs,
+            runner: runner.copied(),
+        };
+        let f = ctx.heap.alloc_function(
+            Some(ctx.intrinsics.function_proto),
+            atom,
+            arity,
+            FunctionTarget::Host(HostFnId(id)),
+            upvalues,
+            &roots,
+        )?;
+        Ok(Value::from_object(f))
+    })();
+    ctx.roots.close_scope(scope);
+    res
+}
+
+fn make_iter_result(
+    ctx: &mut VmContext,
+    value: Value,
+    done: bool,
+    runner: Option<&RunnerSnapshot<'_>>,
+) -> Result<Value, VmError> {
+    let scope = ctx.roots.open_scope();
+    ctx.roots.push(value);
+    let res = (|| {
+        let obj = {
+            let roots = CombinedRoots {
+                intrinsics: &ctx.intrinsics,
+                extra: &ctx.roots,
+                jobs: &ctx.jobs,
+                runner: runner.copied(),
+            };
+            ctx.heap
+                .alloc_ordinary(Some(ctx.intrinsics.object_proto), &roots)?
+        };
+        ctx.roots.push(Value::from_object(obj));
+        let a_val = ctx.atoms.intern_str("value");
+        let a_done = ctx.atoms.intern_str("done");
+        let roots = CombinedRoots {
+            intrinsics: &ctx.intrinsics,
+            extra: &ctx.roots,
+            jobs: &ctx.jobs,
+            runner: runner.copied(),
+        };
+        ctx.heap.set_property(obj, a_val, value, &roots)?;
+        ctx.heap
+            .set_property(obj, a_done, Value::from_bool(done), &roots)?;
+        Ok(Value::from_object(obj))
+    })();
+    ctx.roots.close_scope(scope);
+    res
+}
+
+fn enqueue_reaction_job(
+    ctx: &mut VmContext,
+    reaction: PromiseReaction,
+    settled_state: PromiseState,
+    settled_val: Value,
+    runner: Option<&RunnerSnapshot<'_>>,
+) -> Result<(), VmError> {
+    let handler = match settled_state {
+        PromiseState::Fulfilled => reaction.on_fulfilled,
+        PromiseState::Rejected => reaction.on_rejected,
+        PromiseState::Pending => None,
+    };
+    let child = reaction.child;
+    let mut upvalues = vec![Value::from_object(child), settled_val];
+    if let Some(h) = handler {
+        upvalues.push(h);
+    }
+    let job_fn = push_host_fn(
+        ctx,
+        "promiseJob",
+        0,
+        upvalues,
+        runner,
+        Rc::new(move |ctx: &mut VmContext, _this, _args| {
+            let (out_val, is_reject) = match handler {
+                Some(cb) => {
+                    match crate::call_function(ctx, cb, Value::UNDEFINED, &[settled_val], 500_000) {
+                        Ok(v) => (v, false),
+                        Err(VmError::UncaughtException { name, message, .. }) => {
+                            let kind = match name.as_str() {
+                                "TypeError" => JsErrorKind::TypeError,
+                                "RangeError" => JsErrorKind::RangeError,
+                                "SyntaxError" => JsErrorKind::SyntaxError,
+                                "ReferenceError" => JsErrorKind::ReferenceError,
+                                _ => JsErrorKind::Error,
+                            };
+                            let eo = negu_builtins::error::create(
+                                &mut ctx.heap,
+                                &ctx.atoms,
+                                &ctx.intrinsics,
+                                kind,
+                                &message,
+                                &ctx_roots!(ctx),
+                            )
+                            .map_err(|_| VmError::OutOfMemory)?;
+                            (Value::from_object(eo), true)
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                None => (settled_val, settled_state == PromiseState::Rejected),
+            };
+            let scope = ctx.roots.open_scope();
+            ctx.roots.push(out_val);
+            ctx.roots.push(Value::from_object(child));
+            let res = if is_reject {
+                settle_promise_in_ctx(ctx, child, PromiseState::Rejected, out_val, None)
+            } else {
+                resolve_promise_in_ctx(ctx, child, out_val, None)
+            };
+            ctx.roots.close_scope(scope);
+            res?;
+            Ok(Value::UNDEFINED)
+        }),
+    )?;
+    if ctx.jobs.len() >= ctx.max_jobs {
+        return Err(VmError::JobQueueFull);
+    }
+    ctx.jobs.push_back(Job {
+        callee: job_fn,
+        this_val: Value::UNDEFINED,
+        args: Vec::new(),
+    });
+    Ok(())
+}
+
+pub(crate) fn settle_promise_in_ctx(
+    ctx: &mut VmContext,
+    promise: ObjectHandle,
+    target_state: PromiseState,
+    val: Value,
+    runner: Option<&RunnerSnapshot<'_>>,
+) -> Result<(), VmError> {
+    let reactions = {
+        let ObjectKind::Promise {
+            state,
+            result,
+            reactions,
+        } = &mut ctx.heap.get_object_mut(promise)?.kind
+        else {
+            return Ok(());
+        };
+        if *state != PromiseState::Pending {
+            return Ok(());
+        }
+        *state = target_state;
+        *result = val;
+        core::mem::take(reactions)
+    };
+    let scope = ctx.roots.open_scope();
+    ctx.roots.push(val);
+    for r in &reactions {
+        ctx.roots.push(Value::from_object(r.child));
+        if let Some(f) = r.on_fulfilled {
+            ctx.roots.push(f);
+        }
+        if let Some(rj) = r.on_rejected {
+            ctx.roots.push(rj);
+        }
+    }
+    let res = (|| {
+        for r in reactions {
+            enqueue_reaction_job(ctx, r, target_state, val, runner)?;
+        }
+        Ok(())
+    })();
+    ctx.roots.close_scope(scope);
+    res
+}
+
+pub(crate) fn resolve_promise_in_ctx(
+    ctx: &mut VmContext,
+    promise: ObjectHandle,
+    val: Value,
+    runner: Option<&RunnerSnapshot<'_>>,
+) -> Result<(), VmError> {
+    if let Some(oh) = val.as_object()
+        && oh != promise
+        && let Ok(ObjectKind::Promise {
+            state,
+            result,
+            reactions,
+        }) = ctx.heap.get_object_mut(oh).map(|o| &mut o.kind)
+    {
+        let st = *state;
+        let res = *result;
+        if st == PromiseState::Pending {
+            reactions.push(PromiseReaction {
+                on_fulfilled: None,
+                on_rejected: None,
+                child: promise,
+            });
+            return Ok(());
+        }
+        return settle_promise_in_ctx(ctx, promise, st, res, runner);
+    }
+    settle_promise_in_ctx(ctx, promise, PromiseState::Fulfilled, val, runner)
+}
+
+fn attach_then_in_ctx(
+    ctx: &mut VmContext,
+    promise: ObjectHandle,
+    on_fulfilled: Option<Value>,
+    on_rejected: Option<Value>,
+    runner: Option<&RunnerSnapshot<'_>>,
+) -> Result<ObjectHandle, VmError> {
+    let scope = ctx.roots.open_scope();
+    ctx.roots.push(Value::from_object(promise));
+    if let Some(f) = on_fulfilled {
+        ctx.roots.push(f);
+    }
+    if let Some(r) = on_rejected {
+        ctx.roots.push(r);
+    }
+    let res = (|| {
+        let child = {
+            let roots = CombinedRoots {
+                intrinsics: &ctx.intrinsics,
+                extra: &ctx.roots,
+                jobs: &ctx.jobs,
+                runner: runner.copied(),
+            };
+            ctx.heap
+                .alloc_promise(Some(ctx.intrinsics.promise_proto), &roots)?
+        };
+        ctx.roots.push(Value::from_object(child));
+        let reaction = PromiseReaction {
+            on_fulfilled,
+            on_rejected,
+            child,
+        };
+        let settled = {
+            let ObjectKind::Promise {
+                state,
+                result,
+                reactions,
+            } = &mut ctx.heap.get_object_mut(promise)?.kind
+            else {
+                return Err(VmError::TypeError);
+            };
+            if *state == PromiseState::Pending {
+                reactions.push(reaction);
+                None
+            } else {
+                Some((*state, *result))
+            }
+        };
+        if let Some((st, val)) = settled {
+            enqueue_reaction_job(ctx, reaction, st, val, runner)?;
+        }
+        Ok(child)
+    })();
+    ctx.roots.close_scope(scope);
+    res
+}
+
+fn is_callable(ctx: &VmContext, v: Value) -> bool {
+    v.as_object()
+        .and_then(|o| ctx.heap.get_object(o).ok())
+        .is_some_and(|o| {
+            matches!(
+                o.kind,
+                ObjectKind::Function(_) | ObjectKind::BoundFunction { .. }
+            )
+        })
+}
+
+fn make_resolve_reject(
+    ctx: &mut VmContext,
+    promise: ObjectHandle,
+    runner: Option<&RunnerSnapshot<'_>>,
+) -> Result<(Value, Value), VmError> {
+    let scope = ctx.roots.open_scope();
+    ctx.roots.push(Value::from_object(promise));
+    let res = (|| {
+        let resolve_fn = push_host_fn(
+            ctx,
+            "resolve",
+            1,
+            vec![Value::from_object(promise)],
+            runner,
+            Rc::new(move |ctx: &mut VmContext, _this, args| {
+                let v = args.first().copied().unwrap_or(Value::UNDEFINED);
+                resolve_promise_in_ctx(ctx, promise, v, None)?;
+                Ok(Value::UNDEFINED)
+            }),
+        )?;
+        ctx.roots.push(resolve_fn);
+        let reject_fn = push_host_fn(
+            ctx,
+            "reject",
+            1,
+            vec![Value::from_object(promise)],
+            runner,
+            Rc::new(move |ctx: &mut VmContext, _this, args| {
+                let v = args.first().copied().unwrap_or(Value::UNDEFINED);
+                settle_promise_in_ctx(ctx, promise, PromiseState::Rejected, v, None)?;
+                Ok(Value::UNDEFINED)
+            }),
+        )?;
+        Ok((resolve_fn, reject_fn))
+    })();
+    ctx.roots.close_scope(scope);
+    res
+}
+
+fn snapshot_iters(iters: &[IterState]) -> Vec<(u8, Vec<Value>, usize)> {
+    iters
+        .iter()
+        .map(|it| match it {
+            IterState::Keys { keys, idx } => (0, keys.clone(), *idx),
+            IterState::Values { items, idx } => (1, items.clone(), *idx),
+            IterState::Array { obj, idx } => (2, vec![Value::from_object(*obj)], *idx),
+            IterState::String { str_h, idx } => (3, vec![Value::from_string(*str_h)], *idx),
+            IterState::Custom { iter_obj, next_fn } => {
+                (4, vec![Value::from_object(*iter_obj), *next_fn], 0)
+            }
+        })
+        .collect()
+}
+
+fn restore_iters(snaps: &[(u8, Vec<Value>, usize)]) -> Vec<IterState> {
+    snaps
+        .iter()
+        .filter_map(|(tag, vals, idx)| match *tag {
+            0 => Some(IterState::Keys {
+                keys: vals.clone(),
+                idx: *idx,
+            }),
+            1 => Some(IterState::Values {
+                items: vals.clone(),
+                idx: *idx,
+            }),
+            2 => vals
+                .first()
+                .and_then(|v| v.as_object())
+                .map(|obj| IterState::Array { obj, idx: *idx }),
+            3 => vals
+                .first()
+                .and_then(|v| v.as_string())
+                .map(|str_h| IterState::String { str_h, idx: *idx }),
+            4 => {
+                let iter_obj = vals.first().and_then(|v| v.as_object())?;
+                let next_fn = vals.get(1).copied()?;
+                Some(IterState::Custom { iter_obj, next_fn })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+impl Runner<'_> {
+    #[inline(never)]
+    pub(crate) fn start_generator_or_async(
+        &mut self,
+        fn_obj: ObjectHandle,
+        module_id: u32,
+        fn_idx: u32,
+        this_val: Value,
+        args: &[Value],
+        is_async: bool,
+    ) -> Result<Value, VmError> {
+        let (frame_size, arity) = {
+            let fd = &self.ctx.modules[module_id as usize].module.functions()[fn_idx as usize];
+            (fd.frame_size as usize, fd.arity as usize)
+        };
+        let mut regs = vec![Value::UNDEFINED; frame_size];
+        for (i, slot) in regs.iter_mut().enumerate().take(arity.min(frame_size)) {
+            if let Some(&a) = args.get(i) {
+                *slot = a;
+            }
+        }
+        let async_promise = if is_async {
+            Some(
+                self.ctx
+                    .heap
+                    .alloc_promise(Some(self.ctx.intrinsics.promise_proto), &roots!(self))?,
+            )
+        } else {
+            None
+        };
+        let gen_data = GeneratorData {
+            state: GeneratorState::SuspendedStart,
+            module_id,
+            fn_idx,
+            pc: 0,
+            closure: Some(fn_obj),
+            this_val,
+            regs,
+            args: Some(args.to_vec()),
+            saved_iters: Vec::new(),
+            async_promise,
+        };
+        let gen_h = self.ctx.heap.alloc_generator(
+            Some(self.ctx.intrinsics.generator_proto),
+            gen_data,
+            &roots!(self),
+        )?;
+        if let Some(promise_h) = async_promise {
+            self.drive_async(gen_h, Value::UNDEFINED, false)?;
+            Ok(Value::from_object(promise_h))
+        } else {
+            Ok(Value::from_object(gen_h))
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn drive_async(
+        &mut self,
+        gen_h: ObjectHandle,
+        sent: Value,
+        is_throw: bool,
+    ) -> Result<(), VmError> {
+        let promise_h = match &self.ctx.heap.get_object(gen_h)?.kind {
+            ObjectKind::Generator(g) => g.async_promise,
+            _ => None,
+        };
+        let Some(promise_h) = promise_h else {
+            return Ok(());
+        };
+        let scope = self.ctx.roots.open_scope();
+        self.ctx.roots.push(Value::from_object(gen_h));
+        self.ctx.roots.push(Value::from_object(promise_h));
+        let res = (|| {
+            let step_res = self.resume_generator_raw(gen_h, sent, is_throw);
+            match step_res {
+                Ok((val, true)) => {
+                    let s = snap!(self);
+                    resolve_promise_in_ctx(self.ctx, promise_h, val, Some(&s))?;
+                }
+                Ok((awaited, false)) => {
+                    self.ctx.roots.push(awaited);
+                    let p_obj = if let Some(oh) = awaited.as_object()
+                        && matches!(
+                            self.ctx.heap.get_object(oh)?.kind,
+                            ObjectKind::Promise { .. }
+                        ) {
+                        oh
+                    } else {
+                        let p = self.ctx.heap.alloc_promise(
+                            Some(self.ctx.intrinsics.promise_proto),
+                            &roots!(self),
+                        )?;
+                        self.ctx.roots.push(Value::from_object(p));
+                        let s = snap!(self);
+                        resolve_promise_in_ctx(self.ctx, p, awaited, Some(&s))?;
+                        p
+                    };
+                    self.ctx.roots.push(Value::from_object(p_obj));
+                    let s = snap!(self);
+                    let ok_cb = push_host_fn(
+                        self.ctx,
+                        "asyncResumeOk",
+                        1,
+                        vec![Value::from_object(gen_h)],
+                        Some(&s),
+                        Rc::new(move |ctx: &mut VmContext, _this, args| {
+                            let v = args.first().copied().unwrap_or(Value::UNDEFINED);
+                            let mut runner = Runner {
+                                ctx,
+                                budget: 500_000,
+                                regs: Vec::new(),
+                                frames: Vec::new(),
+                                iter_stack: Vec::new(),
+                                acc: Value::UNDEFINED,
+                                temp: Value::UNDEFINED,
+                            };
+                            runner.drive_async(gen_h, v, false)?;
+                            Ok(Value::UNDEFINED)
+                        }),
+                    )?;
+                    self.ctx.roots.push(ok_cb);
+                    let s = snap!(self);
+                    let err_cb = push_host_fn(
+                        self.ctx,
+                        "asyncResumeErr",
+                        1,
+                        vec![Value::from_object(gen_h)],
+                        Some(&s),
+                        Rc::new(move |ctx: &mut VmContext, _this, args| {
+                            let v = args.first().copied().unwrap_or(Value::UNDEFINED);
+                            let mut runner = Runner {
+                                ctx,
+                                budget: 500_000,
+                                regs: Vec::new(),
+                                frames: Vec::new(),
+                                iter_stack: Vec::new(),
+                                acc: Value::UNDEFINED,
+                                temp: Value::UNDEFINED,
+                            };
+                            runner.drive_async(gen_h, v, true)?;
+                            Ok(Value::UNDEFINED)
+                        }),
+                    )?;
+                    self.ctx.roots.push(err_cb);
+                    let s = snap!(self);
+                    let _ =
+                        attach_then_in_ctx(self.ctx, p_obj, Some(ok_cb), Some(err_cb), Some(&s))?;
+                }
+                Err(VmError::UncaughtException { name, message, .. }) => {
+                    let kind = match name.as_str() {
+                        "TypeError" => JsErrorKind::TypeError,
+                        "RangeError" => JsErrorKind::RangeError,
+                        "SyntaxError" => JsErrorKind::SyntaxError,
+                        "ReferenceError" => JsErrorKind::ReferenceError,
+                        _ => JsErrorKind::Error,
+                    };
+                    let eo = negu_builtins::error::create(
+                        &mut self.ctx.heap,
+                        &self.ctx.atoms,
+                        &self.ctx.intrinsics,
+                        kind,
+                        &message,
+                        &roots!(self),
+                    )
+                    .map_err(|_| VmError::OutOfMemory)?;
+                    self.ctx.roots.push(Value::from_object(eo));
+                    let s = snap!(self);
+                    settle_promise_in_ctx(
+                        self.ctx,
+                        promise_h,
+                        PromiseState::Rejected,
+                        Value::from_object(eo),
+                        Some(&s),
+                    )?;
+                }
+                Err(e) => return Err(e),
+            }
+            Ok(())
+        })();
+        self.ctx.roots.close_scope(scope);
+        res
+    }
+
+    #[inline(never)]
+    fn resume_generator_raw(
+        &mut self,
+        gen_h: ObjectHandle,
+        sent: Value,
+        is_throw: bool,
+    ) -> Result<(Value, bool), VmError> {
+        let mut g = match &mut self.ctx.heap.get_object_mut(gen_h)?.kind {
+            ObjectKind::Generator(gd) => gd.clone(),
+            _ => return Err(VmError::TypeError),
+        };
+        if g.state == GeneratorState::Completed {
+            return Ok((Value::UNDEFINED, true));
+        }
+        let was_yield = g.state == GeneratorState::SuspendedYield;
+        if let ObjectKind::Generator(gd) = &mut self.ctx.heap.get_object_mut(gen_h)?.kind {
+            gd.state = GeneratorState::Executing;
+        }
+        let saved_regs = core::mem::take(&mut self.regs);
+        let saved_iters = core::mem::take(&mut self.iter_stack);
+        let saved_acc = self.acc;
+        let stop_depth = self.frames.len();
+        let frame_size = g.regs.len();
+        self.regs = core::mem::take(&mut g.regs);
+        self.iter_stack = restore_iters(&g.saved_iters);
+        self.acc = if was_yield { sent } else { Value::UNDEFINED };
+        self.frames.push(CallFrame {
+            module_id: g.module_id,
+            fn_idx: g.fn_idx,
+            pc: g.pc,
+            reg_base: 0,
+            frame_size,
+            closure: g.closure,
+            this_val: g.this_val,
+            construct_obj: None,
+            generator_obj: Some(gen_h),
+            pending: None,
+            args: g.args.take(),
+        });
+        let run_res = if is_throw && was_yield {
+            match self.unwind(sent, stop_depth) {
+                Ok(true) => self.run_until_depth(stop_depth),
+                Ok(false) => Err(VmError::TypeError),
+                Err(e) => Err(e),
+            }
+        } else {
+            self.run_until_depth(stop_depth)
+        };
+        let done = match &self.ctx.heap.get_object(gen_h)?.kind {
+            ObjectKind::Generator(gd) => gd.state != GeneratorState::SuspendedYield,
+            _ => true,
+        };
+        if done && let ObjectKind::Generator(gd) = &mut self.ctx.heap.get_object_mut(gen_h)?.kind {
+            gd.state = GeneratorState::Completed;
+            gd.regs.clear();
+            gd.saved_iters.clear();
+        }
+        self.regs = saved_regs;
+        self.iter_stack = saved_iters;
+        self.acc = saved_acc;
+        run_res.map(|v| (v, done))
+    }
+
+    #[inline(never)]
+    pub(crate) fn suspend_current_generator(
+        &mut self,
+        top: usize,
+        pc: usize,
+        yielded: Value,
+        stop_depth: usize,
+    ) -> Result<bool, VmError> {
+        let Some(gen_h) = self.frames[top].generator_obj else {
+            return Err(VmError::TypeError);
+        };
+        let popped = self.frames.pop().ok_or(VmError::InvalidBytecode)?;
+        let regs_slice = self.regs.split_off(popped.reg_base);
+        let iter_snaps = snapshot_iters(&self.iter_stack);
+        self.iter_stack.clear();
+        if let ObjectKind::Generator(gd) = &mut self.ctx.heap.get_object_mut(gen_h)?.kind {
+            gd.state = GeneratorState::SuspendedYield;
+            gd.pc = pc;
+            gd.regs = regs_slice;
+            gd.args = popped.args;
+            gd.saved_iters = iter_snaps;
+        }
+        self.acc = yielded;
+        Ok(self.frames.len() == stop_depth)
+    }
+
+    pub(crate) fn try_custom_iter(&mut self, val: Value) -> Result<Option<IterState>, VmError> {
+        let Some(oh) = val.as_object() else {
+            return Ok(None);
+        };
+        let a_iter = self.ctx.atoms.intern_symbol(sym::ITERATOR);
+        let iter_method = self.ctx.heap.get_property(oh, a_iter)?;
+        if iter_method.is_undefined() || iter_method.is_null() {
+            return Ok(None);
+        }
+        let iter_v = self.invoke_callback(iter_method, val, &[])?;
+        let Some(iter_obj) = iter_v.as_object() else {
+            return Ok(None);
+        };
+        let a_next = self.ctx.atoms.intern_str("next");
+        let next_fn = self.ctx.heap.get_property(iter_obj, a_next)?;
+        if !is_callable(self.ctx, next_fn) {
+            return Ok(None);
+        }
+        Ok(Some(IterState::Custom { iter_obj, next_fn }))
+    }
+
+    pub(crate) fn step_custom_iter(
+        &mut self,
+        iter_obj: ObjectHandle,
+        next_fn: Value,
+    ) -> Result<Option<Value>, VmError> {
+        let res = self.invoke_callback(next_fn, Value::from_object(iter_obj), &[])?;
+        let Some(ro) = res.as_object() else {
+            return Ok(None);
+        };
+        let a_done = self.ctx.atoms.intern_str("done");
+        let a_val = self.ctx.atoms.intern_str("value");
+        let done = ops::to_boolean(&self.ctx.heap, self.ctx.heap.get_property(ro, a_done)?);
+        if done {
+            Ok(None)
+        } else {
+            Ok(Some(self.ctx.heap.get_property(ro, a_val)?))
+        }
+    }
+
+    pub(crate) fn export_binding(&mut self, mod_id: u32, export_atom: AtomId, cell: Value) {
+        let is_star = self
+            .ctx
+            .atoms
+            .get_utf8_lossy(export_atom)
+            .is_some_and(|s| s == "*");
+        if is_star {
+            let star_target = self.ctx.last_star_import.take();
+            let default_atom = self.ctx.atoms.intern_str("default");
+            if let Some((ns_h, src_mod_id)) = star_target
+                && cell.as_object() == Some(ns_h)
+            {
+                let entries: Vec<(AtomId, Value)> = self
+                    .ctx
+                    .module_exports
+                    .get(src_mod_id as usize)
+                    .map(|m| {
+                        m.iter()
+                            .filter(|&(&k, _)| k != default_atom)
+                            .map(|(&k, &v)| (k, v))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if let Some(table) = self.ctx.module_exports.get_mut(mod_id as usize) {
+                    for (k, v) in entries {
+                        table.entry(k).or_insert(v);
+                    }
+                }
+                return;
+            }
+            if let Some(oh) = cell.as_object() {
+                let keys: Vec<AtomId> = self
+                    .ctx
+                    .heap
+                    .own_property_names(oh)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|&k| k != default_atom)
+                    .collect();
+                for k in keys {
+                    if let Ok(v) = self.ctx.heap.get_property(oh, k) {
+                        self.ctx.roots.push(v);
+                        if let Some(table) = self.ctx.module_exports.get_mut(mod_id as usize) {
+                            table.entry(k).or_insert(v);
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        self.ctx.roots.push(cell);
+        if let Some(table) = self.ctx.module_exports.get_mut(mod_id as usize) {
+            table.insert(export_atom, cell);
+        }
+    }
+
+    pub(crate) fn import_binding(
+        &mut self,
+        spec_atom: AtomId,
+        export_atom: AtomId,
+    ) -> Result<Value, VmError> {
+        let spec = self.ctx.atoms.get_utf8_lossy(spec_atom).unwrap_or_default();
+        let Some(&target_mod_id) = self.ctx.module_cache.get(&spec) else {
+            return Ok(Value::UNDEFINED);
+        };
+        let export_name = self
+            .ctx
+            .atoms
+            .get_utf8_lossy(export_atom)
+            .unwrap_or_default();
+        if export_name.is_empty() {
+            return Ok(Value::UNDEFINED);
+        }
+        if export_name == "*" {
+            let scope = self.ctx.roots.open_scope();
+            let res = (|| {
+                let ns = self
+                    .ctx
+                    .heap
+                    .alloc_ordinary(Some(self.ctx.intrinsics.object_proto), &roots!(self))?;
+                self.ctx.roots.push(Value::from_object(ns));
+                let entries: Vec<(AtomId, Value)> = self
+                    .ctx
+                    .module_exports
+                    .get(target_mod_id as usize)
+                    .map(|m| m.iter().map(|(&k, &v)| (k, v)).collect())
+                    .unwrap_or_default();
+                for (k_atom, cell_val) in entries {
+                    let s = snap!(self);
+                    let getter = push_host_fn(
+                        self.ctx,
+                        "nsGet",
+                        0,
+                        vec![cell_val],
+                        Some(&s),
+                        Rc::new(move |ctx: &mut VmContext, _this, _args| {
+                            if let Some(ch) = cell_val.as_object()
+                                && matches!(ctx.heap.get_object(ch)?.kind, ObjectKind::Upvalue(_))
+                            {
+                                return Ok(ctx.heap.get_upvalue(ch)?);
+                            }
+                            Ok(cell_val)
+                        }),
+                    )?;
+                    self.ctx.roots.push(getter);
+                    let acc = self
+                        .ctx
+                        .heap
+                        .alloc_accessor(Some(getter), None, &roots!(self))?;
+                    self.ctx.roots.push(Value::from_object(acc));
+                    let attrs = PropertyAttrs(
+                        PropertyAttrs::ENUMERABLE
+                            | PropertyAttrs::CONFIGURABLE
+                            | PropertyAttrs::ACCESSOR,
+                    );
+                    let _ = self.ctx.heap.define_property(
+                        ns,
+                        k_atom,
+                        Value::from_object(acc),
+                        attrs,
+                        &roots!(self),
+                    )?;
+                }
+                self.ctx.last_star_import = Some((ns, target_mod_id));
+                Ok(Value::from_object(ns))
+            })();
+            self.ctx.roots.close_scope(scope);
+            return res;
+        }
+        Ok(self
+            .ctx
+            .module_exports
+            .get(target_mod_id as usize)
+            .and_then(|m| m.get(&export_atom).copied())
+            .unwrap_or(Value::UNDEFINED))
+    }
+
+    pub(crate) fn call_native_async_intl(
+        &mut self,
+        id: NativeFnId,
+        this_val: Value,
+        args: &[Value],
+        stop_depth: usize,
+    ) -> Option<Result<Value, VmError>> {
+        let arg0 = args.first().copied().unwrap_or(Value::UNDEFINED);
+        let arg1 = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+        let res = match id {
+            native::PROMISE_CTOR => self.promise_ctor(arg0, stop_depth),
+            native::PROMISE_RESOLVE => self.promise_resolve_static(arg0),
+            native::PROMISE_REJECT => self.promise_reject_static(arg0),
+            native::PROMISE_ALL => self.promise_combinator(arg0, 0),
+            native::PROMISE_RACE => self.promise_combinator(arg0, 1),
+            native::PROMISE_ALL_SETTLED => self.promise_combinator(arg0, 2),
+            native::PROMISE_ANY => self.promise_combinator(arg0, 3),
+            native::PROMISE_THEN => self.promise_then(this_val, arg0, arg1),
+            native::PROMISE_CATCH => self.promise_then(this_val, Value::UNDEFINED, arg0),
+            native::PROMISE_FINALLY => self.promise_finally(this_val, arg0),
+
+            native::GEN_NEXT => {
+                let Some(gh) = this_val.as_object() else {
+                    return Some(Err(VmError::TypeError));
+                };
+                self.resume_generator_raw(gh, arg0, false)
+                    .and_then(|(v, done)| {
+                        let s = snap!(self);
+                        make_iter_result(self.ctx, v, done, Some(&s))
+                    })
+            }
+            native::GEN_RETURN => {
+                let Some(gh) = this_val.as_object() else {
+                    return Some(Err(VmError::TypeError));
+                };
+                if let Ok(ObjectKind::Generator(gd)) =
+                    self.ctx.heap.get_object_mut(gh).map(|o| &mut o.kind)
+                {
+                    gd.state = GeneratorState::Completed;
+                }
+                let s = snap!(self);
+                make_iter_result(self.ctx, arg0, true, Some(&s))
+            }
+            native::GEN_THROW => {
+                let Some(gh) = this_val.as_object() else {
+                    return Some(Err(VmError::TypeError));
+                };
+                self.resume_generator_raw(gh, arg0, true)
+                    .and_then(|(v, done)| {
+                        let s = snap!(self);
+                        make_iter_result(self.ctx, v, done, Some(&s))
+                    })
+            }
+            native::GEN_SELF_ITER => Ok(this_val),
+
+            #[cfg(feature = "intl")]
+            native::INTL_GET_CANONICAL_LOCALES => self.intl_canonical_locales(arg0, stop_depth),
+            #[cfg(feature = "intl")]
+            native::INTL_LOCALE_CTOR => self.intl_locale_ctor(arg0, stop_depth),
+            #[cfg(feature = "intl")]
+            native::INTL_LOCALE_TO_STRING => self.intl_locale_to_string(this_val),
+            #[cfg(feature = "intl")]
+            native::INTL_NUMBER_FORMAT_CTOR => self.intl_nf_ctor(arg0, arg1),
+            #[cfg(feature = "intl")]
+            native::INTL_NF_FORMAT => self.intl_nf_format(this_val, arg0),
+            #[cfg(feature = "intl")]
+            native::INTL_COLLATOR_CTOR => self.intl_collator_ctor(arg0, arg1),
+            #[cfg(feature = "intl")]
+            native::INTL_COLLATOR_COMPARE => self.intl_collator_compare(this_val, arg0, arg1),
+            #[cfg(feature = "intl")]
+            native::INTL_PLURAL_RULES_CTOR => self.intl_pr_ctor(arg0, arg1),
+            #[cfg(feature = "intl")]
+            native::INTL_PR_SELECT => self.intl_pr_select(this_val, arg0),
+            #[cfg(feature = "intl")]
+            native::INTL_RESOLVED_OPTIONS => self.intl_resolved_options(this_val),
+            _ => return None,
+        };
+        Some(res)
+    }
+
+    fn promise_ctor(&mut self, executor: Value, stop_depth: usize) -> Result<Value, VmError> {
+        if !is_callable(self.ctx, executor) {
+            self.throw_new_error(
+                JsErrorKind::TypeError,
+                "Promise requiere una función ejecutora",
+                stop_depth,
+            )?;
+            return Ok(Value::UNDEFINED);
+        }
+        let scope = self.ctx.roots.open_scope();
+        let res = (|| {
+            let promise = self
+                .ctx
+                .heap
+                .alloc_promise(Some(self.ctx.intrinsics.promise_proto), &roots!(self))?;
+            self.ctx.roots.push(Value::from_object(promise));
+            let s = snap!(self);
+            let (resolve_fn, reject_fn) = make_resolve_reject(self.ctx, promise, Some(&s))?;
+            self.ctx.roots.push(resolve_fn);
+            self.ctx.roots.push(reject_fn);
+            match self.invoke_callback(executor, Value::UNDEFINED, &[resolve_fn, reject_fn]) {
+                Ok(_) => {}
+                Err(VmError::UncaughtException { name, message, .. }) => {
+                    let kind = match name.as_str() {
+                        "TypeError" => JsErrorKind::TypeError,
+                        "RangeError" => JsErrorKind::RangeError,
+                        "SyntaxError" => JsErrorKind::SyntaxError,
+                        "ReferenceError" => JsErrorKind::ReferenceError,
+                        _ => JsErrorKind::Error,
+                    };
+                    let eo = negu_builtins::error::create(
+                        &mut self.ctx.heap,
+                        &self.ctx.atoms,
+                        &self.ctx.intrinsics,
+                        kind,
+                        &message,
+                        &roots!(self),
+                    )
+                    .map_err(|_| VmError::OutOfMemory)?;
+                    self.ctx.roots.push(Value::from_object(eo));
+                    let s = snap!(self);
+                    settle_promise_in_ctx(
+                        self.ctx,
+                        promise,
+                        PromiseState::Rejected,
+                        Value::from_object(eo),
+                        Some(&s),
+                    )?;
+                }
+                Err(e) => return Err(e),
+            }
+            Ok(Value::from_object(promise))
+        })();
+        self.ctx.roots.close_scope(scope);
+        res
+    }
+
+    fn promise_resolve_static(&mut self, val: Value) -> Result<Value, VmError> {
+        if let Some(oh) = val.as_object()
+            && matches!(
+                self.ctx.heap.get_object(oh)?.kind,
+                ObjectKind::Promise { .. }
+            )
+        {
+            return Ok(val);
+        }
+        let scope = self.ctx.roots.open_scope();
+        self.ctx.roots.push(val);
+        let res = (|| {
+            let p = self
+                .ctx
+                .heap
+                .alloc_promise(Some(self.ctx.intrinsics.promise_proto), &roots!(self))?;
+            self.ctx.roots.push(Value::from_object(p));
+            let s = snap!(self);
+            resolve_promise_in_ctx(self.ctx, p, val, Some(&s))?;
+            Ok(Value::from_object(p))
+        })();
+        self.ctx.roots.close_scope(scope);
+        res
+    }
+
+    fn promise_reject_static(&mut self, reason: Value) -> Result<Value, VmError> {
+        let scope = self.ctx.roots.open_scope();
+        self.ctx.roots.push(reason);
+        let res = (|| {
+            let p = self
+                .ctx
+                .heap
+                .alloc_promise(Some(self.ctx.intrinsics.promise_proto), &roots!(self))?;
+            self.ctx.roots.push(Value::from_object(p));
+            let s = snap!(self);
+            settle_promise_in_ctx(self.ctx, p, PromiseState::Rejected, reason, Some(&s))?;
+            Ok(Value::from_object(p))
+        })();
+        self.ctx.roots.close_scope(scope);
+        res
+    }
+
+    fn promise_then(
+        &mut self,
+        this_val: Value,
+        on_ful: Value,
+        on_rej: Value,
+    ) -> Result<Value, VmError> {
+        let Some(oh) = this_val.as_object() else {
+            return Err(VmError::TypeError);
+        };
+        let f_cb = if is_callable(self.ctx, on_ful) {
+            Some(on_ful)
+        } else {
+            None
+        };
+        let r_cb = if is_callable(self.ctx, on_rej) {
+            Some(on_rej)
+        } else {
+            None
+        };
+        let s = snap!(self);
+        let child = attach_then_in_ctx(self.ctx, oh, f_cb, r_cb, Some(&s))?;
+        Ok(Value::from_object(child))
+    }
+
+    fn promise_finally(&mut self, this_val: Value, on_finally: Value) -> Result<Value, VmError> {
+        let Some(oh) = this_val.as_object() else {
+            return Err(VmError::TypeError);
+        };
+        if !is_callable(self.ctx, on_finally) {
+            return self.promise_then(this_val, Value::UNDEFINED, Value::UNDEFINED);
+        }
+        let scope = self.ctx.roots.open_scope();
+        self.ctx.roots.push(Value::from_object(oh));
+        self.ctx.roots.push(on_finally);
+        let res = (|| {
+            let s = snap!(self);
+            let cb1 = push_host_fn(
+                self.ctx,
+                "finallyOk",
+                1,
+                vec![on_finally],
+                Some(&s),
+                Rc::new(move |ctx: &mut VmContext, _this, args| {
+                    let v = args.first().copied().unwrap_or(Value::UNDEFINED);
+                    let _ = crate::call_function(ctx, on_finally, Value::UNDEFINED, &[], 500_000)?;
+                    Ok(v)
+                }),
+            )?;
+            self.ctx.roots.push(cb1);
+            let s = snap!(self);
+            let cb2 = push_host_fn(
+                self.ctx,
+                "finallyErr",
+                1,
+                vec![on_finally],
+                Some(&s),
+                Rc::new(move |ctx: &mut VmContext, _this, args| {
+                    let v = args.first().copied().unwrap_or(Value::UNDEFINED);
+                    let _ = crate::call_function(ctx, on_finally, Value::UNDEFINED, &[], 500_000)?;
+                    Err(VmError::UncaughtException {
+                        name: String::from("Error"),
+                        message: ops::to_string_lossy(&ctx.heap, v),
+                        stack: String::new(),
+                    })
+                }),
+            )?;
+            self.ctx.roots.push(cb2);
+            let s = snap!(self);
+            let child = attach_then_in_ctx(self.ctx, oh, Some(cb1), Some(cb2), Some(&s))?;
+            Ok(Value::from_object(child))
+        })();
+        self.ctx.roots.close_scope(scope);
+        res
+    }
+
+    fn promise_combinator(&mut self, iterable: Value, mode: u8) -> Result<Value, VmError> {
+        let scope = self.ctx.roots.open_scope();
+        let res = (|| {
+            let out = self
+                .ctx
+                .heap
+                .alloc_promise(Some(self.ctx.intrinsics.promise_proto), &roots!(self))?;
+            self.ctx.roots.push(Value::from_object(out));
+            let mut items = Vec::new();
+            if let Some(arr) = iterable.as_object()
+                && let Ok(len) = self.ctx.heap.array_len(arr)
+            {
+                for i in 0..len {
+                    let v = self.ctx.heap.array_get(arr, i)?;
+                    self.ctx.roots.push(v);
+                    items.push(v);
+                }
+            }
+            let total = items.len();
+            if total == 0 {
+                if mode == 0 || mode == 2 {
+                    let empty = self
+                        .ctx
+                        .heap
+                        .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?;
+                    self.ctx.roots.push(Value::from_object(empty));
+                    let s = snap!(self);
+                    settle_promise_in_ctx(
+                        self.ctx,
+                        out,
+                        PromiseState::Fulfilled,
+                        Value::from_object(empty),
+                        Some(&s),
+                    )?;
+                } else if mode == 3 {
+                    let eo = negu_builtins::error::create(
+                        &mut self.ctx.heap,
+                        &self.ctx.atoms,
+                        &self.ctx.intrinsics,
+                        JsErrorKind::Error,
+                        "All promises were rejected",
+                        &roots!(self),
+                    )
+                    .map_err(|_| VmError::OutOfMemory)?;
+                    self.ctx.roots.push(Value::from_object(eo));
+                    let s = snap!(self);
+                    settle_promise_in_ctx(
+                        self.ctx,
+                        out,
+                        PromiseState::Rejected,
+                        Value::from_object(eo),
+                        Some(&s),
+                    )?;
+                }
+                return Ok(Value::from_object(out));
+            }
+
+            let results = self
+                .ctx
+                .heap
+                .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?;
+            self.ctx.roots.push(Value::from_object(results));
+            for _ in 0..total {
+                self.ctx
+                    .heap
+                    .array_push(results, Value::UNDEFINED, &roots!(self))?;
+            }
+            let remaining = Rc::new(core::cell::Cell::new(total));
+            for (i, item) in items.into_iter().enumerate() {
+                let iter_scope = self.ctx.roots.open_scope();
+                let p_val = self.promise_resolve_static(item)?;
+                self.ctx.roots.push(p_val);
+                let Some(ph) = p_val.as_object() else {
+                    self.ctx.roots.close_scope(iter_scope);
+                    continue;
+                };
+                let rem_ok = Rc::clone(&remaining);
+                let rem_err = Rc::clone(&remaining);
+                let s = snap!(self);
+                let on_ful = push_host_fn(
+                    self.ctx,
+                    "combOk",
+                    1,
+                    vec![Value::from_object(out), Value::from_object(results)],
+                    Some(&s),
+                    Rc::new(move |ctx: &mut VmContext, _this, args| {
+                        let v = args.first().copied().unwrap_or(Value::UNDEFINED);
+                        let cb_scope = ctx.roots.open_scope();
+                        ctx.roots.push(v);
+                        ctx.roots.push(Value::from_object(out));
+                        ctx.roots.push(Value::from_object(results));
+                        let cb_res = (|| {
+                            match mode {
+                                0 => {
+                                    ctx.heap.array_set(results, i, v, &ctx_roots!(ctx))?;
+                                    let left = rem_ok.get() - 1;
+                                    rem_ok.set(left);
+                                    if left == 0 {
+                                        settle_promise_in_ctx(
+                                            ctx,
+                                            out,
+                                            PromiseState::Fulfilled,
+                                            Value::from_object(results),
+                                            None,
+                                        )?;
+                                    }
+                                }
+                                1 | 3 => {
+                                    settle_promise_in_ctx(
+                                        ctx,
+                                        out,
+                                        PromiseState::Fulfilled,
+                                        v,
+                                        None,
+                                    )?;
+                                }
+                                _ => {
+                                    let obj = ctx.heap.alloc_ordinary(
+                                        Some(ctx.intrinsics.object_proto),
+                                        &ctx_roots!(ctx),
+                                    )?;
+                                    ctx.roots.push(Value::from_object(obj));
+                                    let a_st = ctx.atoms.intern_str("status");
+                                    let a_val = ctx.atoms.intern_str("value");
+                                    let st_s = ctx.heap.alloc_str("fulfilled", &ctx_roots!(ctx))?;
+                                    ctx.roots.push(Value::from_string(st_s));
+                                    ctx.heap.set_property(
+                                        obj,
+                                        a_st,
+                                        Value::from_string(st_s),
+                                        &ctx_roots!(ctx),
+                                    )?;
+                                    ctx.heap.set_property(obj, a_val, v, &ctx_roots!(ctx))?;
+                                    ctx.heap.array_set(
+                                        results,
+                                        i,
+                                        Value::from_object(obj),
+                                        &ctx_roots!(ctx),
+                                    )?;
+                                    let left = rem_ok.get() - 1;
+                                    rem_ok.set(left);
+                                    if left == 0 {
+                                        settle_promise_in_ctx(
+                                            ctx,
+                                            out,
+                                            PromiseState::Fulfilled,
+                                            Value::from_object(results),
+                                            None,
+                                        )?;
+                                    }
+                                }
+                            }
+                            Ok(Value::UNDEFINED)
+                        })();
+                        ctx.roots.close_scope(cb_scope);
+                        cb_res
+                    }),
+                )?;
+                self.ctx.roots.push(on_ful);
+                let s = snap!(self);
+                let on_rej = push_host_fn(
+                    self.ctx,
+                    "combErr",
+                    1,
+                    vec![Value::from_object(out), Value::from_object(results)],
+                    Some(&s),
+                    Rc::new(move |ctx: &mut VmContext, _this, args| {
+                        let reason = args.first().copied().unwrap_or(Value::UNDEFINED);
+                        let cb_scope = ctx.roots.open_scope();
+                        ctx.roots.push(reason);
+                        ctx.roots.push(Value::from_object(out));
+                        ctx.roots.push(Value::from_object(results));
+                        let cb_res = (|| {
+                            match mode {
+                                0 | 1 => {
+                                    settle_promise_in_ctx(
+                                        ctx,
+                                        out,
+                                        PromiseState::Rejected,
+                                        reason,
+                                        None,
+                                    )?;
+                                }
+                                2 => {
+                                    let obj = ctx.heap.alloc_ordinary(
+                                        Some(ctx.intrinsics.object_proto),
+                                        &ctx_roots!(ctx),
+                                    )?;
+                                    ctx.roots.push(Value::from_object(obj));
+                                    let a_st = ctx.atoms.intern_str("status");
+                                    let a_re = ctx.atoms.intern_str("reason");
+                                    let st_s = ctx.heap.alloc_str("rejected", &ctx_roots!(ctx))?;
+                                    ctx.roots.push(Value::from_string(st_s));
+                                    ctx.heap.set_property(
+                                        obj,
+                                        a_st,
+                                        Value::from_string(st_s),
+                                        &ctx_roots!(ctx),
+                                    )?;
+                                    ctx.heap.set_property(obj, a_re, reason, &ctx_roots!(ctx))?;
+                                    ctx.heap.array_set(
+                                        results,
+                                        i,
+                                        Value::from_object(obj),
+                                        &ctx_roots!(ctx),
+                                    )?;
+                                    let left = rem_err.get() - 1;
+                                    rem_err.set(left);
+                                    if left == 0 {
+                                        settle_promise_in_ctx(
+                                            ctx,
+                                            out,
+                                            PromiseState::Fulfilled,
+                                            Value::from_object(results),
+                                            None,
+                                        )?;
+                                    }
+                                }
+                                _ => {
+                                    ctx.heap.array_set(results, i, reason, &ctx_roots!(ctx))?;
+                                    let left = rem_err.get() - 1;
+                                    rem_err.set(left);
+                                    if left == 0 {
+                                        settle_promise_in_ctx(
+                                            ctx,
+                                            out,
+                                            PromiseState::Rejected,
+                                            Value::from_object(results),
+                                            None,
+                                        )?;
+                                    }
+                                }
+                            }
+                            Ok(Value::UNDEFINED)
+                        })();
+                        ctx.roots.close_scope(cb_scope);
+                        cb_res
+                    }),
+                )?;
+                self.ctx.roots.push(on_rej);
+                let s = snap!(self);
+                let _ = attach_then_in_ctx(self.ctx, ph, Some(on_ful), Some(on_rej), Some(&s))?;
+                self.ctx.roots.close_scope(iter_scope);
+            }
+            Ok(Value::from_object(out))
+        })();
+        self.ctx.roots.close_scope(scope);
+        res
+    }
+
+    #[cfg(feature = "intl")]
+    fn intl_canonical_locales(&mut self, arg0: Value, stop_depth: usize) -> Result<Value, VmError> {
+        let arr = self
+            .ctx
+            .heap
+            .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?;
+        let mut raw_list = Vec::new();
+        if let Some(oh) = arg0.as_object()
+            && let Ok(len) = self.ctx.heap.array_len(oh)
+        {
+            for i in 0..len {
+                raw_list.push(ops::to_string_lossy(
+                    &self.ctx.heap,
+                    self.ctx.heap.array_get(oh, i)?,
+                ));
+            }
+        } else if !arg0.is_undefined() {
+            raw_list.push(ops::to_string_lossy(&self.ctx.heap, arg0));
+        }
+        for raw in raw_list {
+            match negu_builtins::intl::canonicalize_locale(&raw) {
+                Ok(c) => {
+                    let sh = self.ctx.heap.alloc_str(&c, &roots!(self))?;
+                    self.ctx
+                        .heap
+                        .array_push(arr, Value::from_string(sh), &roots!(self))?;
+                }
+                Err(msg) => {
+                    self.throw_new_error(JsErrorKind::RangeError, msg, stop_depth)?;
+                    return Ok(Value::UNDEFINED);
+                }
+            }
+        }
+        Ok(Value::from_object(arr))
+    }
+
+    #[cfg(feature = "intl")]
+    fn intl_locale_ctor(&mut self, arg0: Value, stop_depth: usize) -> Result<Value, VmError> {
+        let raw = ops::to_string_lossy(&self.ctx.heap, arg0);
+        let canon = match negu_builtins::intl::canonicalize_locale(&raw) {
+            Ok(c) => c,
+            Err(msg) => {
+                self.throw_new_error(JsErrorKind::RangeError, msg, stop_depth)?;
+                return Ok(Value::UNDEFINED);
+            }
+        };
+        let (lang, script, region) = negu_builtins::intl::split_locale(&canon);
+        let obj = self
+            .ctx
+            .heap
+            .alloc_ordinary(Some(self.ctx.intrinsics.intl_locale_proto), &roots!(self))?;
+        let set_s = |s: &mut Self, k: &str, v: &str| -> Result<(), VmError> {
+            let a = s.ctx.atoms.intern_str(k);
+            let h = s.ctx.heap.alloc_str(v, &roots!(s))?;
+            s.ctx
+                .heap
+                .set_property(obj, a, Value::from_string(h), &roots!(s))?;
+            Ok(())
+        };
+        set_s(self, "baseName", &canon)?;
+        set_s(self, "language", &lang)?;
+        if let Some(sc) = script {
+            set_s(self, "script", &sc)?;
+        }
+        if let Some(rg) = region {
+            set_s(self, "region", &rg)?;
+        }
+        Ok(Value::from_object(obj))
+    }
+
+    #[cfg(feature = "intl")]
+    fn intl_locale_to_string(&mut self, this_val: Value) -> Result<Value, VmError> {
+        let Some(oh) = this_val.as_object() else {
+            return Err(VmError::TypeError);
+        };
+        let a = self.ctx.atoms.intern_str("baseName");
+        Ok(self.ctx.heap.get_property(oh, a)?)
+    }
+
+    #[cfg(feature = "intl")]
+    fn intl_nf_ctor(&mut self, loc_v: Value, opts_v: Value) -> Result<Value, VmError> {
+        let loc = if loc_v.is_undefined() {
+            String::from("en-US")
+        } else {
+            negu_builtins::intl::canonicalize_locale(&ops::to_string_lossy(&self.ctx.heap, loc_v))
+                .unwrap_or_else(|_| String::from("en-US"))
+        };
+        let mut style = String::from("decimal");
+        let mut currency = String::new();
+        let mut min_frac = 0i32;
+        let mut max_frac = 3i32;
+        let mut use_grouping = true;
+        if let Some(opts) = opts_v.as_object() {
+            let a_st = self.ctx.atoms.intern_str("style");
+            let sv = self.ctx.heap.get_property(opts, a_st)?;
+            if !sv.is_undefined() {
+                style = ops::to_string_lossy(&self.ctx.heap, sv);
+            }
+            let a_cur = self.ctx.atoms.intern_str("currency");
+            let cv = self.ctx.heap.get_property(opts, a_cur)?;
+            if !cv.is_undefined() {
+                currency = ops::to_string_lossy(&self.ctx.heap, cv).to_ascii_uppercase();
+                if min_frac == 0 {
+                    min_frac = 2;
+                    max_frac = 2;
+                }
+            }
+            let a_min = self.ctx.atoms.intern_str("minimumFractionDigits");
+            let mv = self.ctx.heap.get_property(opts, a_min)?;
+            if !mv.is_undefined() {
+                min_frac = ops::to_number(&self.ctx.heap, mv).max(0.0) as i32;
+            }
+            let a_max = self.ctx.atoms.intern_str("maximumFractionDigits");
+            let xv = self.ctx.heap.get_property(opts, a_max)?;
+            if !xv.is_undefined() {
+                max_frac = ops::to_number(&self.ctx.heap, xv).max(0.0) as i32;
+            }
+            let a_grp = self.ctx.atoms.intern_str("useGrouping");
+            let gv = self.ctx.heap.get_property(opts, a_grp)?;
+            if !gv.is_undefined() {
+                use_grouping = ops::to_boolean(&self.ctx.heap, gv);
+            }
+        }
+        let obj = self.ctx.heap.alloc_ordinary(
+            Some(self.ctx.intrinsics.intl_number_format_proto),
+            &roots!(self),
+        )?;
+        let a_loc = self.ctx.atoms.intern_str("_locale");
+        let a_st = self.ctx.atoms.intern_str("_style");
+        let a_cur = self.ctx.atoms.intern_str("_currency");
+        let a_min = self.ctx.atoms.intern_str("_minFrac");
+        let a_max = self.ctx.atoms.intern_str("_maxFrac");
+        let a_grp = self.ctx.atoms.intern_str("_grouping");
+        let lh = self.ctx.heap.alloc_str(&loc, &roots!(self))?;
+        let sh = self.ctx.heap.alloc_str(&style, &roots!(self))?;
+        let ch = self.ctx.heap.alloc_str(&currency, &roots!(self))?;
+        self.ctx
+            .heap
+            .set_property(obj, a_loc, Value::from_string(lh), &roots!(self))?;
+        self.ctx
+            .heap
+            .set_property(obj, a_st, Value::from_string(sh), &roots!(self))?;
+        self.ctx
+            .heap
+            .set_property(obj, a_cur, Value::from_string(ch), &roots!(self))?;
+        self.ctx
+            .heap
+            .set_property(obj, a_min, Value::from_int32(min_frac), &roots!(self))?;
+        self.ctx.heap.set_property(
+            obj,
+            a_max,
+            Value::from_int32(max_frac.max(min_frac)),
+            &roots!(self),
+        )?;
+        self.ctx
+            .heap
+            .set_property(obj, a_grp, Value::from_bool(use_grouping), &roots!(self))?;
+        Ok(Value::from_object(obj))
+    }
+
+    #[cfg(feature = "intl")]
+    fn intl_nf_format(&mut self, this_val: Value, arg0: Value) -> Result<Value, VmError> {
+        let Some(oh) = this_val.as_object() else {
+            return Err(VmError::TypeError);
+        };
+        let get_s = |s: &Self, k: &str| {
+            s.ctx
+                .atoms
+                .lookup_str(k)
+                .and_then(|a| s.ctx.heap.get_property(oh, a).ok())
+                .map(|v| ops::to_string_lossy(&s.ctx.heap, v))
+                .unwrap_or_default()
+        };
+        let loc = get_s(self, "_locale");
+        let style = get_s(self, "_style");
+        let currency = get_s(self, "_currency");
+        let min_f = self
+            .ctx
+            .atoms
+            .lookup_str("_minFrac")
+            .and_then(|a| self.ctx.heap.get_property(oh, a).ok())
+            .and_then(Value::as_int32)
+            .unwrap_or(0) as usize;
+        let max_f = self
+            .ctx
+            .atoms
+            .lookup_str("_maxFrac")
+            .and_then(|a| self.ctx.heap.get_property(oh, a).ok())
+            .and_then(Value::as_int32)
+            .unwrap_or(3) as usize;
+        let grp = self
+            .ctx
+            .atoms
+            .lookup_str("_grouping")
+            .and_then(|a| self.ctx.heap.get_property(oh, a).ok())
+            .is_none_or(|v| ops::to_boolean(&self.ctx.heap, v));
+        let n = ops::to_number(&self.ctx.heap, arg0);
+        let out = negu_builtins::intl::format_number_locale(
+            n, &loc, &style, &currency, min_f, max_f, grp,
+        );
+        Ok(Value::from_string(
+            self.ctx.heap.alloc_str(&out, &roots!(self))?,
+        ))
+    }
+
+    #[cfg(feature = "intl")]
+    fn intl_collator_ctor(&mut self, loc_v: Value, opts_v: Value) -> Result<Value, VmError> {
+        let loc = if loc_v.is_undefined() {
+            String::from("en-US")
+        } else {
+            negu_builtins::intl::canonicalize_locale(&ops::to_string_lossy(&self.ctx.heap, loc_v))
+                .unwrap_or_else(|_| String::from("en-US"))
+        };
+        let mut sens = String::from("variant");
+        if let Some(opts) = opts_v.as_object() {
+            let a = self.ctx.atoms.intern_str("sensitivity");
+            let v = self.ctx.heap.get_property(opts, a)?;
+            if !v.is_undefined() {
+                sens = ops::to_string_lossy(&self.ctx.heap, v);
+            }
+        }
+        let obj = self
+            .ctx
+            .heap
+            .alloc_ordinary(Some(self.ctx.intrinsics.intl_collator_proto), &roots!(self))?;
+        let a_loc = self.ctx.atoms.intern_str("_locale");
+        let a_sens = self.ctx.atoms.intern_str("_sensitivity");
+        let lh = self.ctx.heap.alloc_str(&loc, &roots!(self))?;
+        let sh = self.ctx.heap.alloc_str(&sens, &roots!(self))?;
+        self.ctx
+            .heap
+            .set_property(obj, a_loc, Value::from_string(lh), &roots!(self))?;
+        self.ctx
+            .heap
+            .set_property(obj, a_sens, Value::from_string(sh), &roots!(self))?;
+        Ok(Value::from_object(obj))
+    }
+
+    #[cfg(feature = "intl")]
+    fn intl_collator_compare(
+        &mut self,
+        this_val: Value,
+        a: Value,
+        b: Value,
+    ) -> Result<Value, VmError> {
+        let sens = this_val
+            .as_object()
+            .and_then(|oh| {
+                self.ctx
+                    .atoms
+                    .lookup_str("_sensitivity")
+                    .and_then(|at| self.ctx.heap.get_property(oh, at).ok())
+            })
+            .map(|v| ops::to_string_lossy(&self.ctx.heap, v))
+            .unwrap_or_else(|| String::from("variant"));
+        let sa = ops::to_string_lossy(&self.ctx.heap, a);
+        let sb = ops::to_string_lossy(&self.ctx.heap, b);
+        Ok(Value::from_int32(negu_builtins::intl::collate(
+            &sa, &sb, &sens,
+        )))
+    }
+
+    #[cfg(feature = "intl")]
+    fn intl_pr_ctor(&mut self, loc_v: Value, opts_v: Value) -> Result<Value, VmError> {
+        let loc = if loc_v.is_undefined() {
+            String::from("en-US")
+        } else {
+            negu_builtins::intl::canonicalize_locale(&ops::to_string_lossy(&self.ctx.heap, loc_v))
+                .unwrap_or_else(|_| String::from("en-US"))
+        };
+        let mut ty = String::from("cardinal");
+        if let Some(opts) = opts_v.as_object() {
+            let a = self.ctx.atoms.intern_str("type");
+            let v = self.ctx.heap.get_property(opts, a)?;
+            if !v.is_undefined() {
+                ty = ops::to_string_lossy(&self.ctx.heap, v);
+            }
+        }
+        let obj = self.ctx.heap.alloc_ordinary(
+            Some(self.ctx.intrinsics.intl_plural_rules_proto),
+            &roots!(self),
+        )?;
+        let a_loc = self.ctx.atoms.intern_str("_locale");
+        let a_ty = self.ctx.atoms.intern_str("_type");
+        let lh = self.ctx.heap.alloc_str(&loc, &roots!(self))?;
+        let th = self.ctx.heap.alloc_str(&ty, &roots!(self))?;
+        self.ctx
+            .heap
+            .set_property(obj, a_loc, Value::from_string(lh), &roots!(self))?;
+        self.ctx
+            .heap
+            .set_property(obj, a_ty, Value::from_string(th), &roots!(self))?;
+        Ok(Value::from_object(obj))
+    }
+
+    #[cfg(feature = "intl")]
+    fn intl_pr_select(&mut self, this_val: Value, arg0: Value) -> Result<Value, VmError> {
+        let Some(oh) = this_val.as_object() else {
+            return Err(VmError::TypeError);
+        };
+        let loc = self
+            .ctx
+            .atoms
+            .lookup_str("_locale")
+            .and_then(|a| self.ctx.heap.get_property(oh, a).ok())
+            .map(|v| ops::to_string_lossy(&self.ctx.heap, v))
+            .unwrap_or_else(|| String::from("en-US"));
+        let ordinal = self
+            .ctx
+            .atoms
+            .lookup_str("_type")
+            .and_then(|a| self.ctx.heap.get_property(oh, a).ok())
+            .is_some_and(|v| ops::to_string_lossy(&self.ctx.heap, v) == "ordinal");
+        let n = ops::to_number(&self.ctx.heap, arg0);
+        let cat = negu_builtins::intl::plural_select(n, &loc, ordinal);
+        Ok(Value::from_string(
+            self.ctx.heap.alloc_str(cat, &roots!(self))?,
+        ))
+    }
+
+    #[cfg(feature = "intl")]
+    fn intl_resolved_options(&mut self, this_val: Value) -> Result<Value, VmError> {
+        let out = self
+            .ctx
+            .heap
+            .alloc_ordinary(Some(self.ctx.intrinsics.object_proto), &roots!(self))?;
+        if let Some(oh) = this_val.as_object()
+            && let Some(a) = self.ctx.atoms.lookup_str("_locale")
+        {
+            let v = self.ctx.heap.get_property(oh, a)?;
+            let a_loc = self.ctx.atoms.intern_str("locale");
+            self.ctx.heap.set_property(out, a_loc, v, &roots!(self))?;
+        }
+        Ok(Value::from_object(out))
+    }
+}

@@ -432,7 +432,9 @@ fn stringify_value(
             | ObjectKind::ArrayBuffer(_)
             | ObjectKind::TypedArray { .. }
             | ObjectKind::DataView { .. }
-            | ObjectKind::RegExp { .. } => {
+            | ObjectKind::RegExp { .. }
+            | ObjectKind::Promise { .. }
+            | ObjectKind::Generator(_) => {
                 out.push('{');
                 let keys = heap.own_enumerable_keys(oh)?;
                 let mut first = true;

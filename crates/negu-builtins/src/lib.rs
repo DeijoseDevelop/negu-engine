@@ -9,6 +9,8 @@ extern crate alloc;
 
 pub mod array;
 pub mod error;
+#[cfg(feature = "intl")]
+pub mod intl;
 pub mod json;
 pub mod layer2;
 pub mod math;
@@ -296,6 +298,35 @@ pub mod native {
     pub const REGEXP_TO_STRING: NativeFnId = NativeFnId(343);
     pub const REGEXP_SOURCE: NativeFnId = NativeFnId(344);
     pub const REGEXP_FLAGS: NativeFnId = NativeFnId(345);
+
+    // Capa 2b: Promise / Generator (`ADR-0023`)
+    pub const PROMISE_CTOR: NativeFnId = NativeFnId(360);
+    pub const PROMISE_RESOLVE: NativeFnId = NativeFnId(361);
+    pub const PROMISE_REJECT: NativeFnId = NativeFnId(362);
+    pub const PROMISE_ALL: NativeFnId = NativeFnId(363);
+    pub const PROMISE_RACE: NativeFnId = NativeFnId(364);
+    pub const PROMISE_ALL_SETTLED: NativeFnId = NativeFnId(365);
+    pub const PROMISE_ANY: NativeFnId = NativeFnId(366);
+    pub const PROMISE_THEN: NativeFnId = NativeFnId(367);
+    pub const PROMISE_CATCH: NativeFnId = NativeFnId(368);
+    pub const PROMISE_FINALLY: NativeFnId = NativeFnId(369);
+
+    pub const GEN_NEXT: NativeFnId = NativeFnId(370);
+    pub const GEN_RETURN: NativeFnId = NativeFnId(371);
+    pub const GEN_THROW: NativeFnId = NativeFnId(372);
+    pub const GEN_SELF_ITER: NativeFnId = NativeFnId(373);
+
+    // `Intl` aditivo (`--features intl`, `ADR-0023`)
+    pub const INTL_GET_CANONICAL_LOCALES: NativeFnId = NativeFnId(380);
+    pub const INTL_LOCALE_CTOR: NativeFnId = NativeFnId(381);
+    pub const INTL_LOCALE_TO_STRING: NativeFnId = NativeFnId(382);
+    pub const INTL_NUMBER_FORMAT_CTOR: NativeFnId = NativeFnId(383);
+    pub const INTL_NF_FORMAT: NativeFnId = NativeFnId(384);
+    pub const INTL_COLLATOR_CTOR: NativeFnId = NativeFnId(385);
+    pub const INTL_COLLATOR_COMPARE: NativeFnId = NativeFnId(386);
+    pub const INTL_PLURAL_RULES_CTOR: NativeFnId = NativeFnId(387);
+    pub const INTL_PR_SELECT: NativeFnId = NativeFnId(388);
+    pub const INTL_RESOLVED_OPTIONS: NativeFnId = NativeFnId(389);
 }
 
 /// Handles raíz de todos los prototipos, constructores y el objeto global base
@@ -328,6 +359,16 @@ pub struct Intrinsics {
     pub typed_array_base_proto: ObjectHandle,
     pub typed_array_protos: [ObjectHandle; 9],
     pub regexp_proto: ObjectHandle,
+    pub promise_proto: ObjectHandle,
+    pub generator_proto: ObjectHandle,
+    #[cfg(feature = "intl")]
+    pub intl_locale_proto: ObjectHandle,
+    #[cfg(feature = "intl")]
+    pub intl_number_format_proto: ObjectHandle,
+    #[cfg(feature = "intl")]
+    pub intl_collator_proto: ObjectHandle,
+    #[cfg(feature = "intl")]
+    pub intl_plural_rules_proto: ObjectHandle,
 }
 
 impl TraceRoots for Intrinsics {
@@ -359,6 +400,15 @@ impl TraceRoots for Intrinsics {
             tracer.mark_object(p);
         }
         tracer.mark_object(self.regexp_proto);
+        tracer.mark_object(self.promise_proto);
+        tracer.mark_object(self.generator_proto);
+        #[cfg(feature = "intl")]
+        {
+            tracer.mark_object(self.intl_locale_proto);
+            tracer.mark_object(self.intl_number_format_proto);
+            tracer.mark_object(self.intl_collator_proto);
+            tracer.mark_object(self.intl_plural_rules_proto);
+        }
     }
 }
 
@@ -427,6 +477,16 @@ pub fn bootstrap(heap: &mut Heap, atoms: &mut AtomTable) -> Result<Intrinsics, G
         heap.alloc_ordinary(Some(typed_array_base_proto), &empty_roots)?,
     ];
     let regexp_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
+    let promise_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
+    let generator_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
+    #[cfg(feature = "intl")]
+    let intl_locale_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
+    #[cfg(feature = "intl")]
+    let intl_number_format_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
+    #[cfg(feature = "intl")]
+    let intl_collator_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
+    #[cfg(feature = "intl")]
+    let intl_plural_rules_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
 
     let mut intrinsics = Intrinsics {
         global_obj,
@@ -454,6 +514,16 @@ pub fn bootstrap(heap: &mut Heap, atoms: &mut AtomTable) -> Result<Intrinsics, G
         typed_array_base_proto,
         typed_array_protos,
         regexp_proto,
+        promise_proto,
+        generator_proto,
+        #[cfg(feature = "intl")]
+        intl_locale_proto,
+        #[cfg(feature = "intl")]
+        intl_number_format_proto,
+        #[cfg(feature = "intl")]
+        intl_collator_proto,
+        #[cfg(feature = "intl")]
+        intl_plural_rules_proto,
     };
 
     // Globales básicas.
@@ -1048,6 +1118,8 @@ pub fn bootstrap(heap: &mut Heap, atoms: &mut AtomTable) -> Result<Intrinsics, G
     )?;
 
     layer2::bootstrap_layer2(heap, atoms, &mut intrinsics)?;
+    #[cfg(feature = "intl")]
+    intl::bootstrap_intl(heap, atoms, &intrinsics)?;
 
     Ok(intrinsics)
 }

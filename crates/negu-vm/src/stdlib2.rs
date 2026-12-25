@@ -598,6 +598,9 @@ impl Runner<'_> {
 
     #[inline(never)]
     pub(crate) fn for_of_init(&mut self, val: Value) -> Result<IterState, VmError> {
+        if let Some(custom) = self.try_custom_iter(val)? {
+            return Ok(custom);
+        }
         if let Some(oh) = val.as_object() {
             enum Kind {
                 Array,

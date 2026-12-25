@@ -118,6 +118,8 @@ fn include_bytes_minimal_add() -> Vec<u8> {
         upvalues: vec![],
         code,
         exceptions: vec![],
+        imports: vec![],
+        exports: vec![],
         debug: vec![],
     })
     .unwrap()

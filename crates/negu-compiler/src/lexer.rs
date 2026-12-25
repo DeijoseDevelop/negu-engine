@@ -141,6 +141,10 @@ impl<'a> Lexer<'a> {
         self.pos
     }
 
+    pub fn remaining_from(&self, byte_pos: usize) -> &str {
+        self.src.get(byte_pos..).unwrap_or("")
+    }
+
     pub fn push_template_brace(&mut self) {
         self.template_brace_stack.push(0);
     }

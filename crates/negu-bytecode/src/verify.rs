@@ -13,9 +13,9 @@ use alloc::vec::Vec;
 use crate::checksum::crc64_xz_with_zero_range;
 use crate::format::{
     AtomEntry, CHECKSUM_END, CHECKSUM_OFFSET, Constant, DebugEntry, ExceptionHandler, FunctionDesc,
-    HEADER_SIZE, HandlerKind, MAX_NBC_BYTES, MAX_SECTION_COUNT, Module, NBC_MAGIC, NBC_MAJOR,
-    NBC_MINOR, NO_ATOM, NO_PARENT_FN, SECTION_ENTRY_SIZE, SUPPORTED_FEATURES, SectionKind,
-    UpvalueDesc,
+    HEADER_SIZE, HandlerKind, MAX_NBC_BYTES, MAX_SECTION_COUNT, Module, ModuleExport, ModuleImport,
+    NBC_MAGIC, NBC_MAJOR, NBC_MINOR, NO_ATOM, NO_PARENT_FN, SECTION_ENTRY_SIZE, SUPPORTED_FEATURES,
+    SectionKind, UpvalueDesc,
 };
 use crate::opcodes::{self, OperandKind, op};
 
@@ -134,6 +134,16 @@ impl VerifiedModule {
     #[inline]
     pub fn exceptions(&self) -> &[ExceptionHandler] {
         &self.module.exceptions
+    }
+
+    #[inline]
+    pub fn imports(&self) -> &[ModuleImport] {
+        &self.module.imports
+    }
+
+    #[inline]
+    pub fn exports(&self) -> &[ModuleExport] {
+        &self.module.exports
     }
 
     #[inline]
@@ -266,6 +276,7 @@ pub fn decode_and_verify(bytes: &[u8]) -> Result<VerifiedModule, VerifyError> {
     let mut funcs_slice: Option<&[u8]> = None;
     let mut code_slice: Option<&[u8]> = None;
     let mut exc_slice: Option<&[u8]> = None;
+    let mut mods_slice: Option<&[u8]> = None;
     let mut debug_slice: Option<&[u8]> = None;
 
     for _ in 0..section_count {
@@ -287,12 +298,8 @@ pub fn decode_and_verify(bytes: &[u8]) -> Result<VerifiedModule, VerifyError> {
             SectionKind::Functions => &mut funcs_slice,
             SectionKind::Code => &mut code_slice,
             SectionKind::Exceptions => &mut exc_slice,
+            SectionKind::Modules => &mut mods_slice,
             SectionKind::Debug => &mut debug_slice,
-            SectionKind::Modules => {
-                ranges.push((offset, end));
-                sections.push(SectionSummary { kind, offset, len });
-                continue;
-            }
         };
         if slot.is_some() {
             return Err(VerifyError::DuplicateSection(kind));
@@ -320,10 +327,34 @@ pub fn decode_and_verify(bytes: &[u8]) -> Result<VerifiedModule, VerifyError> {
         .to_vec();
     let exceptions =
         decode_exceptions(exc_slice.ok_or(VerifyError::MissingSection(SectionKind::Exceptions))?)?;
+    let (imports, exports) = match mods_slice {
+        Some(s) if !s.is_empty() => decode_modules(s)?,
+        _ => (Vec::new(), Vec::new()),
+    };
     let debug = match debug_slice {
         Some(s) => decode_debug(s)?,
         None => Vec::new(),
     };
+
+    for imp in &imports {
+        if (imp.module_atom as usize) >= atoms.len() {
+            return Err(VerifyError::InvalidAtomIndex);
+        }
+        if imp.export_atom != NO_ATOM && (imp.export_atom as usize) >= atoms.len() {
+            return Err(VerifyError::InvalidAtomIndex);
+        }
+        if imp.local_atom != NO_ATOM && (imp.local_atom as usize) >= atoms.len() {
+            return Err(VerifyError::InvalidAtomIndex);
+        }
+    }
+    for exp in &exports {
+        if (exp.export_atom as usize) >= atoms.len() {
+            return Err(VerifyError::InvalidAtomIndex);
+        }
+        if exp.local_atom != NO_ATOM && (exp.local_atom as usize) >= atoms.len() {
+            return Err(VerifyError::InvalidAtomIndex);
+        }
+    }
 
     if functions.is_empty() || (entry_fn as usize) >= functions.len() {
         return Err(VerifyError::InvalidEntryFunction);
@@ -444,6 +475,8 @@ pub fn decode_and_verify(bytes: &[u8]) -> Result<VerifiedModule, VerifyError> {
             upvalues,
             code,
             exceptions,
+            imports,
+            exports,
             debug,
         },
     })
@@ -582,6 +615,35 @@ fn decode_exceptions(slice: &[u8]) -> Result<Vec<ExceptionHandler>, VerifyError>
     }
     cur.ensure_eof()?;
     Ok(out)
+}
+
+fn decode_modules(slice: &[u8]) -> Result<(Vec<ModuleImport>, Vec<ModuleExport>), VerifyError> {
+    let mut cur = Cursor::new(slice);
+    let imp_count = cur.read_u32()? as usize;
+    let mut imports = Vec::new();
+    imports
+        .try_reserve(imp_count.min(1024))
+        .map_err(|_| VerifyError::TooLarge)?;
+    for _ in 0..imp_count {
+        imports.push(ModuleImport {
+            module_atom: cur.read_u32()?,
+            export_atom: cur.read_u32()?,
+            local_atom: cur.read_u32()?,
+        });
+    }
+    let exp_count = cur.read_u32()? as usize;
+    let mut exports = Vec::new();
+    exports
+        .try_reserve(exp_count.min(1024))
+        .map_err(|_| VerifyError::TooLarge)?;
+    for _ in 0..exp_count {
+        exports.push(ModuleExport {
+            export_atom: cur.read_u32()?,
+            local_atom: cur.read_u32()?,
+        });
+    }
+    cur.ensure_eof()?;
+    Ok((imports, exports))
 }
 
 fn decode_debug(slice: &[u8]) -> Result<Vec<DebugEntry>, VerifyError> {

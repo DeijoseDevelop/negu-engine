@@ -10,6 +10,7 @@ workspace = true
 [features]
 default = ["compiler"]
 compiler = ["dep:negu-compiler"]
+intl = ["negu-vm/intl", "negu-builtins/intl"]
 
 [dependencies]
 negu-builtins = { path = "../negu-builtins" }

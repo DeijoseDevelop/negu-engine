@@ -468,6 +468,50 @@ pub enum ObjectKind {
         flags: StringHandle,
         last_index: usize,
     },
+    /// Promesa ECMAScript conectada a la cola `VmContext.jobs` (`ADR-0023`).
+    Promise {
+        state: PromiseState,
+        result: Value,
+        reactions: Vec<PromiseReaction>,
+    },
+    /// Generador / función `async` reanudable unificada (`ADR-0023`).
+    Generator(GeneratorData),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromiseState {
+    Pending,
+    Fulfilled,
+    Rejected,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PromiseReaction {
+    pub on_fulfilled: Option<Value>,
+    pub on_rejected: Option<Value>,
+    pub child: ObjectHandle,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GeneratorState {
+    SuspendedStart,
+    SuspendedYield,
+    Executing,
+    Completed,
+}
+
+#[derive(Clone, Debug)]
+pub struct GeneratorData {
+    pub state: GeneratorState,
+    pub module_id: u32,
+    pub fn_idx: u32,
+    pub pc: usize,
+    pub closure: Option<ObjectHandle>,
+    pub this_val: Value,
+    pub regs: Vec<Value>,
+    pub args: Option<Vec<Value>>,
+    pub saved_iters: Vec<(u8, Vec<Value>, usize)>,
+    pub async_promise: Option<ObjectHandle>,
 }
 
 fn object_extra_bytes(kind: &ObjectKind) -> usize {
@@ -493,6 +537,15 @@ fn object_extra_bytes(kind: &ObjectKind) -> usize {
         }
         ObjectKind::WeakSet(keys) => keys.len() * core::mem::size_of::<ObjectHandle>(),
         ObjectKind::ArrayBuffer(bytes) => bytes.len(),
+        ObjectKind::Promise { reactions, .. } => {
+            reactions.len() * core::mem::size_of::<PromiseReaction>()
+        }
+        ObjectKind::Generator(g) => {
+            g.regs.len() * core::mem::size_of::<Value>()
+                + g.args
+                    .as_ref()
+                    .map_or(0, |a| a.len() * core::mem::size_of::<Value>())
+        }
     }
 }
 
@@ -891,6 +944,31 @@ impl Heap {
             },
             roots,
         )
+    }
+
+    pub fn alloc_promise(
+        &mut self,
+        prototype: Option<ObjectHandle>,
+        roots: &dyn TraceRoots,
+    ) -> Result<ObjectHandle, GcError> {
+        self.alloc_object(
+            prototype,
+            ObjectKind::Promise {
+                state: PromiseState::Pending,
+                result: Value::UNDEFINED,
+                reactions: Vec::new(),
+            },
+            roots,
+        )
+    }
+
+    pub fn alloc_generator(
+        &mut self,
+        prototype: Option<ObjectHandle>,
+        data: GeneratorData,
+        roots: &dyn TraceRoots,
+    ) -> Result<ObjectHandle, GcError> {
+        self.alloc_object(prototype, ObjectKind::Generator(data), roots)
     }
 
     /// Ajusta la contabilidad de bytes tras mutar internamente colecciones como
@@ -1807,6 +1885,42 @@ impl Heap {
                         ObjectKind::RegExp { pattern, flags, .. } => {
                             tracer.mark_string(*pattern);
                             tracer.mark_string(*flags);
+                        }
+                        ObjectKind::Promise {
+                            result, reactions, ..
+                        } => {
+                            tracer.mark_value(*result);
+                            for r in reactions {
+                                if let Some(f) = r.on_fulfilled {
+                                    tracer.mark_value(f);
+                                }
+                                if let Some(f) = r.on_rejected {
+                                    tracer.mark_value(f);
+                                }
+                                tracer.mark_object(r.child);
+                            }
+                        }
+                        ObjectKind::Generator(g) => {
+                            if let Some(c) = g.closure {
+                                tracer.mark_object(c);
+                            }
+                            tracer.mark_value(g.this_val);
+                            for &v in &g.regs {
+                                tracer.mark_value(v);
+                            }
+                            if let Some(args) = &g.args {
+                                for &a in args {
+                                    tracer.mark_value(a);
+                                }
+                            }
+                            for (_, vals, _) in &g.saved_iters {
+                                for &v in vals {
+                                    tracer.mark_value(v);
+                                }
+                            }
+                            if let Some(p) = g.async_promise {
+                                tracer.mark_object(p);
+                            }
                         }
                     }
                 }

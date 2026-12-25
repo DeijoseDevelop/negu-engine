@@ -29,6 +29,7 @@ pub struct CallFrame {
     pub closure: Option<ObjectHandle>,
     pub this_val: Value,
     pub construct_obj: Option<ObjectHandle>,
+    pub generator_obj: Option<ObjectHandle>,
     pub pending: Option<PendingCompletion>,
     pub args: Option<Vec<Value>>,
 }
@@ -90,6 +91,9 @@ impl<'a> TraceRoots for VmRoots<'a> {
             if let Some(co) = f.construct_obj {
                 tracer.mark_object(co);
             }
+            if let Some(go) = f.generator_obj {
+                tracer.mark_object(go);
+            }
             if let Some(PendingCompletion::Throw(v)) = f.pending {
                 tracer.mark_value(v);
             }
@@ -113,6 +117,10 @@ impl<'a> TraceRoots for VmRoots<'a> {
                 }
                 IterState::Array { obj, .. } => tracer.mark_object(*obj),
                 IterState::String { str_h, .. } => tracer.mark_string(*str_h),
+                IterState::Custom { iter_obj, next_fn } => {
+                    tracer.mark_object(*iter_obj);
+                    tracer.mark_value(*next_fn);
+                }
             }
         }
     }
@@ -135,5 +143,9 @@ pub enum IterState {
     String {
         str_h: negu_runtime::StringHandle,
         idx: usize,
+    },
+    Custom {
+        iter_obj: ObjectHandle,
+        next_fn: Value,
     },
 }

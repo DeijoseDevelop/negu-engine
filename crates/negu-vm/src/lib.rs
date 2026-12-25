@@ -7,6 +7,7 @@
 
 extern crate alloc;
 
+mod async_mod;
 pub mod context;
 pub mod frame;
 pub mod ops;
@@ -75,11 +76,33 @@ pub fn execute_module(
     module: Arc<VerifiedModule>,
     budget: usize,
 ) -> Result<Value, VmError> {
+    execute_module_inner(ctx, module, None, budget)
+}
+
+/// Ejecuta un módulo ES bajo una clave canónica para `import`/`export`.
+pub fn execute_named_module(
+    ctx: &mut VmContext,
+    key: alloc::string::String,
+    module: Arc<VerifiedModule>,
+    budget: usize,
+) -> Result<Value, VmError> {
+    execute_module_inner(ctx, module, Some(key), budget)
+}
+
+fn execute_module_inner(
+    ctx: &mut VmContext,
+    module: Arc<VerifiedModule>,
+    cache_key: Option<alloc::string::String>,
+    budget: usize,
+) -> Result<Value, VmError> {
     if ctx.interrupt.is_interrupted() {
         return Err(VmError::Interrupted);
     }
     let effective_budget = ctx.active_budget.map_or(budget, |b| b.min(budget));
     let mod_id = ctx.load_module(module)?;
+    if let Some(key) = cache_key {
+        ctx.module_cache.insert(key, mod_id);
+    }
     let entry_fn = ctx.modules[mod_id as usize].module.entry_fn();
     let frame_size =
         ctx.modules[mod_id as usize].module.functions()[entry_fn as usize].frame_size as usize;
@@ -97,6 +120,7 @@ pub fn execute_module(
             closure: None,
             this_val,
             construct_obj: None,
+            generator_obj: None,
             pending: None,
             args: None,
         }],
@@ -271,6 +295,9 @@ impl<'a> Runner<'a> {
             if let Some(co) = frame.construct_obj {
                 self.ctx.roots.push(Value::from_object(co));
             }
+            if let Some(go) = frame.generator_obj {
+                self.ctx.roots.push(Value::from_object(go));
+            }
             if let Some(PendingCompletion::Throw(v)) = frame.pending {
                 self.ctx.roots.push(v);
             }
@@ -294,6 +321,10 @@ impl<'a> Runner<'a> {
                 }
                 IterState::Array { obj, .. } => self.ctx.roots.push(Value::from_object(*obj)),
                 IterState::String { str_h, .. } => self.ctx.roots.push(Value::from_string(*str_h)),
+                IterState::Custom { iter_obj, next_fn } => {
+                    self.ctx.roots.push(Value::from_object(*iter_obj));
+                    self.ctx.roots.push(*next_fn);
+                }
             }
         }
         scope
@@ -524,6 +555,21 @@ impl<'a> Runner<'a> {
                         &self.ctx.modules[module_id as usize].module.functions()[fn_idx as usize];
                     (fd.frame_size as usize, fd.arity as usize, fd.flags)
                 };
+                if (flags & (fn_flags::GENERATOR | fn_flags::ASYNC)) != 0 {
+                    let end = args_start
+                        .checked_add(argc)
+                        .ok_or(VmError::InvalidBytecode)?;
+                    let args = self
+                        .regs
+                        .get(args_start..end)
+                        .ok_or(VmError::InvalidBytecode)?
+                        .to_vec();
+                    let is_async = (flags & fn_flags::ASYNC) != 0;
+                    self.acc = self.start_generator_or_async(
+                        oh, module_id, fn_idx, this_val, &args, is_async,
+                    )?;
+                    return Ok(());
+                }
                 let captured_args = if (flags & fn_flags::USES_ARGS) != 0 {
                     Some(self.regs[args_start..end].to_vec())
                 } else {
@@ -560,6 +606,7 @@ impl<'a> Runner<'a> {
                     closure: Some(oh),
                     this_val: effective_this,
                     construct_obj,
+                    generator_obj: None,
                     pending: None,
                     args: captured_args,
                 });
@@ -669,6 +716,13 @@ impl<'a> Runner<'a> {
                         &self.ctx.modules[module_id as usize].module.functions()[fn_idx as usize];
                     (fd.frame_size as usize, fd.arity as usize, fd.flags)
                 };
+                if (flags & (fn_flags::GENERATOR | fn_flags::ASYNC)) != 0 {
+                    let is_async = (flags & fn_flags::ASYNC) != 0;
+                    self.acc = self.start_generator_or_async(
+                        oh, module_id, fn_idx, this_val, args, is_async,
+                    )?;
+                    return Ok(());
+                }
                 let captured_args = if (flags & fn_flags::USES_ARGS) != 0 {
                     Some(args.to_vec())
                 } else {
@@ -706,6 +760,7 @@ impl<'a> Runner<'a> {
                     closure: Some(oh),
                     this_val: effective_this,
                     construct_obj,
+                    generator_obj: None,
                     pending: None,
                     args: captured_args,
                 });
@@ -1373,6 +1428,10 @@ impl<'a> Runner<'a> {
                     res
                 } else if let Some(res) =
                     self.call_native_layer2(id, this_val, args, _is_construct, _stop_depth)
+                {
+                    res
+                } else if let Some(res) =
+                    self.call_native_async_intl(id, this_val, args, _stop_depth)
                 {
                     res
                 } else {
@@ -2124,6 +2183,12 @@ impl<'a> Runner<'a> {
                 op::RET => {
                     let popped = self.frames.pop().ok_or(VmError::InvalidBytecode)?;
                     self.regs.truncate(popped.reg_base);
+                    if let Some(gh) = popped.generator_obj
+                        && let Ok(ObjectKind::Generator(gd)) =
+                            self.ctx.heap.get_object_mut(gh).map(|o| &mut o.kind)
+                    {
+                        gd.state = negu_gc::GeneratorState::Completed;
+                    }
                     if let Some(co) = popped.construct_obj
                         && !self.acc.is_object()
                     {
@@ -2134,21 +2199,23 @@ impl<'a> Runner<'a> {
                     }
                     reload_frame = true;
                 }
-                _ => {
-                    reload_frame = self.dispatch_cold(
-                        StepCtx {
-                            opcode,
-                            wide,
-                            top,
-                            mod_id,
-                            reg_base,
-                            code_start,
-                            code_end,
-                            stop_depth,
-                        },
-                        &mut pc,
-                    )?;
-                }
+                _ => match self.dispatch_cold(
+                    StepCtx {
+                        opcode,
+                        wide,
+                        top,
+                        mod_id,
+                        reg_base,
+                        code_start,
+                        code_end,
+                        stop_depth,
+                    },
+                    &mut pc,
+                )? {
+                    ColdOutcome::Continue => {}
+                    ColdOutcome::Reload => reload_frame = true,
+                    ColdOutcome::Return => return Ok(self.acc),
+                },
             }
 
             if reload_frame {
@@ -2377,7 +2444,7 @@ impl<'a> Runner<'a> {
     }
 
     #[inline(never)]
-    fn dispatch_cold(&mut self, s: StepCtx, pc: &mut usize) -> Result<bool, VmError> {
+    fn dispatch_cold(&mut self, s: StepCtx, pc: &mut usize) -> Result<ColdOutcome, VmError> {
         let read_reg = |ctx: &VmContext, pc: &mut usize| -> Result<usize, VmError> {
             let c = &ctx.modules[s.mod_id as usize].module.code()[s.code_start..s.code_end];
             Ok(s.reg_base + read_u16_w(c, pc, s.wide)? as usize)
@@ -2810,6 +2877,9 @@ impl<'a> Runner<'a> {
                 let r_val = read_reg(self.ctx, pc)?;
                 let id = self.regs[r_iter].as_int32().ok_or(VmError::TypeError)? as usize;
                 let next = match self.iter_stack.get(id).cloned() {
+                    Some(IterState::Custom { iter_obj, next_fn }) => {
+                        self.step_custom_iter(iter_obj, next_fn)?
+                    }
                     Some(IterState::Values { items, idx }) => {
                         if idx < items.len() {
                             let v = items[idx];
@@ -2952,13 +3022,44 @@ impl<'a> Runner<'a> {
                 self.push_call(callee, recv, &args, is_construct, s.stop_depth)?;
                 reload_frame = true;
             }
+            op::YIELD | op::AWAIT => {
+                let done = self.suspend_current_generator(s.top, *pc, self.acc, s.stop_depth)?;
+                return Ok(if done {
+                    ColdOutcome::Return
+                } else {
+                    ColdOutcome::Reload
+                });
+            }
+            op::EXPORT_BINDING => {
+                let a_idx = read_u32w(self.ctx, pc)? as usize;
+                let export_atom = self.ctx.modules[s.mod_id as usize].atom_map[a_idx];
+                self.export_binding(s.mod_id, export_atom, self.acc);
+            }
+            op::IMPORT_BINDING => {
+                let m_idx = read_u32w(self.ctx, pc)? as usize;
+                let e_idx = read_u32w(self.ctx, pc)? as usize;
+                let spec_atom = self.ctx.modules[s.mod_id as usize].atom_map[m_idx];
+                let exp_atom = self.ctx.modules[s.mod_id as usize].atom_map[e_idx];
+                self.acc = self.import_binding(spec_atom, exp_atom)?;
+            }
             _ => {
                 self.frames[s.top].pc = *pc;
                 return Err(VmError::InvalidBytecode);
             }
         }
-        Ok(reload_frame)
+        Ok(if reload_frame {
+            ColdOutcome::Reload
+        } else {
+            ColdOutcome::Continue
+        })
     }
+}
+
+#[derive(Clone, Copy)]
+enum ColdOutcome {
+    Continue,
+    Reload,
+    Return,
 }
 
 #[derive(Clone, Copy)]

@@ -18,8 +18,8 @@ use negu_gc::{
     FunctionTarget, GcError, Heap, HeapConfig, HeapStats, HostFnId, ObjectKind, RootStack,
 };
 use negu_runtime::{
-    AtomId, AtomTable, BigIntHandle, JsBigInt, JsString, PropertyAttrs, StringHandle, SymbolId,
-    Value,
+    AtomId, AtomTable, BigIntHandle, JsBigInt, JsString, ObjectHandle, PropertyAttrs, StringHandle,
+    SymbolId, Value,
 };
 
 use crate::frame::ContextRoots;
@@ -137,6 +137,10 @@ pub struct VmContext {
     pub symbol_descs: Vec<Option<String>>,
     pub symbol_registry: BTreeMap<String, SymbolId>,
     pub symbol_reverse: BTreeMap<SymbolId, String>,
+    pub module_exports: Vec<BTreeMap<AtomId, Value>>,
+    pub module_cache: BTreeMap<String, u32>,
+    pub active_module_id: Option<u32>,
+    pub last_star_import: Option<(ObjectHandle, u32)>,
 }
 
 impl VmContext {
@@ -169,6 +173,10 @@ impl VmContext {
             symbol_descs,
             symbol_registry: BTreeMap::new(),
             symbol_reverse: BTreeMap::new(),
+            module_exports: Vec::new(),
+            module_cache: BTreeMap::new(),
+            active_module_id: None,
+            last_star_import: None,
         })
     }
 
@@ -371,6 +379,7 @@ impl VmContext {
             string_consts,
             bigint_consts,
         });
+        self.module_exports.push(BTreeMap::new());
         self.tier1.register_module(fn_count);
         Ok(id)
     }

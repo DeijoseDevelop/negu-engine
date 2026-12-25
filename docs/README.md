@@ -89,3 +89,9 @@ ADRs existentes:
   `#![no_std]` (`TAG_BIGINT`), `ArrayBuffer`/`DataView`/9 `TypedArray`,
   `Proxy`/`Reflect`, `RegExp` acotado contra ReDoS y `.nbc` v1.1 compatible
   con v1.0.
+- `0023-promesas-generadores-modulos-e-intl.md` — `Promise` sobre la cola FIFO
+  `VmContext.jobs`, `Generator`/`async`/`await` unificados
+  (`ObjectKind::Generator`), `[Symbol.iterator]` en `for..of`, módulos ES con
+  `SectionKind::Modules` en `.nbc` v1.2 (compatible con v1.0 y v1.1) y
+  `ModuleLoader` explícito, más feature aditiva `intl` desactivada por defecto
+  (`#![no_std]`, tablas mínimas integradas, cero dependencias).

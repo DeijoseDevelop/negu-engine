@@ -120,6 +120,13 @@ fn collect_hoisted_stmt(stmt: &Stmt, vars: &mut BTreeSet<String>, funcs: &mut BT
                 }
             }
         }
+        StmtKind::Export(ExportKind::Named {
+            decl: Some(d),
+            source: None,
+            ..
+        }) => {
+            collect_hoisted_stmt(d, vars, funcs);
+        }
         StmtKind::Try {
             block,
             catch,
@@ -374,6 +381,25 @@ impl Analyzer {
                 }
             }
             StmtKind::Labeled { body, .. } => self.visit_stmt(body),
+            StmtKind::Import { specifiers, .. } => {
+                for sp in specifiers {
+                    match sp {
+                        ImportSpec::Default(n)
+                        | ImportSpec::Named { local: n, .. }
+                        | ImportSpec::Namespace(n) => self.declare(n),
+                    }
+                }
+            }
+            StmtKind::Export(exp) => match exp {
+                ExportKind::Named { decl, .. } => {
+                    if let Some(d) = decl {
+                        self.visit_stmt(d);
+                    }
+                }
+                ExportKind::DefaultExpr(e) => self.visit_expr(e),
+                ExportKind::DefaultFn(f) => self.visit_function(f),
+                ExportKind::AllFrom(_) => {}
+            },
         }
     }
 
@@ -447,6 +473,12 @@ impl Analyzer {
                     self.visit_expr(e);
                 }
             }
+            ExprKind::Yield { value, .. } => {
+                if let Some(e) = value {
+                    self.visit_expr(e);
+                }
+            }
+            ExprKind::Await(e) => self.visit_expr(e),
             ExprKind::Member { object, .. } => self.visit_expr(object),
             ExprKind::Index { object, index } => {
                 self.visit_expr(object);

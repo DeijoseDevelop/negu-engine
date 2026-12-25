@@ -14,12 +14,20 @@ pub use error::{CompileError, CompileErrorKind};
 
 use negu_bytecode::{VerifiedModule, decode_and_verify};
 
-/// Compila código fuente ECMAScript a un contenedor binario `.nbc` v1.0.
+/// Compila código fuente ECMAScript a un contenedor binario `.nbc` v1.2.
 pub fn compile_to_nbc(source: &str, opts: CompileOptions) -> Result<Vec<u8>, CompileError> {
     let mut parser = parser::Parser::new(source)?;
     let script = parser.parse_script()?;
     let analysis = hir::analyze_script(&script);
     codegen::compile_script_to_nbc(source, &script, analysis, opts)
+}
+
+/// Compila un módulo ES (`import`/`export`) a un contenedor `.nbc` v1.2.
+pub fn compile_module_to_nbc(source: &str, opts: CompileOptions) -> Result<Vec<u8>, CompileError> {
+    let mut parser = parser::Parser::new(source)?;
+    let module = parser.parse_module()?;
+    let analysis = hir::analyze_script(&module);
+    codegen::compile_module_to_nbc(source, &module, analysis, opts)
 }
 
 /// Compila y verifica inmediatamente el bytecode `.nbc` generado.

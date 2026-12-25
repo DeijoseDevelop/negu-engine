@@ -50,6 +50,8 @@ fn sample_valid_module() -> Module {
         upvalues: vec![],
         code,
         exceptions: exc,
+        imports: vec![],
+        exports: vec![],
         debug: vec![],
     }
 }
@@ -64,10 +66,10 @@ fn round_trips_valid_nbc_and_disassembles() {
     let bytes = encode(&sample_valid_module()).unwrap();
     let verified = decode_and_verify(&bytes).unwrap();
     assert_eq!(verified.header().major, 1);
-    assert_eq!(verified.header().minor, 1);
+    assert_eq!(verified.header().minor, 2);
     assert_eq!(verified.functions().len(), 1);
     let text = disassemble(&verified);
-    assert!(text.contains("NEGU bytecode v1.1"));
+    assert!(text.contains("NEGU bytecode v1.2"));
     assert!(text.contains("LDI8 1"));
     assert!(text.contains("handler Catch"));
 }
@@ -116,12 +118,17 @@ fn rejects_header_version_features_and_magic_errors() {
     resign(&mut v10);
     assert_eq!(decode_and_verify(&v10).unwrap().header().minor, 0);
 
+    let mut v11 = valid.clone();
+    v11[6..8].copy_from_slice(&1u16.to_le_bytes());
+    resign(&mut v11);
+    assert_eq!(decode_and_verify(&v11).unwrap().header().minor, 1);
+
     let mut bad_minor = valid.clone();
-    bad_minor[6..8].copy_from_slice(&2u16.to_le_bytes());
+    bad_minor[6..8].copy_from_slice(&3u16.to_le_bytes());
     resign(&mut bad_minor);
     assert_eq!(
         decode_and_verify(&bad_minor).unwrap_err(),
-        VerifyError::UnsupportedMinor(2)
+        VerifyError::UnsupportedMinor(3)
     );
 
     let mut bad_feat = valid.clone();

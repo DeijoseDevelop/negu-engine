@@ -7,6 +7,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+intl = []
+
 [dependencies]
 negu-gc = { path = "../negu-gc" }
 negu-runtime = { path = "../negu-runtime" }
