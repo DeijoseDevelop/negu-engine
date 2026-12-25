@@ -16,7 +16,9 @@ pub use negu_bytecode::{
 };
 pub use negu_gc::{HeapConfig, HeapStats};
 pub use negu_runtime::Value;
-pub use negu_vm::{HostCallback, InterruptHandle, Job, VmContext, VmError};
+pub use negu_vm::{
+    DEFAULT_IC_BUDGET_BYTES, ExecutionTier, HostCallback, InterruptHandle, Job, VmContext, VmError,
+};
 
 #[cfg(feature = "compiler")]
 pub use negu_compiler::CompileOptions;
@@ -71,6 +73,8 @@ pub struct EngineBuilder {
     stack_limit: usize,
     max_jobs: usize,
     max_modules: usize,
+    execution_tier: ExecutionTier,
+    ic_budget_bytes: usize,
 }
 
 impl Default for EngineBuilder {
@@ -81,6 +85,8 @@ impl Default for EngineBuilder {
             stack_limit: 1024,
             max_jobs: negu_vm::context::DEFAULT_MAX_JOBS,
             max_modules: negu_vm::context::DEFAULT_MAX_MODULES,
+            execution_tier: ExecutionTier::T1,
+            ic_budget_bytes: DEFAULT_IC_BUDGET_BYTES,
         }
     }
 }
@@ -111,6 +117,16 @@ impl EngineBuilder {
         self
     }
 
+    pub fn execution_tier(mut self, tier: ExecutionTier) -> Self {
+        self.execution_tier = tier;
+        self
+    }
+
+    pub fn ic_budget_bytes(mut self, bytes: usize) -> Self {
+        self.ic_budget_bytes = bytes;
+        self
+    }
+
     pub fn build(self) -> Engine {
         Engine {
             instruction_budget: self.instruction_budget,
@@ -118,6 +134,8 @@ impl EngineBuilder {
             stack_limit: self.stack_limit,
             max_jobs: self.max_jobs,
             max_modules: self.max_modules,
+            execution_tier: self.execution_tier,
+            ic_budget_bytes: self.ic_budget_bytes,
         }
     }
 }
@@ -128,6 +146,8 @@ pub struct Engine {
     stack_limit: usize,
     max_jobs: usize,
     max_modules: usize,
+    execution_tier: ExecutionTier,
+    ic_budget_bytes: usize,
 }
 
 impl Engine {
@@ -161,6 +181,14 @@ impl Engine {
         self.max_modules
     }
 
+    pub fn execution_tier(&self) -> ExecutionTier {
+        self.execution_tier
+    }
+
+    pub fn ic_budget_bytes(&self) -> usize {
+        self.ic_budget_bytes
+    }
+
     pub fn with_heap_limit(mut self, heap_limit_bytes: usize) -> Self {
         self.heap_config.heap_limit_bytes = heap_limit_bytes;
         self
@@ -172,6 +200,7 @@ impl Engine {
                 ctx.with_max_call_depth(self.stack_limit)
                     .with_max_jobs(self.max_jobs)
                     .with_max_modules(self.max_modules)
+                    .with_execution_tier(self.execution_tier, self.ic_budget_bytes)
             })
             .map_err(Error::from)
     }

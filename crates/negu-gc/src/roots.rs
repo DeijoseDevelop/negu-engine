@@ -76,9 +76,10 @@ impl TraceRoots for () {
     fn trace(&self, _tracer: &mut Tracer<'_>) {}
 }
 
-/// Marcador iterativo que alimenta la worklist del GC.
+/// Marcador iterativo que alimenta las worklists de objetos y strings del GC.
 pub struct Tracer<'a> {
     pub(crate) obj_worklist: &'a mut Vec<ObjectHandle>,
+    pub(crate) str_worklist: &'a mut Vec<StringHandle>,
     pub(crate) obj_marks: &'a mut [bool],
     pub(crate) str_marks: &'a mut [bool],
 }
@@ -107,8 +108,11 @@ impl<'a> Tracer<'a> {
     #[inline]
     pub fn mark_string(&mut self, handle: StringHandle) {
         let idx = handle.0 as usize;
-        if let Some(flag) = self.str_marks.get_mut(idx) {
+        if let Some(flag) = self.str_marks.get_mut(idx)
+            && !*flag
+        {
             *flag = true;
+            self.str_worklist.push(handle);
         }
     }
 }

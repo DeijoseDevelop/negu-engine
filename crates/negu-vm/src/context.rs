@@ -18,6 +18,7 @@ use negu_gc::{
 use negu_runtime::{AtomId, AtomTable, JsString, PropertyAttrs, StringHandle, Value};
 
 use crate::frame::ContextRoots;
+use crate::tier1::{DEFAULT_IC_BUDGET_BYTES, ExecutionTier, Tier1State};
 
 /// Límite por defecto de trabajos encolados por contexto.
 pub const DEFAULT_MAX_JOBS: usize = 4096;
@@ -113,6 +114,7 @@ pub struct VmContext {
     pub roots: RootStack,
     pub modules: Vec<LoadedModule>,
     pub host_fns: Vec<HostCallback>,
+    pub tier1: Tier1State,
     pub interrupt: InterruptHandle,
     pub jobs: VecDeque<Job>,
     pub max_jobs: usize,
@@ -135,6 +137,7 @@ impl VmContext {
             roots: RootStack::new(),
             modules: Vec::new(),
             host_fns: Vec::new(),
+            tier1: Tier1State::new(ExecutionTier::T1, DEFAULT_IC_BUDGET_BYTES),
             interrupt: InterruptHandle::new(),
             jobs: VecDeque::new(),
             max_jobs: DEFAULT_MAX_JOBS,
@@ -158,6 +161,11 @@ impl VmContext {
 
     pub fn with_max_modules(mut self, max_modules: usize) -> Self {
         self.max_modules = max_modules;
+        self
+    }
+
+    pub fn with_execution_tier(mut self, tier: ExecutionTier, ic_budget_bytes: usize) -> Self {
+        self.tier1 = Tier1State::new(tier, ic_budget_bytes);
         self
     }
 
@@ -301,11 +309,13 @@ impl VmContext {
         }
 
         let id = u32::try_from(self.modules.len()).map_err(|_| VmError::OutOfMemory)?;
+        let fn_count = module.functions().len();
         self.modules.push(LoadedModule {
             module,
             atom_map,
             string_consts,
         });
+        self.tier1.register_module(fn_count);
         Ok(id)
     }
 

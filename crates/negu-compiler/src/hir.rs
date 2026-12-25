@@ -21,10 +21,11 @@ pub struct FnScopeInfo {
     pub hoisted_funcs: Vec<String>,
 }
 
-/// Mapa de nombres capturados por cada función (indexado por orden de visita
-/// en preorder, coincidiendo con el codegen).
+/// Mapa de análisis por función (indexado por orden de visita en preorder,
+/// coincidiendo con el codegen).
 pub struct ScopeAnalysis {
     pub fn_captured: Vec<BTreeSet<String>>,
+    pub fn_uses_args: Vec<bool>,
 }
 
 pub fn analyze_script(script: &Script) -> ScopeAnalysis {
@@ -34,10 +35,15 @@ pub fn analyze_script(script: &Script) -> ScopeAnalysis {
     for stmt in &script.body {
         analyzer.visit_stmt(stmt);
     }
-    let root_captured = analyzer.pop_fn();
+    let (root_captured, root_uses_args) = analyzer.pop_fn();
     let mut out = vec![root_captured];
     out.extend(analyzer.finished);
-    ScopeAnalysis { fn_captured: out }
+    let mut uses_args = vec![root_uses_args];
+    uses_args.extend(analyzer.finished_uses_args);
+    ScopeAnalysis {
+        fn_captured: out,
+        fn_uses_args: uses_args,
+    }
 }
 
 /// Recolecta solo nombres de `var` y `function` hoisted de una lista de
@@ -159,11 +165,13 @@ struct FnFrame {
     locals: BTreeSet<String>,
     captured: BTreeSet<String>,
     is_nested: bool,
+    uses_args: bool,
 }
 
 struct Analyzer {
     stack: Vec<FnFrame>,
     finished: Vec<BTreeSet<String>>,
+    finished_uses_args: Vec<bool>,
     /// Mapa auxiliar de declaración léxica (por ahora solo para captura).
     _lexical: BTreeMap<String, usize>,
 }
@@ -173,6 +181,7 @@ impl Analyzer {
         Self {
             stack: Vec::new(),
             finished: Vec::new(),
+            finished_uses_args: Vec::new(),
             _lexical: BTreeMap::new(),
         }
     }
@@ -182,11 +191,15 @@ impl Analyzer {
             locals: BTreeSet::new(),
             captured: BTreeSet::new(),
             is_nested,
+            uses_args: false,
         });
     }
 
-    fn pop_fn(&mut self) -> BTreeSet<String> {
-        self.stack.pop().map(|f| f.captured).unwrap_or_default()
+    fn pop_fn(&mut self) -> (BTreeSet<String>, bool) {
+        self.stack
+            .pop()
+            .map(|f| (f.captured, f.uses_args))
+            .unwrap_or_default()
     }
 
     fn declare(&mut self, name: &str) {
@@ -196,6 +209,11 @@ impl Analyzer {
     }
 
     fn reference(&mut self, name: &str) {
+        if name == "arguments"
+            && let Some(f) = self.stack.last_mut()
+        {
+            f.uses_args = true;
+        }
         if self.stack.len() <= 1 {
             return;
         }
@@ -378,8 +396,9 @@ impl Analyzer {
         for s in &f.body {
             self.visit_stmt(s);
         }
-        let cap = self.pop_fn();
+        let (cap, uses_args) = self.pop_fn();
         self.finished.push(cap);
+        self.finished_uses_args.push(uses_args);
     }
 
     fn visit_class(&mut self, c: &ClassDef) {

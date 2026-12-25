@@ -3,7 +3,7 @@ use std::rc::Rc;
 use std::time::Instant;
 use std::{env, fs, path::Path, path::PathBuf, process::ExitCode};
 
-use negu_engine::{Engine, Error, HeapStats, NBC_MAGIC, Value, disassemble};
+use negu_engine::{Engine, Error, ExecutionTier, HeapStats, NBC_MAGIC, Value, disassemble};
 
 const DEFAULT_BUDGET: usize = 500_000_000;
 const DEFAULT_BENCH_RUNS: usize = 15;
@@ -11,10 +11,10 @@ const DEFAULT_BENCH_WARMUP: usize = 3;
 
 const USAGE: &str = "\
 Uso:
-  negu run <archivo.js|archivo.nbc> [--heap-limit <bytes|K|M>] [--stack-limit <frames>] [--budget <instrucciones>]
+  negu run <archivo.js|archivo.nbc> [--heap-limit <bytes|K|M>] [--stack-limit <frames>] [--budget <instrucciones>] [--tier <t0|t1>]
   negu build <archivo.js> --target <bytecode|native> [-o <salida.nbc>] [--strip-debug]
   negu inspect <archivo.nbc>
-  negu benchmark <archivo.js|archivo.nbc> [--runs <N>] [--warmup <W>] [--mode <source|bytecode|both>] [--budget <instrucciones>] [--heap-limit <bytes|K|M>] [--json <salida.json>]
+  negu benchmark <archivo.js|archivo.nbc> [--runs <N>] [--warmup <W>] [--mode <source|bytecode|both>] [--budget <instrucciones>] [--heap-limit <bytes|K|M>] [--tier <t0|t1>] [--json <salida.json>]
   negu --help | --version";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +33,7 @@ enum CliCmd {
         heap_limit: Option<usize>,
         stack_limit: Option<usize>,
         budget: usize,
+        tier: ExecutionTier,
     },
     Build {
         input: PathBuf,
@@ -50,6 +51,7 @@ enum CliCmd {
         mode: BenchMode,
         budget: usize,
         heap_limit: Option<usize>,
+        tier: ExecutionTier,
         json_out: Option<PathBuf>,
     },
 }
@@ -116,6 +118,7 @@ fn parse_args(args: &[String]) -> Result<CliCmd, String> {
             let mut heap_limit = None;
             let mut stack_limit = None;
             let mut budget = DEFAULT_BUDGET;
+            let mut tier = ExecutionTier::T1;
             let mut i = 2;
             while i < args.len() {
                 match args[i].as_str() {
@@ -134,6 +137,11 @@ fn parse_args(args: &[String]) -> Result<CliCmd, String> {
                         budget = parse_usize_flag("--budget", val)?;
                         i += 2;
                     }
+                    "--tier" => {
+                        let val = args.get(i + 1).ok_or("falta valor para --tier")?;
+                        tier = parse_tier(val)?;
+                        i += 2;
+                    }
                     other => return Err(format!("opción desconocida en run: {other}\n{USAGE}")),
                 }
             }
@@ -142,6 +150,7 @@ fn parse_args(args: &[String]) -> Result<CliCmd, String> {
                 heap_limit,
                 stack_limit,
                 budget,
+                tier,
             })
         }
         "build" => {
@@ -198,6 +207,7 @@ fn parse_args(args: &[String]) -> Result<CliCmd, String> {
             let mut mode = BenchMode::Both;
             let mut budget = DEFAULT_BUDGET;
             let mut heap_limit = None;
+            let mut tier = ExecutionTier::T1;
             let mut json_out = None;
             let mut i = 2;
             while i < args.len() {
@@ -232,6 +242,11 @@ fn parse_args(args: &[String]) -> Result<CliCmd, String> {
                         heap_limit = Some(parse_size_bytes(val)?);
                         i += 2;
                     }
+                    "--tier" => {
+                        let val = args.get(i + 1).ok_or("falta valor para --tier")?;
+                        tier = parse_tier(val)?;
+                        i += 2;
+                    }
                     "--json" => {
                         let val = args.get(i + 1).ok_or("falta ruta para --json")?;
                         json_out = Some(PathBuf::from(val));
@@ -249,6 +264,7 @@ fn parse_args(args: &[String]) -> Result<CliCmd, String> {
                 mode,
                 budget,
                 heap_limit,
+                tier,
                 json_out,
             })
         }
@@ -298,8 +314,25 @@ fn format_error(err: Error) -> String {
     }
 }
 
-fn build_engine(budget: usize, heap_limit: Option<usize>, stack_limit: Option<usize>) -> Engine {
-    let mut b = Engine::builder().instruction_budget(budget);
+fn parse_tier(raw: &str) -> Result<ExecutionTier, String> {
+    match raw {
+        "t0" | "T0" => Ok(ExecutionTier::T0),
+        "t1" | "T1" => Ok(ExecutionTier::T1),
+        _ => Err(format!(
+            "tier inválido para --tier: {raw} (esperado: t0|t1)"
+        )),
+    }
+}
+
+fn build_engine(
+    budget: usize,
+    heap_limit: Option<usize>,
+    stack_limit: Option<usize>,
+    tier: ExecutionTier,
+) -> Engine {
+    let mut b = Engine::builder()
+        .instruction_budget(budget)
+        .execution_tier(tier);
     if let Some(h) = heap_limit {
         b = b.heap_limit(h);
     }
@@ -321,9 +354,10 @@ fn run_file(
     heap_limit: Option<usize>,
     stack_limit: Option<usize>,
     budget: usize,
+    tier: ExecutionTier,
 ) -> Result<(), String> {
     let bytes = fs::read(&path).map_err(|e| format!("{path:?}: {e}"))?;
-    let engine = build_engine(budget, heap_limit, stack_limit);
+    let engine = build_engine(budget, heap_limit, stack_limit, tier);
     let mut ctx = engine.create_context().map_err(format_error)?;
 
     // Inyección explícita de la capacidad `print` desde el host CLI (§1, §20).
@@ -588,6 +622,7 @@ fn format_bench_json(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn benchmark_file(
     path: PathBuf,
     runs: usize,
@@ -595,10 +630,11 @@ fn benchmark_file(
     requested_mode: BenchMode,
     budget: usize,
     heap_limit: Option<usize>,
+    tier: ExecutionTier,
     json_out: Option<PathBuf>,
 ) -> Result<(), String> {
     let bytes = fs::read(&path).map_err(|e| format!("{path:?}: {e}"))?;
-    let engine = build_engine(budget, heap_limit, None);
+    let engine = build_engine(budget, heap_limit, None, tier);
     let input_is_nbc = is_nbc_input(&path, &bytes);
     let mode = if input_is_nbc {
         BenchMode::Bytecode
@@ -709,7 +745,8 @@ fn run() -> Result<(), String> {
             heap_limit,
             stack_limit,
             budget,
-        } => run_file(path, heap_limit, stack_limit, budget)?,
+            tier,
+        } => run_file(path, heap_limit, stack_limit, budget, tier)?,
         CliCmd::Build {
             input,
             target,
@@ -724,8 +761,9 @@ fn run() -> Result<(), String> {
             mode,
             budget,
             heap_limit,
+            tier,
             json_out,
-        } => benchmark_file(path, runs, warmup, mode, budget, heap_limit, json_out)?,
+        } => benchmark_file(path, runs, warmup, mode, budget, heap_limit, tier, json_out)?,
     }
     Ok(())
 }
@@ -778,6 +816,7 @@ mod tests {
                 heap_limit: Some(32 * 1024 * 1024),
                 stack_limit: Some(256),
                 budget: 1000,
+                tier: ExecutionTier::T1,
             }
         );
 
@@ -823,6 +862,7 @@ mod tests {
                 mode: BenchMode::Bytecode,
                 budget: DEFAULT_BUDGET,
                 heap_limit: None,
+                tier: ExecutionTier::T1,
                 json_out: Some(PathBuf::from("out.json")),
             }
         );

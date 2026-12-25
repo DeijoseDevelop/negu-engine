@@ -1,0 +1,140 @@
+#![cfg(feature = "compiler")]
+
+//! Pruebas diferenciales T0 vs T1 (`ADR-0020`): rutas rápidas `Int32`/overflow,
+//! ICs monomórficas/polimórficas/megamórficas, invalidación `proto_epoch`,
+//! presupuesto `ic_budget_bytes = 0` y ropes iterativos profundos con GC.
+
+use negu_engine::{Engine, ExecutionTier};
+
+fn eval_both_tiers_eq(src: &str, expected: &str) {
+    for (name, tier, ic_budget) in [
+        ("T0", ExecutionTier::T0, 0),
+        ("T1-no-ic", ExecutionTier::T1, 0),
+        ("T1", ExecutionTier::T1, 256 * 1024),
+    ] {
+        let engine = Engine::builder()
+            .instruction_budget(50_000_000)
+            .execution_tier(tier)
+            .ic_budget_bytes(ic_budget)
+            .build();
+        let mut ctx = engine.create_context().unwrap();
+        let val = engine.eval_in(&mut ctx, src).unwrap();
+        assert_eq!(
+            ctx.format_value(val),
+            expected,
+            "divergencia en {name}: {src}"
+        );
+    }
+}
+
+#[test]
+fn t1_matches_t0_on_arithmetic_overflow_and_polymorphic_ics() {
+    // Overflow Int32 -> Float64 y signo de -0.
+    eval_both_tiers_eq(
+        "var a = 2147483640; var b = 20; (a + b) + ':' + (0 * -1) + ':' + (1 / -0);",
+        "2147483660:0:-Infinity",
+    );
+    eval_both_tiers_eq(
+        "var s = 0; for (var i = 0; i < 1000; i++) { s += (i * 3 + 7) % 5; } s;",
+        "2000",
+    );
+    // Monomórfico, polimórfico (4 shapes) y megamórfico (6 shapes).
+    eval_both_tiers_eq(
+        "\
+        function readX(o) { return o.x; }
+        var objs = [
+            { x: 1 },
+            { a: 0, x: 2 },
+            { b: 0, c: 0, x: 3 },
+            { d: 0, e: 0, f: 0, x: 4 },
+            { g: 0, h: 0, i: 0, j: 0, x: 5 },
+            { k: 0, l: 0, m: 0, n: 0, o: 0, x: 6 }
+        ];
+        var sum = 0;
+        for (var r = 0; r < 50; r++) {
+            for (var i = 0; i < objs.length; i++) sum += readX(objs[i]);
+        }
+        sum;",
+        "1050",
+    );
+    // Transición de escritura y sobreescritura con IC.
+    eval_both_tiers_eq(
+        "\
+        var arr = [];
+        for (var i = 0; i < 200; i++) {
+            var o = {};
+            o.x = i;
+            o.y = i * 2;
+            o.x = o.x + 1;
+            arr.push(o);
+        }
+        var sum = 0;
+        for (var j = 0; j < arr.length; j++) sum += arr[j].x + arr[j].y;
+        sum;",
+        "59900",
+    );
+}
+
+#[test]
+fn proto_epoch_invalidates_prototype_inline_caches() {
+    eval_both_tiers_eq(
+        "\
+        var proto = { v: 10 };
+        var child = Object.create(proto);
+        function getV(o) { return o.v; }
+        var before = 0;
+        for (var i = 0; i < 20; i++) before += getV(child);
+        proto.v = 99;
+        var after = 0;
+        for (var i = 0; i < 20; i++) after += getV(child);
+        var proto2 = { v: 7 };
+        Object.setPrototypeOf(child, proto2);
+        var afterSwap = getV(child);
+        before + ':' + after + ':' + afterSwap;",
+        "200:1980:7",
+    );
+}
+
+#[test]
+fn deep_rope_concat_survives_gc_and_flattens_iteratively() {
+    let engine = Engine::builder()
+        .instruction_budget(20_000_000)
+        .execution_tier(ExecutionTier::T1)
+        .build();
+    let mut ctx = engine.create_context().unwrap();
+    let src = "\
+        var s = '';
+        for (var i = 0; i < 25000; i++) {
+            s += 'ab';
+        }
+        var c = 0;
+        for (var j = 0; j < s.length; j += 97) {
+            c += s.charCodeAt(j);
+        }
+        s.length + ':' + c;";
+    let before = engine.eval_in(&mut ctx, src).unwrap();
+    let scope = ctx.roots.open_scope();
+    ctx.roots.push(before);
+    let _ = ctx.collect_garbage();
+    assert_eq!(ctx.format_value(before), "50000:50310");
+    ctx.roots.close_scope(scope);
+    let after = engine.eval_in(&mut ctx, src).unwrap();
+    assert_eq!(ctx.format_value(after), "50000:50310");
+
+    // Verificamos también que un rope `Cons` sin aplanar sobrevive a GC y luego lee bien.
+    let rope_src = "\
+        var r = '';
+        for (var k = 0; k < 2000; k++) r += 'xy';
+        r;";
+    let rope = engine.eval_in(&mut ctx, rope_src).unwrap();
+    let scope2 = ctx.roots.open_scope();
+    ctx.roots.push(rope);
+    let _ = ctx.collect_garbage();
+    let sh = rope.as_string().unwrap();
+    assert_eq!(ctx.heap.string_len(sh).unwrap(), 4000);
+    assert_eq!(
+        ctx.heap.flatten_string(sh).unwrap().char_code_at(3999),
+        Some(b'y' as u16)
+    );
+    ctx.roots.close_scope(scope2);
+}

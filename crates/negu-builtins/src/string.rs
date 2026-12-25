@@ -35,7 +35,7 @@ pub fn index_of(
 ) -> Result<i32, BuiltinError> {
     let h = heap.get_string(haystack)?;
     let n = heap.get_string(needle)?;
-    Ok(h.index_of(n, from).map(|i| i as i32).unwrap_or(-1))
+    Ok(h.index_of(&n, from).map(|i| i as i32).unwrap_or(-1))
 }
 
 pub fn repeat(
@@ -49,7 +49,7 @@ pub fn repeat(
         return Err(BuiltinError::BudgetExceeded);
     }
     *budget -= count;
-    let src = heap.get_string(s)?.clone();
+    let src = heap.get_string(s)?.into_owned();
     let unit_bytes = src.byte_len();
     let total_bytes = unit_bytes.checked_mul(count).ok_or(BuiltinError::Throw(
         JsErrorKind::RangeError,

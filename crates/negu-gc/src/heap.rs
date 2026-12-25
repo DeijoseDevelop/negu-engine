@@ -3,6 +3,7 @@
 
 extern crate alloc;
 
+use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec;
@@ -17,8 +18,49 @@ use crate::roots::{TraceRoots, Tracer};
 
 const OBJECT_HEADER_BYTES: usize = 64;
 const STRING_HEADER_BYTES: usize = 24;
+const CONS_NODE_BYTES: usize = 24;
+const CONS_MIN_LEN: usize = 32;
 const SPARSE_ARRAY_MIN_LEN: usize = 1024;
 const SPARSE_ARRAY_ENTRY_BYTES: usize = 24;
+
+/// Entrada de cadena administrada: plana (`Flat`) o nodo rope diferido (`Cons`)
+/// para concatenación `O(1)` y aplanado iterativo en `ADR-0020`.
+#[derive(Clone, Debug)]
+enum StringEntry {
+    Flat(JsString),
+    Cons {
+        left: StringHandle,
+        right: StringHandle,
+        len: usize,
+        latin1: bool,
+    },
+}
+
+impl StringEntry {
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Flat(s) => s.len(),
+            Self::Cons { len, .. } => *len,
+        }
+    }
+
+    #[inline]
+    fn is_latin1(&self) -> bool {
+        match self {
+            Self::Flat(s) => s.is_latin1(),
+            Self::Cons { latin1, .. } => *latin1,
+        }
+    }
+
+    #[inline]
+    fn byte_cost(&self) -> usize {
+        match self {
+            Self::Flat(s) => s.byte_len(),
+            Self::Cons { .. } => CONS_NODE_BYTES,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GcError {
@@ -349,6 +391,7 @@ pub struct HeapObject {
     pub overflow: Option<Box<[Value]>>,
     pub kind: ObjectKind,
     pub size_bytes: usize,
+    pub is_proto: bool,
 }
 
 impl HeapObject {
@@ -359,6 +402,7 @@ impl HeapObject {
             overflow: None,
             kind,
             size_bytes,
+            is_proto: false,
         }
     }
 
@@ -416,7 +460,7 @@ pub struct Heap {
     config: HeapConfig,
     pub shapes: ShapeTable,
     objects: Vec<HandleSlot<HeapObject>>,
-    strings: Vec<HandleSlot<JsString>>,
+    strings: Vec<HandleSlot<StringEntry>>,
     free_obj_head: u32,
     free_str_head: u32,
     live_objects: usize,
@@ -426,6 +470,7 @@ pub struct Heap {
     next_gc_threshold: usize,
     collections: u64,
     bytes_reclaimed: u64,
+    proto_epoch: u64,
 }
 
 impl Heap {
@@ -444,7 +489,18 @@ impl Heap {
             peak_bytes: 0,
             collections: 0,
             bytes_reclaimed: 0,
+            proto_epoch: 1,
         }
+    }
+
+    #[inline]
+    pub fn proto_epoch(&self) -> u64 {
+        self.proto_epoch
+    }
+
+    #[inline]
+    pub fn bump_proto_epoch(&mut self) {
+        self.proto_epoch = self.proto_epoch.wrapping_add(1);
     }
 
     pub fn stats(&self) -> HeapStats {
@@ -542,6 +598,9 @@ impl Heap {
         let size = OBJECT_HEADER_BYTES.saturating_add(extra);
         self.charge_bytes(size, roots)?;
         let shape = if let Some(proto) = prototype {
+            if let Some(HandleSlot::Occupied(p)) = self.objects.get_mut(proto.0 as usize) {
+                p.is_proto = true;
+            }
             self.shapes.create_with_proto(Some(proto))
         } else {
             self.shapes.root()
@@ -632,12 +691,12 @@ impl Heap {
         }
     }
 
-    pub fn alloc_string(
+    fn alloc_string_entry(
         &mut self,
-        text: JsString,
+        entry: StringEntry,
         roots: &dyn TraceRoots,
     ) -> Result<StringHandle, GcError> {
-        let size = STRING_HEADER_BYTES.saturating_add(text.byte_len());
+        let size = STRING_HEADER_BYTES.saturating_add(entry.byte_cost());
         self.charge_bytes(size, roots)?;
         let res = if self.free_str_head != FREE_END {
             let idx = self.free_str_head as usize;
@@ -648,7 +707,7 @@ impl Heap {
                     return Err(GcError::InvalidHandle);
                 }
             };
-            self.strings[idx] = HandleSlot::Occupied(text);
+            self.strings[idx] = HandleSlot::Occupied(entry);
             self.free_str_head = next;
             self.live_strings += 1;
             Ok(StringHandle(idx as u32))
@@ -658,7 +717,7 @@ impl Heap {
             self.strings
                 .try_reserve(1)
                 .map_err(|_| GcError::OutOfMemory)?;
-            self.strings.push(HandleSlot::Occupied(text));
+            self.strings.push(HandleSlot::Occupied(entry));
             self.live_strings += 1;
             Ok(StringHandle(idx))
         };
@@ -666,6 +725,14 @@ impl Heap {
             self.allocated_bytes = self.allocated_bytes.saturating_sub(size);
         }
         res
+    }
+
+    pub fn alloc_string(
+        &mut self,
+        text: JsString,
+        roots: &dyn TraceRoots,
+    ) -> Result<StringHandle, GcError> {
+        self.alloc_string_entry(StringEntry::Flat(text), roots)
     }
 
     pub fn alloc_str(
@@ -676,28 +743,142 @@ impl Heap {
         self.alloc_string(JsString::from_utf8(text), roots)
     }
 
+    fn get_string_entry(&self, handle: StringHandle) -> Result<&StringEntry, GcError> {
+        match self.strings.get(handle.0 as usize) {
+            Some(HandleSlot::Occupied(e)) => Ok(e),
+            _ => Err(GcError::InvalidHandle),
+        }
+    }
+
+    /// Longitud en unidades UTF-16 en `O(1)` incluso para nodos rope (`Cons`).
+    #[inline]
+    pub fn string_len(&self, handle: StringHandle) -> Result<usize, GcError> {
+        Ok(self.get_string_entry(handle)?.len())
+    }
+
+    fn materialize_cons(
+        &self,
+        handle: StringHandle,
+        len: usize,
+        latin1: bool,
+    ) -> Result<JsString, GcError> {
+        let mut stack = Vec::new();
+        stack.push(handle);
+        if latin1 {
+            let mut buf = Vec::new();
+            buf.try_reserve(len).map_err(|_| GcError::OutOfMemory)?;
+            while let Some(cur) = stack.pop() {
+                match self.get_string_entry(cur)? {
+                    StringEntry::Flat(JsString::Latin1(bytes)) => buf.extend_from_slice(bytes),
+                    StringEntry::Flat(JsString::Utf16(units)) => {
+                        for &u in units {
+                            buf.push(u as u8);
+                        }
+                    }
+                    StringEntry::Cons { left, right, .. } => {
+                        stack.push(*right);
+                        stack.push(*left);
+                    }
+                }
+            }
+            Ok(JsString::Latin1(buf))
+        } else {
+            let mut buf = Vec::new();
+            buf.try_reserve(len).map_err(|_| GcError::OutOfMemory)?;
+            while let Some(cur) = stack.pop() {
+                match self.get_string_entry(cur)? {
+                    StringEntry::Flat(JsString::Latin1(bytes)) => {
+                        for &b in bytes {
+                            buf.push(b as u16);
+                        }
+                    }
+                    StringEntry::Flat(JsString::Utf16(units)) => buf.extend_from_slice(units),
+                    StringEntry::Cons { left, right, .. } => {
+                        stack.push(*right);
+                        stack.push(*left);
+                    }
+                }
+            }
+            Ok(JsString::Utf16(buf))
+        }
+    }
+
+    /// Aplana in-place un nodo rope (`Cons`) de forma iterativa para que
+    /// lecturas posteriores (`charCodeAt`, comparaciones, slicing) sean `O(1)`.
+    pub fn flatten_string(&mut self, handle: StringHandle) -> Result<&JsString, GcError> {
+        let (len, latin1) = match self.get_string_entry(handle)? {
+            StringEntry::Flat(_) => {
+                return match self.strings.get(handle.0 as usize) {
+                    Some(HandleSlot::Occupied(StringEntry::Flat(s))) => Ok(s),
+                    _ => Err(GcError::InvalidHandle),
+                };
+            }
+            StringEntry::Cons { len, latin1, .. } => (*len, *latin1),
+        };
+        let byte_len = if latin1 {
+            len
+        } else {
+            len.checked_mul(2).ok_or(GcError::OutOfMemory)?
+        };
+        let extra = byte_len.saturating_sub(CONS_NODE_BYTES);
+        if self
+            .allocated_bytes
+            .checked_add(extra)
+            .is_none_or(|t| t > self.config.heap_limit_bytes)
+        {
+            return Err(GcError::OutOfMemory);
+        }
+        let flat = self.materialize_cons(handle, len, latin1)?;
+        let delta = flat.byte_len() as isize - CONS_NODE_BYTES as isize;
+        if let Some(HandleSlot::Occupied(slot)) = self.strings.get_mut(handle.0 as usize) {
+            *slot = StringEntry::Flat(flat);
+        } else {
+            return Err(GcError::InvalidHandle);
+        }
+        self.apply_byte_delta(delta);
+        match self.strings.get(handle.0 as usize) {
+            Some(HandleSlot::Occupied(StringEntry::Flat(s))) => Ok(s),
+            _ => Err(GcError::InvalidHandle),
+        }
+    }
+
     pub fn concat_strings(
         &mut self,
         a: StringHandle,
         b: StringHandle,
         roots: &dyn TraceRoots,
     ) -> Result<StringHandle, GcError> {
+        let (len_a, lat_a) = {
+            let ea = self.get_string_entry(a)?;
+            (ea.len(), ea.is_latin1())
+        };
+        let (len_b, lat_b) = {
+            let eb = self.get_string_entry(b)?;
+            (eb.len(), eb.is_latin1())
+        };
+        if len_a == 0 {
+            return Ok(b);
+        }
+        if len_b == 0 {
+            return Ok(a);
+        }
+        let total_len = len_a.checked_add(len_b).ok_or(GcError::OutOfMemory)?;
+        if total_len >= CONS_MIN_LEN {
+            return self.alloc_string_entry(
+                StringEntry::Cons {
+                    left: a,
+                    right: b,
+                    len: total_len,
+                    latin1: lat_a && lat_b,
+                },
+                roots,
+            );
+        }
         let sa = self.get_string(a)?;
         let sb = self.get_string(b)?;
-        let est = sa.byte_len().saturating_add(sb.byte_len());
-        if self.allocated_bytes.saturating_add(est) > self.config.heap_limit_bytes {
-            self.collect(roots);
-        }
-        if self
-            .allocated_bytes
-            .checked_add(est.saturating_add(STRING_HEADER_BYTES))
-            .is_none_or(|t| t > self.config.heap_limit_bytes)
-        {
-            return Err(GcError::OutOfMemory);
-        }
-        let sa = self.get_string(a)?;
-        let sb = self.get_string(b)?;
-        let joined = JsString::try_concat(sa, sb).ok_or(GcError::OutOfMemory)?;
+        let joined = JsString::try_concat(&sa, &sb).ok_or(GcError::OutOfMemory)?;
+        drop(sa);
+        drop(sb);
         self.alloc_string(joined, roots)
     }
 
@@ -718,10 +899,12 @@ impl Heap {
     }
 
     #[inline]
-    pub fn get_string(&self, handle: StringHandle) -> Result<&JsString, GcError> {
-        match self.strings.get(handle.0 as usize) {
-            Some(HandleSlot::Occupied(s)) => Ok(s),
-            _ => Err(GcError::InvalidHandle),
+    pub fn get_string(&self, handle: StringHandle) -> Result<Cow<'_, JsString>, GcError> {
+        match self.get_string_entry(handle)? {
+            StringEntry::Flat(s) => Ok(Cow::Borrowed(s)),
+            StringEntry::Cons { len, latin1, .. } => {
+                Ok(Cow::Owned(self.materialize_cons(handle, *len, *latin1)?))
+            }
         }
     }
 
@@ -770,7 +953,11 @@ impl Heap {
         }
         let slot = desc.slot as usize;
         let obj = self.get_object_mut(handle)?;
+        let was_proto = obj.is_proto;
         let _ = obj.set_slot(slot, Value::UNDEFINED);
+        if was_proto {
+            self.bump_proto_epoch();
+        }
         Ok(true)
     }
 
@@ -831,8 +1018,13 @@ impl Heap {
                 return Ok(());
             }
             self.write_barrier(handle, value);
-            let obj = self.get_object_mut(handle)?;
-            let added = obj.set_slot(desc.slot as usize, value)?;
+            let (added, was_proto) = {
+                let obj = self.get_object_mut(handle)?;
+                (obj.set_slot(desc.slot as usize, value)?, obj.is_proto)
+            };
+            if was_proto {
+                self.bump_proto_epoch();
+            }
             if added > 0 {
                 self.charge_bytes(added, roots)?;
             }
@@ -843,11 +1035,14 @@ impl Heap {
             .transition_add(shape_id, name, attrs)
             .ok_or(GcError::InvalidHandle)?;
         self.write_barrier(handle, value);
-        let added = {
+        let (added, was_proto) = {
             let obj = self.get_object_mut(handle)?;
             obj.shape = new_shape;
-            obj.set_slot(slot as usize, value)?
+            (obj.set_slot(slot as usize, value)?, obj.is_proto)
         };
+        if was_proto {
+            self.bump_proto_epoch();
+        }
         if added > 0 {
             self.charge_bytes(added, roots)?;
         }
@@ -885,9 +1080,15 @@ impl Heap {
         handle: ObjectHandle,
         proto: Option<ObjectHandle>,
     ) -> Result<(), GcError> {
+        if let Some(p) = proto
+            && let Some(HandleSlot::Occupied(po)) = self.objects.get_mut(p.0 as usize)
+        {
+            po.is_proto = true;
+        }
         let shape_id = self.get_object(handle)?.shape;
         let new_shape = self.shapes.set_prototype(shape_id, proto);
         self.get_object_mut(handle)?.shape = new_shape;
+        self.bump_proto_epoch();
         Ok(())
     }
 
@@ -980,62 +1181,88 @@ impl Heap {
         let mut obj_marks = vec![false; self.objects.len()];
         let mut str_marks = vec![false; self.strings.len()];
         let mut worklist = Vec::new();
+        let mut str_worklist = Vec::new();
 
         {
             let mut tracer = Tracer {
                 obj_worklist: &mut worklist,
+                str_worklist: &mut str_worklist,
                 obj_marks: &mut obj_marks,
                 str_marks: &mut str_marks,
             };
             roots.trace(&mut tracer);
         }
 
-        // Fase Mark iterativa (sin recursión sobre la pila nativa).
-        while let Some(handle) = worklist.pop() {
-            let Some(HandleSlot::Occupied(obj)) = self.objects.get(handle.0 as usize) else {
-                continue;
-            };
-            let mut tracer = Tracer {
-                obj_worklist: &mut worklist,
-                obj_marks: &mut obj_marks,
-                str_marks: &mut str_marks,
-            };
-            if let Some(shape) = self.shapes.get(obj.shape)
-                && let Some(proto) = shape.prototype
-            {
-                tracer.mark_object(proto);
-            }
-            for &slot in &obj.inline_slots {
-                tracer.mark_value(slot);
-            }
-            if let Some(ov) = &obj.overflow {
-                for &slot in ov.iter() {
+        // Fase Mark iterativa (objetos y nodos rope sin recursión nativa).
+        while !worklist.is_empty() || !str_worklist.is_empty() {
+            while let Some(handle) = worklist.pop() {
+                let Some(HandleSlot::Occupied(obj)) = self.objects.get(handle.0 as usize) else {
+                    continue;
+                };
+                let mut tracer = Tracer {
+                    obj_worklist: &mut worklist,
+                    str_worklist: &mut str_worklist,
+                    obj_marks: &mut obj_marks,
+                    str_marks: &mut str_marks,
+                };
+                if let Some(shape) = self.shapes.get(obj.shape)
+                    && let Some(proto) = shape.prototype
+                {
+                    tracer.mark_object(proto);
+                }
+                for &slot in &obj.inline_slots {
                     tracer.mark_value(slot);
                 }
+                if let Some(ov) = &obj.overflow {
+                    for &slot in ov.iter() {
+                        tracer.mark_value(slot);
+                    }
+                }
+                match &obj.kind {
+                    ObjectKind::Ordinary => {}
+                    ObjectKind::Array(ArrayStorage::UnboxedI32(_)) => {}
+                    ObjectKind::Array(ArrayStorage::Compact64(vals)) => {
+                        for &v in vals {
+                            tracer.mark_value(v);
+                        }
+                    }
+                    ObjectKind::Array(ArrayStorage::Sparse { entries, .. }) => {
+                        for &v in entries.values() {
+                            tracer.mark_value(v);
+                        }
+                    }
+                    ObjectKind::Function(func) => {
+                        for &v in &func.upvalues {
+                            tracer.mark_value(v);
+                        }
+                    }
+                    ObjectKind::Error(err) => {
+                        tracer.mark_string(err.message);
+                    }
+                    ObjectKind::Upvalue(v) => {
+                        tracer.mark_value(*v);
+                    }
+                }
             }
-            match &obj.kind {
-                ObjectKind::Ordinary => {}
-                ObjectKind::Array(ArrayStorage::UnboxedI32(_)) => {}
-                ObjectKind::Array(ArrayStorage::Compact64(vals)) => {
-                    for &v in vals {
-                        tracer.mark_value(v);
+            while let Some(sh) = str_worklist.pop() {
+                if let Some(HandleSlot::Occupied(StringEntry::Cons { left, right, .. })) =
+                    self.strings.get(sh.0 as usize)
+                {
+                    let (l, r) = (*left, *right);
+                    let l_idx = l.0 as usize;
+                    if let Some(flag) = str_marks.get_mut(l_idx)
+                        && !*flag
+                    {
+                        *flag = true;
+                        str_worklist.push(l);
                     }
-                }
-                ObjectKind::Array(ArrayStorage::Sparse { entries, .. }) => {
-                    for &v in entries.values() {
-                        tracer.mark_value(v);
+                    let r_idx = r.0 as usize;
+                    if let Some(flag) = str_marks.get_mut(r_idx)
+                        && !*flag
+                    {
+                        *flag = true;
+                        str_worklist.push(r);
                     }
-                }
-                ObjectKind::Function(func) => {
-                    for &v in &func.upvalues {
-                        tracer.mark_value(v);
-                    }
-                }
-                ObjectKind::Error(err) => {
-                    tracer.mark_string(err.message);
-                }
-                ObjectKind::Upvalue(v) => {
-                    tracer.mark_value(*v);
                 }
             }
         }
@@ -1072,8 +1299,8 @@ impl Heap {
             if let HandleSlot::Occupied(s) = slot {
                 if str_marks[idx] {
                     live_strs += 1;
-                    live_bytes =
-                        live_bytes.saturating_add(STRING_HEADER_BYTES.saturating_add(s.byte_len()));
+                    live_bytes = live_bytes
+                        .saturating_add(STRING_HEADER_BYTES.saturating_add(s.byte_cost()));
                 } else {
                     *slot = HandleSlot::Free(self.free_str_head);
                     self.free_str_head = idx as u32;

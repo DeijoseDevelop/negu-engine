@@ -30,6 +30,7 @@ pub mod fn_flags {
     pub const METHOD: u16 = 1 << 2;
     pub const CONSTRUCTOR: u16 = 1 << 3;
     pub const HAS_REST: u16 = 1 << 4;
+    pub const USES_ARGS: u16 = 1 << 5;
 }
 
 /// Identificadores de sección del contenedor `.nbc`.

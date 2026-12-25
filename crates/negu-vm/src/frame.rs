@@ -30,7 +30,7 @@ pub struct CallFrame {
     pub this_val: Value,
     pub construct_obj: Option<ObjectHandle>,
     pub pending: Option<PendingCompletion>,
-    pub args: Vec<Value>,
+    pub args: Option<Vec<Value>>,
 }
 
 /// Trazador de raíces de un `VmContext` fuera de un ciclo de intérprete activo.
@@ -93,8 +93,10 @@ impl<'a> TraceRoots for VmRoots<'a> {
             if let Some(PendingCompletion::Throw(v)) = f.pending {
                 tracer.mark_value(v);
             }
-            for &a in &f.args {
-                tracer.mark_value(a);
+            if let Some(args) = &f.args {
+                for &a in args {
+                    tracer.mark_value(a);
+                }
             }
         }
         for it in self.iter_stack {

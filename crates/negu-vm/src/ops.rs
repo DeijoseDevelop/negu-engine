@@ -4,7 +4,7 @@ extern crate alloc;
 
 use alloc::string::{String, ToString};
 use negu_gc::{Heap, ObjectKind, TraceRoots};
-use negu_runtime::{JsString, StringHandle, Value, format_number_js};
+use negu_runtime::{StringHandle, Value, format_number_js};
 
 use crate::context::VmError;
 
@@ -84,7 +84,7 @@ pub fn to_string_lossy(heap: &Heap, v: Value) -> String {
             ObjectKind::Error(e) => {
                 let msg = heap
                     .get_string(e.message)
-                    .map(JsString::to_utf8_lossy)
+                    .map(|s| s.to_utf8_lossy())
                     .unwrap_or_default();
                 if msg.is_empty() {
                     e.kind.as_str().to_string()

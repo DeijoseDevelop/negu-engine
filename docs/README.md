@@ -75,3 +75,7 @@ ADRs existentes:
 - `0019-soporte-p0-y-distribucion.md` — soporte P0 (Linux, Windows MSVC,
   macOS), integración `pkg-config`/`CMake`, scripts de empaquetado con
   SHA-256, workflows `ci.yml`/`release.yml` y cierre de Fase 4.
+- `0020-nivel-adaptativo-t1-y-ropes.md` — nivel adaptativo T1 (ICs laterales
+  acotadas con `proto_epoch`, rutas rápidas `Int32`/arrays densos), ropes
+  iterativos en `negu-gc` (`str_worklist` + `flatten_string`), llamadas sin
+  clonado (`USES_ARGS`) y flag `--tier t0|t1`.
