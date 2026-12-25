@@ -26,34 +26,42 @@ este archivo.
 
 ## 2. Estado actual (actualizar al cambiar)
 
-Versión 0.1.0 — Fases 0, 1, 2 y 3 cerradas (laboratorio + `Compact64` +
+Versión 0.1.0 — Fases 0, 1, 2, 3 y 4 cerradas (laboratorio + `Compact64` +
 handles indexados + VM de acumulador T0 + heap/GC mark-and-sweep + shapes con
 caché `proto_roots` + strings + builtins base de capa 1 + formato `.nbc` v1.0
 verificable + frontend ECMAScript + closures/`const`/excepciones `finally` +
-línea base `tc39/test262` + comparativa de 4 motores en `negu-lab`).
+línea base `tc39/test262` + comparativa de 4 motores en `negu-lab` + cola FIFO
+de jobs e interrupciones asíncronas + ABI C estable `libnegu`/`negu.h` v1.0.0 +
+CLI `negu benchmark` + perfiles `release-size`/`release-fast` + empaquetado P0).
 
 Existe: pipeline end-to-end completo (`Lexer → Parser/AST → HIR → Codegen →
 .nbc v1.0 verificable → VM T0 de acumulador sobre Compact64/UpvalueCell → CLI
-run/build/inspect`), presupuesto de instrucciones/pila/heap por instancia,
-capacidades explícitas del host (`register_native`), pruebas unitarias,
+run/build/inspect/benchmark`), presupuesto de instrucciones/pila/heap/jobs/módulos
+por instancia, cancelación asíncrona no capturable (`InterruptHandle`), cola FIFO
+de jobs controlada por el host (`enqueue_job`/`poll_jobs`), reentrada recursiva
+GC-safe (`Rc<dyn Fn>` + `HostCallGuard`), ABI C estable (`crates/negu-ffi/include/negu.h`,
+`libnegu.so`/`.a`/`.dll`/`.dylib`, SemVer ABI `1.0.0`, afinidad de hilo,
+`catch_unwind`, arnés C11 `c_abi.c`), empaquetado P0 (`pkg-config`, `CMake`,
+`package.sh`/`package.ps1`, workflows `ci.yml`/`release.yml`), pruebas unitarias,
 diferenciales (fuente vs. `.nbc` sobre las 8 cargas de `benchmarks/workloads/`
 coincidiendo con QuickJS-ng, Static Hermes y MicroQuickJS), estrés GC/OOM y
 fuzzing del verificador `.nbc` (incluyendo verificación sin feature `compiler`
 y target `wasm32-unknown-unknown`), laboratorio comparativo reproducible
 `negu-lab` (`ADR-0002`..`ADR-0004`) con 64/64 series medidas en los 4 motores,
 línea base real `tc39/test262` (`3bdf15a6e251`: `3874 passed / 14442 failed /
-12946 skipped / 0 crashed`), cero dependencias externas y cero `unsafe` en
-Rust, medición de RSS vía `rss-run`, decisiones de Fase 1 (`ADR-0005`..`0007`),
-Fase 2 (`ADR-0008`..`0010`) y Fase 3 (`ADR-0011`..`0015`).
+12946 skipped / 0 crashed`), cero dependencias externas, `unsafe` aislado
+exclusivamente en `crates/negu-ffi/src/abi.rs` (0 `unsafe` en el resto del
+workspace), medición de RSS vía `rss-run` (incluyendo estudio multi-instancia
+`empty`/`shared`/`separate` en `ADR-0018`), decisiones de Fase 1
+(`ADR-0005`..`0007`), Fase 2 (`ADR-0008`..`0010`), Fase 3 (`ADR-0011`..`0015`)
+y Fase 4 (`ADR-0016`..`0019`).
 
 **No existe todavía** (no fingir que existe):
 
-- ABI C estable (`negu.h` / `libnegu`), jobs/microtasks ni matriz de
-  distribución P0 Windows/macOS (Fase 4).
 - `RegExp`, `Promise`, `Map`, `Set`, `BigInt`, `Proxy`, `Intl`, `async`/`await`,
   generadores, módulos ES en runtime, `eval`/`new Function` (Fase 5+).
-- T1 adaptativo, AOT, JIT ni conformidad ECMAScript completa (ver desglose
-  Test262 actual en `ADR-0015`).
+- T1 adaptativo, AOT (`--target native`), JIT, SDKs multi-lenguaje ni
+  conformidad ECMAScript completa (ver desglose Test262 actual en `ADR-0015`).
 
 ## 3. Invariantes arquitectónicos (no negociables)
 

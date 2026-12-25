@@ -72,3 +72,6 @@ ADRs existentes:
   límites, `build --strip-debug`, `inspect`, `negu benchmark` con JSON),
   perfiles aditivos `release-size`/`release-fast`, matriz de tamaños y estudio
   multi-instancia (`empty`/`shared`/`separate`, `N=1..1000`).
+- `0019-soporte-p0-y-distribucion.md` — soporte P0 (Linux, Windows MSVC,
+  macOS), integración `pkg-config`/`CMake`, scripts de empaquetado con
+  SHA-256, workflows `ci.yml`/`release.yml` y cierre de Fase 4.

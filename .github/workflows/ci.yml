@@ -6,8 +6,8 @@ on:
   pull_request:
 
 jobs:
-  verify:
-    name: Verificación obligatoria (AGENTS.md sección 6)
+  verify-linux:
+    name: P0 Linux (x86_64) — verificación y paquete
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -21,13 +21,83 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       - run: cargo test -p negu-engine --no-default-features
+      - run: cargo test -p negu-ffi --no-default-features
       - run: cargo test -p negu-bytecode --test verifier_fuzz
       - run: cargo check -p negu-engine --no-default-features --target wasm32-unknown-unknown
       - run: cargo build --workspace
+      - run: cargo build --release -p negu-cli -p negu-ffi
 
       - name: Smoke test CLI y roundtrip .nbc
         run: |
-          test "$(cargo run -q -- run benchmarks/smoke.js)" = "3"
-          cargo run -q -- build benchmarks/workloads/closures.js --target bytecode -o /tmp/closures.nbc
-          cargo run -q -- inspect /tmp/closures.nbc > /dev/null
-          test "$(cargo run -q -- run /tmp/closures.nbc)" = "3001579"
+          test "$(./target/release/negu run benchmarks/smoke.js --budget 10000 --heap-limit 16M)" = "3"
+          ./target/release/negu build benchmarks/workloads/closures.js --target bytecode --strip-debug -o /tmp/closures.nbc
+          ./target/release/negu inspect /tmp/closures.nbc > /dev/null
+          test "$(./target/release/negu run /tmp/closures.nbc)" = "3001579"
+          ./target/release/negu benchmark benchmarks/smoke.js --runs 5 --warmup 1 --json /tmp/bench.json
+          test -s /tmp/bench.json
+
+      - name: ABI C (dinámica y estática)
+        run: |
+          cc -Wall -Wextra -Werror -std=c11 -Icrates/negu-ffi/include crates/negu-ffi/tests/c_abi.c -Ltarget/release -Wl,-rpath,"$PWD/target/release" -lnegu -lpthread -lm -o /tmp/c_abi_dyn
+          /tmp/c_abi_dyn
+          cc -Wall -Wextra -Werror -std=c11 -DNEGU_STATIC -Icrates/negu-ffi/include crates/negu-ffi/tests/c_abi.c target/release/libnegu.a -lpthread -ldl -lm -o /tmp/c_abi_static
+          /tmp/c_abi_static
+
+      - name: Empaquetado y verificación del tarball
+        run: |
+          ./platforms/dist/package.sh target/release /tmp/negu-dist
+          (cd /tmp/negu-dist && sha256sum -c SHA256SUMS.txt)
+          mkdir -p /tmp/negu-unpack
+          tar -xzf /tmp/negu-dist/negu-*.tar.gz -C /tmp/negu-unpack
+          PREFIX="$(echo /tmp/negu-unpack/negu-*)"
+          PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig" pkg-config --define-variable=prefix="$PREFIX" --cflags --libs negu
+          cc -Wall -Wextra -Werror -std=c11 -I"$PREFIX/include" crates/negu-ffi/tests/c_abi.c -L"$PREFIX/lib" -Wl,-rpath,"$PREFIX/lib" -lnegu -lpthread -lm -o /tmp/c_abi_pkg
+          /tmp/c_abi_pkg
+
+  verify-windows:
+    name: P0 Windows (x86_64 MSVC) — verificación y paquete
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.97.1
+
+      - uses: ilammy/msvc-dev-cmd@v1
+
+      - run: cargo test --workspace
+      - run: cargo test -p negu-ffi --no-default-features
+      - run: cargo build --release -p negu-cli -p negu-ffi
+
+      - name: ABI C con MSVC (DLL)
+        shell: cmd
+        run: |
+          cl /nologo /std:c11 /W4 /WX /Icrates\negu-ffi\include crates\negu-ffi\tests\c_abi.c target\release\negu.dll.lib /Fe:target\release\c_abi_dyn.exe
+          target\release\c_abi_dyn.exe
+
+      - name: Empaquetado Windows
+        shell: pwsh
+        run: ./platforms/dist/package.ps1 -BuildDir target/release -OutDir dist
+
+  verify-macos:
+    name: P0 macOS — verificación y paquete
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.97.1
+
+      - run: cargo test --workspace
+      - run: cargo test -p negu-ffi --no-default-features
+      - run: cargo build --release -p negu-cli -p negu-ffi
+
+      - name: ABI C con clang (dylib y estática)
+        run: |
+          clang -Wall -Wextra -Werror -std=c11 -Icrates/negu-ffi/include crates/negu-ffi/tests/c_abi.c -Ltarget/release -Wl,-rpath,"$PWD/target/release" -lnegu -lm -o /tmp/c_abi_dyn
+          /tmp/c_abi_dyn
+          clang -Wall -Wextra -Werror -std=c11 -DNEGU_STATIC -Icrates/negu-ffi/include crates/negu-ffi/tests/c_abi.c target/release/libnegu.a -lm -o /tmp/c_abi_static
+          /tmp/c_abi_static
+
+      - name: Empaquetado macOS
+        run: |
+          ./platforms/dist/package.sh target/release /tmp/negu-dist
+          (cd /tmp/negu-dist && shasum -a 256 -c SHA256SUMS.txt)

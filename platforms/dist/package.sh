@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# Empaqueta artefactos P0 de Negu Engine para Linux y macOS.
+# Uso: ./platforms/dist/package.sh <dir-target-release> <dir-salida> [version]
+set -euo pipefail
+
+if [ "$#" -lt 2 ]; then
+  echo "Uso: $0 <dir-target-release> <dir-salida> [version]" >&2
+  exit 1
+fi
+
+BUILD_DIR="$1"
+OUT_DIR="$2"
+REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+VERSION="${3:-$(awk -F'"' '/^version = /{print $2; exit}' "$REPO_ROOT/Cargo.toml")}"
+
+UNAME_S="$(uname -s)"
+UNAME_M="$(uname -m)"
+case "$UNAME_S" in
+  Linux)
+    OS_TAG="linux"
+    SHARED_EXT="so"
+    LIBS_PRIVATE="-lpthread -ldl -lm"
+    ;;
+  Darwin)
+    OS_TAG="macos"
+    SHARED_EXT="dylib"
+    LIBS_PRIVATE="-lm"
+    ;;
+  *)
+    echo "SO no soportado por package.sh: $UNAME_S" >&2
+    exit 1
+    ;;
+esac
+
+case "$UNAME_M" in
+  x86_64|amd64) ARCH_TAG="x86_64" ;;
+  arm64|aarch64) ARCH_TAG="aarch64" ;;
+  *) ARCH_TAG="$UNAME_M" ;;
+esac
+
+PKG_NAME="negu-${VERSION}-${OS_TAG}-${ARCH_TAG}"
+STAGE_DIR="$(mktemp -d)"
+trap 'rm -rf "$STAGE_DIR"' EXIT
+PKG_ROOT="$STAGE_DIR/$PKG_NAME"
+
+mkdir -p "$PKG_ROOT/bin" "$PKG_ROOT/lib/pkgconfig" "$PKG_ROOT/lib/cmake/Negu" "$PKG_ROOT/include" "$OUT_DIR"
+
+cp "$BUILD_DIR/negu" "$PKG_ROOT/bin/negu"
+cp "$BUILD_DIR/libnegu.${SHARED_EXT}" "$PKG_ROOT/lib/libnegu.${SHARED_EXT}"
+cp "$BUILD_DIR/libnegu.a" "$PKG_ROOT/lib/libnegu.a"
+cp "$REPO_ROOT/crates/negu-ffi/include/negu.h" "$PKG_ROOT/include/negu.h"
+cp "$REPO_ROOT/platforms/cmake/NeguConfig.cmake" "$PKG_ROOT/lib/cmake/Negu/NeguConfig.cmake"
+cp "$REPO_ROOT/README.md" "$PKG_ROOT/README.md"
+
+sed \
+  -e "s|@PREFIX@|/usr/local|g" \
+  -e "s|@VERSION@|${VERSION}|g" \
+  -e "s|@LIBS_PRIVATE@|${LIBS_PRIVATE}|g" \
+  "$REPO_ROOT/platforms/pkg-config/negu.pc.in" > "$PKG_ROOT/lib/pkgconfig/negu.pc"
+
+TAR_PATH="$(cd "$OUT_DIR" && pwd)/${PKG_NAME}.tar.gz"
+tar -C "$STAGE_DIR" -czf "$TAR_PATH" "$PKG_NAME"
+
+(
+  cd "$OUT_DIR"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "${PKG_NAME}.tar.gz" > SHA256SUMS.txt
+  else
+    shasum -a 256 "${PKG_NAME}.tar.gz" > SHA256SUMS.txt
+  fi
+)
+
+echo "Paquete generado: $TAR_PATH"

@@ -18,3 +18,7 @@ negu-compiler = { path = "../negu-compiler", optional = true }
 negu-gc = { path = "../negu-gc" }
 negu-runtime = { path = "../negu-runtime" }
 negu-vm = { path = "../negu-vm" }
+
+[[example]]
+name = "multi_instance"
+required-features = ["compiler"]

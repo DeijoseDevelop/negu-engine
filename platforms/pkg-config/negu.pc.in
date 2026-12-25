@@ -1,0 +1,11 @@
+prefix=@PREFIX@
+exec_prefix=${prefix}
+libdir=${exec_prefix}/lib
+includedir=${prefix}/include
+
+Name: negu
+Description: Motor ECMAScript embebible Negu Engine (libnegu)
+Version: @VERSION@
+Libs: -L${libdir} -lnegu
+Libs.private: @LIBS_PRIVATE@
+Cflags: -I${includedir}
