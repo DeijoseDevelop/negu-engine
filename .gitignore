@@ -1,4 +1,6 @@
 /target/
+/backends/negu-aot/target/
+/fuzz/target/
 /benchmarks/results/
 /benchmarks/vendor/
 /conformance/vendor/

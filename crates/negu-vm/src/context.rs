@@ -25,6 +25,7 @@ use negu_runtime::{
     SymbolId, Value,
 };
 
+use crate::aot::{AotDispatcher, AotRootTracer};
 use crate::frame::ContextRoots;
 use crate::tier1::{DEFAULT_IC_BUDGET_BYTES, ExecutionTier, Tier1State};
 
@@ -159,6 +160,8 @@ pub struct VmContext {
     pub eval_compiler: Option<EvalCompiler>,
     pub observer: Option<Rc<RefCell<Box<dyn Observer>>>>,
     pub sample_interval: u64,
+    pub aot_root_tracer: Option<Rc<dyn AotRootTracer>>,
+    pub aot_dispatcher: Option<Rc<dyn AotDispatcher>>,
 }
 
 impl VmContext {
@@ -199,7 +202,23 @@ impl VmContext {
             eval_compiler: None,
             observer: None,
             sample_interval: 0,
+            aot_root_tracer: None,
+            aot_dispatcher: None,
         })
+    }
+
+    pub fn set_aot_hooks(
+        &mut self,
+        root_tracer: Rc<dyn AotRootTracer>,
+        dispatcher: Rc<dyn AotDispatcher>,
+    ) {
+        self.aot_root_tracer = Some(root_tracer);
+        self.aot_dispatcher = Some(dispatcher);
+    }
+
+    pub fn clear_aot_hooks(&mut self) {
+        self.aot_root_tracer = None;
+        self.aot_dispatcher = None;
     }
 
     pub fn set_observer(&mut self, observer: Box<dyn Observer>, sample_interval: u64) {
@@ -319,6 +338,7 @@ impl VmContext {
             intrinsics: &self.intrinsics,
             extra: &self.roots,
             jobs: &self.jobs,
+            aot_roots: self.aot_root_tracer.as_deref(),
         };
         let reclaimed = self.heap.collect(&roots);
         let _ = self.drain_finalizers_to_jobs();
@@ -356,6 +376,7 @@ impl VmContext {
                 intrinsics: &self.intrinsics,
                 extra: &self.roots,
                 jobs: &self.jobs,
+                aot_roots: self.aot_root_tracer.as_deref(),
             };
             self.heap.set_property_attrs(
                 self.intrinsics.global_obj,
@@ -375,6 +396,7 @@ impl VmContext {
             intrinsics: &self.intrinsics,
             extra: &self.roots,
             jobs: &self.jobs,
+            aot_roots: self.aot_root_tracer.as_deref(),
         };
         let handle = self.heap.alloc_str(text, &roots)?;
         Ok(Value::from_string(handle))

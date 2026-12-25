@@ -26,6 +26,7 @@ macro_rules! roots {
             intrinsics: &$s.ctx.intrinsics,
             extra: &$s.ctx.roots,
             jobs: &$s.ctx.jobs,
+            aot_roots: $s.ctx.aot_root_tracer.as_deref(),
             regs: &$s.regs,
             frames: &$s.frames,
             acc: $s.acc,
@@ -41,6 +42,7 @@ macro_rules! ctx_roots {
             intrinsics: &$ctx.intrinsics,
             extra: &$ctx.roots,
             jobs: &$ctx.jobs,
+            aot_roots: $ctx.aot_root_tracer.as_deref(),
         }
     };
 }
@@ -70,6 +72,7 @@ struct CombinedRoots<'a> {
     intrinsics: &'a negu_builtins::Intrinsics,
     extra: &'a negu_gc::RootStack,
     jobs: &'a alloc::collections::VecDeque<Job>,
+    aot_roots: Option<&'a dyn crate::aot::AotRootTracer>,
     runner: Option<RunnerSnapshot<'a>>,
 }
 
@@ -80,6 +83,7 @@ impl negu_gc::TraceRoots for CombinedRoots<'_> {
                 intrinsics: self.intrinsics,
                 extra: self.extra,
                 jobs: self.jobs,
+                aot_roots: self.aot_roots,
                 regs: r.regs,
                 frames: r.frames,
                 acc: r.acc,
@@ -92,6 +96,7 @@ impl negu_gc::TraceRoots for CombinedRoots<'_> {
                 intrinsics: self.intrinsics,
                 extra: self.extra,
                 jobs: self.jobs,
+                aot_roots: self.aot_roots,
             }
             .trace(tracer);
         }
@@ -118,6 +123,7 @@ fn push_host_fn(
             intrinsics: &ctx.intrinsics,
             extra: &ctx.roots,
             jobs: &ctx.jobs,
+            aot_roots: ctx.aot_root_tracer.as_deref(),
             runner: runner.copied(),
         };
         let f = ctx.heap.alloc_function(
@@ -148,6 +154,7 @@ fn make_iter_result(
                 intrinsics: &ctx.intrinsics,
                 extra: &ctx.roots,
                 jobs: &ctx.jobs,
+                aot_roots: ctx.aot_root_tracer.as_deref(),
                 runner: runner.copied(),
             };
             ctx.heap
@@ -160,6 +167,7 @@ fn make_iter_result(
             intrinsics: &ctx.intrinsics,
             extra: &ctx.roots,
             jobs: &ctx.jobs,
+            aot_roots: ctx.aot_root_tracer.as_deref(),
             runner: runner.copied(),
         };
         ctx.heap.set_property(obj, a_val, value, &roots)?;
@@ -332,6 +340,7 @@ fn attach_then_in_ctx(
                 intrinsics: &ctx.intrinsics,
                 extra: &ctx.roots,
                 jobs: &ctx.jobs,
+                aot_roots: ctx.aot_root_tracer.as_deref(),
                 runner: runner.copied(),
             };
             ctx.heap
@@ -587,6 +596,7 @@ impl Runner<'_> {
                                 acc: Value::UNDEFINED,
                                 temp: Value::UNDEFINED,
                                 last_thrown: None,
+                                skip_root_handlers: false,
                             };
                             runner.drive_async_gen(gen_h, promise_h, v, false)?;
                             Ok(Value::UNDEFINED)
@@ -611,6 +621,7 @@ impl Runner<'_> {
                                 acc: Value::UNDEFINED,
                                 temp: Value::UNDEFINED,
                                 last_thrown: None,
+                                skip_root_handlers: false,
                             };
                             runner.drive_async_gen(gen_h, promise_h, v, true)?;
                             Ok(Value::UNDEFINED)
@@ -715,6 +726,7 @@ impl Runner<'_> {
                                 acc: Value::UNDEFINED,
                                 temp: Value::UNDEFINED,
                                 last_thrown: None,
+                                skip_root_handlers: false,
                             };
                             runner.drive_async(gen_h, v, false)?;
                             Ok(Value::UNDEFINED)
@@ -739,6 +751,7 @@ impl Runner<'_> {
                                 acc: Value::UNDEFINED,
                                 temp: Value::UNDEFINED,
                                 last_thrown: None,
+                                skip_root_handlers: false,
                             };
                             runner.drive_async(gen_h, v, true)?;
                             Ok(Value::UNDEFINED)

@@ -9,6 +9,7 @@ use negu_builtins::Intrinsics;
 use negu_gc::{RootStack, TraceRoots, Tracer};
 use negu_runtime::{ObjectHandle, Value};
 
+use crate::aot::AotRootTracer;
 use crate::context::Job;
 
 /// Estado pendiente al ejecutar un bloque `finally`.
@@ -39,6 +40,7 @@ pub struct ContextRoots<'a> {
     pub intrinsics: &'a Intrinsics,
     pub extra: &'a RootStack,
     pub jobs: &'a VecDeque<Job>,
+    pub aot_roots: Option<&'a dyn AotRootTracer>,
 }
 
 impl<'a> TraceRoots for ContextRoots<'a> {
@@ -52,6 +54,9 @@ impl<'a> TraceRoots for ContextRoots<'a> {
                 tracer.mark_value(arg);
             }
         }
+        if let Some(aot) = self.aot_roots {
+            aot.trace_roots(tracer);
+        }
     }
 }
 
@@ -60,6 +65,7 @@ pub struct VmRoots<'a> {
     pub intrinsics: &'a Intrinsics,
     pub extra: &'a RootStack,
     pub jobs: &'a VecDeque<Job>,
+    pub aot_roots: Option<&'a dyn AotRootTracer>,
     pub regs: &'a [Value],
     pub frames: &'a [CallFrame],
     pub acc: Value,
@@ -77,6 +83,9 @@ impl<'a> TraceRoots for VmRoots<'a> {
             for &arg in &job.args {
                 tracer.mark_value(arg);
             }
+        }
+        if let Some(aot) = self.aot_roots {
+            aot.trace_roots(tracer);
         }
         tracer.mark_value(self.acc);
         tracer.mark_value(self.temp);

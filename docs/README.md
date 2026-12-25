@@ -133,3 +133,7 @@ ADRs existentes:
   a 5: Test262 (`10366` en 17 dirs base, `11151` en 30 dirs, `0 crashed`),
   T0 vs. T1 (`1.25×–1.92×`), `negu-lab` de 4 motores (`object-shapes`
   `21.26 MiB`), matriz de tamaños y auditoría final.
+- `0032-contrato-runtime-aot-y-mir.md` — contrato seguro `VM ↔ AOT` en
+  `crates/negu-vm/src/aot.rs`, workspace aislado `backends/negu-aot/`,
+  lowering MIR/CFG común (`negu-aot-mir`) y runtime estático `negu-aot-rt`
+  con `AotFrame` en pila nativa.

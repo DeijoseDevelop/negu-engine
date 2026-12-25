@@ -1,0 +1,19 @@
+[package]
+name = "negu-aot-rt"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "negu_aot_rt"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+negu-bytecode = { path = "../../../../crates/negu-bytecode" }
+negu-engine = { path = "../../../../crates/negu-engine" }
+negu-gc = { path = "../../../../crates/negu-gc" }
+negu-runtime = { path = "../../../../crates/negu-runtime" }
+negu-vm = { path = "../../../../crates/negu-vm" }

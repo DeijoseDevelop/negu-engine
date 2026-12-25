@@ -7,6 +7,7 @@
 
 extern crate alloc;
 
+pub mod aot;
 mod async_mod;
 pub mod context;
 pub mod frame;
@@ -28,6 +29,7 @@ use negu_runtime::{
     AtomId, JsErrorKind, JsString, ObjectHandle, Value, atom::well_known, ops as num_ops,
 };
 
+pub use aot::{AotCallOutcome, AotDispatcher, AotRootTracer};
 pub use context::{
     EvalCompiler, HostCallback, InterruptHandle, Job, LoadedModule, Observer, VmContext, VmError,
 };
@@ -130,6 +132,7 @@ fn execute_module_inner(
         acc: Value::UNDEFINED,
         temp: Value::UNDEFINED,
         last_thrown: None,
+        skip_root_handlers: false,
     };
     let result = runner.run_until_depth(0);
     let remaining = runner.budget;
@@ -167,6 +170,7 @@ pub fn call_function(
         acc: Value::UNDEFINED,
         temp: Value::UNDEFINED,
         last_thrown: None,
+        skip_root_handlers: false,
     };
     let result = runner.invoke_callback(callee, this_val, args);
     let remaining = runner.budget;
@@ -227,6 +231,7 @@ struct Runner<'a> {
     acc: Value,
     temp: Value,
     last_thrown: Option<Value>,
+    skip_root_handlers: bool,
 }
 
 /// Restaura presupuesto, profundidad de llamada y raíces del marco externo incluso
@@ -256,6 +261,7 @@ macro_rules! vm_roots {
             intrinsics: &$s.ctx.intrinsics,
             extra: &$s.ctx.roots,
             jobs: &$s.ctx.jobs,
+            aot_roots: $s.ctx.aot_root_tracer.as_deref(),
             regs: &$s.regs,
             frames: &$s.frames,
             acc: $s.acc,
@@ -405,7 +411,9 @@ impl<'a> Runner<'a> {
             let cur_pc = frame.pc.saturating_sub(1) as u32;
             let reg_base = frame.reg_base;
 
-            let found = {
+            let found = if self.skip_root_handlers && self.frames.len() == 1 {
+                None
+            } else {
                 let module = &self.ctx.modules[mod_id as usize].module;
                 let fd = &module.functions()[fn_idx as usize];
                 let handlers = &module.exceptions()
@@ -537,6 +545,69 @@ impl<'a> Runner<'a> {
         res
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn try_dispatch_aot(
+        &mut self,
+        oh: ObjectHandle,
+        module_id: u32,
+        fn_idx: u32,
+        this_val: Value,
+        args: &[Value],
+        is_construct: bool,
+        stop_depth: usize,
+    ) -> Result<bool, VmError> {
+        let Some(disp) = self.ctx.aot_dispatcher.clone() else {
+            return Ok(false);
+        };
+        if self.ctx.active_call_depth + self.frames.len() >= self.ctx.max_call_depth {
+            return Err(VmError::StackOverflow);
+        }
+        let (effective_this, construct_obj) = if is_construct {
+            let proto = self
+                .ctx
+                .heap
+                .get_property(oh, well_known::PROTOTYPE)?
+                .as_object()
+                .unwrap_or(self.ctx.intrinsics.object_proto);
+            let inst = self
+                .ctx
+                .heap
+                .alloc_ordinary(Some(proto), &vm_roots!(self))?;
+            (Value::from_object(inst), Some(inst))
+        } else {
+            (this_val, None)
+        };
+        let scope = self.root_runner_state(effective_this, args);
+        let mut budget = self.budget;
+        let aot_res = disp.invoke(
+            self.ctx,
+            module_id,
+            fn_idx,
+            Some(oh),
+            effective_this,
+            args,
+            &mut budget,
+        );
+        self.budget = budget;
+        self.ctx.roots.close_scope(scope);
+        let Some(outcome) = aot_res else {
+            return Ok(false);
+        };
+        match outcome {
+            AotCallOutcome::Ok(v) => {
+                self.acc = match construct_obj {
+                    Some(inst) if !v.is_object() => Value::from_object(inst),
+                    _ => v,
+                };
+            }
+            AotCallOutcome::Thrown(exc) => {
+                self.unwind(exc, stop_depth)?;
+            }
+            AotCallOutcome::MotorErr(e) => return Err(e),
+        }
+        Ok(true)
+    }
+
     #[inline(never)]
     fn push_call_from_regs(
         &mut self,
@@ -634,6 +705,22 @@ impl<'a> Runner<'a> {
                         oh, module_id, fn_idx, this_val, &args, is_async, is_gen,
                     )?;
                     return Ok(());
+                }
+                if (flags & (fn_flags::GENERATOR | fn_flags::ASYNC)) == 0
+                    && self.ctx.aot_dispatcher.is_some()
+                {
+                    let call_args = self.regs[args_start..end].to_vec();
+                    if self.try_dispatch_aot(
+                        oh,
+                        module_id,
+                        fn_idx,
+                        this_val,
+                        &call_args,
+                        is_construct,
+                        stop_depth,
+                    )? {
+                        return Ok(());
+                    }
                 }
                 let captured_args = if (flags & fn_flags::USES_ARGS) != 0 {
                     Some(self.regs[args_start..end].to_vec())
@@ -783,6 +870,19 @@ impl<'a> Runner<'a> {
                     self.acc = self.start_generator_or_async(
                         oh, module_id, fn_idx, this_val, args, is_async, is_gen,
                     )?;
+                    return Ok(());
+                }
+                if (flags & (fn_flags::GENERATOR | fn_flags::ASYNC)) == 0
+                    && self.try_dispatch_aot(
+                        oh,
+                        module_id,
+                        fn_idx,
+                        this_val,
+                        args,
+                        is_construct,
+                        stop_depth,
+                    )?
+                {
                     return Ok(());
                 }
                 let captured_args = if (flags & fn_flags::USES_ARGS) != 0 {
