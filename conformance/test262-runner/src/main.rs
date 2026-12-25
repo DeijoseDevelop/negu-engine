@@ -10,7 +10,48 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::rc::Rc;
 
-use negu_engine::{Engine, Error, Value};
+use negu_engine::{Engine, Error, ModuleLoader, Value};
+
+struct Test262ModuleLoader {
+    vendor_root: PathBuf,
+    entry_dir: PathBuf,
+}
+
+impl Test262ModuleLoader {
+    fn new(vendor_root: PathBuf, test_path: &Path) -> Self {
+        let root_canon = fs::canonicalize(&vendor_root).unwrap_or(vendor_root);
+        let entry_dir = test_path
+            .parent()
+            .and_then(|p| fs::canonicalize(p).ok())
+            .unwrap_or_else(|| root_canon.clone());
+        Self {
+            vendor_root: root_canon,
+            entry_dir,
+        }
+    }
+}
+
+impl ModuleLoader for Test262ModuleLoader {
+    fn resolve(&mut self, specifier: &str, referrer: Option<&str>) -> Result<String, Error> {
+        let base = referrer
+            .and_then(|r| Path::new(r).parent())
+            .unwrap_or(&self.entry_dir);
+        let candidate = base.join(specifier);
+        let canon = fs::canonicalize(&candidate)
+            .map_err(|_| Error::SyntaxError(format!("módulo no encontrado: {specifier}")))?;
+        if !canon.starts_with(&self.vendor_root) {
+            return Err(Error::SyntaxError(format!(
+                "importación fuera de test262: {specifier}"
+            )));
+        }
+        Ok(canon.to_string_lossy().into_owned())
+    }
+
+    fn load(&mut self, resolved_id: &str) -> Result<String, Error> {
+        fs::read_to_string(resolved_id)
+            .map_err(|_| Error::SyntaxError(format!("no se pudo leer módulo: {resolved_id}")))
+    }
+}
 
 #[derive(Default)]
 struct Frontmatter {
@@ -133,14 +174,72 @@ fn match_negative(fm: &Frontmatter, err: Error) -> bool {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_single_test(
     engine: &Engine,
+    vendor_root: &Path,
+    test_path: &Path,
     src: &str,
     harness: &str,
     strict: bool,
     is_async: bool,
+    is_module: bool,
     fm: &Frontmatter,
 ) -> Result<bool, ()> {
+    if is_module {
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            let mut ctx = engine.create_context()?;
+            let done_state: Rc<RefCell<Option<Option<String>>>> = Rc::new(RefCell::new(None));
+            if is_async {
+                let done_flag = Rc::clone(&done_state);
+                Engine::register_native(
+                    &mut ctx,
+                    "$DONE",
+                    1,
+                    Engine::make_host_callback(move |ctx, _this, args| {
+                        let arg = args.first().copied().unwrap_or(Value::UNDEFINED);
+                        let mut st = done_flag.borrow_mut();
+                        if st.is_none() {
+                            if is_falsy_done_arg(ctx, arg) {
+                                *st = Some(None);
+                            } else {
+                                *st = Some(Some(ctx.format_value(arg)));
+                            }
+                        }
+                        Ok(Value::UNDEFINED)
+                    }),
+                )?;
+            }
+            if !harness.trim().is_empty() {
+                let _ = engine.eval_in(&mut ctx, harness)?;
+            }
+            let entry_id = fs::canonicalize(test_path)
+                .unwrap_or_else(|_| test_path.to_path_buf())
+                .to_string_lossy()
+                .into_owned();
+            let mut loader = Test262ModuleLoader::new(vendor_root.to_path_buf(), test_path);
+            let eval_res = engine.eval_module(&mut ctx, &entry_id, &mut loader);
+            let final_res = if is_async {
+                match eval_res {
+                    Ok(_) => engine.poll_jobs(&mut ctx, 10_000).map(|_| ()),
+                    Err(e) => Err(e),
+                }
+            } else {
+                eval_res.map(|_| ())
+            };
+            let done = done_state.borrow().clone();
+            Ok::<_, Error>((final_res, done))
+        }));
+        let Ok(Ok((final_res, done))) = outcome else {
+            return Err(());
+        };
+        return match (&fm.neg_phase, final_res) {
+            (None, Ok(())) => Ok(!is_async || matches!(done, Some(None))),
+            (Some(_), Err(err)) => Ok(match_negative(fm, err)),
+            _ => Ok(false),
+        };
+    }
+
     let mut full = String::new();
     if strict {
         full.push_str("\"use strict\";\n");
@@ -308,11 +407,11 @@ fn cmd_run(dirs_key: &str, filter: Option<&str>, json_out: Option<&str>) -> Resu
             };
             let fm = parse_frontmatter(&src);
             let is_async = fm.flags.iter().any(|f| f == "async");
-            if fm.flags.iter().any(|f| f == "module")
-                || fm
-                    .features
-                    .iter()
-                    .any(|f| unsupported.iter().any(|u| u == f))
+            let is_module = fm.flags.iter().any(|f| f == "module");
+            if fm
+                .features
+                .iter()
+                .any(|f| unsupported.iter().any(|u| u == f))
             {
                 st.skipped += 1;
                 total.skipped += 1;
@@ -333,7 +432,9 @@ fn cmd_run(dirs_key: &str, filter: Option<&str>, json_out: Option<&str>) -> Resu
                 }
             }
             let strict = fm.flags.iter().any(|f| f == "onlyStrict");
-            match run_single_test(&engine, &src, &h, strict, is_async, &fm) {
+            match run_single_test(
+                &engine, &vendor, &path, &src, &h, strict, is_async, is_module, &fm,
+            ) {
                 Ok(true) => {
                     st.passed += 1;
                     total.passed += 1;
@@ -480,7 +581,19 @@ mod tests {
         assert!(expanded.iter().any(|d| d == "built-ins/Promise"));
         assert!(!unsupported.iter().any(|f| f == "BigInt"));
         assert!(!unsupported.iter().any(|f| f == "Promise"));
-        assert!(unsupported.iter().any(|f| f == "WeakRef"));
-        assert!(unsupported.iter().any(|f| f == "regexp-lookbehind"));
+        assert!(!unsupported.iter().any(|f| f == "WeakRef"));
+        assert!(!unsupported.iter().any(|f| f == "regexp-lookbehind"));
+        assert!(unsupported.iter().any(|f| f == "Intl"));
+    }
+
+    #[test]
+    fn module_loader_blocks_escape_outside_vendor_root() {
+        let vendor = Path::new("../vendor/test262");
+        if !vendor.exists() {
+            return;
+        }
+        let dummy = vendor.join("test/language/comments/S7.4_A1_T1.js");
+        let mut loader = Test262ModuleLoader::new(vendor.to_path_buf(), &dummy);
+        assert!(loader.resolve("../../../../Cargo.toml", None).is_err());
     }
 }

@@ -115,3 +115,62 @@ fn array_string_and_math_layer1_methods() {
         "true:true:true:5:3",
     );
 }
+
+#[test]
+fn test262_core_conformance_fixes() {
+    check_both_tiers(
+        r#"
+        function sample(a, b) { return a + b; }
+        const dl = Object.getOwnPropertyDescriptor(sample, "length");
+        const dn = Object.getOwnPropertyDescriptor(sample, "name");
+        const b = new Boolean();
+        let boolRecvErr = false;
+        try { Boolean.prototype.toString.call(1); } catch (e) { boolRecvErr = e.name === "TypeError"; }
+        const tagObj = {};
+        tagObj[Symbol.toStringTag] = "Custom";
+        const o = {};
+        Object.defineProperty(o, "k", { value: 1, writable: true, enumerable: true, configurable: false });
+        Object.defineProperty(o, "k", { value: 2 });
+        let redefErr = false;
+        try { Object.defineProperty(o, "k", { enumerable: false }); } catch (e) { redefErr = e.name === "TypeError"; }
+        let numRangeErr = false;
+        try { (1).toFixed(200); } catch (e) { numRangeErr = e.name === "RangeError"; }
+        JSON.stringify([
+            dl.value, dl.writable, dl.enumerable, dl.configurable,
+            dn.value, dn.configurable,
+            Function.prototype.constructor === Function,
+            Boolean.prototype.valueOf(),
+            b.toString(),
+            boolRecvErr,
+            Object.prototype.toString.call(undefined),
+            Object.prototype.toString.call(null),
+            Object.prototype.toString.call([]),
+            Object.prototype.toString.call(sample),
+            Object.prototype.toString.call(tagObj),
+            Object.prototype.toString.call(new Map()),
+            (12.345).toFixed(2),
+            (123.4).toExponential(2),
+            (12.34).toPrecision(3),
+            (42).toLocaleString(),
+            [1, 2].toLocaleString(),
+            ({ toString: function() { return "loc"; } }).toLocaleString(),
+            o.k,
+            redefErr,
+            numRangeErr,
+            1_000 + 2_000
+        ]);
+        "#,
+        r#"[2,false,false,true,"sample",true,true,false,"false",true,"[object Undefined]","[object Null]","[object Array]","[object Function]","[object Custom]","[object Map]","12.35","1.23e+2","12.3","42","1,2","loc",2,true,true,3000]"#,
+    );
+
+    let err = Engine::new(100_000)
+        .eval(r#"function T(m){ this.name = "Test262Error"; this.message = m; } throw new T("fallo");"#)
+        .unwrap_err();
+    match err {
+        negu_engine::Error::UncaughtException { name, message, .. } => {
+            assert_eq!(name, "Test262Error");
+            assert_eq!(message, "fallo");
+        }
+        other => panic!("esperaba UncaughtException Test262Error, recibí {other:?}"),
+    }
+}

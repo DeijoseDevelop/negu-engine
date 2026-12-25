@@ -62,23 +62,8 @@ dirs_expanded = [
 
 # Características explícitamente fuera de alcance o detrás de feature opcional
 unsupported_features = [
-    "WeakRef",
-    "FinalizationRegistry",
-    "async-iteration",
     "tail-call-optimization",
-    "class-fields-private",
-    "class-static-fields-private",
-    "class-methods-private",
-    "class-static-methods-private",
-    "class-static-block",
     "Intl",
-    "SharedArrayBuffer",
-    "Atomics",
-    "regexp-unicode-property-escapes",
-    "regexp-lookbehind",
-    "regexp-named-groups",
-    "regexp-match-indices",
-    "regexp-v-flag",
     "dynamic-import",
     "import-assertions",
     "import-attributes",

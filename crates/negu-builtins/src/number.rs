@@ -111,6 +111,83 @@ pub fn parse_float(text: &str) -> f64 {
     s[..end].parse::<f64>().unwrap_or(f64::NAN)
 }
 
+/// Formatea un número con `digits` decimales (`Number.prototype.toFixed`).
+pub fn to_fixed(val: f64, digits: usize) -> String {
+    if val.is_nan() {
+        return String::from("NaN");
+    }
+    if val.is_infinite() {
+        return String::from(if val.is_sign_negative() {
+            "-Infinity"
+        } else {
+            "Infinity"
+        });
+    }
+    if val.abs() >= 1e21 {
+        return format_number_js(val);
+    }
+    let out = alloc::format!("{val:.digits$}");
+    if out == "-0" || out.starts_with("-0.") && out[3..].bytes().all(|b| b == b'0') {
+        out[1..].into()
+    } else {
+        out
+    }
+}
+
+/// Formatea en notación científica (`Number.prototype.toExponential`).
+pub fn to_exponential(val: f64, digits: Option<usize>) -> String {
+    if val.is_nan() {
+        return String::from("NaN");
+    }
+    if val.is_infinite() {
+        return String::from(if val.is_sign_negative() {
+            "-Infinity"
+        } else {
+            "Infinity"
+        });
+    }
+    let neg = val.is_sign_negative() && val != 0.0;
+    let abs = val.abs();
+    let raw = match digits {
+        Some(d) => alloc::format!("{abs:.d$e}"),
+        None => alloc::format!("{abs:e}"),
+    };
+    let (mant, exp_str) = raw.split_once('e').unwrap_or((raw.as_str(), "0"));
+    let exp_val: i32 = exp_str.parse().unwrap_or(0);
+    let sign_exp = if exp_val >= 0 { '+' } else { '-' };
+    let exp_abs = exp_val.abs();
+    let prefix = if neg { "-" } else { "" };
+    alloc::format!("{prefix}{mant}e{sign_exp}{exp_abs}")
+}
+
+/// Formatea con `precision` cifras significativas (`Number.prototype.toPrecision`).
+pub fn to_precision(val: f64, precision: usize) -> String {
+    if val.is_nan() {
+        return String::from("NaN");
+    }
+    if val.is_infinite() {
+        return String::from(if val.is_sign_negative() {
+            "-Infinity"
+        } else {
+            "Infinity"
+        });
+    }
+    let abs = val.abs();
+    if abs == 0.0 {
+        return if precision == 1 {
+            String::from("0")
+        } else {
+            alloc::format!("0.{}", "0".repeat(precision - 1))
+        };
+    }
+    let exp = crate::math::floor(crate::math::log10(abs)) as i32;
+    if exp < -6 || exp >= precision as i32 {
+        return to_exponential(val, Some(precision - 1));
+    }
+    let frac = (precision as i32 - 1 - exp).max(0) as usize;
+    to_fixed(val, frac)
+}
+
 #[inline]
 pub fn is_nan(v: Value) -> bool {
     v.is_nan()

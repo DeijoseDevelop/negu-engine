@@ -2429,7 +2429,8 @@ impl Compiler {
                         self.fns[fn_idx].emit_reg_op(op::STA, base + i as u16);
                     }
                     self.fns[fn_idx].emit_reg_op(op::LDA, callee_reg);
-                    self.fns[fn_idx].emit_reg_cnt(op::CONSTRUCT, base, argc);
+                    let call_base = if argc == 0 { callee_reg } else { base };
+                    self.fns[fn_idx].emit_reg_cnt(op::CONSTRUCT, call_base, argc);
                 }
                 self.fns[fn_idx].free_to(callee_reg);
             }

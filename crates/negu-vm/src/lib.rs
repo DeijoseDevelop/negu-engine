@@ -435,16 +435,38 @@ impl<'a> Runner<'a> {
             self.regs.truncate(popped.reg_base);
         }
 
-        let (name, message) = if let Some(oh) = exc_val.as_object()
-            && let Ok(ObjectKind::Error(e)) = self.ctx.heap.get_object(oh).map(|o| &o.kind)
-        {
-            let m = self
-                .ctx
-                .heap
-                .get_string(e.message)
-                .map(|s| s.to_utf8_lossy())
-                .unwrap_or_default();
-            (e.kind.as_str().to_string(), m)
+        let (name, message) = if let Some(oh) = exc_val.as_object() {
+            if let Ok(ObjectKind::Error(e)) = self.ctx.heap.get_object(oh).map(|o| &o.kind) {
+                let m = self
+                    .ctx
+                    .heap
+                    .get_string(e.message)
+                    .map(|s| s.to_utf8_lossy())
+                    .unwrap_or_default();
+                (e.kind.as_str().to_string(), m)
+            } else {
+                let name_v = self
+                    .ctx
+                    .heap
+                    .get_property(oh, well_known::NAME)
+                    .unwrap_or(Value::UNDEFINED);
+                let msg_v = self
+                    .ctx
+                    .heap
+                    .get_property(oh, well_known::MESSAGE)
+                    .unwrap_or(Value::UNDEFINED);
+                let n = if name_v.is_undefined() || name_v.is_null() {
+                    String::from("Error")
+                } else {
+                    ops::to_string_lossy(&self.ctx.heap, name_v)
+                };
+                let m = if msg_v.is_undefined() {
+                    ops::to_string_lossy(&self.ctx.heap, exc_val)
+                } else {
+                    ops::to_string_lossy(&self.ctx.heap, msg_v)
+                };
+                (n, m)
+            }
         } else {
             (
                 String::from("Error"),
@@ -918,19 +940,67 @@ impl<'a> Runner<'a> {
                 Ok(Value::from_bool(self.ctx.heap.has_own_property(obj, atom)?))
             }
             native::OBJECT_TO_STRING => {
-                let s = if this_val.is_undefined() {
-                    "[object Undefined]"
+                let tag: String = if this_val.is_undefined() {
+                    String::from("[object Undefined]")
                 } else if this_val.is_null() {
-                    "[object Null]"
-                } else if let Some(oh) = this_val.as_object()
-                    && matches!(self.ctx.heap.get_object(oh)?.kind, ObjectKind::Array(_))
-                {
-                    "[object Array]"
+                    String::from("[object Null]")
+                } else if this_val.is_bool() {
+                    String::from("[object Boolean]")
+                } else if this_val.is_number() {
+                    String::from("[object Number]")
+                } else if this_val.is_string() {
+                    String::from("[object String]")
+                } else if this_val.is_symbol() {
+                    String::from("[object Symbol]")
+                } else if this_val.is_bigint() {
+                    String::from("[object BigInt]")
+                } else if let Some(oh) = this_val.as_object() {
+                    let tag_atom = self
+                        .ctx
+                        .atoms
+                        .intern_symbol(negu_builtins::layer2::sym::TO_STRING_TAG);
+                    let custom = self.read_prop_value(this_val, tag_atom, _stop_depth)?;
+                    if let Some(sh) = custom.as_string() {
+                        let ts = self.ctx.heap.get_string(sh)?.to_utf8_lossy();
+                        alloc::format!("[object {ts}]")
+                    } else {
+                        let label = match &self.ctx.heap.get_object(oh)?.kind {
+                            ObjectKind::Array(_) => "Array",
+                            ObjectKind::Function(_) | ObjectKind::BoundFunction(_) => "Function",
+                            ObjectKind::Error(_) => "Error",
+                            ObjectKind::RegExp(_) => "RegExp",
+                            ObjectKind::Map(_) => "Map",
+                            ObjectKind::Set(_) => "Set",
+                            ObjectKind::WeakMap(_) => "WeakMap",
+                            ObjectKind::WeakSet(_) => "WeakSet",
+                            ObjectKind::WeakRef(_) => "WeakRef",
+                            ObjectKind::FinalizationRegistry(_) => "FinalizationRegistry",
+                            ObjectKind::Promise(_) => "Promise",
+                            ObjectKind::Generator(_) => "Generator",
+                            ObjectKind::ArrayBuffer(_) => "ArrayBuffer",
+                            ObjectKind::SharedArrayBuffer(_) => "SharedArrayBuffer",
+                            ObjectKind::DataView(_) => "DataView",
+                            ObjectKind::TypedArray(ta) => ta.kind.name(),
+                            ObjectKind::PrimitiveWrapper(v) => {
+                                if v.is_bool() {
+                                    "Boolean"
+                                } else if v.is_number() {
+                                    "Number"
+                                } else if v.is_string() {
+                                    "String"
+                                } else {
+                                    "Object"
+                                }
+                            }
+                            _ => "Object",
+                        };
+                        alloc::format!("[object {label}]")
+                    }
                 } else {
-                    "[object Object]"
+                    String::from("[object Object]")
                 };
                 Ok(Value::from_string(
-                    self.ctx.heap.alloc_str(s, &vm_roots!(self))?,
+                    self.ctx.heap.alloc_str(&tag, &vm_roots!(self))?,
                 ))
             }
             native::ARRAY_IS_ARRAY => Ok(Value::from_bool(negu_builtins::array::is_array(
@@ -3271,6 +3341,27 @@ impl<'a> Runner<'a> {
                         fn_idx: child_fn,
                     },
                     captured,
+                    &vm_roots!(self),
+                )?;
+                let name_js = self
+                    .ctx
+                    .atoms
+                    .get(name_atom)
+                    .cloned()
+                    .unwrap_or_else(|| JsString::from_utf8(""));
+                let name_sh = self.ctx.heap.alloc_string(name_js, &vm_roots!(self))?;
+                let _ = self.ctx.heap.define_property(
+                    fn_obj,
+                    well_known::LENGTH,
+                    Value::from_int32(arity as i32),
+                    negu_runtime::PropertyAttrs(negu_runtime::PropertyAttrs::CONFIGURABLE),
+                    &vm_roots!(self),
+                )?;
+                let _ = self.ctx.heap.define_property(
+                    fn_obj,
+                    well_known::NAME,
+                    Value::from_string(name_sh),
+                    negu_runtime::PropertyAttrs(negu_runtime::PropertyAttrs::CONFIGURABLE),
                     &vm_roots!(self),
                 )?;
                 let proto_obj = self

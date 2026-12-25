@@ -118,3 +118,9 @@ ADRs existentes:
   `WeakRef`/`FinalizationRegistry`, `SharedArrayBuffer`/`Atomics` sin `unsafe`,
   `async function*`/`for await..of`, `RegExp` extendido y propagación de
   excepciones JS desde callbacks nativos.
+- `0029-conformidad-test262-y-modulos-en-corredor.md` — corrección de
+  `InvalidRegisterIndex` (`argc == 0` en `new`), lectura de `.name`/`.message`
+  en `unwind`, `length`/`name` en funciones, `Boolean.prototype` envoltorio,
+  `Object.prototype.toString` con `[Symbol.toStringTag]`, `toLocaleString`,
+  `toFixed`/`toPrecision`/`toExponential`, `defineProperty` parcial y
+  `Test262ModuleLoader` con `flags: [module]`.

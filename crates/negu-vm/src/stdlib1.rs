@@ -39,236 +39,280 @@ impl Runner<'_> {
         let arg0 = args.first().copied().unwrap_or(Value::UNDEFINED);
         let arg1 = args.get(1).copied().unwrap_or(Value::UNDEFINED);
         let arg2 = args.get(2).copied().unwrap_or(Value::UNDEFINED);
-        let res =
-            match id {
-                // --- Constructores Capa 1 ---
-                native::OBJECT_CTOR => self.ctor_object(arg0),
-                native::ARRAY_CTOR => self.ctor_array(args),
-                native::STRING_CTOR => self.ctor_string(arg0, is_construct),
-                native::NUMBER_CTOR => self.ctor_number(arg0, is_construct),
-                native::BOOLEAN_CTOR => self.ctor_boolean(arg0, is_construct),
-                native::BOOLEAN_TO_STRING => self.prim_bool_to_string(this_val),
-                native::BOOLEAN_VALUE_OF => self.prim_value_of(this_val, true),
-                native::NUMBER_VALUE_OF => self.prim_value_of(this_val, false),
-                native::STRING_VALUE_OF => self.prim_string_value_of(this_val),
-                native::OBJECT_VALUE_OF => Ok(this_val),
-
-                // --- Globales ---
-                native::GLOBAL_IS_NAN => {
-                    let n = self.coerce_number(arg0, stop_depth);
-                    n.map(|v| Value::from_bool(v.is_nan()))
+        let res = match id {
+            // --- Constructores Capa 1 ---
+            native::OBJECT_CTOR => self.ctor_object(arg0),
+            native::ARRAY_CTOR => self.ctor_array(args),
+            native::STRING_CTOR => self.ctor_string(arg0, is_construct),
+            native::NUMBER_CTOR => self.ctor_number(arg0, is_construct),
+            native::BOOLEAN_CTOR => self.ctor_boolean(arg0, is_construct),
+            native::BOOLEAN_TO_STRING => self.prim_bool_to_string(this_val),
+            native::BOOLEAN_VALUE_OF => self.prim_value_of(this_val, true),
+            native::NUMBER_VALUE_OF => self.prim_value_of(this_val, false),
+            native::NUMBER_TO_LOCALE_STRING => {
+                let n = match self.prim_value_of(this_val, false) {
+                    Ok(v) => v,
+                    Err(e) => return Some(Err(e)),
+                };
+                let s = negu_builtins::number::to_string(n).unwrap_or_default();
+                self.ctx
+                    .heap
+                    .alloc_str(&s, &roots!(self))
+                    .map(Value::from_string)
+                    .map_err(VmError::from)
+            }
+            native::NUMBER_TO_FIXED => self.num_format_method(this_val, arg0, 0, stop_depth),
+            native::NUMBER_TO_EXPONENTIAL => self.num_format_method(this_val, arg0, 1, stop_depth),
+            native::NUMBER_TO_PRECISION => self.num_format_method(this_val, arg0, 2, stop_depth),
+            native::OBJECT_TO_LOCALE_STRING => {
+                if this_val.is_null() || this_val.is_undefined() {
+                    return Some(
+                        self.throw_new_error(
+                            JsErrorKind::TypeError,
+                            "no se puede convertir null o undefined a objeto",
+                            stop_depth,
+                        )
+                        .map(|_| Value::UNDEFINED),
+                    );
                 }
-                native::GLOBAL_IS_FINITE => {
-                    let n = self.coerce_number(arg0, stop_depth);
-                    n.map(|v| Value::from_bool(v.is_finite()))
-                }
-                native::GLOBAL_PARSE_INT => {
-                    let s = ops::to_string_lossy(&self.ctx.heap, arg0);
-                    let radix = ops::to_number(&self.ctx.heap, arg1);
-                    Ok(Value::from_f64(negu_builtins::number::parse_int(&s, radix)))
-                }
-                native::GLOBAL_PARSE_FLOAT => {
-                    let s = ops::to_string_lossy(&self.ctx.heap, arg0);
-                    Ok(Value::from_f64(negu_builtins::number::parse_float(&s)))
-                }
-                native::GLOBAL_ENCODE_URI | native::GLOBAL_ENCODE_URI_COMP => {
-                    let s = ops::to_string_lossy(&self.ctx.heap, arg0);
-                    let enc =
-                        negu_builtins::string::encode_uri(&s, id == native::GLOBAL_ENCODE_URI_COMP);
+                let ts = self
+                    .read_prop_value(this_val, well_known::TO_STRING, stop_depth)
+                    .unwrap_or(Value::UNDEFINED);
+                if ts.is_object() {
+                    self.invoke_callback(ts, this_val, &[])
+                } else {
+                    let s = ops::to_string_lossy(&self.ctx.heap, this_val);
                     self.ctx
                         .heap
-                        .alloc_str(&enc, &roots!(self))
+                        .alloc_str(&s, &roots!(self))
                         .map(Value::from_string)
                         .map_err(VmError::from)
                 }
-                native::GLOBAL_DECODE_URI | native::GLOBAL_DECODE_URI_COMP => {
-                    let s = ops::to_string_lossy(&self.ctx.heap, arg0);
-                    match negu_builtins::string::decode_uri(
-                        &s,
-                        id == native::GLOBAL_DECODE_URI_COMP,
-                    ) {
-                        Ok(dec) => self
-                            .ctx
-                            .heap
-                            .alloc_str(&dec, &roots!(self))
-                            .map(Value::from_string)
-                            .map_err(VmError::from),
-                        Err(_) => {
-                            return Some(
-                                self.throw_new_error(JsErrorKind::Error, "URIError", stop_depth)
-                                    .map(|_| Value::UNDEFINED),
-                            );
-                        }
-                    }
-                }
+            }
+            native::ARRAY_TO_LOCALE_STRING => self.arr_to_string(this_val),
+            native::STRING_VALUE_OF => self.prim_string_value_of(this_val),
+            native::OBJECT_VALUE_OF => Ok(this_val),
 
-                // --- Function.prototype.bind ---
-                native::FN_BIND => {
-                    let Some(target) = this_val.as_object() else {
-                        return Some(Err(VmError::TypeError));
-                    };
-                    let bound_args = if args.len() > 1 {
-                        args[1..].to_vec()
-                    } else {
-                        Vec::new()
-                    };
-                    self.ctx
+            // --- Globales ---
+            native::GLOBAL_IS_NAN => {
+                let n = self.coerce_number(arg0, stop_depth);
+                n.map(|v| Value::from_bool(v.is_nan()))
+            }
+            native::GLOBAL_IS_FINITE => {
+                let n = self.coerce_number(arg0, stop_depth);
+                n.map(|v| Value::from_bool(v.is_finite()))
+            }
+            native::GLOBAL_PARSE_INT => {
+                let s = ops::to_string_lossy(&self.ctx.heap, arg0);
+                let radix = ops::to_number(&self.ctx.heap, arg1);
+                Ok(Value::from_f64(negu_builtins::number::parse_int(&s, radix)))
+            }
+            native::GLOBAL_PARSE_FLOAT => {
+                let s = ops::to_string_lossy(&self.ctx.heap, arg0);
+                Ok(Value::from_f64(negu_builtins::number::parse_float(&s)))
+            }
+            native::GLOBAL_ENCODE_URI | native::GLOBAL_ENCODE_URI_COMP => {
+                let s = ops::to_string_lossy(&self.ctx.heap, arg0);
+                let enc =
+                    negu_builtins::string::encode_uri(&s, id == native::GLOBAL_ENCODE_URI_COMP);
+                self.ctx
+                    .heap
+                    .alloc_str(&enc, &roots!(self))
+                    .map(Value::from_string)
+                    .map_err(VmError::from)
+            }
+            native::GLOBAL_DECODE_URI | native::GLOBAL_DECODE_URI_COMP => {
+                let s = ops::to_string_lossy(&self.ctx.heap, arg0);
+                match negu_builtins::string::decode_uri(&s, id == native::GLOBAL_DECODE_URI_COMP) {
+                    Ok(dec) => self
+                        .ctx
                         .heap
-                        .alloc_bound_function(
-                            Some(self.ctx.intrinsics.function_proto),
-                            target,
-                            arg0,
-                            bound_args,
-                            &roots!(self),
-                        )
-                        .map(Value::from_object)
-                        .map_err(VmError::from)
-                }
-
-                // --- Object.* ---
-                native::OBJECT_DEFINE_PROPERTY => {
-                    self.obj_define_property(arg0, arg1, arg2, stop_depth)
-                }
-                native::OBJECT_DEFINE_PROPERTIES => {
-                    self.obj_define_properties(arg0, arg1, stop_depth)
-                }
-                native::OBJECT_GET_OWN_PROP_DESC => self.obj_get_own_prop_desc(arg0, arg1),
-                native::OBJECT_GET_OWN_PROP_NAMES => self.obj_get_own_prop_names(arg0),
-                native::OBJECT_ENTRIES => self.obj_entries(arg0),
-                native::OBJECT_FROM_ENTRIES => self.obj_from_entries(arg0),
-                native::OBJECT_FREEZE => self.obj_freeze(arg0),
-                native::OBJECT_IS_FROZEN => Ok(Value::from_bool(
-                    arg0.as_object()
-                        .and_then(|o| self.ctx.heap.is_frozen(o).ok())
-                        .unwrap_or(true),
-                )),
-                native::OBJECT_SEAL => self.obj_seal(arg0),
-                native::OBJECT_IS_SEALED => Ok(Value::from_bool(
-                    arg0.as_object()
-                        .and_then(|o| self.ctx.heap.is_sealed(o).ok())
-                        .unwrap_or(true),
-                )),
-                native::OBJECT_PREVENT_EXT => {
-                    if let Some(o) = arg0.as_object() {
-                        let _ = self.ctx.heap.prevent_extensions(o);
+                        .alloc_str(&dec, &roots!(self))
+                        .map(Value::from_string)
+                        .map_err(VmError::from),
+                    Err(_) => {
+                        return Some(
+                            self.throw_new_error(JsErrorKind::Error, "URIError", stop_depth)
+                                .map(|_| Value::UNDEFINED),
+                        );
                     }
-                    Ok(arg0)
                 }
-                native::OBJECT_IS_EXTENSIBLE => Ok(Value::from_bool(
-                    arg0.as_object()
-                        .and_then(|o| self.ctx.heap.is_extensible(o).ok())
-                        .unwrap_or(false),
-                )),
-                native::OBJECT_PROP_IS_ENUM => self.obj_prop_is_enum(this_val, arg0),
-                native::OBJECT_IS_PROTO_OF => self.obj_is_proto_of(this_val, arg0),
+            }
 
-                // --- Array.* ---
-                native::ARRAY_SHIFT => self.arr_shift(this_val),
-                native::ARRAY_UNSHIFT => self.arr_unshift(this_val, args),
-                native::ARRAY_SPLICE => self.arr_splice(this_val, args),
-                native::ARRAY_CONCAT => self.arr_concat(this_val, args),
-                native::ARRAY_SOME => self.arr_some_every(this_val, arg0, false),
-                native::ARRAY_EVERY => self.arr_some_every(this_val, arg0, true),
-                native::ARRAY_FIND => self.arr_find(this_val, arg0, false),
-                native::ARRAY_FIND_INDEX => self.arr_find(this_val, arg0, true),
-                native::ARRAY_FLAT => self.arr_flat(this_val, arg0),
-                native::ARRAY_FILL => self.arr_fill(this_val, args),
-                native::ARRAY_AT => self.arr_at(this_val, arg0),
-                native::ARRAY_REDUCE_RIGHT => self.arr_reduce_right(this_val, args),
-                native::ARRAY_LAST_INDEX_OF => self.arr_last_index_of(this_val, args),
-                native::ARRAY_TO_STRING => self.arr_to_string(this_val),
-                native::ARRAY_FROM => self.arr_from(arg0, arg1),
-                native::ARRAY_OF => self.arr_of(args),
+            // --- Function.prototype.bind ---
+            native::FN_BIND => {
+                let Some(target) = this_val.as_object() else {
+                    return Some(Err(VmError::TypeError));
+                };
+                let bound_args = if args.len() > 1 {
+                    args[1..].to_vec()
+                } else {
+                    Vec::new()
+                };
+                self.ctx
+                    .heap
+                    .alloc_bound_function(
+                        Some(self.ctx.intrinsics.function_proto),
+                        target,
+                        arg0,
+                        bound_args,
+                        &roots!(self),
+                    )
+                    .map(Value::from_object)
+                    .map_err(VmError::from)
+            }
 
-                // --- String.* ---
-                native::STRING_INCLUDES => self.str_search_bool(this_val, arg0, arg1, 0),
-                native::STRING_STARTS_WITH => self.str_search_bool(this_val, arg0, arg1, 1),
-                native::STRING_ENDS_WITH => self.str_search_bool(this_val, arg0, arg1, 2),
-                native::STRING_SUBSTRING => self.str_substring(this_val, arg0, arg1),
-                native::STRING_PAD_START => self.str_pad(this_val, arg0, arg1, true),
-                native::STRING_PAD_END => self.str_pad(this_val, arg0, arg1, false),
-                native::STRING_TRIM_START => self.str_trim_side(this_val, true),
-                native::STRING_TRIM_END => self.str_trim_side(this_val, false),
-                native::STRING_LAST_INDEX_OF => self.str_last_index_of(this_val, arg0, arg1),
-                native::STRING_CONCAT => self.str_concat(this_val, args),
-                native::STRING_REPLACE => self.str_replace(this_val, arg0, arg1, false, stop_depth),
-                native::STRING_REPLACE_ALL => {
-                    self.str_replace(this_val, arg0, arg1, true, stop_depth)
+            // --- Object.* ---
+            native::OBJECT_DEFINE_PROPERTY => {
+                self.obj_define_property(arg0, arg1, arg2, stop_depth)
+            }
+            native::OBJECT_DEFINE_PROPERTIES => self.obj_define_properties(arg0, arg1, stop_depth),
+            native::OBJECT_GET_OWN_PROP_DESC => self.obj_get_own_prop_desc(arg0, arg1),
+            native::OBJECT_GET_OWN_PROP_NAMES => self.obj_get_own_prop_names(arg0),
+            native::OBJECT_ENTRIES => self.obj_entries(arg0),
+            native::OBJECT_FROM_ENTRIES => self.obj_from_entries(arg0),
+            native::OBJECT_FREEZE => self.obj_freeze(arg0),
+            native::OBJECT_IS_FROZEN => Ok(Value::from_bool(
+                arg0.as_object()
+                    .and_then(|o| self.ctx.heap.is_frozen(o).ok())
+                    .unwrap_or(true),
+            )),
+            native::OBJECT_SEAL => self.obj_seal(arg0),
+            native::OBJECT_IS_SEALED => Ok(Value::from_bool(
+                arg0.as_object()
+                    .and_then(|o| self.ctx.heap.is_sealed(o).ok())
+                    .unwrap_or(true),
+            )),
+            native::OBJECT_PREVENT_EXT => {
+                if let Some(o) = arg0.as_object() {
+                    let _ = self.ctx.heap.prevent_extensions(o);
                 }
-                native::STRING_AT => self.str_at(this_val, arg0),
-                native::STRING_CODE_POINT_AT => self.str_code_point_at(this_val, arg0),
-                native::STRING_FROM_CODE_POINT => self.str_from_code_point(args),
+                Ok(arg0)
+            }
+            native::OBJECT_IS_EXTENSIBLE => Ok(Value::from_bool(
+                arg0.as_object()
+                    .and_then(|o| self.ctx.heap.is_extensible(o).ok())
+                    .unwrap_or(false),
+            )),
+            native::OBJECT_PROP_IS_ENUM => self.obj_prop_is_enum(this_val, arg0),
+            native::OBJECT_IS_PROTO_OF => self.obj_is_proto_of(this_val, arg0),
 
-                // --- Math.* ---
-                native::MATH_SIN => Ok(Value::from_f64(negu_builtins::math::sin(ops::to_number(
-                    &self.ctx.heap,
-                    arg0,
-                )))),
-                native::MATH_COS => Ok(Value::from_f64(negu_builtins::math::cos(ops::to_number(
-                    &self.ctx.heap,
-                    arg0,
-                )))),
-                native::MATH_TAN => Ok(Value::from_f64(negu_builtins::math::tan(ops::to_number(
-                    &self.ctx.heap,
-                    arg0,
-                )))),
-                native::MATH_ASIN => Ok(Value::from_f64(negu_builtins::math::asin(
-                    ops::to_number(&self.ctx.heap, arg0),
-                ))),
-                native::MATH_ACOS => Ok(Value::from_f64(negu_builtins::math::acos(
-                    ops::to_number(&self.ctx.heap, arg0),
-                ))),
-                native::MATH_ATAN => Ok(Value::from_f64(negu_builtins::math::atan(
-                    ops::to_number(&self.ctx.heap, arg0),
-                ))),
-                native::MATH_ATAN2 => Ok(Value::from_f64(negu_builtins::math::atan2(
-                    ops::to_number(&self.ctx.heap, arg0),
-                    ops::to_number(&self.ctx.heap, arg1),
-                ))),
-                native::MATH_EXP => Ok(Value::from_f64(negu_builtins::math::exp(ops::to_number(
-                    &self.ctx.heap,
-                    arg0,
-                )))),
-                native::MATH_EXPM1 => Ok(Value::from_f64(negu_builtins::math::expm1(
-                    ops::to_number(&self.ctx.heap, arg0),
-                ))),
-                native::MATH_LOG => Ok(Value::from_f64(negu_builtins::math::log(ops::to_number(
-                    &self.ctx.heap,
-                    arg0,
-                )))),
-                native::MATH_LOG1P => Ok(Value::from_f64(negu_builtins::math::log1p(
-                    ops::to_number(&self.ctx.heap, arg0),
-                ))),
-                native::MATH_LOG2 => Ok(Value::from_f64(negu_builtins::math::log2(
-                    ops::to_number(&self.ctx.heap, arg0),
-                ))),
-                native::MATH_LOG10 => Ok(Value::from_f64(negu_builtins::math::log10(
-                    ops::to_number(&self.ctx.heap, arg0),
-                ))),
-                native::MATH_CBRT => Ok(Value::from_f64(negu_builtins::math::cbrt(
-                    ops::to_number(&self.ctx.heap, arg0),
-                ))),
-                native::MATH_HYPOT => {
-                    let vals: Vec<f64> = args
-                        .iter()
-                        .map(|&v| ops::to_number(&self.ctx.heap, v))
-                        .collect();
-                    Ok(Value::from_f64(negu_builtins::math::hypot(&vals)))
-                }
-                native::MATH_FROUND => Ok(Value::from_f64(negu_builtins::math::fround(
-                    ops::to_number(&self.ctx.heap, arg0),
-                ))),
-                native::MATH_SINH => Ok(Value::from_f64(negu_builtins::math::sinh(
-                    ops::to_number(&self.ctx.heap, arg0),
-                ))),
-                native::MATH_COSH => Ok(Value::from_f64(negu_builtins::math::cosh(
-                    ops::to_number(&self.ctx.heap, arg0),
-                ))),
-                native::MATH_TANH => Ok(Value::from_f64(negu_builtins::math::tanh(
-                    ops::to_number(&self.ctx.heap, arg0),
-                ))),
-                _ => return None,
-            };
+            // --- Array.* ---
+            native::ARRAY_SHIFT => self.arr_shift(this_val),
+            native::ARRAY_UNSHIFT => self.arr_unshift(this_val, args),
+            native::ARRAY_SPLICE => self.arr_splice(this_val, args),
+            native::ARRAY_CONCAT => self.arr_concat(this_val, args),
+            native::ARRAY_SOME => self.arr_some_every(this_val, arg0, false),
+            native::ARRAY_EVERY => self.arr_some_every(this_val, arg0, true),
+            native::ARRAY_FIND => self.arr_find(this_val, arg0, false),
+            native::ARRAY_FIND_INDEX => self.arr_find(this_val, arg0, true),
+            native::ARRAY_FLAT => self.arr_flat(this_val, arg0),
+            native::ARRAY_FILL => self.arr_fill(this_val, args),
+            native::ARRAY_AT => self.arr_at(this_val, arg0),
+            native::ARRAY_REDUCE_RIGHT => self.arr_reduce_right(this_val, args),
+            native::ARRAY_LAST_INDEX_OF => self.arr_last_index_of(this_val, args),
+            native::ARRAY_TO_STRING => self.arr_to_string(this_val),
+            native::ARRAY_FROM => self.arr_from(arg0, arg1),
+            native::ARRAY_OF => self.arr_of(args),
+
+            // --- String.* ---
+            native::STRING_INCLUDES => self.str_search_bool(this_val, arg0, arg1, 0),
+            native::STRING_STARTS_WITH => self.str_search_bool(this_val, arg0, arg1, 1),
+            native::STRING_ENDS_WITH => self.str_search_bool(this_val, arg0, arg1, 2),
+            native::STRING_SUBSTRING => self.str_substring(this_val, arg0, arg1),
+            native::STRING_PAD_START => self.str_pad(this_val, arg0, arg1, true),
+            native::STRING_PAD_END => self.str_pad(this_val, arg0, arg1, false),
+            native::STRING_TRIM_START => self.str_trim_side(this_val, true),
+            native::STRING_TRIM_END => self.str_trim_side(this_val, false),
+            native::STRING_LAST_INDEX_OF => self.str_last_index_of(this_val, arg0, arg1),
+            native::STRING_CONCAT => self.str_concat(this_val, args),
+            native::STRING_REPLACE => self.str_replace(this_val, arg0, arg1, false, stop_depth),
+            native::STRING_REPLACE_ALL => self.str_replace(this_val, arg0, arg1, true, stop_depth),
+            native::STRING_AT => self.str_at(this_val, arg0),
+            native::STRING_CODE_POINT_AT => self.str_code_point_at(this_val, arg0),
+            native::STRING_FROM_CODE_POINT => self.str_from_code_point(args),
+
+            // --- Math.* ---
+            native::MATH_SIN => Ok(Value::from_f64(negu_builtins::math::sin(ops::to_number(
+                &self.ctx.heap,
+                arg0,
+            )))),
+            native::MATH_COS => Ok(Value::from_f64(negu_builtins::math::cos(ops::to_number(
+                &self.ctx.heap,
+                arg0,
+            )))),
+            native::MATH_TAN => Ok(Value::from_f64(negu_builtins::math::tan(ops::to_number(
+                &self.ctx.heap,
+                arg0,
+            )))),
+            native::MATH_ASIN => Ok(Value::from_f64(negu_builtins::math::asin(ops::to_number(
+                &self.ctx.heap,
+                arg0,
+            )))),
+            native::MATH_ACOS => Ok(Value::from_f64(negu_builtins::math::acos(ops::to_number(
+                &self.ctx.heap,
+                arg0,
+            )))),
+            native::MATH_ATAN => Ok(Value::from_f64(negu_builtins::math::atan(ops::to_number(
+                &self.ctx.heap,
+                arg0,
+            )))),
+            native::MATH_ATAN2 => Ok(Value::from_f64(negu_builtins::math::atan2(
+                ops::to_number(&self.ctx.heap, arg0),
+                ops::to_number(&self.ctx.heap, arg1),
+            ))),
+            native::MATH_EXP => Ok(Value::from_f64(negu_builtins::math::exp(ops::to_number(
+                &self.ctx.heap,
+                arg0,
+            )))),
+            native::MATH_EXPM1 => Ok(Value::from_f64(negu_builtins::math::expm1(ops::to_number(
+                &self.ctx.heap,
+                arg0,
+            )))),
+            native::MATH_LOG => Ok(Value::from_f64(negu_builtins::math::log(ops::to_number(
+                &self.ctx.heap,
+                arg0,
+            )))),
+            native::MATH_LOG1P => Ok(Value::from_f64(negu_builtins::math::log1p(ops::to_number(
+                &self.ctx.heap,
+                arg0,
+            )))),
+            native::MATH_LOG2 => Ok(Value::from_f64(negu_builtins::math::log2(ops::to_number(
+                &self.ctx.heap,
+                arg0,
+            )))),
+            native::MATH_LOG10 => Ok(Value::from_f64(negu_builtins::math::log10(ops::to_number(
+                &self.ctx.heap,
+                arg0,
+            )))),
+            native::MATH_CBRT => Ok(Value::from_f64(negu_builtins::math::cbrt(ops::to_number(
+                &self.ctx.heap,
+                arg0,
+            )))),
+            native::MATH_HYPOT => {
+                let vals: Vec<f64> = args
+                    .iter()
+                    .map(|&v| ops::to_number(&self.ctx.heap, v))
+                    .collect();
+                Ok(Value::from_f64(negu_builtins::math::hypot(&vals)))
+            }
+            native::MATH_FROUND => Ok(Value::from_f64(negu_builtins::math::fround(
+                ops::to_number(&self.ctx.heap, arg0),
+            ))),
+            native::MATH_SINH => Ok(Value::from_f64(negu_builtins::math::sinh(ops::to_number(
+                &self.ctx.heap,
+                arg0,
+            )))),
+            native::MATH_COSH => Ok(Value::from_f64(negu_builtins::math::cosh(ops::to_number(
+                &self.ctx.heap,
+                arg0,
+            )))),
+            native::MATH_TANH => Ok(Value::from_f64(negu_builtins::math::tanh(ops::to_number(
+                &self.ctx.heap,
+                arg0,
+            )))),
+            _ => return None,
+        };
         Some(res)
     }
 
@@ -483,32 +527,101 @@ impl Runner<'_> {
 
         let has_get = self.ctx.heap.has_property(desc_obj, a_get)?;
         let has_set = self.ctx.heap.has_property(desc_obj, a_set)?;
+        let has_val = self.ctx.heap.has_property(desc_obj, a_val)?;
+        let has_w = self.ctx.heap.has_property(desc_obj, a_w)?;
+        let has_e = self.ctx.heap.has_property(desc_obj, a_e)?;
+        let has_c = self.ctx.heap.has_property(desc_obj, a_c)?;
         let is_accessor = has_get || has_set;
 
-        let mut flags = 0u8;
-        if ops::to_boolean(&self.ctx.heap, self.ctx.heap.get_property(desc_obj, a_e)?) {
-            flags |= PropertyAttrs::ENUMERABLE;
+        let existing = self.ctx.heap.get_own_property_descriptor_info(obj, atom)?;
+        let mut flags = existing.map_or(0u8, |(_, a)| a.0);
+        if has_e {
+            if ops::to_boolean(&self.ctx.heap, self.ctx.heap.get_property(desc_obj, a_e)?) {
+                flags |= PropertyAttrs::ENUMERABLE;
+            } else {
+                flags &= !PropertyAttrs::ENUMERABLE;
+            }
         }
-        if ops::to_boolean(&self.ctx.heap, self.ctx.heap.get_property(desc_obj, a_c)?) {
-            flags |= PropertyAttrs::CONFIGURABLE;
+        if has_c {
+            if ops::to_boolean(&self.ctx.heap, self.ctx.heap.get_property(desc_obj, a_c)?) {
+                flags |= PropertyAttrs::CONFIGURABLE;
+            } else {
+                flags &= !PropertyAttrs::CONFIGURABLE;
+            }
         }
         let slot_val = if is_accessor {
             flags |= PropertyAttrs::ACCESSOR;
-            let gv = self.ctx.heap.get_property(desc_obj, a_get)?;
-            let sv = self.ctx.heap.get_property(desc_obj, a_set)?;
-            let getter = if gv.is_object() { Some(gv) } else { None };
-            let setter = if sv.is_object() { Some(sv) } else { None };
+            flags &= !PropertyAttrs::WRITABLE;
+            let (mut getter, mut setter) = if let Some((prev_v, prev_a)) = existing
+                && prev_a.is_accessor()
+                && let Some(ah) = prev_v.as_object()
+                && let ObjectKind::Accessor(acc) = &self.ctx.heap.get_object(ah)?.kind
+            {
+                (acc.getter, acc.setter)
+            } else {
+                (None, None)
+            };
+            if has_get {
+                let gv = self.ctx.heap.get_property(desc_obj, a_get)?;
+                getter = if gv.is_object() { Some(gv) } else { None };
+            }
+            if has_set {
+                let sv = self.ctx.heap.get_property(desc_obj, a_set)?;
+                setter = if sv.is_object() { Some(sv) } else { None };
+            }
             Value::from_object(
                 self.ctx
                     .heap
                     .alloc_accessor(getter, setter, &roots!(self))?,
             )
         } else {
-            if ops::to_boolean(&self.ctx.heap, self.ctx.heap.get_property(desc_obj, a_w)?) {
-                flags |= PropertyAttrs::WRITABLE;
+            if has_w {
+                if ops::to_boolean(&self.ctx.heap, self.ctx.heap.get_property(desc_obj, a_w)?) {
+                    flags |= PropertyAttrs::WRITABLE;
+                } else {
+                    flags &= !PropertyAttrs::WRITABLE;
+                }
             }
-            self.ctx.heap.get_property(desc_obj, a_val)?
+            if has_val {
+                flags &= !PropertyAttrs::ACCESSOR;
+                self.ctx.heap.get_property(desc_obj, a_val)?
+            } else if let Some((prev_v, prev_a)) = existing
+                && !prev_a.is_accessor()
+            {
+                prev_v
+            } else {
+                flags &= !PropertyAttrs::ACCESSOR;
+                Value::UNDEFINED
+            }
         };
+        if let Some((prev_v, prev_a)) = existing
+            && !prev_a.is_configurable()
+        {
+            let changed_e =
+                (flags & PropertyAttrs::ENUMERABLE) != (prev_a.0 & PropertyAttrs::ENUMERABLE);
+            let changed_c = (flags & PropertyAttrs::CONFIGURABLE) != 0;
+            let changed_kind =
+                (flags & PropertyAttrs::ACCESSOR) != (prev_a.0 & PropertyAttrs::ACCESSOR);
+            let illegal_w = !prev_a.is_writable() && (flags & PropertyAttrs::WRITABLE) != 0;
+            let illegal_val = !prev_a.is_accessor()
+                && !prev_a.is_writable()
+                && has_val
+                && !prev_v.same_value(slot_val);
+            if changed_e || changed_c || changed_kind || illegal_w || illegal_val {
+                self.throw_new_error(
+                    JsErrorKind::TypeError,
+                    "no se puede redefinir propiedad no configurable",
+                    _stop_depth,
+                )?;
+                return Ok(Value::UNDEFINED);
+            }
+            if !prev_a.is_accessor() && has_val && prev_a.is_writable() {
+                self.ctx
+                    .heap
+                    .set_property(obj, atom, slot_val, &roots!(self))?;
+            }
+            return Ok(target);
+        }
         let _ = self.ctx.heap.define_property(
             obj,
             atom,
@@ -517,6 +630,71 @@ impl Runner<'_> {
             &roots!(self),
         )?;
         Ok(target)
+    }
+
+    fn num_format_method(
+        &mut self,
+        this_val: Value,
+        arg0: Value,
+        mode: u8,
+        stop_depth: usize,
+    ) -> Result<Value, VmError> {
+        let nv = self.prim_value_of(this_val, false)?;
+        let n = nv.as_number().unwrap_or(f64::NAN);
+        let text = match mode {
+            0 => {
+                let d = if arg0.is_undefined() {
+                    0i32
+                } else {
+                    ops::to_number(&self.ctx.heap, arg0) as i32
+                };
+                if !(0..=100).contains(&d) {
+                    self.throw_new_error(
+                        JsErrorKind::RangeError,
+                        "toFixed() fuera de rango (0..100)",
+                        stop_depth,
+                    )?;
+                    return Ok(Value::UNDEFINED);
+                }
+                negu_builtins::number::to_fixed(n, d as usize)
+            }
+            1 => {
+                let d = if arg0.is_undefined() {
+                    None
+                } else {
+                    let v = ops::to_number(&self.ctx.heap, arg0) as i32;
+                    if !(0..=100).contains(&v) {
+                        self.throw_new_error(
+                            JsErrorKind::RangeError,
+                            "toExponential() fuera de rango (0..100)",
+                            stop_depth,
+                        )?;
+                        return Ok(Value::UNDEFINED);
+                    }
+                    Some(v as usize)
+                };
+                negu_builtins::number::to_exponential(n, d)
+            }
+            _ => {
+                if arg0.is_undefined() {
+                    negu_builtins::number::to_string(nv).unwrap_or_default()
+                } else {
+                    let p = ops::to_number(&self.ctx.heap, arg0) as i32;
+                    if !(1..=100).contains(&p) {
+                        self.throw_new_error(
+                            JsErrorKind::RangeError,
+                            "toPrecision() fuera de rango (1..100)",
+                            stop_depth,
+                        )?;
+                        return Ok(Value::UNDEFINED);
+                    }
+                    negu_builtins::number::to_precision(n, p as usize)
+                }
+            }
+        };
+        Ok(Value::from_string(
+            self.ctx.heap.alloc_str(&text, &roots!(self))?,
+        ))
     }
 
     fn obj_define_properties(

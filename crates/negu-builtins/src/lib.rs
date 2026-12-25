@@ -351,6 +351,14 @@ pub mod native {
     pub const ATOMICS_IS_LOCK_FREE: NativeFnId = NativeFnId(419);
     pub const ATOMICS_WAIT: NativeFnId = NativeFnId(420);
     pub const ATOMICS_NOTIFY: NativeFnId = NativeFnId(421);
+
+    // Conformidad base Test262 (`ADR-0029`)
+    pub const OBJECT_TO_LOCALE_STRING: NativeFnId = NativeFnId(430);
+    pub const ARRAY_TO_LOCALE_STRING: NativeFnId = NativeFnId(431);
+    pub const NUMBER_TO_LOCALE_STRING: NativeFnId = NativeFnId(432);
+    pub const NUMBER_TO_FIXED: NativeFnId = NativeFnId(433);
+    pub const NUMBER_TO_PRECISION: NativeFnId = NativeFnId(434);
+    pub const NUMBER_TO_EXPONENTIAL: NativeFnId = NativeFnId(435);
 }
 
 /// Handles raíz de todos los prototipos, constructores y el objeto global base
@@ -460,6 +468,23 @@ fn def_native(
         Vec::new(),
         intrinsics,
     )?;
+    let a_len = atoms.intern_str("length");
+    let a_name = atoms.intern_str("name");
+    let name_sh = heap.alloc_str(prop_name, intrinsics)?;
+    let _ = heap.define_property(
+        func,
+        a_len,
+        Value::from_int32(arity as i32),
+        PropertyAttrs(PropertyAttrs::CONFIGURABLE),
+        intrinsics,
+    )?;
+    let _ = heap.define_property(
+        func,
+        a_name,
+        Value::from_string(name_sh),
+        PropertyAttrs(PropertyAttrs::CONFIGURABLE),
+        intrinsics,
+    )?;
     heap.set_property_attrs(
         target,
         atom,
@@ -477,7 +502,8 @@ pub fn bootstrap(heap: &mut Heap, atoms: &mut AtomTable) -> Result<Intrinsics, G
     let array_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
     let string_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
     let number_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
-    let boolean_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
+    let boolean_proto =
+        heap.alloc_primitive_wrapper(Some(object_proto), Value::FALSE, &empty_roots)?;
     let error_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
     let type_error_proto = heap.alloc_ordinary(Some(error_proto), &empty_roots)?;
     let range_error_proto = heap.alloc_ordinary(Some(error_proto), &empty_roots)?;
@@ -732,6 +758,7 @@ pub fn bootstrap(heap: &mut Heap, atoms: &mut AtomTable) -> Result<Intrinsics, G
         ("propertyIsEnumerable", native::OBJECT_PROP_IS_ENUM, 1),
         ("isPrototypeOf", native::OBJECT_IS_PROTO_OF, 1),
         ("toString", native::OBJECT_TO_STRING, 0),
+        ("toLocaleString", native::OBJECT_TO_LOCALE_STRING, 0),
         ("valueOf", native::OBJECT_VALUE_OF, 0),
     ] {
         def_native(heap, atoms, &intrinsics, object_proto, name, id, arity)?;
@@ -883,6 +910,7 @@ pub fn bootstrap(heap: &mut Heap, atoms: &mut AtomTable) -> Result<Intrinsics, G
         ("includes", native::ARRAY_INCLUDES, 1),
         ("join", native::ARRAY_JOIN, 1),
         ("toString", native::ARRAY_TO_STRING, 0),
+        ("toLocaleString", native::ARRAY_TO_LOCALE_STRING, 0),
         ("reverse", native::ARRAY_REVERSE, 0),
         ("sort", native::ARRAY_SORT, 1),
         ("map", native::ARRAY_MAP, 1),
@@ -1022,6 +1050,42 @@ pub fn bootstrap(heap: &mut Heap, atoms: &mut AtomTable) -> Result<Intrinsics, G
         number_proto,
         "toString",
         native::NUMBER_TO_STRING,
+        1,
+    )?;
+    def_native(
+        heap,
+        atoms,
+        &intrinsics,
+        number_proto,
+        "toLocaleString",
+        native::NUMBER_TO_LOCALE_STRING,
+        0,
+    )?;
+    def_native(
+        heap,
+        atoms,
+        &intrinsics,
+        number_proto,
+        "toFixed",
+        native::NUMBER_TO_FIXED,
+        1,
+    )?;
+    def_native(
+        heap,
+        atoms,
+        &intrinsics,
+        number_proto,
+        "toPrecision",
+        native::NUMBER_TO_PRECISION,
+        1,
+    )?;
+    def_native(
+        heap,
+        atoms,
+        &intrinsics,
+        number_proto,
+        "toExponential",
+        native::NUMBER_TO_EXPONENTIAL,
         1,
     )?;
     def_native(
