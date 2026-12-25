@@ -296,7 +296,7 @@ impl Runner<'_> {
             if let Some(fh) = func.as_object()
                 && matches!(
                     self.ctx.heap.get_object(fh)?.kind,
-                    ObjectKind::Function(_) | ObjectKind::BoundFunction { .. }
+                    ObjectKind::Function(_) | ObjectKind::BoundFunction(_)
                 )
             {
                 let out = self.invoke_callback(func, val, &[])?;
@@ -566,11 +566,11 @@ impl Runner<'_> {
             let a_get = self.ctx.atoms.intern_str("get");
             let a_set = self.ctx.atoms.intern_str("set");
             let (g, s) = if let Some(ah) = val.as_object()
-                && let ObjectKind::Accessor { getter, setter } = self.ctx.heap.get_object(ah)?.kind
+                && let ObjectKind::Accessor(acc) = &self.ctx.heap.get_object(ah)?.kind
             {
                 (
-                    getter.unwrap_or(Value::UNDEFINED),
-                    setter.unwrap_or(Value::UNDEFINED),
+                    acc.getter.unwrap_or(Value::UNDEFINED),
+                    acc.setter.unwrap_or(Value::UNDEFINED),
                 )
             } else {
                 (Value::UNDEFINED, Value::UNDEFINED)
@@ -1250,7 +1250,7 @@ impl Runner<'_> {
         if let Some(re_obj) = search.as_object()
             && matches!(
                 self.ctx.heap.get_object(re_obj)?.kind,
-                ObjectKind::RegExp { .. }
+                ObjectKind::RegExp(_)
             )
         {
             return self.str_replace_regexp(this_val, re_obj, replacement, all, stop_depth);

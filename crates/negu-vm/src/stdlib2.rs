@@ -393,15 +393,10 @@ impl Runner<'_> {
     }
 
     pub(crate) fn typed_array_get(&self, oh: ObjectHandle, idx: usize) -> Result<Value, VmError> {
-        let ObjectKind::TypedArray {
-            buffer,
-            kind,
-            byte_offset,
-            length,
-        } = self.ctx.heap.get_object(oh)?.kind
-        else {
+        let ObjectKind::TypedArray(ta) = &self.ctx.heap.get_object(oh)?.kind else {
             return Ok(Value::UNDEFINED);
         };
+        let (buffer, kind, byte_offset, length) = (ta.buffer, ta.kind, ta.byte_offset, ta.length);
         if idx >= length {
             return Ok(Value::UNDEFINED);
         }
@@ -420,15 +415,10 @@ impl Runner<'_> {
         idx: usize,
         val: Value,
     ) -> Result<bool, VmError> {
-        let ObjectKind::TypedArray {
-            buffer,
-            kind,
-            byte_offset,
-            length,
-        } = self.ctx.heap.get_object(oh)?.kind
-        else {
+        let ObjectKind::TypedArray(ta) = &self.ctx.heap.get_object(oh)?.kind else {
             return Ok(false);
         };
+        let (buffer, kind, byte_offset, length) = (ta.buffer, ta.kind, ta.byte_offset, ta.length);
         if idx >= length {
             return Ok(true);
         }
@@ -610,9 +600,9 @@ impl Runner<'_> {
             }
             let k = match &self.ctx.heap.get_object(oh)?.kind {
                 ObjectKind::Array(_) => Kind::Array,
-                ObjectKind::Map(entries) => Kind::Map(entries.clone()),
-                ObjectKind::Set(values) => Kind::Set(values.clone()),
-                ObjectKind::TypedArray { length, .. } => Kind::TypedArray(*length),
+                ObjectKind::Map(entries) => Kind::Map(entries.as_ref().clone()),
+                ObjectKind::Set(values) => Kind::Set(values.as_ref().clone()),
+                ObjectKind::TypedArray(ta) => Kind::TypedArray(ta.length),
                 _ => Kind::Array,
             };
             return match k {
@@ -693,10 +683,10 @@ impl Runner<'_> {
         use_last_index: bool,
         stop_depth: usize,
     ) -> Result<Option<regexp::RegexMatch>, VmError> {
-        let ObjectKind::RegExp { pattern, flags, .. } = self.ctx.heap.get_object(re_obj)?.kind
-        else {
+        let ObjectKind::RegExp(re) = &self.ctx.heap.get_object(re_obj)?.kind else {
             return Ok(None);
         };
+        let (pattern, flags) = (re.pattern, re.flags);
         let pat_units: Vec<u16> = self.ctx.heap.get_string(pattern)?.to_utf16_vec();
         let flags_s = self.ctx.heap.get_string(flags)?.to_utf8_lossy();
         let compiled = match regexp::compile(&pat_units, &flags_s) {
@@ -732,10 +722,9 @@ impl Runner<'_> {
                         Value::from_f64(m.end as f64),
                         &roots!(self),
                     )?;
-                    if let ObjectKind::RegExp { last_index, .. } =
-                        &mut self.ctx.heap.get_object_mut(re_obj)?.kind
+                    if let ObjectKind::RegExp(re) = &mut self.ctx.heap.get_object_mut(re_obj)?.kind
                     {
-                        *last_index = m.end;
+                        re.last_index = m.end;
                     }
                 }
                 Ok(Some(m))
@@ -748,10 +737,9 @@ impl Runner<'_> {
                         Value::from_int32(0),
                         &roots!(self),
                     )?;
-                    if let ObjectKind::RegExp { last_index, .. } =
-                        &mut self.ctx.heap.get_object_mut(re_obj)?.kind
+                    if let ObjectKind::RegExp(re) = &mut self.ctx.heap.get_object_mut(re_obj)?.kind
                     {
-                        *last_index = 0;
+                        re.last_index = 0;
                     }
                 }
                 Ok(None)
@@ -781,7 +769,7 @@ impl Runner<'_> {
             .is_some_and(|o| {
                 matches!(
                     o.kind,
-                    ObjectKind::Function(_) | ObjectKind::BoundFunction { .. }
+                    ObjectKind::Function(_) | ObjectKind::BoundFunction(_)
                 )
             });
         let rep_units: Vec<u16> = if rep_is_fn {
@@ -791,16 +779,15 @@ impl Runner<'_> {
                 .encode_utf16()
                 .collect()
         };
-        let global =
-            if let ObjectKind::RegExp { flags, .. } = self.ctx.heap.get_object(re_obj)?.kind {
-                self.ctx
-                    .heap
-                    .get_string(flags)?
-                    .to_utf8_lossy()
-                    .contains('g')
-            } else {
-                false
-            };
+        let global = if let ObjectKind::RegExp(re) = &self.ctx.heap.get_object(re_obj)?.kind {
+            self.ctx
+                .heap
+                .get_string(re.flags)?
+                .to_utf8_lossy()
+                .contains('g')
+        } else {
+            false
+        };
         let replace_all = force_all || global;
         let mut out: Vec<u16> = Vec::new();
         let mut cursor = 0usize;
@@ -1144,10 +1131,7 @@ impl Runner<'_> {
                 arg0.as_object()
                     .and_then(|o| self.ctx.heap.get_object(o).ok())
                     .is_some_and(|o| {
-                        matches!(
-                            o.kind,
-                            ObjectKind::TypedArray { .. } | ObjectKind::DataView { .. }
-                        )
+                        matches!(o.kind, ObjectKind::TypedArray(_) | ObjectKind::DataView(_))
                     }),
             )),
             native::ARRAY_BUFFER_BYTE_LEN => Ok(this_val
@@ -1443,7 +1427,7 @@ impl Runner<'_> {
             return Err(VmError::TypeError);
         };
         let entries = match &self.ctx.heap.get_object(oh)?.kind {
-            ObjectKind::Map(e) => e.clone(),
+            ObjectKind::Map(e) => e.as_ref().clone(),
             _ => return Err(VmError::TypeError),
         };
         for (k, v) in entries {
@@ -1493,7 +1477,7 @@ impl Runner<'_> {
             return Err(VmError::TypeError);
         };
         let entries = match &self.ctx.heap.get_object(oh)?.kind {
-            ObjectKind::Map(e) => e.clone(),
+            ObjectKind::Map(e) => e.as_ref().clone(),
             _ => return Err(VmError::TypeError),
         };
         for (k, _) in entries {
@@ -1509,7 +1493,7 @@ impl Runner<'_> {
             return Err(VmError::TypeError);
         };
         let entries = match &self.ctx.heap.get_object(oh)?.kind {
-            ObjectKind::Map(e) => e.clone(),
+            ObjectKind::Map(e) => e.as_ref().clone(),
             _ => return Err(VmError::TypeError),
         };
         for (i, (k, _)) in entries.into_iter().enumerate() {
@@ -1537,7 +1521,7 @@ impl Runner<'_> {
             return Err(VmError::TypeError);
         };
         let entries = match &self.ctx.heap.get_object(oh)?.kind {
-            ObjectKind::Map(e) => e.clone(),
+            ObjectKind::Map(e) => e.as_ref().clone(),
             _ => return Err(VmError::TypeError),
         };
         for (k, v) in entries {
@@ -1551,7 +1535,7 @@ impl Runner<'_> {
             return Err(VmError::TypeError);
         };
         let entries = match &self.ctx.heap.get_object(oh)?.kind {
-            ObjectKind::Map(e) => e.clone(),
+            ObjectKind::Map(e) => e.as_ref().clone(),
             _ => return Err(VmError::TypeError),
         };
         let arr = self
@@ -1603,7 +1587,7 @@ impl Runner<'_> {
             val
         };
         let vals = match &self.ctx.heap.get_object(oh)?.kind {
-            ObjectKind::Set(v) => v.clone(),
+            ObjectKind::Set(v) => v.as_ref().clone(),
             _ => return Err(VmError::TypeError),
         };
         for existing in vals {
@@ -1625,7 +1609,7 @@ impl Runner<'_> {
             return Err(VmError::TypeError);
         };
         let vals = match &self.ctx.heap.get_object(oh)?.kind {
-            ObjectKind::Set(v) => v.clone(),
+            ObjectKind::Set(v) => v.as_ref().clone(),
             _ => return Err(VmError::TypeError),
         };
         for existing in vals {
@@ -1641,7 +1625,7 @@ impl Runner<'_> {
             return Err(VmError::TypeError);
         };
         let vals = match &self.ctx.heap.get_object(oh)?.kind {
-            ObjectKind::Set(v) => v.clone(),
+            ObjectKind::Set(v) => v.as_ref().clone(),
             _ => return Err(VmError::TypeError),
         };
         for (i, existing) in vals.into_iter().enumerate() {
@@ -1669,7 +1653,7 @@ impl Runner<'_> {
             return Err(VmError::TypeError);
         };
         let vals = match &self.ctx.heap.get_object(oh)?.kind {
-            ObjectKind::Set(v) => v.clone(),
+            ObjectKind::Set(v) => v.as_ref().clone(),
             _ => return Err(VmError::TypeError),
         };
         for v in vals {
@@ -1683,7 +1667,7 @@ impl Runner<'_> {
             return Err(VmError::TypeError);
         };
         let vals = match &self.ctx.heap.get_object(oh)?.kind {
-            ObjectKind::Set(v) => v.clone(),
+            ObjectKind::Set(v) => v.as_ref().clone(),
             _ => return Err(VmError::TypeError),
         };
         let arr = self
@@ -1712,7 +1696,7 @@ impl Runner<'_> {
             return Ok(Value::UNDEFINED);
         };
         if let ObjectKind::WeakMap(entries) = &self.ctx.heap.get_object(oh)?.kind {
-            for &(k, v) in entries {
+            for &(k, v) in entries.iter() {
                 if k == kh {
                     return Ok(v);
                 }
@@ -1938,7 +1922,7 @@ impl Runner<'_> {
             return Err(VmError::TypeError);
         };
         let bytes = match &self.ctx.heap.get_object(oh)?.kind {
-            ObjectKind::ArrayBuffer(b) => b.clone(),
+            ObjectKind::ArrayBuffer(b) => b.as_ref().clone(),
             _ => return Err(VmError::TypeError),
         };
         let len = bytes.len() as i64;
@@ -2033,25 +2017,16 @@ impl Runner<'_> {
             return Err(VmError::TypeError);
         };
         Ok(match &self.ctx.heap.get_object(oh)?.kind {
-            ObjectKind::TypedArray {
-                buffer,
-                kind,
-                byte_offset,
-                length,
-            } => match which {
-                0 => Value::from_f64((length * kind.byte_width()) as f64),
-                1 => Value::from_f64(*byte_offset as f64),
-                2 => Value::from_object(*buffer),
-                _ => Value::from_f64(*length as f64),
+            ObjectKind::TypedArray(ta) => match which {
+                0 => Value::from_f64((ta.length * ta.kind.byte_width()) as f64),
+                1 => Value::from_f64(ta.byte_offset as f64),
+                2 => Value::from_object(ta.buffer),
+                _ => Value::from_f64(ta.length as f64),
             },
-            ObjectKind::DataView {
-                buffer,
-                byte_offset,
-                byte_length,
-            } => match which {
-                0 => Value::from_f64(*byte_length as f64),
-                1 => Value::from_f64(*byte_offset as f64),
-                2 => Value::from_object(*buffer),
+            ObjectKind::DataView(dv) => match which {
+                0 => Value::from_f64(dv.byte_length as f64),
+                1 => Value::from_f64(dv.byte_offset as f64),
+                2 => Value::from_object(dv.buffer),
                 _ => Value::UNDEFINED,
             },
             _ => Value::UNDEFINED,
@@ -2068,14 +2043,10 @@ impl Runner<'_> {
         let Some(oh) = this_val.as_object() else {
             return Err(VmError::TypeError);
         };
-        let ObjectKind::DataView {
-            buffer,
-            byte_offset,
-            byte_length,
-        } = self.ctx.heap.get_object(oh)?.kind
-        else {
+        let ObjectKind::DataView(dv) = &self.ctx.heap.get_object(oh)?.kind else {
             return Err(VmError::TypeError);
         };
+        let (buffer, byte_offset, byte_length) = (dv.buffer, dv.byte_offset, dv.byte_length);
         let rel = ops::to_number(&self.ctx.heap, off_v).max(0.0) as usize;
         let w = kind.byte_width();
         if rel.saturating_add(w) > byte_length {
@@ -2107,14 +2078,10 @@ impl Runner<'_> {
         let Some(oh) = this_val.as_object() else {
             return Err(VmError::TypeError);
         };
-        let ObjectKind::DataView {
-            buffer,
-            byte_offset,
-            byte_length,
-        } = self.ctx.heap.get_object(oh)?.kind
-        else {
+        let ObjectKind::DataView(dv) = &self.ctx.heap.get_object(oh)?.kind else {
             return Err(VmError::TypeError);
         };
+        let (buffer, byte_offset, byte_length) = (dv.buffer, dv.byte_offset, dv.byte_length);
         let rel = ops::to_number(&self.ctx.heap, off_v).max(0.0) as usize;
         let w = kind.byte_width();
         if rel.saturating_add(w) > byte_length {
@@ -2237,15 +2204,10 @@ impl Runner<'_> {
         let Some(oh) = this_val.as_object() else {
             return Err(VmError::TypeError);
         };
-        let ObjectKind::TypedArray {
-            buffer,
-            kind,
-            byte_offset,
-            length,
-        } = self.ctx.heap.get_object(oh)?.kind
-        else {
+        let ObjectKind::TypedArray(ta) = &self.ctx.heap.get_object(oh)?.kind else {
             return Err(VmError::TypeError);
         };
+        let (buffer, kind, byte_offset, length) = (ta.buffer, ta.kind, ta.byte_offset, ta.length);
         let len = length as i64;
         let clamp = |v: Value, default: i64| -> usize {
             if v.is_undefined() {
@@ -2275,15 +2237,10 @@ impl Runner<'_> {
         let Some(oh) = this_val.as_object() else {
             return Err(VmError::TypeError);
         };
-        let ObjectKind::TypedArray {
-            buffer,
-            kind,
-            byte_offset,
-            length,
-        } = self.ctx.heap.get_object(oh)?.kind
-        else {
+        let ObjectKind::TypedArray(ta) = &self.ctx.heap.get_object(oh)?.kind else {
             return Err(VmError::TypeError);
         };
+        let (buffer, kind, byte_offset, length) = (ta.buffer, ta.kind, ta.byte_offset, ta.length);
         let len = length as i64;
         let clamp = |v: Value, default: i64| -> usize {
             if v.is_undefined() {
@@ -2338,9 +2295,8 @@ impl Runner<'_> {
                     let v = self.ctx.heap.array_get(src, i)?;
                     self.typed_array_set(oh, offset + i, v)?;
                 }
-            } else if let ObjectKind::TypedArray { length, .. } =
-                self.ctx.heap.get_object(src)?.kind
-            {
+            } else if let ObjectKind::TypedArray(ta) = &self.ctx.heap.get_object(src)?.kind {
+                let length = ta.length;
                 for i in 0..length {
                     let v = self.typed_array_get(src, i)?;
                     self.typed_array_set(oh, offset + i, v)?;
@@ -2354,9 +2310,10 @@ impl Runner<'_> {
         let Some(oh) = this_val.as_object() else {
             return Err(VmError::TypeError);
         };
-        let ObjectKind::TypedArray { length, .. } = self.ctx.heap.get_object(oh)?.kind else {
+        let ObjectKind::TypedArray(ta) = &self.ctx.heap.get_object(oh)?.kind else {
             return Err(VmError::TypeError);
         };
+        let length = ta.length;
         for i in 0..length {
             self.typed_array_set(oh, i, val)?;
         }
@@ -2367,9 +2324,10 @@ impl Runner<'_> {
         let Some(oh) = this_val.as_object() else {
             return Err(VmError::TypeError);
         };
-        let ObjectKind::TypedArray { length, .. } = self.ctx.heap.get_object(oh)?.kind else {
+        let ObjectKind::TypedArray(ta) = &self.ctx.heap.get_object(oh)?.kind else {
             return Err(VmError::TypeError);
         };
+        let length = ta.length;
         let mut idx = ops::to_number(&self.ctx.heap, idx_v) as i64;
         if idx < 0 {
             idx += length as i64;
@@ -2521,10 +2479,14 @@ impl Runner<'_> {
         let Some(oh) = this_val.as_object() else {
             return Err(VmError::TypeError);
         };
-        let ObjectKind::RegExp { pattern, flags, .. } = self.ctx.heap.get_object(oh)?.kind else {
+        let ObjectKind::RegExp(re) = &self.ctx.heap.get_object(oh)?.kind else {
             return Err(VmError::TypeError);
         };
-        Ok(Value::from_string(if is_source { pattern } else { flags }))
+        Ok(Value::from_string(if is_source {
+            re.pattern
+        } else {
+            re.flags
+        }))
     }
 
     fn regexp_test(
@@ -2573,10 +2535,8 @@ impl Runner<'_> {
             .encode_utf16()
             .collect();
         let re_obj = if let Some(oh) = arg0.as_object()
-            && matches!(
-                self.ctx.heap.get_object(oh)?.kind,
-                ObjectKind::RegExp { .. }
-            ) {
+            && matches!(self.ctx.heap.get_object(oh)?.kind, ObjectKind::RegExp(_))
+        {
             oh
         } else {
             let pat: Vec<u16> = ops::to_string_lossy(&self.ctx.heap, arg0)
@@ -2588,16 +2548,15 @@ impl Runner<'_> {
             };
             oh
         };
-        let global =
-            if let ObjectKind::RegExp { flags, .. } = self.ctx.heap.get_object(re_obj)?.kind {
-                self.ctx
-                    .heap
-                    .get_string(flags)?
-                    .to_utf8_lossy()
-                    .contains('g')
-            } else {
-                false
-            };
+        let global = if let ObjectKind::RegExp(re) = &self.ctx.heap.get_object(re_obj)?.kind {
+            self.ctx
+                .heap
+                .get_string(re.flags)?
+                .to_utf8_lossy()
+                .contains('g')
+        } else {
+            false
+        };
         if !global {
             return match self.exec_regexp_obj(re_obj, &input_units, false, stop_depth)? {
                 Some(m) => self.make_match_array(&input_units, &m, 0),
@@ -2649,10 +2608,8 @@ impl Runner<'_> {
             .encode_utf16()
             .collect();
         let re_obj = if let Some(oh) = arg0.as_object()
-            && matches!(
-                self.ctx.heap.get_object(oh)?.kind,
-                ObjectKind::RegExp { .. }
-            ) {
+            && matches!(self.ctx.heap.get_object(oh)?.kind, ObjectKind::RegExp(_))
+        {
             oh
         } else {
             let pat: Vec<u16> = ops::to_string_lossy(&self.ctx.heap, arg0)

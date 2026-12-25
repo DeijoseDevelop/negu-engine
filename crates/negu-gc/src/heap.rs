@@ -16,7 +16,7 @@ use negu_runtime::{
 
 use crate::roots::{TraceRoots, Tracer};
 
-const OBJECT_HEADER_BYTES: usize = 64;
+const OBJECT_HEADER_BYTES: usize = core::mem::size_of::<HeapObject>();
 const STRING_HEADER_BYTES: usize = 24;
 const BIGINT_HEADER_BYTES: usize = 24;
 const CONS_NODE_BYTES: usize = 24;
@@ -417,45 +417,71 @@ pub struct ErrorData {
 }
 
 #[derive(Clone, Debug)]
+pub struct BoundFunctionData {
+    pub target: ObjectHandle,
+    pub this_arg: Value,
+    pub bound_args: Vec<Value>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct AccessorData {
+    pub getter: Option<Value>,
+    pub setter: Option<Value>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TypedArrayData {
+    pub buffer: ObjectHandle,
+    pub kind: TypedArrayKind,
+    pub byte_offset: usize,
+    pub length: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DataViewData {
+    pub buffer: ObjectHandle,
+    pub byte_offset: usize,
+    pub byte_length: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RegExpData {
+    pub pattern: StringHandle,
+    pub flags: StringHandle,
+    pub last_index: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct PromiseData {
+    pub state: PromiseState,
+    pub result: Value,
+    pub reactions: Vec<PromiseReaction>,
+}
+
+#[derive(Clone, Debug)]
 pub enum ObjectKind {
     Ordinary,
-    Array(ArrayStorage),
-    Function(FunctionData),
+    Array(Box<ArrayStorage>),
+    Function(Box<FunctionData>),
     Error(ErrorData),
     /// Celda mutable para variables capturadas por closures (`ADR-0013`).
     Upvalue(Value),
     /// Envoltorio de primitivo (`new Boolean`, `new Number`, `new String`, `ADR-0021`).
     PrimitiveWrapper(Value),
     /// Función enlazada (`Function.prototype.bind`, `ADR-0021`).
-    BoundFunction {
-        target: ObjectHandle,
-        this_arg: Value,
-        bound_args: Vec<Value>,
-    },
+    BoundFunction(Box<BoundFunctionData>),
     /// Par getter/setter almacenado bajo `PropertyAttrs::ACCESSOR` (`ADR-0021`).
-    Accessor {
-        getter: Option<Value>,
-        setter: Option<Value>,
-    },
+    Accessor(Box<AccessorData>),
     /// Colecciones `Map`/`Set` con orden de inserción (`SameValueZero`, `ADR-0022`).
-    Map(Vec<(Value, Value)>),
-    Set(Vec<Value>),
+    Map(Box<Vec<(Value, Value)>>),
+    Set(Box<Vec<Value>>),
     /// Colecciones débiles rastreadas mediante ephemerons en `Heap::collect`.
-    WeakMap(Vec<(ObjectHandle, Value)>),
-    WeakSet(Vec<ObjectHandle>),
+    WeakMap(Box<Vec<(ObjectHandle, Value)>>),
+    WeakSet(Box<Vec<ObjectHandle>>),
     /// Búfer binario contiguo y vistas tipadas (`ADR-0022`).
-    ArrayBuffer(Vec<u8>),
-    TypedArray {
-        buffer: ObjectHandle,
-        kind: TypedArrayKind,
-        byte_offset: usize,
-        length: usize,
-    },
-    DataView {
-        buffer: ObjectHandle,
-        byte_offset: usize,
-        byte_length: usize,
-    },
+    ArrayBuffer(Box<Vec<u8>>),
+    TypedArray(Box<TypedArrayData>),
+    DataView(Box<DataViewData>),
     /// Objeto `Proxy` con traps en `handler` (`ADR-0022`).
     Proxy {
         target: ObjectHandle,
@@ -463,20 +489,14 @@ pub enum ObjectKind {
         revoked: bool,
     },
     /// Expresión regular compilada bajo demanda en `negu-builtins::regexp`.
-    RegExp {
-        pattern: StringHandle,
-        flags: StringHandle,
-        last_index: usize,
-    },
+    RegExp(Box<RegExpData>),
     /// Promesa ECMAScript conectada a la cola `VmContext.jobs` (`ADR-0023`).
-    Promise {
-        state: PromiseState,
-        result: Value,
-        reactions: Vec<PromiseReaction>,
-    },
+    Promise(Box<PromiseData>),
     /// Generador / función `async` reanudable unificada (`ADR-0023`).
-    Generator(GeneratorData),
+    Generator(Box<GeneratorData>),
 }
+
+const _: () = assert!(core::mem::size_of::<ObjectKind>() <= 24);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PromiseState {
@@ -520,28 +540,43 @@ fn object_extra_bytes(kind: &ObjectKind) -> usize {
         | ObjectKind::Error(_)
         | ObjectKind::Upvalue(_)
         | ObjectKind::PrimitiveWrapper(_)
-        | ObjectKind::Accessor { .. }
-        | ObjectKind::TypedArray { .. }
-        | ObjectKind::DataView { .. }
-        | ObjectKind::Proxy { .. }
-        | ObjectKind::RegExp { .. } => 0,
-        ObjectKind::Array(arr) => arr.byte_len(),
-        ObjectKind::Function(f) => f.upvalues.len() * core::mem::size_of::<Value>(),
-        ObjectKind::BoundFunction { bound_args, .. } => {
-            bound_args.len() * core::mem::size_of::<Value>()
+        | ObjectKind::Proxy { .. } => 0,
+        ObjectKind::Accessor(_) => core::mem::size_of::<AccessorData>(),
+        ObjectKind::TypedArray(_) => core::mem::size_of::<TypedArrayData>(),
+        ObjectKind::DataView(_) => core::mem::size_of::<DataViewData>(),
+        ObjectKind::RegExp(_) => core::mem::size_of::<RegExpData>(),
+        ObjectKind::Array(arr) => core::mem::size_of::<ArrayStorage>() + arr.byte_len(),
+        ObjectKind::Function(f) => {
+            core::mem::size_of::<FunctionData>() + f.upvalues.len() * core::mem::size_of::<Value>()
         }
-        ObjectKind::Map(entries) => entries.len() * (core::mem::size_of::<Value>() * 2),
-        ObjectKind::Set(values) => values.len() * core::mem::size_of::<Value>(),
+        ObjectKind::BoundFunction(b) => {
+            core::mem::size_of::<BoundFunctionData>()
+                + b.bound_args.len() * core::mem::size_of::<Value>()
+        }
+        ObjectKind::Map(entries) => {
+            core::mem::size_of::<Vec<(Value, Value)>>()
+                + entries.len() * (core::mem::size_of::<Value>() * 2)
+        }
+        ObjectKind::Set(values) => {
+            core::mem::size_of::<Vec<Value>>() + values.len() * core::mem::size_of::<Value>()
+        }
         ObjectKind::WeakMap(entries) => {
-            entries.len() * (core::mem::size_of::<ObjectHandle>() + core::mem::size_of::<Value>())
+            core::mem::size_of::<Vec<(ObjectHandle, Value)>>()
+                + entries.len()
+                    * (core::mem::size_of::<ObjectHandle>() + core::mem::size_of::<Value>())
         }
-        ObjectKind::WeakSet(keys) => keys.len() * core::mem::size_of::<ObjectHandle>(),
-        ObjectKind::ArrayBuffer(bytes) => bytes.len(),
-        ObjectKind::Promise { reactions, .. } => {
-            reactions.len() * core::mem::size_of::<PromiseReaction>()
+        ObjectKind::WeakSet(keys) => {
+            core::mem::size_of::<Vec<ObjectHandle>>()
+                + keys.len() * core::mem::size_of::<ObjectHandle>()
+        }
+        ObjectKind::ArrayBuffer(bytes) => core::mem::size_of::<Vec<u8>>() + bytes.len(),
+        ObjectKind::Promise(p) => {
+            core::mem::size_of::<PromiseData>()
+                + p.reactions.len() * core::mem::size_of::<PromiseReaction>()
         }
         ObjectKind::Generator(g) => {
-            g.regs.len() * core::mem::size_of::<Value>()
+            core::mem::size_of::<GeneratorData>()
+                + g.regs.len() * core::mem::size_of::<Value>()
                 + g.args
                     .as_ref()
                     .map_or(0, |a| a.len() * core::mem::size_of::<Value>())
@@ -831,7 +866,7 @@ impl Heap {
         prototype: Option<ObjectHandle>,
         roots: &dyn TraceRoots,
     ) -> Result<ObjectHandle, GcError> {
-        self.alloc_object(prototype, ObjectKind::Map(Vec::new()), roots)
+        self.alloc_object(prototype, ObjectKind::Map(Box::default()), roots)
     }
 
     pub fn alloc_set(
@@ -839,7 +874,7 @@ impl Heap {
         prototype: Option<ObjectHandle>,
         roots: &dyn TraceRoots,
     ) -> Result<ObjectHandle, GcError> {
-        self.alloc_object(prototype, ObjectKind::Set(Vec::new()), roots)
+        self.alloc_object(prototype, ObjectKind::Set(Box::default()), roots)
     }
 
     pub fn alloc_weak_map(
@@ -847,7 +882,7 @@ impl Heap {
         prototype: Option<ObjectHandle>,
         roots: &dyn TraceRoots,
     ) -> Result<ObjectHandle, GcError> {
-        self.alloc_object(prototype, ObjectKind::WeakMap(Vec::new()), roots)
+        self.alloc_object(prototype, ObjectKind::WeakMap(Box::default()), roots)
     }
 
     pub fn alloc_weak_set(
@@ -855,7 +890,7 @@ impl Heap {
         prototype: Option<ObjectHandle>,
         roots: &dyn TraceRoots,
     ) -> Result<ObjectHandle, GcError> {
-        self.alloc_object(prototype, ObjectKind::WeakSet(Vec::new()), roots)
+        self.alloc_object(prototype, ObjectKind::WeakSet(Box::default()), roots)
     }
 
     pub fn alloc_array_buffer(
@@ -868,7 +903,7 @@ impl Heap {
         buf.try_reserve_exact(byte_len)
             .map_err(|_| GcError::OutOfMemory)?;
         buf.resize(byte_len, 0);
-        self.alloc_object(prototype, ObjectKind::ArrayBuffer(buf), roots)
+        self.alloc_object(prototype, ObjectKind::ArrayBuffer(Box::new(buf)), roots)
     }
 
     pub fn alloc_typed_array(
@@ -882,12 +917,12 @@ impl Heap {
     ) -> Result<ObjectHandle, GcError> {
         self.alloc_object(
             prototype,
-            ObjectKind::TypedArray {
+            ObjectKind::TypedArray(Box::new(TypedArrayData {
                 buffer,
                 kind,
                 byte_offset,
                 length,
-            },
+            })),
             roots,
         )
     }
@@ -902,11 +937,11 @@ impl Heap {
     ) -> Result<ObjectHandle, GcError> {
         self.alloc_object(
             prototype,
-            ObjectKind::DataView {
+            ObjectKind::DataView(Box::new(DataViewData {
                 buffer,
                 byte_offset,
                 byte_length,
-            },
+            })),
             roots,
         )
     }
@@ -937,11 +972,11 @@ impl Heap {
     ) -> Result<ObjectHandle, GcError> {
         self.alloc_object(
             prototype,
-            ObjectKind::RegExp {
+            ObjectKind::RegExp(Box::new(RegExpData {
                 pattern,
                 flags,
                 last_index: 0,
-            },
+            })),
             roots,
         )
     }
@@ -953,11 +988,11 @@ impl Heap {
     ) -> Result<ObjectHandle, GcError> {
         self.alloc_object(
             prototype,
-            ObjectKind::Promise {
+            ObjectKind::Promise(Box::new(PromiseData {
                 state: PromiseState::Pending,
                 result: Value::UNDEFINED,
                 reactions: Vec::new(),
-            },
+            })),
             roots,
         )
     }
@@ -968,7 +1003,7 @@ impl Heap {
         data: GeneratorData,
         roots: &dyn TraceRoots,
     ) -> Result<ObjectHandle, GcError> {
-        self.alloc_object(prototype, ObjectKind::Generator(data), roots)
+        self.alloc_object(prototype, ObjectKind::Generator(Box::new(data)), roots)
     }
 
     /// Ajusta la contabilidad de bytes tras mutar internamente colecciones como
@@ -994,7 +1029,11 @@ impl Heap {
         prototype: Option<ObjectHandle>,
         roots: &dyn TraceRoots,
     ) -> Result<ObjectHandle, GcError> {
-        self.alloc_object(prototype, ObjectKind::Array(ArrayStorage::empty()), roots)
+        self.alloc_object(
+            prototype,
+            ObjectKind::Array(Box::new(ArrayStorage::empty())),
+            roots,
+        )
     }
 
     pub fn alloc_function(
@@ -1008,12 +1047,12 @@ impl Heap {
     ) -> Result<ObjectHandle, GcError> {
         self.alloc_object(
             prototype,
-            ObjectKind::Function(FunctionData {
+            ObjectKind::Function(Box::new(FunctionData {
                 name,
                 arity,
                 target,
                 upvalues,
-            }),
+            })),
             roots,
         )
     }
@@ -1059,11 +1098,11 @@ impl Heap {
     ) -> Result<ObjectHandle, GcError> {
         self.alloc_object(
             prototype,
-            ObjectKind::BoundFunction {
+            ObjectKind::BoundFunction(Box::new(BoundFunctionData {
                 target,
                 this_arg,
                 bound_args,
-            },
+            })),
             roots,
         )
     }
@@ -1074,7 +1113,11 @@ impl Heap {
         setter: Option<Value>,
         roots: &dyn TraceRoots,
     ) -> Result<ObjectHandle, GcError> {
-        self.alloc_object(None, ObjectKind::Accessor { getter, setter }, roots)
+        self.alloc_object(
+            None,
+            ObjectKind::Accessor(Box::new(AccessorData { getter, setter })),
+            roots,
+        )
     }
 
     pub fn get_upvalue(&self, handle: ObjectHandle) -> Result<Value, GcError> {
@@ -1810,17 +1853,19 @@ impl Heap {
                     }
                     match &obj.kind {
                         ObjectKind::Ordinary | ObjectKind::ArrayBuffer(_) => {}
-                        ObjectKind::Array(ArrayStorage::UnboxedI32(_)) => {}
-                        ObjectKind::Array(ArrayStorage::Compact64(vals)) => {
-                            for &v in vals {
-                                tracer.mark_value(v);
+                        ObjectKind::Array(arr) => match arr.as_ref() {
+                            ArrayStorage::UnboxedI32(_) => {}
+                            ArrayStorage::Compact64(vals) => {
+                                for &v in vals {
+                                    tracer.mark_value(v);
+                                }
                             }
-                        }
-                        ObjectKind::Array(ArrayStorage::Sparse { entries, .. }) => {
-                            for &v in entries.values() {
-                                tracer.mark_value(v);
+                            ArrayStorage::Sparse { entries, .. } => {
+                                for &v in entries.values() {
+                                    tracer.mark_value(v);
+                                }
                             }
-                        }
+                        },
                         ObjectKind::Function(func) => {
                             for &v in &func.upvalues {
                                 tracer.mark_value(v);
@@ -1832,33 +1877,29 @@ impl Heap {
                         ObjectKind::Upvalue(v) | ObjectKind::PrimitiveWrapper(v) => {
                             tracer.mark_value(*v);
                         }
-                        ObjectKind::BoundFunction {
-                            target,
-                            this_arg,
-                            bound_args,
-                        } => {
-                            tracer.mark_object(*target);
-                            tracer.mark_value(*this_arg);
-                            for &a in bound_args {
+                        ObjectKind::BoundFunction(b) => {
+                            tracer.mark_object(b.target);
+                            tracer.mark_value(b.this_arg);
+                            for &a in &b.bound_args {
                                 tracer.mark_value(a);
                             }
                         }
-                        ObjectKind::Accessor { getter, setter } => {
-                            if let Some(g) = getter {
-                                tracer.mark_value(*g);
+                        ObjectKind::Accessor(acc) => {
+                            if let Some(g) = acc.getter {
+                                tracer.mark_value(g);
                             }
-                            if let Some(s) = setter {
-                                tracer.mark_value(*s);
+                            if let Some(s) = acc.setter {
+                                tracer.mark_value(s);
                             }
                         }
                         ObjectKind::Map(entries) => {
-                            for &(k, v) in entries {
+                            for &(k, v) in entries.iter() {
                                 tracer.mark_value(k);
                                 tracer.mark_value(v);
                             }
                         }
                         ObjectKind::Set(values) => {
-                            for &v in values {
+                            for &v in values.iter() {
                                 tracer.mark_value(v);
                             }
                         }
@@ -1868,9 +1909,11 @@ impl Heap {
                         ObjectKind::WeakSet(_) => {
                             // Las claves débiles no mantienen vivos los objetos.
                         }
-                        ObjectKind::TypedArray { buffer, .. }
-                        | ObjectKind::DataView { buffer, .. } => {
-                            tracer.mark_object(*buffer);
+                        ObjectKind::TypedArray(ta) => {
+                            tracer.mark_object(ta.buffer);
+                        }
+                        ObjectKind::DataView(dv) => {
+                            tracer.mark_object(dv.buffer);
                         }
                         ObjectKind::Proxy {
                             target,
@@ -1882,15 +1925,13 @@ impl Heap {
                                 tracer.mark_object(*handler);
                             }
                         }
-                        ObjectKind::RegExp { pattern, flags, .. } => {
-                            tracer.mark_string(*pattern);
-                            tracer.mark_string(*flags);
+                        ObjectKind::RegExp(re) => {
+                            tracer.mark_string(re.pattern);
+                            tracer.mark_string(re.flags);
                         }
-                        ObjectKind::Promise {
-                            result, reactions, ..
-                        } => {
-                            tracer.mark_value(*result);
-                            for r in reactions {
+                        ObjectKind::Promise(p) => {
+                            tracer.mark_value(p.result);
+                            for r in &p.reactions {
                                 if let Some(f) = r.on_fulfilled {
                                     tracer.mark_value(f);
                                 }
@@ -1953,7 +1994,7 @@ impl Heap {
                     continue;
                 };
                 if let ObjectKind::WeakMap(entries) = &obj.kind {
-                    for &(k, v) in entries {
+                    for &(k, v) in entries.iter() {
                         if obj_marks.get(k.0 as usize).copied().unwrap_or(false) {
                             let prev_w = worklist.len();
                             let prev_s = str_worklist.len();

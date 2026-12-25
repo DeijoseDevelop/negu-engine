@@ -12,7 +12,8 @@ use alloc::vec::Vec;
 
 pub use negu_builtins as builtins;
 pub use negu_bytecode::{
-    NBC_MAGIC, Program, VerifiedHeader, VerifiedModule, VerifyError, decode_and_verify, disassemble,
+    NBC_MAGIC, Program, VerifiedHeader, VerifiedModule, VerifyError, decode_and_verify,
+    decode_and_verify_arc, disassemble,
 };
 pub use negu_gc::{HeapConfig, HeapStats};
 pub use negu_runtime::Value;
@@ -234,6 +235,13 @@ impl Engine {
             .map_err(Error::VerifyError)
     }
 
+    /// Carga y verifica un `.nbc` desde `Arc<[u8]>` sin copiar la sección `CODE`.
+    pub fn load_nbc_arc(&self, bytes: Arc<[u8]>) -> Result<Arc<VerifiedModule>, Error> {
+        decode_and_verify_arc(bytes)
+            .map(Arc::new)
+            .map_err(Error::VerifyError)
+    }
+
     /// Ejecuta un `Arc<VerifiedModule>` dentro de un `VmContext` existente.
     pub fn run_module(
         &self,
@@ -418,6 +426,16 @@ mod tests {
         assert_eq!(
             Engine::new(5)
                 .run_module(&mut ctx2, module)
+                .ok()
+                .and_then(Value::as_number),
+            Some(3.0)
+        );
+        let shared = Arc::from(raw.into_boxed_slice());
+        let arc_mod = Engine::new(5).load_nbc_arc(shared).unwrap();
+        let mut ctx3 = Engine::new(5).create_context().unwrap();
+        assert_eq!(
+            Engine::new(5)
+                .run_module(&mut ctx3, arc_mod)
                 .ok()
                 .and_then(Value::as_number),
             Some(3.0)

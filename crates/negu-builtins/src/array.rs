@@ -80,7 +80,7 @@ pub fn sort_with_comparator(
             for i in 0..len {
                 tmp.push(storage.get(i));
             }
-            *storage = ArrayStorage::empty();
+            **storage = ArrayStorage::empty();
             tmp
         }
         _ => {
@@ -113,7 +113,7 @@ pub fn sort_with_comparator(
     });
 
     if let ObjectKind::Array(storage) = &mut heap.get_object_mut(arr)?.kind {
-        *storage = ArrayStorage::Compact64(vals);
+        **storage = ArrayStorage::Compact64(vals);
     }
     match sort_err {
         Some(e) => Err(e),

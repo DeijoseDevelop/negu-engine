@@ -374,8 +374,8 @@ pub fn render_markdown(
          esta corrida; no vacía la caché de página del SO.\n\
          - En modo fuente, Hermes usa `-O` por defecto (mismo nivel de optimización\n  \
          que `hermesc -O`).\n\
-         - Negu ejecuta las 8 cargas en modo T0 (sin T1 adaptativo) tanto\n  \
-         desde fuente como desde `.nbc` verificado.\n\
+         - Negu ejecuta las 8 cargas con el nivel adaptativo T1 por defecto\n  \
+         (ADR-0020) tanto desde fuente como desde `.nbc` verificado.\n\
          - Los datos crudos por ejecución están en raw.json; nunca publicar medias\n  \
          sin dispersión (protocolo sección 21)."
     );

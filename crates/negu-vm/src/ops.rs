@@ -94,17 +94,15 @@ pub fn to_string_lossy(heap: &Heap, v: Value) -> String {
                 }
                 out
             }
-            ObjectKind::Function(_) | ObjectKind::BoundFunction { .. } => {
-                String::from("[Function]")
-            }
+            ObjectKind::Function(_) | ObjectKind::BoundFunction(_) => String::from("[Function]"),
             ObjectKind::PrimitiveWrapper(prim) => to_string_lossy(heap, *prim),
-            ObjectKind::RegExp { pattern, flags, .. } => {
+            ObjectKind::RegExp(re) => {
                 let p = heap
-                    .get_string(*pattern)
+                    .get_string(re.pattern)
                     .map(|s| s.to_utf8_lossy())
                     .unwrap_or_default();
                 let f = heap
-                    .get_string(*flags)
+                    .get_string(re.flags)
                     .map(|s| s.to_utf8_lossy())
                     .unwrap_or_default();
                 let mut s = String::from("/");
@@ -118,12 +116,12 @@ pub fn to_string_lossy(heap: &Heap, v: Value) -> String {
             ObjectKind::WeakMap(_) => String::from("[object WeakMap]"),
             ObjectKind::WeakSet(_) => String::from("[object WeakSet]"),
             ObjectKind::ArrayBuffer(_) => String::from("[object ArrayBuffer]"),
-            ObjectKind::DataView { .. } => String::from("[object DataView]"),
-            ObjectKind::Promise { .. } => String::from("[object Promise]"),
+            ObjectKind::DataView(_) => String::from("[object DataView]"),
+            ObjectKind::Promise(_) => String::from("[object Promise]"),
             ObjectKind::Generator(_) => String::from("[object Generator]"),
-            ObjectKind::TypedArray { kind, .. } => {
+            ObjectKind::TypedArray(ta) => {
                 let mut s = String::from("[object ");
-                s.push_str(kind.name());
+                s.push_str(ta.kind.name());
                 s.push(']');
                 s
             }
@@ -176,7 +174,7 @@ pub fn typeof_str(heap: &Heap, v: Value) -> &'static str {
         "bigint"
     } else if let Some(oh) = v.as_object() {
         match heap.get_object(oh).map(|o| &o.kind) {
-            Ok(ObjectKind::Function(_) | ObjectKind::BoundFunction { .. }) => "function",
+            Ok(ObjectKind::Function(_) | ObjectKind::BoundFunction(_)) => "function",
             _ => "object",
         }
     } else {

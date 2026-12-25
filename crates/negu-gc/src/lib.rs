@@ -7,8 +7,9 @@ pub mod heap;
 pub mod roots;
 
 pub use heap::{
-    ArrayStorage, ErrorData, FunctionData, FunctionTarget, GcError, GeneratorData, GeneratorState,
-    Heap, HeapConfig, HeapObject, HeapStats, HostFnId, NativeFnId, ObjectKind, PromiseReaction,
-    PromiseState, TypedArrayKind,
+    AccessorData, ArrayStorage, BoundFunctionData, DataViewData, ErrorData, FunctionData,
+    FunctionTarget, GcError, GeneratorData, GeneratorState, Heap, HeapConfig, HeapObject,
+    HeapStats, HostFnId, NativeFnId, ObjectKind, PromiseData, PromiseReaction, PromiseState,
+    RegExpData, TypedArrayData, TypedArrayKind,
 };
 pub use roots::{RootScope, RootStack, TraceRoots, Tracer};

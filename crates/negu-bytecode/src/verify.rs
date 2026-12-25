@@ -7,6 +7,7 @@
 
 extern crate alloc;
 
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -77,12 +78,15 @@ pub struct SectionSummary {
 }
 
 /// Módulo `.nbc` verificado e inmutable, apto para compartirse entre
-/// instancias mediante `Arc<VerifiedModule>` (§19).
+/// instancias mediante `Arc<VerifiedModule>` (§19). La sección `CODE` se sirve
+/// sin copia directa desde la imagen `Arc<[u8]>` verificada.
 #[derive(Clone, Debug)]
 pub struct VerifiedModule {
     header: VerifiedHeader,
     sections: Vec<SectionSummary>,
     module: Module,
+    image: Arc<[u8]>,
+    code_range: (usize, usize),
 }
 
 impl VerifiedModule {
@@ -128,7 +132,7 @@ impl VerifiedModule {
 
     #[inline]
     pub fn code(&self) -> &[u8] {
-        &self.module.code
+        &self.image[self.code_range.0..self.code_range.1]
     }
 
     #[inline]
@@ -220,6 +224,13 @@ impl<'a> Cursor<'a> {
 
 /// Decodifica y verifica exhaustivamente una imagen `.nbc` en bytes.
 pub fn decode_and_verify(bytes: &[u8]) -> Result<VerifiedModule, VerifyError> {
+    decode_and_verify_arc(Arc::<[u8]>::from(bytes))
+}
+
+/// Decodifica y verifica una imagen `.nbc` compartida (`Arc<[u8]>`) evitando
+/// duplicar la sección `CODE` en memoria al compartirla entre instancias.
+pub fn decode_and_verify_arc(image: Arc<[u8]>) -> Result<VerifiedModule, VerifyError> {
+    let bytes: &[u8] = &image;
     if bytes.len() < HEADER_SIZE {
         return Err(VerifyError::Truncated);
     }
@@ -274,7 +285,7 @@ pub fn decode_and_verify(bytes: &[u8]) -> Result<VerifiedModule, VerifyError> {
     let mut atoms_slice: Option<&[u8]> = None;
     let mut consts_slice: Option<&[u8]> = None;
     let mut funcs_slice: Option<&[u8]> = None;
-    let mut code_slice: Option<&[u8]> = None;
+    let mut code_slice: Option<(usize, usize)> = None;
     let mut exc_slice: Option<&[u8]> = None;
     let mut mods_slice: Option<&[u8]> = None;
     let mut debug_slice: Option<&[u8]> = None;
@@ -292,19 +303,29 @@ pub fn decode_and_verify(bytes: &[u8]) -> Result<VerifiedModule, VerifyError> {
             return Err(VerifyError::SectionOutOfBounds);
         }
         let slice = &bytes[offset as usize..end as usize];
-        let slot = match kind {
-            SectionKind::Atoms => &mut atoms_slice,
-            SectionKind::Constants => &mut consts_slice,
-            SectionKind::Functions => &mut funcs_slice,
-            SectionKind::Code => &mut code_slice,
-            SectionKind::Exceptions => &mut exc_slice,
-            SectionKind::Modules => &mut mods_slice,
-            SectionKind::Debug => &mut debug_slice,
-        };
-        if slot.is_some() {
-            return Err(VerifyError::DuplicateSection(kind));
+        match kind {
+            SectionKind::Code => {
+                if code_slice.is_some() {
+                    return Err(VerifyError::DuplicateSection(kind));
+                }
+                code_slice = Some((offset as usize, end as usize));
+            }
+            _ => {
+                let slot = match kind {
+                    SectionKind::Atoms => &mut atoms_slice,
+                    SectionKind::Constants => &mut consts_slice,
+                    SectionKind::Functions => &mut funcs_slice,
+                    SectionKind::Exceptions => &mut exc_slice,
+                    SectionKind::Modules => &mut mods_slice,
+                    SectionKind::Debug => &mut debug_slice,
+                    SectionKind::Code => return Err(VerifyError::DuplicateSection(kind)),
+                };
+                if slot.is_some() {
+                    return Err(VerifyError::DuplicateSection(kind));
+                }
+                *slot = Some(slice);
+            }
         }
-        *slot = Some(slice);
         ranges.push((offset, end));
         sections.push(SectionSummary { kind, offset, len });
     }
@@ -322,9 +343,8 @@ pub fn decode_and_verify(bytes: &[u8]) -> Result<VerifiedModule, VerifyError> {
         decode_constants(consts_slice.ok_or(VerifyError::MissingSection(SectionKind::Constants))?)?;
     let (entry_fn, functions, upvalues) =
         decode_functions(funcs_slice.ok_or(VerifyError::MissingSection(SectionKind::Functions))?)?;
-    let code = code_slice
-        .ok_or(VerifyError::MissingSection(SectionKind::Code))?
-        .to_vec();
+    let code_range = code_slice.ok_or(VerifyError::MissingSection(SectionKind::Code))?;
+    let code = &bytes[code_range.0..code_range.1];
     let exceptions =
         decode_exceptions(exc_slice.ok_or(VerifyError::MissingSection(SectionKind::Exceptions))?)?;
     let (imports, exports) = match mods_slice {
@@ -473,12 +493,14 @@ pub fn decode_and_verify(bytes: &[u8]) -> Result<VerifiedModule, VerifyError> {
             constants,
             functions,
             upvalues,
-            code,
+            code: Vec::new(),
             exceptions,
             imports,
             exports,
             debug,
         },
+        image,
+        code_range,
     })
 }
 

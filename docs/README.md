@@ -108,3 +108,8 @@ ADRs existentes:
 - `0026-compatibilidad-windows-macos-negu-lab.md` — pruebas POSIX de
   `negu-lab` acotadas con `#[cfg(unix)]` para `cargo test --workspace` en
   Windows y `_DARWIN_C_SOURCE` en `rss-run.c` para exponer `wait4()` en macOS.
+- `0027-compresion-objectkind-bucle-t1-y-nbc-zero-copy.md` — compresión de
+  `ObjectKind` a `16 B` (`Box` en variantes pesadas), `OBJECT_HEADER_BYTES`
+  real, restauración de opcodes calientes e IC inline con `reload_frame`
+  condicional en T1, vista `CODE` zero-copy sobre `Arc<[u8]>`
+  (`Engine::load_nbc_arc`) y nota T1 en `negu-lab`.

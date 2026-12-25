@@ -255,20 +255,15 @@ pub(crate) fn settle_promise_in_ctx(
     runner: Option<&RunnerSnapshot<'_>>,
 ) -> Result<(), VmError> {
     let reactions = {
-        let ObjectKind::Promise {
-            state,
-            result,
-            reactions,
-        } = &mut ctx.heap.get_object_mut(promise)?.kind
-        else {
+        let ObjectKind::Promise(pd) = &mut ctx.heap.get_object_mut(promise)?.kind else {
             return Ok(());
         };
-        if *state != PromiseState::Pending {
+        if pd.state != PromiseState::Pending {
             return Ok(());
         }
-        *state = target_state;
-        *result = val;
-        core::mem::take(reactions)
+        pd.state = target_state;
+        pd.result = val;
+        core::mem::take(&mut pd.reactions)
     };
     let scope = ctx.roots.open_scope();
     ctx.roots.push(val);
@@ -299,16 +294,12 @@ pub(crate) fn resolve_promise_in_ctx(
 ) -> Result<(), VmError> {
     if let Some(oh) = val.as_object()
         && oh != promise
-        && let Ok(ObjectKind::Promise {
-            state,
-            result,
-            reactions,
-        }) = ctx.heap.get_object_mut(oh).map(|o| &mut o.kind)
+        && let Ok(ObjectKind::Promise(pd)) = ctx.heap.get_object_mut(oh).map(|o| &mut o.kind)
     {
-        let st = *state;
-        let res = *result;
+        let st = pd.state;
+        let res = pd.result;
         if st == PromiseState::Pending {
-            reactions.push(PromiseReaction {
+            pd.reactions.push(PromiseReaction {
                 on_fulfilled: None,
                 on_rejected: None,
                 child: promise,
@@ -353,19 +344,14 @@ fn attach_then_in_ctx(
             child,
         };
         let settled = {
-            let ObjectKind::Promise {
-                state,
-                result,
-                reactions,
-            } = &mut ctx.heap.get_object_mut(promise)?.kind
-            else {
+            let ObjectKind::Promise(pd) = &mut ctx.heap.get_object_mut(promise)?.kind else {
                 return Err(VmError::TypeError);
             };
-            if *state == PromiseState::Pending {
-                reactions.push(reaction);
+            if pd.state == PromiseState::Pending {
+                pd.reactions.push(reaction);
                 None
             } else {
-                Some((*state, *result))
+                Some((pd.state, pd.result))
             }
         };
         if let Some((st, val)) = settled {
@@ -383,7 +369,7 @@ fn is_callable(ctx: &VmContext, v: Value) -> bool {
         .is_some_and(|o| {
             matches!(
                 o.kind,
-                ObjectKind::Function(_) | ObjectKind::BoundFunction { .. }
+                ObjectKind::Function(_) | ObjectKind::BoundFunction(_)
             )
         })
 }
@@ -554,10 +540,8 @@ impl Runner<'_> {
                 Ok((awaited, false)) => {
                     self.ctx.roots.push(awaited);
                     let p_obj = if let Some(oh) = awaited.as_object()
-                        && matches!(
-                            self.ctx.heap.get_object(oh)?.kind,
-                            ObjectKind::Promise { .. }
-                        ) {
+                        && matches!(self.ctx.heap.get_object(oh)?.kind, ObjectKind::Promise(_))
+                    {
                         oh
                     } else {
                         let p = self.ctx.heap.alloc_promise(
@@ -1087,10 +1071,7 @@ impl Runner<'_> {
 
     fn promise_resolve_static(&mut self, val: Value) -> Result<Value, VmError> {
         if let Some(oh) = val.as_object()
-            && matches!(
-                self.ctx.heap.get_object(oh)?.kind,
-                ObjectKind::Promise { .. }
-            )
+            && matches!(self.ctx.heap.get_object(oh)?.kind, ObjectKind::Promise(_))
         {
             return Ok(val);
         }

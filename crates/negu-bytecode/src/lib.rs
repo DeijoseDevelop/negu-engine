@@ -21,7 +21,10 @@ pub use format::{
     SUPPORTED_FEATURES, SectionKind, UpvalueDesc, encode, fn_flags,
 };
 pub use opcodes::{OpSpec, OperandKind, can_widen, is_terminator, op, operands_len, spec};
-pub use verify::{SectionSummary, VerifiedHeader, VerifiedModule, VerifyError, decode_and_verify};
+pub use verify::{
+    SectionSummary, VerifiedHeader, VerifiedModule, VerifyError, decode_and_verify,
+    decode_and_verify_arc,
+};
 
 /// Programa legacy en memoria (Fases 1 y 2); se mantiene temporalmente para
 /// transición ordenada hacia `VerifiedModule` en `ADR-0013`.

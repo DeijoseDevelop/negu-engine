@@ -430,10 +430,10 @@ fn stringify_value(
             | ObjectKind::WeakMap(_)
             | ObjectKind::WeakSet(_)
             | ObjectKind::ArrayBuffer(_)
-            | ObjectKind::TypedArray { .. }
-            | ObjectKind::DataView { .. }
-            | ObjectKind::RegExp { .. }
-            | ObjectKind::Promise { .. }
+            | ObjectKind::TypedArray(_)
+            | ObjectKind::DataView(_)
+            | ObjectKind::RegExp(_)
+            | ObjectKind::Promise(_)
             | ObjectKind::Generator(_) => {
                 out.push('{');
                 let keys = heap.own_enumerable_keys(oh)?;
@@ -472,8 +472,8 @@ fn stringify_value(
                 stringify_value(heap, atoms, Value::from_object(*target), stack, out, budget)?;
             }
             ObjectKind::Function(_)
-            | ObjectKind::BoundFunction { .. }
-            | ObjectKind::Accessor { .. }
+            | ObjectKind::BoundFunction(_)
+            | ObjectKind::Accessor(_)
             | ObjectKind::Upvalue(_) => out.push_str("null"),
         }
         stack.pop();

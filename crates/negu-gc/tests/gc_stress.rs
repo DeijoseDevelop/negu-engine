@@ -117,21 +117,21 @@ fn array_storage_transitions_unboxed_compact_and_sparse() {
 
     heap.array_push(arr, Value::from_int32(10), &roots).unwrap();
     assert!(matches!(
-        heap.get_object(arr).unwrap().kind,
-        ObjectKind::Array(ArrayStorage::UnboxedI32(_))
+        &heap.get_object(arr).unwrap().kind,
+        ObjectKind::Array(s) if matches!(s.as_ref(), ArrayStorage::UnboxedI32(_))
     ));
 
     heap.array_push(arr, Value::from_f64(1.5), &roots).unwrap();
     assert!(matches!(
-        heap.get_object(arr).unwrap().kind,
-        ObjectKind::Array(ArrayStorage::Compact64(_))
+        &heap.get_object(arr).unwrap().kind,
+        ObjectKind::Array(s) if matches!(s.as_ref(), ArrayStorage::Compact64(_))
     ));
 
     heap.array_set(arr, 4096, Value::from_int32(99), &roots)
         .unwrap();
     assert!(matches!(
-        heap.get_object(arr).unwrap().kind,
-        ObjectKind::Array(ArrayStorage::Sparse { .. })
+        &heap.get_object(arr).unwrap().kind,
+        ObjectKind::Array(s) if matches!(s.as_ref(), ArrayStorage::Sparse { .. })
     ));
     assert_eq!(heap.array_len(arr).unwrap(), 4097);
     assert_eq!(heap.array_get(arr, 4096).unwrap().as_int32(), Some(99));
@@ -141,7 +141,9 @@ fn array_storage_transitions_unboxed_compact_and_sparse() {
 #[test]
 fn array_set_checks_oom_before_mutating() {
     let mut heap = Heap::new(HeapConfig {
-        heap_limit_bytes: 96,
+        heap_limit_bytes: core::mem::size_of::<negu_gc::HeapObject>()
+            + core::mem::size_of::<ArrayStorage>()
+            + 32,
         initial_gc_threshold: 64,
         growth_factor_pct: 200,
     });
@@ -217,4 +219,13 @@ fn weak_map_ephemeron_chain_propagates_to_fixed_point() {
     roots.push(Value::from_object(k1));
     heap.collect(&roots);
     assert_eq!(heap.stats().live_objects, 4);
+}
+
+#[test]
+fn object_kind_stays_compact_and_reports_heap_object_size() {
+    let kind_size = core::mem::size_of::<ObjectKind>();
+    let obj_size = core::mem::size_of::<negu_gc::HeapObject>();
+    assert!(kind_size <= 24, "ObjectKind creció a {kind_size} B");
+    assert!(obj_size <= 96, "HeapObject creció a {obj_size} B");
+    println!("sizeof(ObjectKind)={kind_size} sizeof(HeapObject)={obj_size}");
 }
