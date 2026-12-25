@@ -1,0 +1,28 @@
+[package]
+name = "negu-aot"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["cranelift"]
+cranelift = [
+    "dep:cranelift-codegen",
+    "dep:cranelift-frontend",
+    "dep:cranelift-module",
+    "dep:cranelift-object",
+    "dep:target-lexicon",
+]
+
+[dependencies]
+negu-aot-mir = { path = "../negu-aot-mir" }
+negu-bytecode = { path = "../../../../crates/negu-bytecode" }
+negu-compiler = { path = "../../../../crates/negu-compiler" }
+cranelift-codegen = { version = "=0.138.2", optional = true }
+cranelift-frontend = { version = "=0.138.2", optional = true }
+cranelift-module = { version = "=0.138.2", optional = true }
+cranelift-object = { version = "=0.138.2", optional = true }
+target-lexicon = { version = "0.13", optional = true }

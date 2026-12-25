@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/negu-aot-mir",
     "crates/negu-aot-rt",
+    "crates/negu-aot",
 ]
 
 [workspace.package]

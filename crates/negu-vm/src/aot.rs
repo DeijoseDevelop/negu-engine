@@ -544,6 +544,60 @@ pub fn load_global(
     )
 }
 
+/// Intenta resolver `SET_PROP`/`STORE_GLOBAL` directamente mediante la IC T1
+/// sin construir `Runner`, manteniendo exactamente las mismas guardas que
+/// `Runner::write_prop_cached`.
+fn try_set_prop_ic(
+    ctx: &mut VmContext,
+    mod_id: u32,
+    fn_idx: u32,
+    site_pc: usize,
+    obj: ObjectHandle,
+    atom: negu_runtime::AtomId,
+    val: Value,
+) -> bool {
+    if !ctx.tier1.is_enabled() || ctx.atoms.is_private_atom(atom) || ctx.heap.proto_epoch() != 1 {
+        return false;
+    }
+    let (recv_shape, is_fast_kind, is_proto, extensible) = match ctx.heap.get_object(obj) {
+        Ok(o) => {
+            let fast = matches!(
+                o.kind,
+                ObjectKind::Ordinary | ObjectKind::Array(_) | ObjectKind::Function(_)
+            );
+            (o.shape, fast, o.is_proto, o.extensible)
+        }
+        Err(_) => return false,
+    };
+    if !is_fast_kind || is_proto {
+        return false;
+    }
+    let Some(hit) = ctx.tier1.lookup_set(mod_id, fn_idx, site_pc, recv_shape) else {
+        return false;
+    };
+    match hit {
+        crate::tier1::SetIcHit::Own(slot) => {
+            ctx.heap.write_barrier(obj, val);
+            if let Ok(o) = ctx.heap.get_object_mut(obj)
+                && let Ok(0) = o.set_slot(slot, val)
+            {
+                return true;
+            }
+        }
+        crate::tier1::SetIcHit::Transition { to_shape, slot } => {
+            if extensible && slot < negu_runtime::INLINE_SLOTS {
+                ctx.heap.write_barrier(obj, val);
+                if let Ok(o) = ctx.heap.get_object_mut(obj) {
+                    o.shape = to_shape;
+                    o.inline_slots[slot] = val;
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn store_global(
     ctx: &mut VmContext,
@@ -565,6 +619,9 @@ pub fn store_global(
         return AotCallOutcome::MotorErr(VmError::InvalidBytecode);
     };
     let g = ctx.intrinsics.global_obj;
+    if try_set_prop_ic(ctx, mod_id, fn_idx, site_pc, g, atom, val) {
+        return AotCallOutcome::Ok(val);
+    }
     with_runner_val(
         ctx,
         mod_id,
@@ -658,6 +715,19 @@ pub fn get_prop(
             },
         );
     }
+    if atom == well_known::LENGTH {
+        if let Some(oh) = obj_val.as_object()
+            && let Ok(obj) = ctx.heap.get_object(oh)
+            && let ObjectKind::Array(arr) = &obj.kind
+        {
+            return AotCallOutcome::Ok(Value::from_int32(arr.len() as i32));
+        }
+        if let Some(sh) = obj_val.as_string()
+            && let Ok(len) = ctx.heap.string_len(sh)
+        {
+            return AotCallOutcome::Ok(Value::from_int32(len as i32));
+        }
+    }
     if ctx.tier1.is_enabled()
         && atom != well_known::LENGTH
         && !ctx.atoms.is_private_atom(atom)
@@ -738,6 +808,9 @@ pub fn set_prop(
             },
         );
     };
+    if try_set_prop_ic(ctx, mod_id, fn_idx, site_pc, obj, atom, val) {
+        return AotCallOutcome::Ok(val);
+    }
     with_runner_val(
         ctx,
         mod_id,
@@ -810,6 +883,20 @@ pub fn set_elem(
     val: Value,
     budget: &mut usize,
 ) -> AotCallOutcome {
+    if let Some(oh) = obj_val.as_object()
+        && let Some(idx) = key.as_int32()
+        && idx >= 0
+        && let Ok(obj) = ctx.heap.get_object(oh)
+        && let ObjectKind::Array(arr) = &obj.kind
+        && (idx as usize) < arr.len()
+        && !matches!(arr.as_ref(), ArrayStorage::Sparse { .. })
+    {
+        let roots = ctx_roots!(ctx);
+        return match ctx.heap.array_set(oh, idx as usize, val, &roots) {
+            Ok(()) => AotCallOutcome::Ok(val),
+            Err(e) => AotCallOutcome::MotorErr(VmError::from(e)),
+        };
+    }
     with_runner_unit(
         ctx,
         mod_id,
@@ -887,18 +974,27 @@ pub fn store_cell(ctx: &mut VmContext, cell_val: Value, val: Value) -> AotCallOu
 
 pub fn load_upval(ctx: &VmContext, closure: Option<ObjectHandle>, uv_idx: u32) -> AotCallOutcome {
     let Some(cl) = closure else {
-        return AotCallOutcome::Ok(Value::UNDEFINED);
+        return AotCallOutcome::MotorErr(VmError::TypeError);
     };
-    let cell = match ctx.heap.get_object(cl).map(|o| &o.kind) {
-        Ok(ObjectKind::Function(fd)) => fd.upvalues.get(uv_idx as usize).copied(),
-        _ => None,
+    let uv = match ctx.heap.get_object(cl).map(|o| &o.kind) {
+        Ok(ObjectKind::Function(fd)) => match fd.upvalues.get(uv_idx as usize).copied() {
+            Some(v) => v,
+            None => return AotCallOutcome::MotorErr(VmError::InvalidBytecode),
+        },
+        _ => return AotCallOutcome::MotorErr(VmError::TypeError),
     };
-    let Some(cell_oh) = cell.and_then(|v| v.as_object()) else {
-        return AotCallOutcome::Ok(Value::UNDEFINED);
-    };
-    match ctx.heap.get_upvalue(cell_oh) {
-        Ok(v) => AotCallOutcome::Ok(v),
-        Err(e) => AotCallOutcome::MotorErr(VmError::from(e)),
+    if let Some(cell) = uv.as_object()
+        && matches!(
+            ctx.heap.get_object(cell).map(|o| &o.kind),
+            Ok(ObjectKind::Upvalue(_))
+        )
+    {
+        match ctx.heap.get_upvalue(cell) {
+            Ok(v) => AotCallOutcome::Ok(v),
+            Err(e) => AotCallOutcome::MotorErr(VmError::from(e)),
+        }
+    } else {
+        AotCallOutcome::Ok(uv)
     }
 }
 
@@ -909,18 +1005,33 @@ pub fn store_upval(
     val: Value,
 ) -> AotCallOutcome {
     let Some(cl) = closure else {
-        return AotCallOutcome::Ok(val);
-    };
-    let cell = match ctx.heap.get_object(cl).map(|o| &o.kind) {
-        Ok(ObjectKind::Function(fd)) => fd.upvalues.get(uv_idx as usize).copied(),
-        _ => None,
-    };
-    let Some(cell_oh) = cell.and_then(|v| v.as_object()) else {
         return AotCallOutcome::MotorErr(VmError::TypeError);
     };
-    match ctx.heap.set_upvalue(cell_oh, val) {
-        Ok(()) => AotCallOutcome::Ok(val),
-        Err(e) => AotCallOutcome::MotorErr(VmError::from(e)),
+    let uv = match ctx.heap.get_object(cl).map(|o| &o.kind) {
+        Ok(ObjectKind::Function(fd)) => match fd.upvalues.get(uv_idx as usize).copied() {
+            Some(v) => v,
+            None => return AotCallOutcome::MotorErr(VmError::InvalidBytecode),
+        },
+        _ => return AotCallOutcome::MotorErr(VmError::TypeError),
+    };
+    if let Some(cell) = uv.as_object()
+        && matches!(
+            ctx.heap.get_object(cell).map(|o| &o.kind),
+            Ok(ObjectKind::Upvalue(_))
+        )
+    {
+        match ctx.heap.set_upvalue(cell, val) {
+            Ok(()) => AotCallOutcome::Ok(val),
+            Err(e) => AotCallOutcome::MotorErr(VmError::from(e)),
+        }
+    } else if let Ok(obj) = ctx.heap.get_object_mut(cl)
+        && let ObjectKind::Function(fd) = &mut obj.kind
+        && let Some(slot) = fd.upvalues.get_mut(uv_idx as usize)
+    {
+        *slot = val;
+        AotCallOutcome::Ok(val)
+    } else {
+        AotCallOutcome::MotorErr(VmError::TypeError)
     }
 }
 

@@ -137,3 +137,7 @@ ADRs existentes:
   `crates/negu-vm/src/aot.rs`, workspace aislado `backends/negu-aot/`,
   lowering MIR/CFG común (`negu-aot-mir`) y runtime estático `negu-aot-rt`
   con `AotFrame` en pila nativa.
+- `0033-prototipos-aot-cranelift-y-llvm.md` — prototipos AOT duales
+  Cranelift `0.138.2` (feature `cranelift`) y LLVM IR textual (`.ll` +
+  `clang`, 0 deps Rust), fast paths seguros en `negu-vm/src/aot.rs` y suite
+  diferencial `T0 == Cranelift == LLVM` (8/8 cargas + 6/6 casos borde).
