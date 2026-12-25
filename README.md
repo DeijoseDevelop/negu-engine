@@ -41,22 +41,20 @@ Negu Engine es un motor ECMAScript independiente y biblioteca embebible escrita 
 
 ## Estado actual
 
-**Versión `0.1.0` — Fases 0 a 5 cerradas** ([`ADR-0001`](docs/adr/0001-esqueleto-inicial.md)–[`ADR-0026`](docs/adr/0026-compatibilidad-windows-macos-negu-lab.md)).
+**Versión `0.1.0` — Fases 0 a 5 cerradas sin deudas pendientes** ([`ADR-0001`](docs/adr/0001-esqueleto-inicial.md)–[`ADR-0031`](docs/adr/0031-cierre-deudas-fases-1-5.md)).
 
 **Disponible hoy:**
 
-- **Pipeline completo:** `Lexer → Parser/AST → HIR → Codegen → .nbc v1.2 verificable → VM de acumulador T0/T1`.
-- **Lenguaje y biblioteca estándar:** ES5 + núcleo ES6+, clases/accesores, `Symbol`, `Map`, `Set`, `WeakMap`/`WeakSet` (con *ephemerons* iterativos), `BigInt`, `ArrayBuffer`/`DataView`/9 `TypedArray`, `Proxy`/`Reflect`, `RegExp` acotado, `Promise`, generadores, `async`/`await` y módulos ES con *live bindings*.
-- **Internacionalización opcional:** feature aditiva `intl` (`#![no_std]`, tablas mínimas integradas para `getCanonicalLocales`, `Locale`, `NumberFormat`, `Collator` y `PluralRules`, `+26 368 B` en `release-size`).
-- **Ejecución adaptativa y memoria:** VM T0 (oráculo de referencia) y T1 (ICs acotadas con `proto_epoch` y rutas rápidas `Int32`/arrays densos), `Compact64`, handles indexados, ropes iterativos y GC mark-and-sweep preciso con manejo controlado de OOM.
-- **Integración embebible:** ABI C estable `libnegu` v1.1.0 (retrocompatible con v1.0.0), SDK oficial C++17 header-only RAII, SDK oficial Python 3 `ctypes`, CLI `negu` y empaquetado P0 (Linux, Windows MSVC y macOS).
+- **Pipeline completo:** `Lexer → Parser/AST → HIR → Codegen → .nbc v1.2 verificable zero-copy (Arc<[u8]>) → VM de acumulador T0/T1`.
+- **Lenguaje y biblioteca estándar:** ES5 + núcleo ES6+, `eval`/`new Function` (opcional vía `compiler`), clases con `#privados` y bloques `static {}`, accesores, `Symbol`, `Map`, `Set`, `WeakMap`/`WeakSet` (con *ephemerons* iterativos), `WeakRef`/`FinalizationRegistry`, `BigInt`, `ArrayBuffer`/`SharedArrayBuffer`/`Atomics` (sin `unsafe`), `DataView`/9 `TypedArray`, `Proxy`/`Reflect`, `RegExp` extendido acotado (`d`, `v`, grupos nombrados, lookbehind, `\p{...}`, índices), `Promise`, generadores síncronos y asíncronos, `async`/`await`, `for await..of` y módulos ES con *live bindings*.
+- **Internacionalización opcional:** feature aditiva `intl` (`#![no_std]`, tablas mínimas integradas para `getCanonicalLocales`, `Locale`, `NumberFormat`, `Collator` y `PluralRules`, `+23 840 B` en `negu` `release-size` y `+26 176 B` en `libnegu.so`).
+- **Ejecución adaptativa, memoria y observabilidad:** VM T0 (oráculo de referencia) y T1 (ICs acotadas e inline con `proto_epoch`, `reload_frame` condicional y rutas rápidas `Int32`/arrays densos), `Compact64`, handles indexados, `ObjectKind` comprimido (`16 B`), ropes iterativos, GC mark-and-sweep preciso con OOM controlado, observabilidad estructurada (`GcCycleStats`, `HeapDiagnostics`, `Observer`, `--trace-gc`, `--profile-json`) y paquete aislado `fuzz/` + humo determinista `fuzz_smoke.rs`.
+- **Integración embebible:** ABI C estable `libnegu` v1.1.0 (retrocompatible con v1.0.0), SDKs oficiales C++17 header-only RAII, Python 3 `ctypes` y Go `cgo`, CLI `negu` y empaquetado P0 (Linux, Windows MSVC y macOS).
 
-**Todavía no implementado** (sin afirmar que exista):
+**Todavía no implementado** (alcance de Fase 6+, sin afirmar que exista):
 
 - Backend AOT (`--target native`, Cranelift vs. LLVM) y JIT T3.
-- `eval` / `new Function`, `WeakRef` / `FinalizationRegistry`, `SharedArrayBuffer` / `Atomics`.
-- Campos y métodos privados de clase, `Intl` con CLDR completo y soporte de módulos ES en el harness de `negu-test262`.
-- Conformidad ECMAScript completa (ver desglose transparente en [Test262](#resultados-reproducibles)).
+- `Intl` con CLDR completo y conformidad ECMAScript completa (ver desglose transparente en [Test262](#resultados-reproducibles)).
 
 ---
 
@@ -76,7 +74,7 @@ flowchart LR
   ENG --> VM
   FFI["negu-ffi (libnegu / negu.h v1.1.0)"] --> ENG
   CLI["negu-cli (run, build, inspect, benchmark)"] --> ENG
-  SDK["sdk/ (C++17, Python 3)"] --> FFI
+  SDK["sdk/ (C++17, Python 3, Go)"] --> FFI
 ```
 
 ### Estructura del workspace
@@ -91,12 +89,13 @@ flowchart LR
 | [`crates/negu-gc`](crates/negu-gc) | Heap sobre handles indexados, ropes iterativos, GC preciso con *ephemerons* y límites OOM. | Sí |
 | [`crates/negu-builtins`](crates/negu-builtins) | Builtins de capa 1 y capa 2, `RegExp` acotado y feature opcional `intl`. | Sí |
 | [`crates/negu-ffi`](crates/negu-ffi) | ABI C estable `libnegu` (`cdylib`/`staticlib`/`rlib`), afinidad de hilo y `catch_unwind`. | No |
-| [`crates/negu-cli`](crates/negu-cli) | CLI `negu` (`run [--module]`, `build`, `inspect`, `benchmark`) con `FsModuleLoader`. | No |
-| [`sdk/`](sdk/README.md) | SDKs oficiales C++17 header-only (`sdk/cpp/`) y Python 3 `ctypes` (`sdk/python/`). | — |
+| [`crates/negu-cli`](crates/negu-cli) | CLI `negu` (`run [--module] [--trace-gc] [--profile-json]`, `build`, `inspect`, `benchmark`) con `FsModuleLoader`. | No |
+| [`sdk/`](sdk/README.md) | SDKs oficiales C++17 header-only (`sdk/cpp/`), Python 3 `ctypes` (`sdk/python/`) y Go `cgo` (`sdk/go/`). | — |
+| [`fuzz/`](fuzz/README.md) | Paquete aislado `cargo-fuzz` (0 deps en `Cargo.lock` raíz) con 3 objetivos continuos. | — |
 | [`platforms/`](platforms/README.md) | `pkg-config`, `CMake` (`Negu::negu`, `Negu::negu_static`) y empaquetado P0. | — |
 | [`benchmarks/`](benchmarks/README.md) | Laboratorio comparativo `negu-lab` con `rss-run` y motores de referencia fijados. | — |
-| [`conformance/`](conformance/README.md) | Corredor `negu-test262` (con `flags: [async]`) sobre `tc39/test262`. | — |
-| [`docs/`](docs/README.md) | ADRs (`0001`–`0026`), guías técnicas y recursos visuales. | — |
+| [`conformance/`](conformance/README.md) | Corredor `negu-test262` (con `flags: [async]` y `flags: [module]`) sobre `tc39/test262`. | — |
+| [`docs/`](docs/README.md) | ADRs (`0001`–`0031`), guías técnicas y recursos visuales. | — |
 
 ---
 
@@ -182,13 +181,27 @@ with Engine(instruction_budget=500_000, execution_tier=ExecutionTier.T1) as eng:
         print(ctx.global_get("out").as_number())  # 42.0
 ```
 
+### Go (`cgo`)
+
+```go
+runtime.LockOSThread()
+defer runtime.UnlockOSThread()
+
+eng, _ := negu.NewEngine(negu.DefaultConfig())
+defer eng.Close()
+ctx, _ := eng.NewContext()
+defer ctx.Close()
+v, _ := ctx.Eval("20 + 22;")
+n, _ := v.AsNumber() // 42
+```
+
 Instrucciones de compilación, pruebas y descubrimiento de `libnegu` en [`sdk/README.md`](sdk/README.md).
 
 ---
 
 ## Resultados reproducibles
 
-> Entorno de referencia: `AMD Ryzen 7 7730U`, Linux `x86_64` (`7.0.0-56-generic`), `rustc 1.97.1`. Detalle completo, datos metodológicos y regresiones documentadas en [`ADR-0025`](docs/adr/0025-cierre-fase-5-test262-y-comparativa-t1.md).
+> Entorno de referencia: `AMD Ryzen 7 7730U`, Linux `x86_64` (`7.0.0-56-generic`), `rustc 1.97.1`. Detalle completo, datos metodológicos y evolución frente a `ADR-0025` en [`ADR-0031`](docs/adr/0031-cierre-deudas-fases-1-5.md).
 
 ### Conformidad `tc39/test262` (`3bdf15a6e251`)
 
@@ -197,32 +210,34 @@ Los directorios se ejecutan completos sin *cherry-picking*.
 | Suite | Passed | Failed | Skipped | Crashed |
 | --- | ---: | ---: | ---: | ---: |
 | 17 dirs base — Fase 3 ([`ADR-0015`](docs/adr/0015-cierre-fase-3-test262-y-comparativa-4-motores.md)) | 3 874 | 14 442 | 12 946 | 0 |
-| 17 dirs base — Fase 5 ([`ADR-0025`](docs/adr/0025-cierre-fase-5-test262-y-comparativa-t1.md)) | **6 823** | 15 281 | 9 158 | **0** |
-| 30 dirs ampliados — Fase 5 ([`ADR-0025`](docs/adr/0025-cierre-fase-5-test262-y-comparativa-t1.md)) | **7 480** | 20 025 | 10 081 | **0** |
+| 17 dirs base — `ADR-0025` ([`ADR-0025`](docs/adr/0025-cierre-fase-5-test262-y-comparativa-t1.md)) | 6 823 | 15 281 | 9 158 | 0 |
+| 17 dirs base — Fases 1–5 cerradas ([`ADR-0031`](docs/adr/0031-cierre-deudas-fases-1-5.md)) | **10 366** | 19 845 | 1 051 | **0** |
+| 30 dirs ampliados — `ADR-0025` | 7 480 | 20 025 | 10 081 | 0 |
+| 30 dirs ampliados — Fases 1–5 cerradas ([`ADR-0031`](docs/adr/0031-cierre-deudas-fases-1-5.md)) | **11 151** | 25 383 | 1 052 | **0** |
 
 ### Comparativa interna T0 vs. T1 (`.nbc`, mismo binario, 9 corridas, 2 warmup)
 
 | Carga | T0 mediana | T1 mediana | Aceleración |
 | --- | ---: | ---: | ---: |
-| `closures.js` | 377.763 ms | **224.509 ms** | **1.68×** |
-| `object-shapes.js` | 383.722 ms | **235.569 ms** | **1.63×** |
-| `string-build.js` | 41.621 ms | **26.895 ms** | **1.55×** |
-| `arithmetic-loop.js` | 5 831.246 ms | **3 814.278 ms** | **1.53×** |
-| `array-ops.js` | 1 084.959 ms | **767.095 ms** | **1.41×** |
-| `fibonacci.js` | 154.396 ms | **118.553 ms** | **1.30×** |
+| `object-shapes.js` | 371.101 ms | **193.268 ms** | **1.92×** |
+| `arithmetic-loop.js` | 5 256.065 ms | **2 927.950 ms** | **1.80×** |
+| `closures.js` | 356.323 ms | **202.506 ms** | **1.76×** |
+| `string-build.js` | 45.837 ms | **26.239 ms** | **1.75×** |
+| `array-ops.js` | 984.689 ms | **707.733 ms** | **1.39×** |
+| `fibonacci.js` | 156.822 ms | **125.713 ms** | **1.25×** |
 
 ### Tamaños de artefactos (Linux `x86_64`)
 
 | Artefacto | `release` (`panic=unwind`) | `release-size` (`panic=abort`) |
 | --- | ---: | ---: |
-| `negu` (CLI, `intl=off`) | 1.81 MiB | 1.00 MiB (`1 053 824 B`) |
-| `negu` (CLI, `intl=on`) | — | 1.03 MiB (`1 080 192 B`, `+26 368 B`) |
-| `libnegu.so` (`compiler=on`) | 1.72 MiB | 1.12 MiB |
-| `libnegu.so` (`compiler=off`) | 1.22 MiB | 881.25 KiB |
+| `negu` (CLI, `intl=off`) | 2.01 MiB (`2 105 088 B`) | 1.09 MiB (`1 145 328 B`) |
+| `negu` (CLI, `intl=on`) | 2.05 MiB (`2 147 896 B`) | 1.12 MiB (`1 169 168 B`, `+23 840 B`) |
+| `libnegu.so` (`compiler=on`) | 1.90 MiB (`1 997 088 B`) | 1.21 MiB (`1 266 376 B`) |
+| `libnegu.so` (`compiler=off`) | 1.33 MiB (`1 391 648 B`) | 939.15 KiB (`961 688 B`) |
 
 ### Laboratorio comparativo (`negu-lab`)
 
-[`benchmarks/`](benchmarks/README.md) compara Negu frente a QuickJS-ng `v0.19.0`, Static Hermes (`2d30846`, rama `static_h`) y MicroQuickJS (`7dbcb77`) en modo fuente y bytecode precompilado (64/64 series, validación cruzada idéntica 8/8):
+[`benchmarks/`](benchmarks/README.md) compara Negu frente a QuickJS-ng `v0.19.0`, Static Hermes (`2d30846`, rama `static_h`) y MicroQuickJS (`7dbcb77`) en modo fuente y bytecode precompilado (64/64 series, validación cruzada idéntica 8/8; en Negu destacan el menor pico RSS en `object-shapes` con `21.26 MiB` y `array-ops` con `17.15 MiB`, y la compilación más rápida de `app-bundle` con `6.18 ms`):
 
 ```sh
 cargo build --release -p negu-lab -p negu-cli
@@ -237,16 +252,15 @@ cargo build --release -p negu-lab -p negu-cli
 Próximas prioridades para **Fase 6+**:
 
 - Resolver mediante ADR la elección de **backend AOT** (`Cranelift` vs. `LLVM`, única decisión abierta en [`AGENTS.md`](AGENTS.md) §4).
-- Reducir el tamaño de `ObjectKind` (encapsulando variantes frías) y hacer perezoso el *bootstrap* para recuperar arranque y RSS en `object-shapes` y `startup`.
-- Ampliar conformidad Test262 (`InvalidRegisterIndex` en compilador, helpers del harness, soporte de módulos ES en `negu-test262`, `eval`/`new Function`, campos privados de clase).
-- Evaluar `WeakRef`/`FinalizationRegistry`, `SharedArrayBuffer`/`Atomics` y adaptador externo opcional para `Intl` con CLDR completo.
+- Evaluar un JIT T3 solo cuando la evidencia empírica justifique cerrar la brecha en bucles interpretados puros frente a motores en C/C++.
+- Seguir elevando la conformidad ECMAScript en Test262 (`11 151` aprobadas en la suite ampliada de 30 directorios) y evaluar un adaptador externo opcional para `Intl` con CLDR completo.
 
 ---
 
 ## Documentación y gobernanza
 
 - [`AGENTS.md`](AGENTS.md) — invariantes arquitectónicos, convenciones de código y disciplina obligatoria de ADRs.
-- [`docs/README.md`](docs/README.md) — índice completo de decisiones (`ADR-0001`–`ADR-0026`) y guías técnicas.
+- [`docs/README.md`](docs/README.md) — índice completo de decisiones (`ADR-0001`–`ADR-0031`) y guías técnicas.
 - `Negu Engine — Especificación Técnica de Arquitectura v4.0.pdf` — fuente de verdad normativa del proyecto.
 
 ---

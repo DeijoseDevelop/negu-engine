@@ -129,3 +129,7 @@ ADRs existentes:
   `Heap::set_gc_hook`, `Observer`, `--trace-gc`/`--profile-json`), paquete
   aislado `fuzz/` con `fuzz_smoke.rs` y trabajos `verify-go-sdk`/`verify-miri`
   en CI.
+- `0031-cierre-deudas-fases-1-5.md` — cierre definitivo de deudas de Fases 1
+  a 5: Test262 (`10366` en 17 dirs base, `11151` en 30 dirs, `0 crashed`),
+  T0 vs. T1 (`1.25×–1.92×`), `negu-lab` de 4 motores (`object-shapes`
+  `21.26 MiB`), matriz de tamaños y auditoría final.

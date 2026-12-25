@@ -26,53 +26,67 @@ este archivo.
 
 ## 2. Estado actual (actualizar al cambiar)
 
-Versión 0.1.0 — Fases 0, 1, 2, 3, 4 y 5 cerradas (laboratorio + `Compact64`
-+ handles indexados + VM de acumulador T0/T1 adaptativo con ICs acotadas +
-heap/GC mark-and-sweep con *ephemerons* + ropes iterativos + shapes con caché
+Versión 0.1.0 — Fases 0, 1, 2, 3, 4 y 5 cerradas sin deudas pendientes
+(laboratorio + `Compact64` + handles indexados + VM de acumulador T0/T1
+adaptativo con ICs acotadas e inline + heap/GC mark-and-sweep con *ephemerons*
+y `ObjectKind` comprimido a `16 B` + ropes iterativos + shapes con caché
 `proto_roots` + strings duales + builtins completos de capa 1 y capa 2 +
-`BigInt` + `RegExp` acotado + `Promise`/generadores/`async`/`await`/módulos ES
-+ feature aditiva `intl` + formato `.nbc` v1.2 verificable compatible con
+`eval`/`new Function` + clases con `#privados` y `static {}` +
+`WeakRef`/`FinalizationRegistry` + `SharedArrayBuffer`/`Atomics` sin `unsafe`
++ `BigInt` + `RegExp` extendido acotado + `Promise`/generadores/
+`async function*`/`for await..of`/`async`/`await`/módulos ES + feature
+aditiva `intl` + formato `.nbc` v1.2 verificable zero-copy compatible con
 v1.0/v1.1 + frontend ECMAScript + ABI C estable `libnegu`/`negu.h` v1.1.0
-retrocompatible + SDKs oficiales C++17 y Python 3 + CLI `negu benchmark` +
-perfiles `release-size`/`release-fast` + empaquetado P0).
+retrocompatible + SDKs oficiales C++17, Python 3 y Go + CLI `negu benchmark`,
+`--trace-gc` y `--profile-json` + observabilidad estructurada `Observer`/
+`HeapDiagnostics` + paquete aislado `fuzz/` + humo determinista + jobs
+`verify-go-sdk`/`verify-miri` en CI + perfiles `release-size`/`release-fast`
++ empaquetado P0).
 
 Existe: pipeline end-to-end completo (`Lexer → Parser/AST → HIR → Codegen →
-.nbc v1.2 verificable → VM T0/T1 de acumulador sobre Compact64/UpvalueCell →
-CLI run [--module]/build/inspect/benchmark [--tier t0|t1]`), presupuesto de
+.nbc v1.2 verificable zero-copy vía Arc<[u8]> → VM T0/T1 de acumulador sobre
+Compact64/UpvalueCell → CLI run [--module] [--trace-gc] [--profile-json] /
+build / inspect / benchmark [--tier t0|t1]`), presupuesto de
 instrucciones/pila/heap/jobs/módulos/ICs por instancia, cancelación asíncrona
 no capturable (`InterruptHandle`), cola FIFO de jobs controlada por el host
 (`enqueue_job`/`poll_jobs`), reentrada recursiva GC-safe (`Rc<dyn Fn>` +
 `HostCallGuard`), biblioteca moderna de capa 2 (`Symbol`, `Map`, `Set`,
-`WeakMap`/`WeakSet` con *ephemerons*, `BigInt`, `ArrayBuffer`/`DataView`/9
-`TypedArray`, `Proxy`/`Reflect`, `RegExp` acotado, `Promise`, generadores,
-`async`/`await`, módulos ES con `ModuleLoader` y *live bindings*), feature
-aditiva `intl` (`#![no_std]`, tablas mínimas integradas, `+26 368 B` en
-`release-size`), ABI C estable (`crates/negu-ffi/include/negu.h`,
+`WeakMap`/`WeakSet` con *ephemerons*, `WeakRef`/`FinalizationRegistry`,
+`BigInt`, `ArrayBuffer`/`SharedArrayBuffer`/`Atomics`/`DataView`/9
+`TypedArray`, `Proxy`/`Reflect`, `RegExp` acotado con `d`/`v`/grupos
+nombrados/lookbehind/`\p{...}`/índices, `Promise`, generadores síncronos y
+asíncronos, `async`/`await`, `for await..of`, `eval`/`new Function` con
+`EvalCompiler` opcional, clases con `#privados` y `static {}`, módulos ES con
+`ModuleLoader` y *live bindings*), feature aditiva `intl` (`#![no_std]`, tablas
+mínimas integradas, `+23 840 B` en `negu` `release-size` y `+26 176 B` en
+`libnegu.so`), ABI C estable (`crates/negu-ffi/include/negu.h`,
 `libnegu.so`/`.a`/`.dll`/`.dylib`, SemVer ABI `1.1.0` retrocompatible con
 `1.0.0` vía `NeguEngineConfigV10`, `NEGU_VAL_BIGINT`, `negu_has_intl`, afinidad
 de hilo, `catch_unwind`, arnés C11 `c_abi.c`), SDKs oficiales C++17
-header-only (`sdk/cpp/`) y Python 3 `ctypes` (`sdk/python/`), empaquetado P0
+header-only (`sdk/cpp/`), Python 3 `ctypes` (`sdk/python/`) y Go `cgo`
+(`sdk/go/`), observabilidad GC/VM (`GcCycleStats`, `HeapDiagnostics`,
+`Heap::set_gc_hook`, `Observer`, `Engine::heap_diagnostics`), empaquetado P0
 (`pkg-config`, `CMake`, `package.sh`/`package.ps1`, workflows
 `ci.yml`/`release.yml`), pruebas unitarias, diferenciales (fuente vs. `.nbc`
 sobre las 8 cargas coincidiendo con QuickJS-ng, Static Hermes y MicroQuickJS),
-estrés GC/OOM/ephemerons/promesas y fuzzing del verificador `.nbc` (incluyendo
-verificación sin `compiler` y target `wasm32-unknown-unknown` con y sin
-`intl`), laboratorio comparativo `negu-lab` (`ADR-0002`..`ADR-0004`) con 64/64
-series y validación cruzada 8/8 en los 4 motores, corrida real `tc39/test262`
-(`3bdf15a6e251`): `6823 passed / 15281 failed / 9158 skipped / 0 crashed` en
-los 17 directorios base y `7480 passed / 20025 failed / 10081 skipped /
-0 crashed` en la suite ampliada de 30 directorios, cero dependencias externas,
-`unsafe` aislado exclusivamente en `crates/negu-ffi/src/abi.rs` (0 `unsafe` en
-el resto del workspace), medición de RSS vía `rss-run` (incluyendo estudio
-multi-instancia en `ADR-0018`), y decisiones `ADR-0001`..`ADR-0025`.
+estrés GC/OOM/ephemerons/promesas, fuzzing aislado (`fuzz/` + `fuzz_smoke.rs`
+y verificador `.nbc`, incluyendo verificación sin `compiler` y target
+`wasm32-unknown-unknown` con y sin `intl`), laboratorio comparativo `negu-lab`
+(`ADR-0002`..`ADR-0004`, `ADR-0026`, `ADR-0027`, `ADR-0031`) con 64/64 series
+y validación cruzada 8/8 en los 4 motores, corrida real `tc39/test262`
+(`3bdf15a6e251`, incl. `flags: [async]` y `flags: [module]`):
+`10366 passed / 19845 failed / 1051 skipped / 0 crashed` en los 17 directorios
+base y `11151 passed / 25383 failed / 1052 skipped / 0 crashed` en la suite
+ampliada de 30 directorios, cero dependencias externas, `unsafe` aislado
+exclusivamente en `crates/negu-ffi/src/abi.rs` (0 `unsafe` en el resto del
+workspace), medición de RSS vía `rss-run` (incluyendo estudio multi-instancia
+en `ADR-0018`), y decisiones `ADR-0001`..`ADR-0031`.
 
 **No existe todavía** (no fingir que existe):
 
 - Backend AOT (`--target native`, Cranelift vs. LLVM — Fase 6), JIT T3,
-  `eval`/`new Function`, `WeakRef`/`FinalizationRegistry`,
-  `SharedArrayBuffer`/`Atomics`, campos/métodos privados de clase, `Intl` con
-  CLDR completo, módulos ES en el harness de `negu-test262` ni conformidad
-  ECMAScript completa (ver desglose Test262 actual en `ADR-0025`).
+  `Intl` con CLDR completo ni conformidad ECMAScript completa (ver desglose
+  Test262 actual en `ADR-0031`).
 
 ## 3. Invariantes arquitectónicos (no negociables)
 
