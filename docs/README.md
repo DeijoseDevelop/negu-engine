@@ -68,3 +68,7 @@ ADRs existentes:
 - `0017-abi-c-libnegu-y-versionado.md` — ABI C estable (`negu.h` / `libnegu`),
   SemVer ABI independiente (`1.0.0`), patrón baton sin UB para reentrada,
   afinidad de hilo, `catch_unwind`, `unsafe` aislado en `abi.rs` y arnés C11.
+- `0018-cli-benchmark-perfiles-y-multi-instancia.md` — CLI completo (`run` con
+  límites, `build --strip-debug`, `inspect`, `negu benchmark` con JSON),
+  perfiles aditivos `release-size`/`release-fast`, matriz de tamaños y estudio
+  multi-instancia (`empty`/`shared`/`separate`, `N=1..1000`).

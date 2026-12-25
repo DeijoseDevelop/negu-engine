@@ -1,15 +1,260 @@
 use std::cell::Cell;
 use std::rc::Rc;
-use std::{env, fs, path::PathBuf, process::ExitCode};
+use std::time::Instant;
+use std::{env, fs, path::Path, path::PathBuf, process::ExitCode};
 
-use negu_engine::{Engine, Error, NBC_MAGIC, Value, disassemble};
+use negu_engine::{Engine, Error, HeapStats, NBC_MAGIC, Value, disassemble};
+
+const DEFAULT_BUDGET: usize = 500_000_000;
+const DEFAULT_BENCH_RUNS: usize = 15;
+const DEFAULT_BENCH_WARMUP: usize = 3;
 
 const USAGE: &str = "\
 Uso:
-  negu run <archivo.js|archivo.nbc>
-  negu build <archivo.js> --target bytecode [-o <salida.nbc>]
+  negu run <archivo.js|archivo.nbc> [--heap-limit <bytes|K|M>] [--stack-limit <frames>] [--budget <instrucciones>]
+  negu build <archivo.js> --target <bytecode|native> [-o <salida.nbc>] [--strip-debug]
   negu inspect <archivo.nbc>
+  negu benchmark <archivo.js|archivo.nbc> [--runs <N>] [--warmup <W>] [--mode <source|bytecode|both>] [--budget <instrucciones>] [--heap-limit <bytes|K|M>] [--json <salida.json>]
   negu --help | --version";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BenchMode {
+    Source,
+    Bytecode,
+    Both,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CliCmd {
+    Help,
+    Version,
+    Run {
+        path: PathBuf,
+        heap_limit: Option<usize>,
+        stack_limit: Option<usize>,
+        budget: usize,
+    },
+    Build {
+        input: PathBuf,
+        target: String,
+        output: Option<PathBuf>,
+        strip_debug: bool,
+    },
+    Inspect {
+        path: PathBuf,
+    },
+    Benchmark {
+        path: PathBuf,
+        runs: usize,
+        warmup: usize,
+        mode: BenchMode,
+        budget: usize,
+        heap_limit: Option<usize>,
+        json_out: Option<PathBuf>,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct BenchStats {
+    median_ms: f64,
+    stdev_ms: f64,
+    p95_ms: f64,
+    p99_ms: f64,
+    min_ms: f64,
+    max_ms: f64,
+    raw_ms: Vec<f64>,
+    heap: HeapStats,
+}
+
+fn parse_size_bytes(raw: &str) -> Result<usize, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("tamaño vacío".into());
+    }
+    let (num_str, mult) = if let Some(s) = trimmed.strip_suffix(['k', 'K']) {
+        (s, 1024usize)
+    } else if let Some(s) = trimmed.strip_suffix(['m', 'M']) {
+        (s, 1024usize * 1024usize)
+    } else if let Some(s) = trimmed.strip_suffix(['g', 'G']) {
+        (s, 1024usize * 1024usize * 1024usize)
+    } else if let Some(s) = trimmed.strip_suffix(['b', 'B']) {
+        (s, 1usize)
+    } else {
+        (trimmed, 1usize)
+    };
+    let value = num_str
+        .trim()
+        .parse::<usize>()
+        .map_err(|_| format!("tamaño inválido: {raw}"))?;
+    value
+        .checked_mul(mult)
+        .ok_or_else(|| format!("desbordamiento en tamaño: {raw}"))
+}
+
+fn parse_usize_flag(name: &str, raw: &str) -> Result<usize, String> {
+    let val = raw
+        .parse::<usize>()
+        .map_err(|_| format!("valor inválido para {name}: {raw}"))?;
+    if val == 0 && name != "--warmup" {
+        return Err(format!("{name} debe ser mayor que 0"));
+    }
+    Ok(val)
+}
+
+fn parse_args(args: &[String]) -> Result<CliCmd, String> {
+    if args.is_empty() {
+        return Err(USAGE.into());
+    }
+    match args[0].as_str() {
+        "--help" | "-h" if args.len() == 1 => Ok(CliCmd::Help),
+        "--version" | "-V" if args.len() == 1 => Ok(CliCmd::Version),
+        "run" => {
+            if args.len() < 2 {
+                return Err(USAGE.into());
+            }
+            let path = PathBuf::from(&args[1]);
+            let mut heap_limit = None;
+            let mut stack_limit = None;
+            let mut budget = DEFAULT_BUDGET;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--heap-limit" => {
+                        let val = args.get(i + 1).ok_or("falta valor para --heap-limit")?;
+                        heap_limit = Some(parse_size_bytes(val)?);
+                        i += 2;
+                    }
+                    "--stack-limit" => {
+                        let val = args.get(i + 1).ok_or("falta valor para --stack-limit")?;
+                        stack_limit = Some(parse_usize_flag("--stack-limit", val)?);
+                        i += 2;
+                    }
+                    "--budget" => {
+                        let val = args.get(i + 1).ok_or("falta valor para --budget")?;
+                        budget = parse_usize_flag("--budget", val)?;
+                        i += 2;
+                    }
+                    other => return Err(format!("opción desconocida en run: {other}\n{USAGE}")),
+                }
+            }
+            Ok(CliCmd::Run {
+                path,
+                heap_limit,
+                stack_limit,
+                budget,
+            })
+        }
+        "build" => {
+            if args.len() < 2 {
+                return Err(USAGE.into());
+            }
+            let input = PathBuf::from(&args[1]);
+            let mut target = None;
+            let mut output = None;
+            let mut strip_debug = false;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--target" => {
+                        let val = args.get(i + 1).ok_or("falta valor para --target")?;
+                        target = Some(val.clone());
+                        i += 2;
+                    }
+                    "-o" | "--output" => {
+                        let val = args.get(i + 1).ok_or("falta ruta de salida para -o")?;
+                        output = Some(PathBuf::from(val));
+                        i += 2;
+                    }
+                    "--strip-debug" => {
+                        strip_debug = true;
+                        i += 1;
+                    }
+                    other => return Err(format!("opción desconocida en build: {other}\n{USAGE}")),
+                }
+            }
+            let target = target.ok_or_else(|| format!("falta --target\n{USAGE}"))?;
+            Ok(CliCmd::Build {
+                input,
+                target,
+                output,
+                strip_debug,
+            })
+        }
+        "inspect" => {
+            if args.len() != 2 {
+                return Err(USAGE.into());
+            }
+            Ok(CliCmd::Inspect {
+                path: PathBuf::from(&args[1]),
+            })
+        }
+        "benchmark" => {
+            if args.len() < 2 {
+                return Err(USAGE.into());
+            }
+            let path = PathBuf::from(&args[1]);
+            let mut runs = DEFAULT_BENCH_RUNS;
+            let mut warmup = DEFAULT_BENCH_WARMUP;
+            let mut mode = BenchMode::Both;
+            let mut budget = DEFAULT_BUDGET;
+            let mut heap_limit = None;
+            let mut json_out = None;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--runs" => {
+                        let val = args.get(i + 1).ok_or("falta valor para --runs")?;
+                        runs = parse_usize_flag("--runs", val)?;
+                        i += 2;
+                    }
+                    "--warmup" => {
+                        let val = args.get(i + 1).ok_or("falta valor para --warmup")?;
+                        warmup = parse_usize_flag("--warmup", val)?;
+                        i += 2;
+                    }
+                    "--mode" => {
+                        let val = args.get(i + 1).ok_or("falta valor para --mode")?;
+                        mode = match val.as_str() {
+                            "source" => BenchMode::Source,
+                            "bytecode" => BenchMode::Bytecode,
+                            "both" => BenchMode::Both,
+                            _ => return Err(format!("modo inválido para --mode: {val}")),
+                        };
+                        i += 2;
+                    }
+                    "--budget" => {
+                        let val = args.get(i + 1).ok_or("falta valor para --budget")?;
+                        budget = parse_usize_flag("--budget", val)?;
+                        i += 2;
+                    }
+                    "--heap-limit" => {
+                        let val = args.get(i + 1).ok_or("falta valor para --heap-limit")?;
+                        heap_limit = Some(parse_size_bytes(val)?);
+                        i += 2;
+                    }
+                    "--json" => {
+                        let val = args.get(i + 1).ok_or("falta ruta para --json")?;
+                        json_out = Some(PathBuf::from(val));
+                        i += 2;
+                    }
+                    other => {
+                        return Err(format!("opción desconocida en benchmark: {other}\n{USAGE}"));
+                    }
+                }
+            }
+            Ok(CliCmd::Benchmark {
+                path,
+                runs,
+                warmup,
+                mode,
+                budget,
+                heap_limit,
+                json_out,
+            })
+        }
+        _ => Err(USAGE.into()),
+    }
+}
 
 fn format_number(number: f64) -> String {
     if number.is_nan() {
@@ -53,9 +298,32 @@ fn format_error(err: Error) -> String {
     }
 }
 
-fn run_file(path: PathBuf) -> Result<(), String> {
+fn build_engine(budget: usize, heap_limit: Option<usize>, stack_limit: Option<usize>) -> Engine {
+    let mut b = Engine::builder().instruction_budget(budget);
+    if let Some(h) = heap_limit {
+        b = b.heap_limit(h);
+    }
+    if let Some(s) = stack_limit {
+        b = b.stack_limit(s);
+    }
+    b.build()
+}
+
+fn is_nbc_input(path: &Path, bytes: &[u8]) -> bool {
+    bytes.starts_with(&NBC_MAGIC)
+        || path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("nbc"))
+}
+
+fn run_file(
+    path: PathBuf,
+    heap_limit: Option<usize>,
+    stack_limit: Option<usize>,
+    budget: usize,
+) -> Result<(), String> {
     let bytes = fs::read(&path).map_err(|e| format!("{path:?}: {e}"))?;
-    let engine = Engine::builder().instruction_budget(500_000_000).build();
+    let engine = build_engine(budget, heap_limit, stack_limit);
     let mut ctx = engine.create_context().map_err(format_error)?;
 
     // Inyección explícita de la capacidad `print` desde el host CLI (§1, §20).
@@ -79,12 +347,7 @@ fn run_file(path: PathBuf) -> Result<(), String> {
     )
     .map_err(format_error)?;
 
-    let is_nbc = bytes.starts_with(&NBC_MAGIC)
-        || path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("nbc"));
-
-    let value = if is_nbc {
+    let value = if is_nbc_input(&path, &bytes) {
         let module = engine.load_nbc(&bytes).map_err(format_error)?;
         engine.run_module(&mut ctx, module).map_err(format_error)?
     } else {
@@ -103,38 +366,366 @@ fn run_file(path: PathBuf) -> Result<(), String> {
     Ok(())
 }
 
-fn build_bytecode(input: PathBuf, output: Option<PathBuf>) -> Result<(), String> {
-    let source = fs::read_to_string(&input).map_err(|e| format!("{input:?}: {e}"))?;
-    let engine = Engine::builder().build();
-    let nbc = engine.compile_to_nbc(&source).map_err(format_error)?;
-    // Garantía de que solo emitimos `.nbc` verificado.
-    let _ = engine.load_nbc(&nbc).map_err(format_error)?;
-    let out_path = output.unwrap_or_else(|| input.with_extension("nbc"));
-    fs::write(&out_path, &nbc).map_err(|e| format!("{out_path:?}: {e}"))?;
-    Ok(())
+fn build_bytecode(
+    input: PathBuf,
+    target: String,
+    output: Option<PathBuf>,
+    strip_debug: bool,
+) -> Result<(), String> {
+    match target.as_str() {
+        "bytecode" => {
+            let source = fs::read_to_string(&input).map_err(|e| format!("{input:?}: {e}"))?;
+            let engine = Engine::builder().build();
+            let nbc = if strip_debug {
+                engine.compile_to_nbc_compact(&source)
+            } else {
+                engine.compile_to_nbc(&source)
+            }
+            .map_err(format_error)?;
+            // Garantía de que solo emitimos `.nbc` verificado.
+            let _ = engine.load_nbc(&nbc).map_err(format_error)?;
+            let out_path = output.unwrap_or_else(|| input.with_extension("nbc"));
+            fs::write(&out_path, &nbc).map_err(|e| format!("{out_path:?}: {e}"))?;
+            Ok(())
+        }
+        "native" => Err(
+            "el backend AOT nativo (`--target native`) no está disponible todavía; corresponde a Fase 6."
+                .into(),
+        ),
+        other => Err(format!(
+            "target desconocido: {other} (esperado: bytecode|native)"
+        )),
+    }
 }
 
 fn inspect_nbc(path: PathBuf) -> Result<(), String> {
     let bytes = fs::read(&path).map_err(|e| format!("{path:?}: {e}"))?;
     let engine = Engine::builder().build();
     let module = engine.load_nbc(&bytes).map_err(format_error)?;
+    let header = module.header();
+    println!("Archivo: {} ({} bytes)", path.display(), bytes.len());
+    println!(
+        "Cabecera: .nbc v{}.{}, features=0x{:x}, entry_fn={}, funciones={}, átomos={}, constantes={}, código={} B, excepciones={}, debug={} B",
+        header.major,
+        header.minor,
+        header.features,
+        module.entry_fn(),
+        module.functions().len(),
+        module.atoms().len(),
+        module.constants().len(),
+        module.code().len(),
+        module.exceptions().len(),
+        module.debug().len(),
+    );
     print!("{}", disassemble(&module));
+    Ok(())
+}
+
+fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    if sorted.len() == 1 {
+        return sorted[0];
+    }
+    let idx = ((sorted.len() - 1) as f64 * p).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+fn summarize_samples(raw_ms: Vec<f64>, heap: HeapStats) -> BenchStats {
+    let mut sorted = raw_ms.clone();
+    sorted.sort_by(f64::total_cmp);
+    let n = raw_ms.len() as f64;
+    let mean = raw_ms.iter().sum::<f64>() / n;
+    let var = if raw_ms.len() > 1 {
+        raw_ms.iter().map(|x| (x - mean) * (x - mean)).sum::<f64>() / (n - 1.0)
+    } else {
+        0.0
+    };
+    let median_ms = if sorted.len() % 2 == 1 {
+        sorted[sorted.len() / 2]
+    } else {
+        let mid = sorted.len() / 2;
+        (sorted[mid - 1] + sorted[mid]) * 0.5
+    };
+    BenchStats {
+        median_ms,
+        stdev_ms: var.sqrt(),
+        p95_ms: percentile_sorted(&sorted, 0.95),
+        p99_ms: percentile_sorted(&sorted, 0.99),
+        min_ms: sorted.first().copied().unwrap_or(0.0),
+        max_ms: sorted.last().copied().unwrap_or(0.0),
+        raw_ms,
+        heap,
+    }
+}
+
+fn run_single_sample(
+    engine: &Engine,
+    source: Option<&str>,
+    nbc_bytes: Option<&[u8]>,
+) -> Result<(f64, HeapStats), String> {
+    let mut ctx = engine.create_context().map_err(format_error)?;
+    Engine::register_native(
+        &mut ctx,
+        "print",
+        1,
+        Engine::make_host_callback(|_ctx, _this, _args| Ok(Value::UNDEFINED)),
+    )
+    .map_err(format_error)?;
+
+    let start = Instant::now();
+    if let Some(src) = source {
+        let _ = engine.eval_in(&mut ctx, src).map_err(format_error)?;
+    } else if let Some(bytes) = nbc_bytes {
+        let module = engine.load_nbc(bytes).map_err(format_error)?;
+        let _ = engine.run_module(&mut ctx, module).map_err(format_error)?;
+    }
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+    Ok((elapsed_ms, ctx.heap_stats()))
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn format_bench_json(
+    path: &Path,
+    runs: usize,
+    warmup: usize,
+    nbc_debug_bytes: Option<usize>,
+    nbc_compact_bytes: Option<usize>,
+    source_stats: Option<&BenchStats>,
+    bytecode_stats: Option<&BenchStats>,
+) -> String {
+    let format_mode = |name: &str, st: &BenchStats| -> String {
+        let samples = st
+            .raw_ms
+            .iter()
+            .map(|v| format!("{v:.4}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            concat!(
+                "    \"{name}\": {{\n",
+                "      \"median_ms\": {median:.4},\n",
+                "      \"stdev_ms\": {stdev:.4},\n",
+                "      \"p95_ms\": {p95:.4},\n",
+                "      \"p99_ms\": {p99:.4},\n",
+                "      \"min_ms\": {min:.4},\n",
+                "      \"max_ms\": {max:.4},\n",
+                "      \"samples_ms\": [{samples}],\n",
+                "      \"heap\": {{\n",
+                "        \"allocated_bytes\": {alloc},\n",
+                "        \"peak_bytes\": {peak},\n",
+                "        \"live_objects\": {objs},\n",
+                "        \"live_strings\": {strs},\n",
+                "        \"collections\": {cols},\n",
+                "        \"bytes_reclaimed\": {recl}\n",
+                "      }}\n",
+                "    }}"
+            ),
+            name = name,
+            median = st.median_ms,
+            stdev = st.stdev_ms,
+            p95 = st.p95_ms,
+            p99 = st.p99_ms,
+            min = st.min_ms,
+            max = st.max_ms,
+            samples = samples,
+            alloc = st.heap.allocated_bytes,
+            peak = st.heap.peak_bytes,
+            objs = st.heap.live_objects,
+            strs = st.heap.live_strings,
+            cols = st.heap.collections,
+            recl = st.heap.bytes_reclaimed,
+        )
+    };
+    let mut modes = Vec::new();
+    if let Some(st) = source_stats {
+        modes.push(format_mode("source", st));
+    }
+    if let Some(st) = bytecode_stats {
+        modes.push(format_mode("bytecode", st));
+    }
+    let dbg_json = nbc_debug_bytes
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| "null".into());
+    let cmp_json = nbc_compact_bytes
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| "null".into());
+    format!(
+        concat!(
+            "{{\n",
+            "  \"version\": \"{ver}\",\n",
+            "  \"file\": \"{file}\",\n",
+            "  \"runs\": {runs},\n",
+            "  \"warmup\": {warmup},\n",
+            "  \"nbc_bytes_with_debug\": {dbg},\n",
+            "  \"nbc_bytes_stripped\": {cmp},\n",
+            "  \"modes\": {{\n{modes}\n  }}\n",
+            "}}\n"
+        ),
+        ver = env!("CARGO_PKG_VERSION"),
+        file = json_escape(&path.to_string_lossy()),
+        runs = runs,
+        warmup = warmup,
+        dbg = dbg_json,
+        cmp = cmp_json,
+        modes = modes.join(",\n"),
+    )
+}
+
+fn benchmark_file(
+    path: PathBuf,
+    runs: usize,
+    warmup: usize,
+    requested_mode: BenchMode,
+    budget: usize,
+    heap_limit: Option<usize>,
+    json_out: Option<PathBuf>,
+) -> Result<(), String> {
+    let bytes = fs::read(&path).map_err(|e| format!("{path:?}: {e}"))?;
+    let engine = build_engine(budget, heap_limit, None);
+    let input_is_nbc = is_nbc_input(&path, &bytes);
+    let mode = if input_is_nbc {
+        BenchMode::Bytecode
+    } else {
+        requested_mode
+    };
+
+    let (source_opt, nbc_with_debug, nbc_compact) = if input_is_nbc {
+        (None, Some(bytes.clone()), None)
+    } else {
+        let src = String::from_utf8(bytes).map_err(|e| format!("{path:?}: UTF-8 inválido: {e}"))?;
+        let dbg = engine.compile_to_nbc(&src).map_err(format_error)?;
+        let cmp = engine.compile_to_nbc_compact(&src).map_err(format_error)?;
+        (Some(src), Some(dbg), Some(cmp))
+    };
+
+    let mut source_stats = None;
+    let mut bytecode_stats = None;
+
+    if matches!(mode, BenchMode::Source | BenchMode::Both)
+        && let Some(src) = source_opt.as_deref()
+    {
+        for _ in 0..warmup {
+            let _ = run_single_sample(&engine, Some(src), None)?;
+        }
+        let mut samples = Vec::with_capacity(runs);
+        let mut last_heap = HeapStats::default();
+        for _ in 0..runs {
+            let (ms, heap) = run_single_sample(&engine, Some(src), None)?;
+            samples.push(ms);
+            last_heap = heap;
+        }
+        let stats = summarize_samples(samples, last_heap);
+        println!(
+            "source   | mediana={:.3} ms  stdev={:.3} ms  p95={:.3} ms  p99={:.3} ms  min={:.3} ms  max={:.3} ms  peak_heap={} B  gc={}",
+            stats.median_ms,
+            stats.stdev_ms,
+            stats.p95_ms,
+            stats.p99_ms,
+            stats.min_ms,
+            stats.max_ms,
+            stats.heap.peak_bytes,
+            stats.heap.collections,
+        );
+        source_stats = Some(stats);
+    }
+
+    if matches!(mode, BenchMode::Bytecode | BenchMode::Both)
+        && let Some(nbc) = nbc_with_debug.as_deref()
+    {
+        for _ in 0..warmup {
+            let _ = run_single_sample(&engine, None, Some(nbc))?;
+        }
+        let mut samples = Vec::with_capacity(runs);
+        let mut last_heap = HeapStats::default();
+        for _ in 0..runs {
+            let (ms, heap) = run_single_sample(&engine, None, Some(nbc))?;
+            samples.push(ms);
+            last_heap = heap;
+        }
+        let stats = summarize_samples(samples, last_heap);
+        println!(
+            "bytecode | mediana={:.3} ms  stdev={:.3} ms  p95={:.3} ms  p99={:.3} ms  min={:.3} ms  max={:.3} ms  peak_heap={} B  gc={}",
+            stats.median_ms,
+            stats.stdev_ms,
+            stats.p95_ms,
+            stats.p99_ms,
+            stats.min_ms,
+            stats.max_ms,
+            stats.heap.peak_bytes,
+            stats.heap.collections,
+        );
+        bytecode_stats = Some(stats);
+    }
+
+    if let (Some(dbg), Some(cmp)) = (nbc_with_debug.as_ref(), nbc_compact.as_ref()) {
+        println!(
+            "nbc      | con_debug={} B  sin_debug={} B",
+            dbg.len(),
+            cmp.len()
+        );
+    } else if let Some(nbc) = nbc_with_debug.as_ref() {
+        println!("nbc      | tamaño={} B", nbc.len());
+    }
+
+    if let Some(out_path) = json_out {
+        let json = format_bench_json(
+            &path,
+            runs,
+            warmup,
+            nbc_with_debug.as_ref().map(Vec::len),
+            nbc_compact.as_ref().map(Vec::len),
+            source_stats.as_ref(),
+            bytecode_stats.as_ref(),
+        );
+        fs::write(&out_path, json).map_err(|e| format!("{out_path:?}: {e}"))?;
+    }
     Ok(())
 }
 
 fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().skip(1).collect();
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    match refs.as_slice() {
-        ["--help"] => println!("{USAGE}"),
-        ["--version"] => println!("negu {}", env!("CARGO_PKG_VERSION")),
-        ["run", path] => run_file(PathBuf::from(path))?,
-        ["build", path, "--target", "bytecode"] => build_bytecode(PathBuf::from(path), None)?,
-        ["build", path, "--target", "bytecode", "-o", out] => {
-            build_bytecode(PathBuf::from(path), Some(PathBuf::from(out)))?
-        }
-        ["inspect", path] => inspect_nbc(PathBuf::from(path))?,
-        _ => return Err(USAGE.into()),
+    match parse_args(&args)? {
+        CliCmd::Help => println!("{USAGE}"),
+        CliCmd::Version => println!("negu {}", env!("CARGO_PKG_VERSION")),
+        CliCmd::Run {
+            path,
+            heap_limit,
+            stack_limit,
+            budget,
+        } => run_file(path, heap_limit, stack_limit, budget)?,
+        CliCmd::Build {
+            input,
+            target,
+            output,
+            strip_debug,
+        } => build_bytecode(input, target, output, strip_debug)?,
+        CliCmd::Inspect { path } => inspect_nbc(path)?,
+        CliCmd::Benchmark {
+            path,
+            runs,
+            warmup,
+            mode,
+            budget,
+            heap_limit,
+            json_out,
+        } => benchmark_file(path, runs, warmup, mode, budget, heap_limit, json_out)?,
     }
     Ok(())
 }
@@ -160,5 +751,105 @@ mod tests {
         assert_eq!(format_number(f64::INFINITY), "Infinity");
         assert_eq!(format_number(f64::NEG_INFINITY), "-Infinity");
         assert_eq!(format_number(f64::NAN), "NaN");
+    }
+
+    #[test]
+    fn parses_byte_sizes_and_cli_flags() {
+        assert_eq!(parse_size_bytes("512").unwrap(), 512);
+        assert_eq!(parse_size_bytes("64K").unwrap(), 64 * 1024);
+        assert_eq!(parse_size_bytes("16m").unwrap(), 16 * 1024 * 1024);
+        assert!(parse_size_bytes("0x10").is_err());
+
+        let cmd = parse_args(&[
+            "run".into(),
+            "a.js".into(),
+            "--heap-limit".into(),
+            "32M".into(),
+            "--stack-limit".into(),
+            "256".into(),
+            "--budget".into(),
+            "1000".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            cmd,
+            CliCmd::Run {
+                path: PathBuf::from("a.js"),
+                heap_limit: Some(32 * 1024 * 1024),
+                stack_limit: Some(256),
+                budget: 1000,
+            }
+        );
+
+        let build = parse_args(&[
+            "build".into(),
+            "a.js".into(),
+            "--target".into(),
+            "bytecode".into(),
+            "--strip-debug".into(),
+            "-o".into(),
+            "a.nbc".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            build,
+            CliCmd::Build {
+                input: PathBuf::from("a.js"),
+                target: "bytecode".into(),
+                output: Some(PathBuf::from("a.nbc")),
+                strip_debug: true,
+            }
+        );
+
+        let bench = parse_args(&[
+            "benchmark".into(),
+            "a.js".into(),
+            "--runs".into(),
+            "7".into(),
+            "--warmup".into(),
+            "0".into(),
+            "--mode".into(),
+            "bytecode".into(),
+            "--json".into(),
+            "out.json".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            bench,
+            CliCmd::Benchmark {
+                path: PathBuf::from("a.js"),
+                runs: 7,
+                warmup: 0,
+                mode: BenchMode::Bytecode,
+                budget: DEFAULT_BUDGET,
+                heap_limit: None,
+                json_out: Some(PathBuf::from("out.json")),
+            }
+        );
+    }
+
+    #[test]
+    fn computes_benchmark_stats_and_valid_json() {
+        let stats = summarize_samples(vec![10.0, 20.0, 30.0, 40.0, 50.0], HeapStats::default());
+        assert_eq!(stats.median_ms, 30.0);
+        assert_eq!(stats.min_ms, 10.0);
+        assert_eq!(stats.max_ms, 50.0);
+        assert!((stats.stdev_ms - 15.8113).abs() < 0.01);
+        assert_eq!(stats.p95_ms, 50.0);
+        assert_eq!(stats.p99_ms, 50.0);
+
+        let json = format_bench_json(
+            &PathBuf::from("dir/\"test\".js"),
+            5,
+            1,
+            Some(120),
+            Some(80),
+            Some(&stats),
+            None,
+        );
+        assert!(json.contains("\"file\": \"dir/\\\"test\\\".js\""));
+        assert!(json.contains("\"nbc_bytes_with_debug\": 120"));
+        assert!(json.contains("\"nbc_bytes_stripped\": 80"));
+        assert!(json.contains("\"median_ms\": 30.0000"));
     }
 }
