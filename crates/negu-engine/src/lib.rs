@@ -18,7 +18,7 @@ pub use negu_bytecode::{
 pub use negu_gc::{GcCycleStats, HeapConfig, HeapDiagnostics, HeapStats};
 pub use negu_runtime::Value;
 #[cfg(feature = "debug")]
-pub use negu_vm::debug::DebugFrame;
+pub use negu_vm::debug::{DebugFrame, DebugLocalInfo, OriginalLocation, SourceMap};
 pub use negu_vm::{
     DEFAULT_IC_BUDGET_BYTES, ExecutionTier, HostCallback, InterruptHandle, Job, Observer,
     VmContext, VmError,
@@ -161,7 +161,150 @@ pub struct Engine {
     ic_budget_bytes: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Profile {
+    Nano,
+    Core,
+    Full,
+    Performance,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProfileSpec {
+    pub profile: Profile,
+    pub name: &'static str,
+    pub status: &'static str,
+    pub default_tier: ExecutionTier,
+    pub supports_t1: bool,
+    pub supports_modern_stdlib: bool,
+    pub supports_compiler_eval: bool,
+    pub supports_modules: bool,
+    pub supports_debug_hook: bool,
+    pub supports_source_maps: bool,
+    pub supports_fixed_heap: bool,
+    pub supports_jit: bool,
+    pub ecmascript_scope: &'static str,
+}
+impl Profile {
+    pub const fn all() -> [Self; 4] {
+        [Self::Nano, Self::Core, Self::Full, Self::Performance]
+    }
+    pub const fn spec(self) -> &'static ProfileSpec {
+        match self {
+            Self::Nano => &ProfileSpec {
+                profile: Self::Nano,
+                name: "Nano",
+                status: "consolidado",
+                ecmascript_scope: "ES5 esencial + bytecode .nbc externo (sin RegExp/BigInt/Promise/Map/Set/Proxy/módulos/eval)",
+                default_tier: ExecutionTier::T0,
+                supports_t1: false,
+                supports_modern_stdlib: false,
+                supports_compiler_eval: false,
+                supports_modules: false,
+                supports_debug_hook: false,
+                supports_source_maps: false,
+                supports_fixed_heap: true,
+                supports_jit: false,
+            },
+            Self::Core => &ProfileSpec {
+                profile: Self::Core,
+                name: "Core",
+                status: "estable",
+                ecmascript_scope: "ECMAScript Core + Capa 2 moderna + módulos ES + T0/T1",
+                default_tier: ExecutionTier::T1,
+                supports_t1: true,
+                supports_modern_stdlib: true,
+                supports_compiler_eval: true,
+                supports_modules: true,
+                supports_debug_hook: false,
+                supports_source_maps: false,
+                supports_fixed_heap: false,
+                supports_jit: false,
+            },
+            Self::Full => &ProfileSpec {
+                profile: Self::Full,
+                name: "Full",
+                status: "consolidado",
+                ecmascript_scope: "Core + inspección síncrona, locales por nombre y Source Map v3",
+                default_tier: ExecutionTier::T1,
+                supports_t1: true,
+                supports_modern_stdlib: true,
+                supports_compiler_eval: true,
+                supports_modules: true,
+                supports_debug_hook: true,
+                supports_source_maps: true,
+                supports_fixed_heap: false,
+                supports_jit: false,
+            },
+            Self::Performance => &ProfileSpec {
+                profile: Self::Performance,
+                name: "Performance",
+                status: "reservado-fase-7",
+                ecmascript_scope: "Reservado Fase 7+ (Baseline JIT T2, stack maps y safepoints)",
+                default_tier: ExecutionTier::T1,
+                supports_t1: true,
+                supports_modern_stdlib: true,
+                supports_compiler_eval: true,
+                supports_modules: true,
+                supports_debug_hook: false,
+                supports_source_maps: false,
+                supports_fixed_heap: false,
+                supports_jit: false,
+            },
+        }
+    }
+}
 impl Engine {
+    #[cfg(all(feature = "debug", feature = "compiler"))]
+    pub fn compile_to_nbc_with_locals(
+        &self,
+        source: &str,
+    ) -> Result<(Vec<u8>, DebugLocalInfo), Error> {
+        let (bytes, fn_locals) =
+            negu_compiler::compile_to_nbc_with_locals(source, CompileOptions { emit_debug: true })
+                .map_err(|e| Error::SyntaxError(e.to_string()))?;
+        Ok((bytes, DebugLocalInfo { fn_locals }))
+    }
+    #[cfg(feature = "debug")]
+    pub fn load_module_with_debug(
+        &self,
+        ctx: &mut VmContext,
+        module: Arc<VerifiedModule>,
+        source_map: Option<SourceMap>,
+        locals: Option<DebugLocalInfo>,
+    ) -> Result<u32, Error> {
+        let id = ctx.load_module(module)?;
+        if let Some(map) = source_map {
+            ctx.attach_source_map(id, map)
+        }
+        if let Some(info) = locals {
+            ctx.attach_debug_locals(id, info)
+        }
+        Ok(id)
+    }
+    #[cfg(all(feature = "debug", feature = "compiler"))]
+    pub fn eval_in_with_debug(
+        &self,
+        ctx: &mut VmContext,
+        source: &str,
+        map: Option<SourceMap>,
+    ) -> Result<Value, Error> {
+        let (bytes, locals) = self.compile_to_nbc_with_locals(source)?;
+        let id = self.load_module_with_debug(ctx, self.load_nbc(&bytes)?, map, Some(locals))?;
+        negu_vm::execute_loaded(ctx, id, self.instruction_budget).map_err(Error::from)
+    }
+
+    pub const fn profile(&self) -> Profile {
+        if cfg!(feature = "full") {
+            Profile::Full
+        } else {
+            Profile::Core
+        }
+    }
+    pub const fn profile_spec(&self) -> &'static ProfileSpec {
+        self.profile().spec()
+    }
+
     pub fn new(instruction_budget: usize) -> Self {
         EngineBuilder::default()
             .instruction_budget(instruction_budget)
@@ -308,7 +451,7 @@ impl Engine {
         loader: &mut dyn ModuleLoader,
         visiting: &mut alloc::collections::BTreeSet<String>,
     ) -> Result<Value, Error> {
-        if ctx.module_cache.contains_key(resolved_id) || visiting.contains(resolved_id) {
+        if ctx.has_cached_module(resolved_id) || visiting.contains(resolved_id) {
             return Ok(Value::UNDEFINED);
         }
         visiting.insert(String::from(resolved_id));
@@ -332,8 +475,8 @@ impl Engine {
             .collect::<Result<Vec<_>, Error>>()?;
         for (spec, dep_id) in deps {
             let _ = self.load_and_exec_module(ctx, &dep_id, loader, visiting)?;
-            if let Some(&dep_mod_id) = ctx.module_cache.get(&dep_id) {
-                ctx.module_cache.insert(spec, dep_mod_id);
+            if let Some(dep_mod_id) = ctx.cached_module_id(&dep_id) {
+                ctx.cache_module(spec, dep_mod_id);
             }
         }
         visiting.remove(resolved_id);
@@ -407,6 +550,32 @@ pub struct Nano {
 
 #[cfg(feature = "nano")]
 impl Nano {
+    pub const fn profile() -> Profile {
+        Profile::Nano
+    }
+    pub const fn profile_spec() -> &'static ProfileSpec {
+        Self::profile().spec()
+    }
+    #[cfg(feature = "fixed-handles")]
+    pub fn with_fixed_budget(
+        budget: usize,
+        config: HeapConfig,
+        objects: usize,
+        strings: usize,
+        shapes: usize,
+    ) -> Result<Self, Error> {
+        let heap = negu_gc::Heap::with_fixed_budget(config, objects, strings, shapes)
+            .map_err(VmError::from)?;
+        Ok(Self {
+            ctx: VmContext::nano_with_heap(heap)?,
+            budget,
+        })
+    }
+    #[cfg(feature = "fixed-handles")]
+    pub fn fixed_storage_bytes(&self) -> usize {
+        self.ctx.heap.fixed_storage_bytes()
+    }
+
     pub fn new(budget: usize, heap: HeapConfig) -> Result<Self, Error> {
         Ok(Self {
             ctx: VmContext::nano(heap)?,
@@ -547,7 +716,7 @@ mod tests {
         let code = alloc::vec![op::LOAD_GLOBAL, 0, 0, op::LD_UNDEF, op::STA, 0, op::RET];
         let _ = code;
         let ctx = Engine::new(1000).create_context().unwrap();
-        assert!(ctx.eval_compiler.is_none());
+        assert!(!ctx.has_eval_compiler());
     }
 
     #[cfg(feature = "compiler")]

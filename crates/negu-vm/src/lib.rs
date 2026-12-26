@@ -15,6 +15,8 @@ pub mod context;
 pub mod debug;
 pub mod frame;
 pub mod ops;
+#[cfg(feature = "debug")]
+mod source_map;
 mod stdlib1;
 mod stdlib2;
 pub mod tier1;
@@ -119,12 +121,32 @@ fn execute_module_inner<const NANO: bool>(
     if ctx.interrupt.is_interrupted() {
         return Err(VmError::Interrupted);
     }
-    let effective_budget = ctx.active_budget.map_or(budget, |b| b.min(budget));
+
     let mod_id = ctx.load_module_for::<NANO>(module)?;
     if let Some(key) = cache_key {
-        ctx.module_cache.insert(key, mod_id);
+        ctx.cache_module(key, mod_id);
     }
-    let entry_fn = ctx.modules[mod_id as usize].module.entry_fn();
+    run_loaded::<NANO>(ctx, mod_id, budget)
+}
+#[cfg(feature = "debug")]
+pub fn execute_loaded(ctx: &mut VmContext, mod_id: u32, budget: usize) -> Result<Value, VmError> {
+    if ctx.interrupt.is_interrupted() {
+        return Err(VmError::Interrupted);
+    }
+    run_loaded::<false>(ctx, mod_id, budget)
+}
+fn run_loaded<const NANO: bool>(
+    ctx: &mut VmContext,
+    mod_id: u32,
+    budget: usize,
+) -> Result<Value, VmError> {
+    let effective_budget = ctx.active_budget.map_or(budget, |b| b.min(budget));
+    let entry_fn = ctx
+        .modules
+        .get(mod_id as usize)
+        .ok_or(VmError::InvalidBytecode)?
+        .module
+        .entry_fn();
     let frame_size =
         ctx.modules[mod_id as usize].module.functions()[entry_fn as usize].frame_size as usize;
     let this_val = Value::from_object(ctx.intrinsics.global_obj);
@@ -2754,6 +2776,14 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             #[cfg(feature = "debug")]
             if let Some(hook) = self.ctx.debug_hook.as_mut() {
                 let frame = debug::DebugFrame {
+                    heap: &self.ctx.heap,
+                    source_map: self.ctx.source_maps.get(&mod_id),
+                    locals_info: self
+                        .ctx
+                        .debug_locals
+                        .get(&mod_id)
+                        .and_then(|l| l.fn_locals.get(fn_idx as usize))
+                        .map(Vec::as_slice),
                     module_id: mod_id,
                     function: fn_idx,
                     pc,

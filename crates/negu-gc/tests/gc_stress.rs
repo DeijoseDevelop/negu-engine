@@ -236,7 +236,37 @@ fn weak_map_ephemeron_chain_propagates_to_fixed_point() {
 fn object_kind_stays_compact_and_reports_heap_object_size() {
     let kind_size = core::mem::size_of::<ObjectKind>();
     let obj_size = core::mem::size_of::<negu_gc::HeapObject>();
-    assert!(kind_size <= 24, "ObjectKind creció a {kind_size} B");
+    assert!(kind_size <= 16, "ObjectKind creció a {kind_size} B");
     assert!(obj_size <= 96, "HeapObject creció a {obj_size} B");
     println!("sizeof(ObjectKind)={kind_size} sizeof(HeapObject)={obj_size}");
+}
+
+#[cfg(feature = "fixed-handles")]
+#[test]
+fn shape_limit_is_atomic_and_cached_transitions_remain_available() {
+    let mut heap = Heap::with_fixed_budget(HeapConfig::default(), 8, 8, 2).unwrap();
+    let roots = RootStack::new();
+    let a = heap.alloc_ordinary(None, &roots).unwrap();
+    let b = heap.alloc_ordinary(None, &roots).unwrap();
+    let key = AtomId(22);
+    heap.set_property(a, key, Value::TRUE, &roots).unwrap();
+    heap.set_property(b, key, Value::FALSE, &roots).unwrap();
+    let before = heap.stats().allocated_bytes;
+    assert_eq!(
+        heap.alloc_ordinary(Some(a), &roots),
+        Err(GcError::OutOfMemory)
+    );
+    assert_eq!(heap.set_prototype(b, Some(a)), Err(GcError::OutOfMemory));
+    assert!(!heap.get_object(a).unwrap().is_proto);
+    assert_eq!(heap.delete_property(a, key), Err(GcError::OutOfMemory));
+    assert_eq!(heap.freeze(a), Err(GcError::OutOfMemory));
+    assert_eq!(heap.seal(a), Err(GcError::OutOfMemory));
+    assert!(heap.get_object(a).unwrap().extensible);
+    assert!(
+        heap.get_own_property(a, key)
+            .unwrap()
+            .unwrap()
+            .same_value(Value::TRUE)
+    );
+    assert_eq!(heap.stats().allocated_bytes, before);
 }

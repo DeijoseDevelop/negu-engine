@@ -1,14 +1,14 @@
 # Perfiles de Negu antes de la Fase 7
 
-Esta primera entrega permite ejecutar el mismo bytecode en tres configuraciones.
+Negu permite ejecutar el mismo bytecode en tres configuraciones.
 El perfil semántico, el nivel de ejecución, la presencia del compilador y las
 opciones de optimización de Cargo son decisiones distintas.
 
 | Producto | Construcción | Estado |
 |---|---|---|
-| Nano | `cargo build --release -p negu-engine --no-default-features --features nano --example nano` | Experimental. El host abre un archivo y ofrece `print`. El núcleo usa T0 y la biblioteca esencial. |
+| Nano | `cargo build --release -p negu-engine --no-default-features --features nano --example nano` | Consolidado. El host abre un archivo y ofrece `print`. El núcleo usa T0 y la biblioteca esencial. |
 | Core | `cargo build --release -p negu-cli` | Predeterminado, T0/T1. La biblioteca admite `--no-default-features` para retirar el compilador. |
-| Full | `cargo build --release -p negu-cli --features full --target-dir target/lab-full` | Preliminar. Añade inspección síncrona por instrucción mediante la API Rust. |
+| Full | `cargo build --release -p negu-cli --features full --target-dir target/lab-full` | Consolidado. Añade inspección síncrona por instrucción mediante la API Rust. |
 | Performance | Investigación | Pendiente de Fase 7. No hay JIT ni una opción que lo simule. |
 
 ## Flujo de Nano
@@ -31,7 +31,7 @@ y consume parte del límite por instancia.
 La feature aditiva `nano` expone el constructor. Usar `Engine::new` sigue
 creando Core. Para comprobar que el compilador está ausente se construye el
 ejemplo en una invocación aislada de Cargo. T0 se inicializa sin caché.
-El ejecutable aislado omite el despacho T1 y moderno (ADR-0041). El contexto y el heap conservan estructuras compartidas.
+El ejecutable aislado omite el despacho T1 y moderno (ADR-0041). El contexto omite el estado moderno de símbolos, módulos y eval.
 Los prototipos modernos se omiten en Nano (ADR-0040). El límite de heap actual permite
 OOM controlado. Un buffer fijo requiere trabajo adicional.
 
@@ -62,8 +62,11 @@ ctx.set_debug_hook(|frame| {
 El host puede detenerse dentro del callback para inspeccionar los registros y
 el acumulador. Al retornar `Continue` se ejecuta la instrucción. `Break` termina
 la ejecución con `Interrupted` y no deja una continuación reanudable. Las
-posiciones proceden de DEBUG y son opcionales. Falta la composición con
-mapas de fuentes externos y la inspección por nombre de variable.
+posiciones proceden de DEBUG y son opcionales. Con `eval_in_with_debug(&mut ctx, source, Some(SourceMap::parse(json)?))`
+se pueden consultar `original_location()`, `locals()` y `local_by_name("x")`.
+Las líneas y columnas empiezan en uno. Los nombres pertenecen a la función,
+sin información de vigencia por bloque. Para imágenes externas, adjuntar
+el mapa y `DebugLocalInfo` al cargar con `load_module_with_debug`.
 `clear_debug_hook` retira el callback. `intl` y `aot-hooks` son independientes.
 
 ## Validación y medición
@@ -92,7 +95,7 @@ diferentes. Sus tamaños no miden el coste marginal de la biblioteca.
    memoria fija. Comprobar ABI y paquetes independientes.
 3. Perfilar llamadas, registros e IC. Aceptar cambios sólo con paridad T0,
    límites exactos y resultados repetibles. Clasificar Test262 por causa y
-   característica. Completar depuración y correspondencia con fuentes.
+   característica. Validar ámbitos léxicos por PC.
 4. Medir el runtime AOT reducido y alternativas de compactación preservando
    fallback, trazado de raíces y carga zero-copy. Registrar también descartes.
 5. Para Performance, fijar el contrato de transición con módulo, función,
@@ -115,3 +118,20 @@ Al agotarse una tabla, Nano devuelve `Error::OutOfMemory`. Entre ejecuciones
 se puede llamar a `collect_garbage()` tras consumir los valores devueltos al
 host. El GC puede invalidar esos valores. Las constantes de módulos cargados
 siguen vivas. Reintentar un programa puede repetir efectos ya ejecutados.
+
+## Contrato público y presupuesto
+
+`negu --profiles` enumera los cuatro contratos de `Profile::all()` y marca el
+perfil activo. `Engine::profile_spec()` describe Core o Full según la compilación.
+`Nano::profile_spec()` describe el constructor T0 independiente. Las capacidades
+opcionales requieren las features correspondientes. Performance está reservado
+para la fase 7 y aún carece de backend JIT.
+
+Con `fixed-handles`, `Nano::with_fixed_budget(10000, Default::default(), 512, 512, 1024)`
+limita objetos, cadenas y shapes, incluyendo el arranque. `fixed_storage_bytes()`
+cuenta las capacidades de las tablas y buffers de marcado. Los contenidos
+indirectos siguen siendo dinámicos. Véase [ADR-0054](adr/0054-consolidacion-y-formalizacion-de-perfiles.md).
+
+El comando `target/release/negu-test262 run --profile nano` excluye módulos,
+pruebas asíncronas, features modernas explícitas y bytecode con requisitos
+modernos. Core es el valor por defecto. Los denominadores difieren.

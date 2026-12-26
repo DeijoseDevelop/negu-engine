@@ -1290,12 +1290,16 @@ impl<const NANO: bool> Runner<'_, NANO> {
             }
             native::SYMBOL_FOR => {
                 let key = ops::to_string_lossy(&self.ctx.heap, arg0);
-                let sym = if let Some(&existing) = self.ctx.symbol_registry.get(&key) {
+                let sym = if let Some(&existing) = self.ctx.modern_mut()?.symbol_registry.get(&key)
+                {
                     existing
                 } else {
                     let s = self.ctx.alloc_symbol(Some(key.clone()));
-                    self.ctx.symbol_registry.insert(key.clone(), s);
-                    self.ctx.symbol_reverse.insert(s, key);
+                    self.ctx
+                        .modern_mut()?
+                        .symbol_registry
+                        .insert(key.clone(), s);
+                    self.ctx.modern_mut()?.symbol_reverse.insert(s, key);
                     s
                 };
                 Ok(Value::from_symbol(sym))
@@ -1311,7 +1315,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
                         .map(|_| Value::UNDEFINED),
                     );
                 };
-                match self.ctx.symbol_reverse.get(&sym).cloned() {
+                match self.ctx.modern_mut()?.symbol_reverse.get(&sym).cloned() {
                     Some(k) => self
                         .ctx
                         .heap
@@ -3238,7 +3242,13 @@ impl<const NANO: bool> Runner<'_, NANO> {
     }
 
     fn eval_source(&mut self, source: &str, stop_depth: usize) -> Result<Value, VmError> {
-        let Some(compiler) = self.ctx.eval_compiler.clone() else {
+        let Some(compiler) = self
+            .ctx
+            .modern_mut()
+            .ok_or(VmError::InvalidBytecode)?
+            .eval_compiler
+            .clone()
+        else {
             self.throw_new_error(
                 JsErrorKind::TypeError,
                 "compilador deshabilitado",

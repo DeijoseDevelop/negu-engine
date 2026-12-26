@@ -77,6 +77,7 @@ struct FnBuilder {
     is_arrow: bool,
     var_scope_base: usize,
     captured: BTreeSet<String>,
+    local_debug_names: Option<Vec<(String, u16)>>,
     scopes: Vec<Scope>,
     upvalues: Vec<UpvalueDesc>,
     upvalue_map: BTreeMap<String, (u16, bool)>,
@@ -113,6 +114,7 @@ impl FnBuilder {
             is_arrow: (flags & fn_flags::ARROW) != 0,
             var_scope_base: 0,
             captured,
+            local_debug_names: None,
             scopes: vec![Scope {
                 bindings: BTreeMap::new(),
                 tdz: BTreeSet::new(),
@@ -170,9 +172,21 @@ impl FnBuilder {
         });
     }
 
+    fn record_names(names: &mut Vec<(String, u16)>, scope: Scope) {
+        for (name, binding) in scope.bindings {
+            if !name.starts_with('\0')
+                && let Binding::Local(r) | Binding::Cell(r) = binding
+            {
+                names.push((name, r))
+            }
+        }
+    }
     fn pop_scope(&mut self) {
-        if self.scopes.len() > 1 {
-            self.scopes.pop();
+        if self.scopes.len() > 1
+            && let Some(scope) = self.scopes.pop()
+            && let Some(names) = self.local_debug_names.as_mut()
+        {
+            Self::record_names(names, scope)
         }
     }
 
@@ -412,7 +426,7 @@ pub fn compile_script_to_nbc(
     analysis: ScopeAnalysis,
     opts: CompileOptions,
 ) -> Result<Vec<u8>, CompileError> {
-    compile_inner(source, script, analysis, opts, false)
+    compile_inner(source, script, analysis, opts, false, None)
 }
 
 pub fn compile_module_to_nbc(
@@ -421,7 +435,7 @@ pub fn compile_module_to_nbc(
     analysis: ScopeAnalysis,
     opts: CompileOptions,
 ) -> Result<Vec<u8>, CompileError> {
-    compile_inner(source, script, analysis, opts, true)
+    compile_inner(source, script, analysis, opts, true, None)
 }
 
 fn collect_module_meta(
@@ -507,12 +521,13 @@ fn collect_module_meta(
     }
 }
 
-fn compile_inner(
+pub(crate) fn compile_inner(
     source: &str,
     script: &Script,
     analysis: ScopeAnalysis,
     opts: CompileOptions,
     is_module: bool,
+    mut locals: Option<&mut crate::LocalNames>,
 ) -> Result<Vec<u8>, CompileError> {
     let lines = LineIndex::new(source);
     let mut exported_locals: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -551,6 +566,7 @@ fn compile_inner(
         root_cap,
     ));
 
+    compiler.fns[0].local_debug_names = locals.is_some().then(Vec::new);
     let res_reg = compiler.fns[0].alloc_reg()?;
     compiler.fns[0].script_result_reg = Some(res_reg);
     compiler.fns[0].emit_op(op::LD_UNDEF);
@@ -586,6 +602,14 @@ fn compile_inner(
     let mut functions = Vec::with_capacity(compiler.fns.len());
 
     for (fn_idx, fb) in compiler.fns.into_iter().enumerate() {
+        if let Some(out) = locals.as_mut()
+            && let Some(mut names) = fb.local_debug_names
+        {
+            for scope in fb.scopes {
+                FnBuilder::record_names(&mut names, scope)
+            }
+            out.push(names);
+        }
         let code_offset = code.len() as u32;
         let code_len = fb.code.len() as u32;
         code.extend_from_slice(&fb.code);
@@ -1100,6 +1124,8 @@ impl Compiler {
             flags & fn_flags::STRICT != 0,
             fn_analysis.captured,
         ));
+        self.fns[child_idx].local_debug_names =
+            self.fns[0].local_debug_names.is_some().then(Vec::new);
 
         let build_res = (|| -> Result<(), CompileError> {
             if !func.is_arrow && fn_analysis.captures_this {

@@ -109,16 +109,14 @@ opcional aislado `backends/negu-aot/` únicamente en
 `crates/negu-aot-rt/src/abi.rs`), medición de RSS vía `rss-run` (incluyendo
 estudio multi-instancia en `ADR-0018`, comparativa AOT en `ADR-0034` y
 re-medición `20261226T142608Z` en `ADR-0051` y ampliación `20261226T145700Z` en `ADR-0052`), y decisiones
-`ADR-0001`..`ADR-0053`.
+`ADR-0001`..`ADR-0054`.
 
-Consolidación en curso ([perfiles](docs/perfiles.md)). Core es el perfil
-predeterminado. Nano experimental utiliza T0 sin IC y omite las raíces de capa 2.
-Full añade un callback de depuración. El runtime nativo activa `aot-hooks`
-de forma explícita. El laboratorio admite `negu-nano`, `negu` y `negu-full`.
-El despacho especializado de Nano omite las IC y las rutas modernas.
-La feature opcional `fixed-handles` preasigna las tablas de objetos y cadenas de Nano (ADR-0042).
-Quedan pendientes el heap fijo, el recorte de estructuras compartidas en
-Nano, los mapas de fuentes externos y la validación final de perfiles.
+[Perfiles](docs/perfiles.md) formalizados en ADR-0054. Core predeterminado,
+Nano T0 con estado moderno ausente y presupuesto opcional para handles, shapes
+y marcado, Full con mapas v3 externos y locales por función. Performance
+reservado para Fase 7. El heap aún utiliza memoria dinámica indirecta.
+El runtime nativo activa `aot-hooks` de forma explícita. El laboratorio admite
+`negu-nano`, `negu` y `negu-full`.
 
 **No existe todavía** (no fingir que existe):
 

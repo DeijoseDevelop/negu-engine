@@ -19,7 +19,7 @@ Uso:
   negu build <archivo.js|archivo.nbc> --target <bytecode|native> [-o <salida>] [--strip-debug] [--backend <cranelift|llvm>] [--opt <0|2|3|z>]
   negu inspect <archivo.nbc>
   negu benchmark <archivo.js|archivo.nbc> [--runs <N>] [--warmup <W>] [--mode <source|bytecode|both>] [--budget <instrucciones>] [--heap-limit <bytes|K|M>] [--tier <t0|t1>] [--json <salida.json>]
-  negu --help | --version";
+  negu --help | --version | --profiles";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BenchMode {
@@ -30,6 +30,7 @@ enum BenchMode {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum CliCmd {
+    Profiles,
     Help,
     Version,
     Run {
@@ -117,6 +118,7 @@ fn parse_args(args: &[String]) -> Result<CliCmd, String> {
         return Err(USAGE.into());
     }
     match args[0].as_str() {
+        "--profiles" if args.len() == 1 => Ok(CliCmd::Profiles),
         "--help" | "-h" if args.len() == 1 => Ok(CliCmd::Help),
         "--version" | "-V" if args.len() == 1 => Ok(CliCmd::Version),
         "run" => {
@@ -1043,6 +1045,23 @@ fn benchmark_file(
 fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().skip(1).collect();
     match parse_args(&args)? {
+        CliCmd::Profiles => {
+            let active = Engine::new(0).profile();
+            for profile in negu_engine::Profile::all() {
+                let spec = profile.spec();
+                println!(
+                    "{} {} ({}) — {}",
+                    if profile == active {
+                        "* activo"
+                    } else {
+                        "        "
+                    },
+                    spec.name,
+                    spec.status,
+                    spec.ecmascript_scope
+                );
+            }
+        }
         CliCmd::Help => println!("{USAGE}"),
         CliCmd::Version => println!("negu {}", env!("CARGO_PKG_VERSION")),
         CliCmd::Run {
@@ -1112,6 +1131,7 @@ mod tests {
 
     #[test]
     fn parses_byte_sizes_and_cli_flags() {
+        assert_eq!(parse_args(&["--profiles".into()]), Ok(CliCmd::Profiles));
         assert_eq!(parse_size_bytes("512").unwrap(), 512);
         assert_eq!(parse_size_bytes("64K").unwrap(), 64 * 1024);
         assert_eq!(parse_size_bytes("16m").unwrap(), 16 * 1024 * 1024);

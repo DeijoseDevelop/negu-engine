@@ -49,3 +49,15 @@ fn failed_module_does_not_pin_partial_literals() {
     let value = nano.run(retry.into()).unwrap();
     assert_eq!(nano.format_value(value), "retry");
 }
+#[test]
+fn fixed_tables() {
+    assert!(matches!(
+        Nano::with_fixed_budget(10000, Default::default(), 512, 512, 1),
+        Err(Error::OutOfMemory)
+    ));
+    let mut nano = Nano::with_fixed_budget(10000, Default::default(), 512, 512, 1024).unwrap();
+    let bytes = nano.fixed_storage_bytes();
+    eprintln!("Tablas {bytes} B");
+    nano.collect_garbage();
+    assert_eq!(nano.fixed_storage_bytes(), bytes);
+}

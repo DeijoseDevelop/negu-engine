@@ -140,8 +140,43 @@ pub struct LoadedModule {
     pub bigint_consts: Vec<Option<BigIntHandle>>,
 }
 
+pub struct ModernContextState {
+    pub symbol_descs: Vec<Option<String>>,
+    pub symbol_registry: BTreeMap<String, SymbolId>,
+    pub symbol_reverse: BTreeMap<SymbolId, String>,
+    pub module_exports: Vec<BTreeMap<AtomId, Value>>,
+    pub module_cache: BTreeMap<String, u32>,
+    pub active_module_id: Option<u32>,
+    pub last_star_import: Option<(ObjectHandle, u32)>,
+    pub eval_compiler: Option<EvalCompiler>,
+}
+impl ModernContextState {
+    fn new() -> Self {
+        let symbol_descs = vec![
+            Some(String::from("Symbol.iterator")),
+            Some(String::from("Symbol.toStringTag")),
+            Some(String::from("Symbol.toPrimitive")),
+            Some(String::from("Symbol.hasInstance")),
+            Some(String::from("Symbol.asyncIterator")),
+        ];
+        Self {
+            symbol_descs,
+            symbol_registry: BTreeMap::new(),
+            symbol_reverse: BTreeMap::new(),
+            module_exports: Vec::new(),
+            module_cache: BTreeMap::new(),
+            active_module_id: None,
+            last_star_import: None,
+            eval_compiler: None,
+        }
+    }
+}
 /// Estado mutable aislado de una instancia de VM (§19).
 pub struct VmContext {
+    #[cfg(feature = "debug")]
+    pub(crate) source_maps: BTreeMap<u32, crate::debug::SourceMap>,
+    #[cfg(feature = "debug")]
+    pub(crate) debug_locals: BTreeMap<u32, crate::debug::DebugLocalInfo>,
     pub heap: Heap,
     pub atoms: AtomTable,
     pub intrinsics: Intrinsics,
@@ -159,14 +194,7 @@ pub struct VmContext {
     pub active_native_depth: usize,
     pub active_budget: Option<usize>,
     pub last_budget_left: usize,
-    pub symbol_descs: Vec<Option<String>>,
-    pub symbol_registry: BTreeMap<String, SymbolId>,
-    pub symbol_reverse: BTreeMap<SymbolId, String>,
-    pub module_exports: Vec<BTreeMap<AtomId, Value>>,
-    pub module_cache: BTreeMap<String, u32>,
-    pub active_module_id: Option<u32>,
-    pub last_star_import: Option<(ObjectHandle, u32)>,
-    pub eval_compiler: Option<EvalCompiler>,
+    pub modern: Option<Box<ModernContextState>>,
     pub observer: Option<Rc<RefCell<Box<dyn Observer>>>>,
     pub sample_interval: u64,
     pub(crate) clock: Option<Rc<dyn Fn() -> f64>>,
@@ -180,6 +208,40 @@ pub struct VmContext {
 }
 
 impl VmContext {
+    #[cfg(feature = "debug")]
+    pub fn attach_source_map(&mut self, id: u32, map: crate::debug::SourceMap) {
+        self.source_maps.insert(id, map);
+    }
+    #[cfg(feature = "debug")]
+    pub fn detach_source_map(&mut self, id: u32) -> Option<crate::debug::SourceMap> {
+        self.source_maps.remove(&id)
+    }
+    #[cfg(feature = "debug")]
+    pub fn attach_debug_locals(&mut self, id: u32, info: crate::debug::DebugLocalInfo) {
+        self.debug_locals.insert(id, info);
+    }
+
+    pub fn modern(&self) -> Option<&ModernContextState> {
+        self.modern.as_deref()
+    }
+    pub fn modern_mut(&mut self) -> Option<&mut ModernContextState> {
+        self.modern.as_deref_mut()
+    }
+    pub fn has_eval_compiler(&self) -> bool {
+        self.modern().is_some_and(|m| m.eval_compiler.is_some())
+    }
+    pub fn cached_module_id(&self, id: &str) -> Option<u32> {
+        self.modern()?.module_cache.get(id).copied()
+    }
+    pub fn has_cached_module(&self, id: &str) -> bool {
+        self.cached_module_id(id).is_some()
+    }
+    pub fn cache_module(&mut self, key: String, id: u32) {
+        if let Some(m) = self.modern_mut() {
+            m.module_cache.insert(key, id);
+        }
+    }
+
     /// El host puede inspeccionar cada paso o interrumpir con `ControlFlow::Break(())`.
     #[cfg(feature = "debug")]
     pub fn set_debug_hook(
@@ -224,13 +286,6 @@ impl VmContext {
         let mut atoms = AtomTable::with_builtins();
         let intrinsics = bootstrap_with_library::<MODERN>(&mut heap, &mut atoms)?;
         let base_proto_epoch = heap.proto_epoch();
-        let symbol_descs = vec![
-            Some(String::from("Symbol.iterator")),
-            Some(String::from("Symbol.toStringTag")),
-            Some(String::from("Symbol.toPrimitive")),
-            Some(String::from("Symbol.hasInstance")),
-            Some(String::from("Symbol.asyncIterator")),
-        ];
         Ok(Self {
             heap,
             atoms,
@@ -249,19 +304,16 @@ impl VmContext {
             active_native_depth: 0,
             active_budget: None,
             last_budget_left: 0,
-            symbol_descs,
-            symbol_registry: BTreeMap::new(),
-            symbol_reverse: BTreeMap::new(),
-            module_exports: Vec::new(),
-            module_cache: BTreeMap::new(),
-            active_module_id: None,
-            last_star_import: None,
-            eval_compiler: None,
+            modern: MODERN.then(|| Box::new(ModernContextState::new())),
             observer: None,
             sample_interval: 0,
             clock: None,
             #[cfg(feature = "debug")]
             debug_hook: None,
+            #[cfg(feature = "debug")]
+            source_maps: BTreeMap::new(),
+            #[cfg(feature = "debug")]
+            debug_locals: BTreeMap::new(),
             #[cfg(feature = "aot-hooks")]
             aot_root_tracer: None,
             #[cfg(feature = "aot-hooks")]
@@ -309,7 +361,9 @@ impl VmContext {
     }
 
     pub fn with_eval_compiler(mut self, compiler: EvalCompiler) -> Self {
-        self.eval_compiler = Some(compiler);
+        if let Some(m) = self.modern_mut() {
+            m.eval_compiler = Some(compiler)
+        }
         self
     }
 
@@ -333,14 +387,18 @@ impl VmContext {
     }
 
     pub fn alloc_symbol(&mut self, desc: Option<String>) -> SymbolId {
-        let id = SymbolId(self.symbol_descs.len() as u32);
-        self.symbol_descs.push(desc);
+        let Some(m) = self.modern_mut() else {
+            return SymbolId(0);
+        };
+        let id = SymbolId(m.symbol_descs.len() as u32);
+        m.symbol_descs.push(desc);
         let _ = self.atoms.intern_symbol(id);
         id
     }
 
     pub fn symbol_desc(&self, id: SymbolId) -> Option<&str> {
-        self.symbol_descs
+        self.modern()?
+            .symbol_descs
             .get(id.0 as usize)
             .and_then(|d| d.as_deref())
     }
@@ -578,7 +636,9 @@ impl VmContext {
             string_consts,
             bigint_consts,
         });
-        self.module_exports.push(BTreeMap::new());
+        if !NANO && let Some(m) = self.modern_mut() {
+            m.module_exports.push(BTreeMap::new())
+        }
         if !NANO {
             self.tier1.register_module(fn_count);
         }

@@ -51,3 +51,41 @@ fn stripped_module_reports_no_location() {
         Some(42)
     );
 }
+#[test]
+fn mapped_locals() {
+    use negu_engine::SourceMap;
+    let map = SourceMap::parse(
+        r#"{"version":3,"sources":["a\u002ets"],"names":["f"],"mappings":"AAAAA,GAAC;AACA"}"#,
+    )
+    .unwrap();
+    assert_eq!(map.lookup(1, 3).unwrap().name, Some("f"));
+    assert_eq!(map.lookup(2, 1).unwrap().column, 2);
+    for bad in ["g", "ABAA", "AA", "ACAA", "///////A", "AAAA,"] {
+        assert!(
+            SourceMap::parse(&format!(
+                r#"{{"version":3,"sources":["a"],"mappings":"{bad}"}}"#
+            ))
+            .is_err()
+        );
+    }
+    let e = Engine::new(10000);
+    let src = "function f(a){let n=a+1; function g(){return n;} return g();} f(41);";
+    assert_eq!(
+        e.compile_to_nbc(src).unwrap(),
+        e.compile_to_nbc_with_locals(src).unwrap().0
+    );
+    let mut ctx = e.create_context().unwrap();
+    let seen = Rc::new(std::cell::Cell::new(false));
+    let hit = seen.clone();
+    ctx.set_debug_hook(move |f| {
+        if f.local_by_name("n").and_then(|v| v.as_int32()) == Some(42)
+            && f.local_by_name("a").and_then(|v| v.as_int32()) == Some(41)
+        {
+            assert_eq!(f.original_location().unwrap().source, "a.ts");
+            hit.set(true);
+        }
+        ControlFlow::Continue(())
+    });
+    e.eval_in_with_debug(&mut ctx, src, Some(map)).unwrap();
+    assert!(seen.get());
+}

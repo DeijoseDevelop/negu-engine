@@ -1114,19 +1114,21 @@ impl<const NANO: bool> Runner<'_, NANO> {
     }
 
     pub(crate) fn export_binding(&mut self, mod_id: u32, export_atom: AtomId, cell: Value) {
+        let Some(modern) = self.ctx.modern.as_mut() else {
+            return;
+        };
         let is_star = self
             .ctx
             .atoms
             .get_utf8_lossy(export_atom)
             .is_some_and(|s| s == "*");
         if is_star {
-            let star_target = self.ctx.last_star_import.take();
+            let star_target = modern.last_star_import.take();
             let default_atom = self.ctx.atoms.intern_str("default");
             if let Some((ns_h, src_mod_id)) = star_target
                 && cell.as_object() == Some(ns_h)
             {
-                let entries: Vec<(AtomId, Value)> = self
-                    .ctx
+                let entries: Vec<(AtomId, Value)> = modern
                     .module_exports
                     .get(src_mod_id as usize)
                     .map(|m| {
@@ -1136,7 +1138,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
                             .collect()
                     })
                     .unwrap_or_default();
-                if let Some(table) = self.ctx.module_exports.get_mut(mod_id as usize) {
+                if let Some(table) = modern.module_exports.get_mut(mod_id as usize) {
                     for (k, v) in entries {
                         table.entry(k).or_insert(v);
                     }
@@ -1155,7 +1157,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 for k in keys {
                     if let Ok(v) = self.ctx.heap.get_property(oh, k) {
                         self.ctx.roots.push(v);
-                        if let Some(table) = self.ctx.module_exports.get_mut(mod_id as usize) {
+                        if let Some(table) = modern.module_exports.get_mut(mod_id as usize) {
                             table.entry(k).or_insert(v);
                         }
                     }
@@ -1164,7 +1166,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
             }
         }
         self.ctx.roots.push(cell);
-        if let Some(table) = self.ctx.module_exports.get_mut(mod_id as usize) {
+        if let Some(table) = modern.module_exports.get_mut(mod_id as usize) {
             table.insert(export_atom, cell);
         }
     }
@@ -1175,7 +1177,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
         export_atom: AtomId,
     ) -> Result<Value, VmError> {
         let spec = self.ctx.atoms.get_utf8_lossy(spec_atom).unwrap_or_default();
-        let Some(&target_mod_id) = self.ctx.module_cache.get(&spec) else {
+        let Some(target_mod_id) = self.ctx.cached_module_id(&spec) else {
             return Ok(Value::UNDEFINED);
         };
         let export_name = self
@@ -1196,6 +1198,8 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 self.ctx.roots.push(Value::from_object(ns));
                 let entries: Vec<(AtomId, Value)> = self
                     .ctx
+                    .modern_mut()
+                    .ok_or(VmError::InvalidBytecode)?
                     .module_exports
                     .get(target_mod_id as usize)
                     .map(|m| m.iter().map(|(&k, &v)| (k, v)).collect())
@@ -1236,7 +1240,10 @@ impl<const NANO: bool> Runner<'_, NANO> {
                         &roots!(self),
                     )?;
                 }
-                self.ctx.last_star_import = Some((ns, target_mod_id));
+                self.ctx
+                    .modern_mut()
+                    .ok_or(VmError::InvalidBytecode)?
+                    .last_star_import = Some((ns, target_mod_id));
                 Ok(Value::from_object(ns))
             })();
             self.ctx.roots.close_scope(scope);
@@ -1244,6 +1251,8 @@ impl<const NANO: bool> Runner<'_, NANO> {
         }
         Ok(self
             .ctx
+            .modern_mut()
+            .ok_or(VmError::InvalidBytecode)?
             .module_exports
             .get(target_mod_id as usize)
             .and_then(|m| m.get(&export_atom).copied())

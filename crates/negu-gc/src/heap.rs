@@ -7,7 +7,7 @@ use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
-use alloc::vec;
+
 use alloc::vec::Vec;
 use core::sync::atomic::AtomicU8;
 
@@ -717,10 +717,20 @@ impl core::fmt::Debug for GcHook {
     }
 }
 
+#[derive(Debug, Default)]
+struct GcBuffers {
+    gc_worklist: Vec<ObjectHandle>,
+    gc_str_worklist: Vec<StringHandle>,
+    gc_obj_marks: Vec<bool>,
+    gc_str_marks: Vec<bool>,
+    gc_bigint_marks: Vec<bool>,
+    gc_live_weak_maps: Vec<ObjectHandle>,
+}
 /// Heap principal monohilo con tabla de handles indexados (`handle_raw`) y
 /// recolector Mark-and-Sweep preciso.
 #[derive(Debug)]
 pub struct Heap {
+    scratch: Option<Box<GcBuffers>>,
     #[cfg(feature = "fixed-handles")]
     fixed_limits: Option<(usize, usize)>,
     config: HeapConfig,
@@ -748,6 +758,7 @@ pub struct Heap {
 impl Heap {
     pub fn new(config: HeapConfig) -> Self {
         Self {
+            scratch: None,
             next_gc_threshold: config.initial_gc_threshold.min(config.heap_limit_bytes),
             config,
             shapes: ShapeTable::new(),
@@ -802,6 +813,47 @@ impl Heap {
             + self.bigints.capacity() * size_of::<HandleSlot<JsBigInt>>()
     }
 
+    #[cfg(feature = "fixed-handles")]
+    pub fn with_fixed_budget(
+        config: HeapConfig,
+        objects: usize,
+        strings: usize,
+        shapes: usize,
+    ) -> Result<Self, GcError> {
+        let mut h = Self::with_fixed_handles(config, objects, strings)?;
+        h.shapes = ShapeTable::with_fixed_capacity(shapes).map_err(|_| GcError::OutOfMemory)?;
+        let scratch = h.scratch.get_or_insert_with(Box::default);
+        scratch
+            .gc_worklist
+            .try_reserve_exact(objects)
+            .map_err(|_| GcError::OutOfMemory)?;
+        scratch
+            .gc_str_worklist
+            .try_reserve_exact(strings)
+            .map_err(|_| GcError::OutOfMemory)?;
+        scratch
+            .gc_obj_marks
+            .try_reserve_exact(objects)
+            .map_err(|_| GcError::OutOfMemory)?;
+        scratch
+            .gc_str_marks
+            .try_reserve_exact(strings)
+            .map_err(|_| GcError::OutOfMemory)?;
+        Ok(h)
+    }
+    #[cfg(feature = "fixed-handles")]
+    pub fn fixed_storage_bytes(&self) -> usize {
+        self.handle_storage_bytes()
+            + self.shapes.storage_bytes()
+            + self.scratch.as_ref().map_or(0, |buffers| {
+                buffers.gc_worklist.capacity() * size_of::<ObjectHandle>()
+                    + buffers.gc_str_worklist.capacity() * size_of::<StringHandle>()
+                    + buffers.gc_obj_marks.capacity() * size_of::<bool>()
+                    + buffers.gc_str_marks.capacity() * size_of::<bool>()
+                    + buffers.gc_bigint_marks.capacity() * size_of::<bool>()
+                    + buffers.gc_live_weak_maps.capacity() * size_of::<ObjectHandle>()
+            })
+    }
     pub fn set_gc_hook(&mut self, hook: Option<Box<dyn FnMut(GcCycleStats)>>) {
         self.gc_hook = hook.map(GcHook);
     }
@@ -941,14 +993,15 @@ impl Heap {
         }
         let size = OBJECT_HEADER_BYTES.saturating_add(object_extra_bytes(&kind));
         self.charge_bytes(size, roots)?;
-        let shape = if let Some(proto) = prototype {
-            if let Some(HandleSlot::Occupied(p)) = self.objects.get_mut(proto.0 as usize) {
-                p.is_proto = true;
-            }
-            self.shapes.create_with_proto(Some(proto))
-        } else {
-            self.shapes.root()
+        let Some(shape) = self.shapes.try_create_with_proto(prototype) else {
+            self.allocated_bytes -= size;
+            return Err(GcError::OutOfMemory);
         };
+        if let Some(proto) = prototype
+            && let Some(HandleSlot::Occupied(p)) = self.objects.get_mut(proto.0 as usize)
+        {
+            p.is_proto = true;
+        }
         match self.insert_object(HeapObject::new(shape, kind, size)) {
             Ok(h) => Ok(h),
             Err(e) => {
@@ -1599,18 +1652,22 @@ impl Heap {
             return Ok(false);
         }
         let slot = desc.slot as usize;
+        let is_dictionary = old_shape.is_dictionary;
         let mut next = old_shape;
         next.transitions.clear();
         next.properties.retain(|p| p.name != name);
         next.free_slots.push(desc.slot);
         next.is_dictionary = true;
         next.rebuild_dict_index();
-        let new_shape_id = self.shapes.alloc_shape(next);
+        let new_shape_id = self
+            .shapes
+            .try_alloc_shape(next)
+            .ok_or(GcError::OutOfMemory)?;
         let obj = self.get_object_mut(handle)?;
         let was_proto = obj.is_proto;
         obj.shape = new_shape_id;
         let _ = obj.set_slot(slot, Value::UNDEFINED);
-        if was_proto {
+        if was_proto || is_dictionary {
             self.bump_proto_epoch();
         }
         Ok(true)
@@ -1692,7 +1749,10 @@ impl Heap {
         for p in &mut next.properties {
             p.attrs = PropertyAttrs(p.attrs.0 & !PropertyAttrs::CONFIGURABLE);
         }
-        let new_shape_id = self.shapes.alloc_shape(next);
+        let new_shape_id = self
+            .shapes
+            .try_alloc_shape(next)
+            .ok_or(GcError::OutOfMemory)?;
         let obj = self.get_object_mut(handle)?;
         obj.shape = new_shape_id;
         obj.extensible = false;
@@ -1718,7 +1778,10 @@ impl Heap {
             };
             p.attrs = PropertyAttrs(p.attrs.0 & mask);
         }
-        let new_shape_id = self.shapes.alloc_shape(next);
+        let new_shape_id = self
+            .shapes
+            .try_alloc_shape(next)
+            .ok_or(GcError::OutOfMemory)?;
         let obj = self.get_object_mut(handle)?;
         obj.shape = new_shape_id;
         obj.extensible = false;
@@ -1770,6 +1833,7 @@ impl Heap {
             if !existing.attrs.is_configurable() {
                 return Ok(false);
             }
+            let is_dictionary = old_shape.is_dictionary;
             let mut next = old_shape;
             next.transitions.clear();
             for p in &mut next.properties {
@@ -1780,14 +1844,17 @@ impl Heap {
             if next.is_dictionary {
                 next.rebuild_dict_index();
             }
-            let new_shape_id = self.shapes.alloc_shape(next);
+            let new_shape_id = self
+                .shapes
+                .try_alloc_shape(next)
+                .ok_or(GcError::OutOfMemory)?;
             self.write_barrier(handle, value);
             let (added, was_proto) = {
                 let obj = self.get_object_mut(handle)?;
                 obj.shape = new_shape_id;
                 (obj.set_slot(existing.slot as usize, value)?, obj.is_proto)
             };
-            if was_proto {
+            if was_proto || is_dictionary {
                 self.bump_proto_epoch();
             }
             if added > 0 {
@@ -1801,14 +1868,14 @@ impl Heap {
         let (new_shape, slot) = self
             .shapes
             .transition_add(shape_id, name, attrs)
-            .ok_or(GcError::InvalidHandle)?;
+            .ok_or(GcError::OutOfMemory)?;
         self.write_barrier(handle, value);
         let (added, was_proto) = {
             let obj = self.get_object_mut(handle)?;
             obj.shape = new_shape;
             (obj.set_slot(slot as usize, value)?, obj.is_proto)
         };
-        if was_proto {
+        if was_proto || old_shape.is_dictionary {
             self.bump_proto_epoch();
         }
         if added > 0 {
@@ -1869,7 +1936,7 @@ impl Heap {
         let (new_shape, slot) = self
             .shapes
             .transition_add(shape_id, name, attrs)
-            .ok_or(GcError::InvalidHandle)?;
+            .ok_or(GcError::OutOfMemory)?;
         self.write_barrier(handle, value);
         let (added, was_proto) = {
             let obj = self.get_object_mut(handle)?;
@@ -1916,13 +1983,17 @@ impl Heap {
         handle: ObjectHandle,
         proto: Option<ObjectHandle>,
     ) -> Result<(), GcError> {
+        let shape_id = self.get_object(handle)?.shape;
+        let new_shape = self
+            .shapes
+            .try_set_prototype(shape_id, proto)
+            .ok_or(GcError::OutOfMemory)?;
         if let Some(p) = proto
             && let Some(HandleSlot::Occupied(po)) = self.objects.get_mut(p.0 as usize)
         {
             po.is_proto = true;
         }
-        let shape_id = self.get_object(handle)?.shape;
-        let new_shape = self.shapes.set_prototype(shape_id, proto);
+
         self.get_object_mut(handle)?.shape = new_shape;
         self.bump_proto_epoch();
         Ok(())
@@ -2015,12 +2086,22 @@ impl Heap {
     /// punto fijo de ephemerons para `WeakMap`/`WeakSet` (`ADR-0009`, `ADR-0022`).
     pub fn collect(&mut self, roots: &dyn TraceRoots) -> usize {
         let before_bytes = self.allocated_bytes;
-        let mut obj_marks = vec![false; self.objects.len()];
-        let mut str_marks = vec![false; self.strings.len()];
-        let mut bigint_marks = vec![false; self.bigints.len()];
-        let mut worklist = Vec::new();
-        let mut str_worklist = Vec::new();
-        let mut live_weak_maps: Vec<ObjectHandle> = Vec::new();
+        let mut scratch = self.scratch.take().unwrap_or_default();
+        let mut worklist = core::mem::take(&mut scratch.gc_worklist);
+        worklist.clear();
+        let mut str_worklist = core::mem::take(&mut scratch.gc_str_worklist);
+        str_worklist.clear();
+        let mut obj_marks = core::mem::take(&mut scratch.gc_obj_marks);
+        obj_marks.clear();
+        let mut str_marks = core::mem::take(&mut scratch.gc_str_marks);
+        str_marks.clear();
+        let mut bigint_marks = core::mem::take(&mut scratch.gc_bigint_marks);
+        bigint_marks.clear();
+        let mut live_weak_maps = core::mem::take(&mut scratch.gc_live_weak_maps);
+        live_weak_maps.clear();
+        obj_marks.resize(self.objects.len(), false);
+        str_marks.resize(self.strings.len(), false);
+        bigint_marks.resize(self.bigints.len(), false);
         let mut ephemeron_passes = 0u32;
 
         {
@@ -2333,6 +2414,13 @@ impl Heap {
             }
         }
 
+        scratch.gc_worklist = worklist;
+        scratch.gc_str_worklist = str_worklist;
+        scratch.gc_obj_marks = obj_marks;
+        scratch.gc_str_marks = str_marks;
+        scratch.gc_bigint_marks = bigint_marks;
+        scratch.gc_live_weak_maps = live_weak_maps;
+        self.scratch = Some(scratch);
         self.live_objects = live_objs;
         self.live_strings = live_strs;
         self.live_bigints = live_bigs;

@@ -42,9 +42,9 @@ Negu Engine es un motor ECMAScript independiente y biblioteca embebible escrita 
 ## Estado actual
 
 **Consolidación previa a Fase 7 en curso.** [Perfiles y comandos de verificación](docs/perfiles.md).
-Core conserva T0/T1. Nano experimental ejecuta bytecode externo con despacho T0 especializado sin reservar los prototipos de capa 2.
-Con `fixed-handles`, Nano permite limitar y preasignar las tablas de objetos y cadenas. El resto del heap sigue siendo dinámico.
-Full incorpora depuración síncrona opcional. Performance sigue en investigación.
+Core conserva T0/T1. Nano ejecuta bytecode externo con despacho T0 especializado sin reservar los prototipos de capa 2.
+Con `fixed-handles`, Nano permite limitar y preasignar las tablas de objetos, cadenas y shapes y los vectores de marcado. El resto del heap sigue siendo dinámico.
+Full incorpora depuración síncrona, Source Map v3 y locales por nombre. `negu --profiles` muestra los contratos, incluido Performance reservado sin JIT.
 
 **Versión `0.1.0` — Infraestructura de Fases 0 a 6 completa** ([`ADR-0001`](docs/adr/0001-esqueleto-inicial.md)–[`ADR-0053`](docs/adr/0053-alcance-var-desestructuracion-rest-y-registros.md)). La conformidad ECMAScript sigue en desarrollo activo (`48.2%` en los 17 dirs base y `44.2%` en los 31 dirs ampliados de Test262, `0` crashes), con paridad byte a byte verificada en CI contra `quickjs-ng v0.19.0` (y AOT nativo) sobre [`tests/differential/corpus.js`](tests/differential/corpus.js) (`57` casos, diff `0 B`) y ratchet de regresión sobre las **`16 409`** pruebas aprobadas de Test262.
 

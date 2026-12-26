@@ -129,6 +129,7 @@ impl Shape {
 #[derive(Debug)]
 pub struct ShapeTable {
     shapes: Vec<Shape>,
+    max_shapes: Option<usize>,
     proto_roots: BTreeMap<Option<u32>, ShapeId>,
 }
 
@@ -143,6 +144,7 @@ impl ShapeTable {
         let mut proto_roots = BTreeMap::new();
         proto_roots.insert(None, ShapeId(0));
         Self {
+            max_shapes: None,
             shapes: alloc::vec![Shape::empty(None)],
             proto_roots,
         }
@@ -163,15 +165,31 @@ impl ShapeTable {
         self.shapes.is_empty()
     }
 
-    pub fn create_with_proto(&mut self, prototype: Option<ObjectHandle>) -> ShapeId {
+    #[allow(clippy::result_unit_err)]
+    pub fn with_fixed_capacity(max_shapes: usize) -> Result<Self, ()> {
+        if max_shapes == 0 || max_shapes > u32::MAX as usize {
+            return Err(());
+        }
+        let mut shapes = Vec::new();
+        shapes.try_reserve_exact(max_shapes).map_err(|_| ())?;
+        shapes.push(Shape::empty(None));
+        Ok(Self {
+            shapes,
+            max_shapes: Some(max_shapes),
+            proto_roots: BTreeMap::from([(None, ShapeId(0))]),
+        })
+    }
+    pub fn storage_bytes(&self) -> usize {
+        self.shapes.capacity() * core::mem::size_of::<Shape>()
+    }
+    pub fn try_create_with_proto(&mut self, prototype: Option<ObjectHandle>) -> Option<ShapeId> {
         let key = prototype.map(|h| h.0);
         if let Some(&existing) = self.proto_roots.get(&key) {
-            return existing;
+            return Some(existing);
         }
-        let id = ShapeId(self.shapes.len() as u32);
-        self.shapes.push(Shape::empty(prototype));
+        let id = self.try_alloc_shape(Shape::empty(prototype))?;
         self.proto_roots.insert(key, id);
-        id
+        Some(id)
     }
 
     #[inline]
@@ -185,27 +203,30 @@ impl ShapeTable {
     }
 
     /// Registra una shape derivada nueva sin mutar entradas compartidas en `proto_roots`.
-    pub fn alloc_shape(&mut self, shape: Shape) -> ShapeId {
-        let id = ShapeId(self.shapes.len() as u32);
+    pub fn try_alloc_shape(&mut self, shape: Shape) -> Option<ShapeId> {
+        if self.max_shapes.is_some_and(|n| self.len() >= n) {
+            return None;
+        }
+        self.shapes.try_reserve(1).ok()?;
+        let id = ShapeId(u32::try_from(self.len()).ok()?);
         self.shapes.push(shape);
-        id
+        Some(id)
     }
 
-    pub fn set_prototype(&mut self, id: ShapeId, prototype: Option<ObjectHandle>) -> ShapeId {
+    pub fn try_set_prototype(
+        &mut self,
+        id: ShapeId,
+        prototype: Option<ObjectHandle>,
+    ) -> Option<ShapeId> {
         if let Some(s) = self.shapes.get(id.0 as usize)
             && s.prototype == prototype
         {
-            return id;
+            return Some(id);
         }
-        let mut cloned = match self.shapes.get(id.0 as usize) {
-            Some(s) => s.clone(),
-            None => return id,
-        };
+        let mut cloned = self.get(id)?.clone();
         cloned.prototype = prototype;
         cloned.transitions.clear();
-        let new_id = ShapeId(self.shapes.len() as u32);
-        self.shapes.push(cloned);
-        new_id
+        self.try_alloc_shape(cloned)
     }
 
     /// Añade una propiedad devolviendo `(nueva_shape, slot_asignado)`.
@@ -264,8 +285,7 @@ impl ShapeTable {
         if become_dict {
             new_shape.rebuild_dict_index();
         }
-        let new_id = ShapeId(self.shapes.len() as u32);
-        self.shapes.push(new_shape);
+        let new_id = self.try_alloc_shape(new_shape)?;
         if !become_dict && let Some(parent) = self.shapes.get_mut(id.0 as usize) {
             parent.transitions.insert((name, attrs), new_id);
         }
@@ -331,9 +351,9 @@ mod tests {
         let mut table = ShapeTable::new();
         let p1 = Some(ObjectHandle(7));
         let p2 = Some(ObjectHandle(8));
-        let s1 = table.create_with_proto(p1);
-        let s2 = table.create_with_proto(p1);
-        let s3 = table.create_with_proto(p2);
+        let s1 = table.try_create_with_proto(p1).unwrap();
+        let s2 = table.try_create_with_proto(p1).unwrap();
+        let s3 = table.try_create_with_proto(p2).unwrap();
         assert_eq!(s1, s2);
         assert_ne!(s1, s3);
     }

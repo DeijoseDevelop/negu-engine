@@ -392,7 +392,73 @@ fn load_toml_array(path: &Path, key: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+fn outside_nano(feature: &str) -> bool {
+    [
+        "Symbol",
+        "BigInt",
+        "Promise",
+        "Proxy",
+        "Reflect",
+        "WeakMap",
+        "WeakSet",
+        "WeakRef",
+        "FinalizationRegistry",
+        "Map",
+        "Set",
+        "RegExp",
+        "regexp",
+        "TypedArray",
+        "TypedArrays",
+        "ArrayBuffer",
+        "SharedArrayBuffer",
+        "DataView",
+        "Atomics",
+        "async",
+        "generator",
+        "dynamic-import",
+        "import.meta",
+        "Intl",
+        "AggregateError",
+        "class",
+        "modules",
+    ]
+    .iter()
+    .any(|prefix| feature.starts_with(prefix))
+}
+
+fn run_nano(
+    engine: &Engine,
+    src: &str,
+    harness: &str,
+    strict: bool,
+    fm: &Frontmatter,
+) -> Option<Result<bool, ()>> {
+    let result = catch_unwind(AssertUnwindSafe(|| -> Result<Option<Value>, Error> {
+        let directive = if strict { "\"use strict\";\n" } else { "" };
+        let bytes = engine.compile_to_nbc_compact(&format!("{directive}{harness}\n{src}"))?;
+        let module = engine.load_nbc(&bytes)?;
+        if module.requires_modern_runtime() {
+            return Ok(None);
+        }
+        let mut nano = negu_engine::Nano::new(
+            200_000,
+            negu_engine::HeapConfig {
+                heap_limit_bytes: 8 * 1024 * 1024,
+                ..Default::default()
+            },
+        )?;
+        nano.run_module(module).map(Some)
+    }));
+    match result {
+        Ok(Ok(None)) => None,
+        Ok(Ok(Some(_))) => Some(Ok(fm.neg_phase.is_none())),
+        Ok(Err(e)) => Some(Ok(match_negative(fm, e))),
+        Err(_) => Some(Err(())),
+    }
+}
+
 fn cmd_run(
+    nano: bool,
     dirs_key: &str,
     filter: Option<&str>,
     json_out: Option<&str>,
@@ -442,10 +508,11 @@ fn cmd_run(
             let fm = parse_frontmatter(&src);
             let is_async = fm.flags.iter().any(|f| f == "async");
             let is_module = fm.flags.iter().any(|f| f == "module");
-            if fm
-                .features
-                .iter()
-                .any(|f| unsupported.iter().any(|u| u == f))
+            if nano && (is_async || is_module || fm.features.iter().any(|f| outside_nano(f)))
+                || fm
+                    .features
+                    .iter()
+                    .any(|f| unsupported.iter().any(|u| u == f))
             {
                 st.skipped += 1;
                 total.skipped += 1;
@@ -466,9 +533,19 @@ fn cmd_run(
                 }
             }
             let strict = fm.flags.iter().any(|f| f == "onlyStrict");
-            match run_single_test(
-                &engine, &vendor, &path, &src, &h, strict, is_async, is_module, &fm,
-            ) {
+            let result = if nano {
+                let Some(result) = run_nano(&engine, &src, &h, strict, &fm) else {
+                    st.skipped += 1;
+                    total.skipped += 1;
+                    continue;
+                };
+                result
+            } else {
+                run_single_test(
+                    &engine, &vendor, &path, &src, &h, strict, is_async, is_module, &fm,
+                )
+            };
+            match result {
                 Ok(true) => {
                     st.passed += 1;
                     total.passed += 1;
@@ -627,6 +704,7 @@ fn main() -> ExitCode {
         };
     }
     let res = if args.first().map(String::as_str) == Some("run") {
+        let mut nano = false;
         let mut dirs_key = "dirs";
         let mut filter: Option<&str> = None;
         let mut json_out: Option<&str> = None;
@@ -636,6 +714,17 @@ fn main() -> ExitCode {
         let mut parse_err = None;
         while i < args.len() {
             match args[i].as_str() {
+                "--profile" => {
+                    match args.get(i + 1).map(String::as_str) {
+                        Some("nano") => nano = true,
+                        Some("core") => nano = false,
+                        _ => {
+                            parse_err = Some("se esperaba --profile core|nano".into());
+                            break;
+                        }
+                    }
+                    i += 2;
+                }
                 "--expanded" => {
                     dirs_key = "dirs_expanded";
                     i += 1;
@@ -699,13 +788,17 @@ fn main() -> ExitCode {
         if let Some(e) = parse_err {
             Err(e)
         } else if let Some(pl) = check_passlist {
-            cmd_check_passlist(pl)
+            if nano {
+                Err("La passlist de regresión requiere Core".into())
+            } else {
+                cmd_check_passlist(pl)
+            }
         } else {
-            cmd_run(dirs_key, filter, json_out, write_passlist)
+            cmd_run(nano, dirs_key, filter, json_out, write_passlist)
         }
     } else {
         Err(
-            "uso: negu-test262 <setup|run [--expanded] [--dirs-key <clave>] [--filter <dir>] [--json <out.json>] [--write-passlist <file>] [--check-passlist <file>]>"
+            "uso: negu-test262 <setup|run [--profile core|nano] [--expanded] [--dirs-key <clave>] [--filter <dir>] [--json <out.json>] [--write-passlist <file>] [--check-passlist <file>]>"
                 .into(),
         )
     };

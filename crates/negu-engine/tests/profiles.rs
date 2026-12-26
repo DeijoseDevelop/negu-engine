@@ -132,3 +132,25 @@ fn nano_keeps_essential_dispatch_without_modern_tables() {
         .unwrap();
     nano.run(Arc::from(bytes)).unwrap();
 }
+
+#[test]
+fn context_size() {
+    eprintln!("VmContext {} B", std::mem::size_of::<VmContext>());
+}
+#[test]
+fn contracts() {
+    use negu_engine::Profile::*;
+    assert_eq!(negu_engine::Profile::all(), [Nano, Core, Full, Performance]);
+    assert_eq!(
+        Engine::new(1).profile(),
+        if cfg!(feature = "full") { Full } else { Core }
+    );
+    assert_eq!(negu_engine::Nano::profile_spec(), Nano.spec());
+    assert!(!Performance.spec().supports_jit);
+    assert!(
+        VmContext::nano(Default::default())
+            .unwrap()
+            .modern()
+            .is_none()
+    );
+}

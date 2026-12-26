@@ -22,6 +22,24 @@ pub fn compile_to_nbc(source: &str, opts: CompileOptions) -> Result<Vec<u8>, Com
     codegen::compile_script_to_nbc(source, &script, analysis, opts)
 }
 
+pub type LocalNames = Vec<Vec<(String, u16)>>;
+pub fn compile_to_nbc_with_locals(
+    source: &str,
+    opts: CompileOptions,
+) -> Result<(Vec<u8>, LocalNames), CompileError> {
+    let script = parser::Parser::new(source)?.parse_script()?;
+    let mut locals = Vec::new();
+    let bytes = codegen::compile_inner(
+        source,
+        &script,
+        hir::analyze_script(&script),
+        opts,
+        false,
+        Some(&mut locals),
+    )?;
+    Ok((bytes, locals))
+}
+
 /// Compila un módulo ES (`import`/`export`) a un contenedor `.nbc` v1.2.
 pub fn compile_module_to_nbc(source: &str, opts: CompileOptions) -> Result<Vec<u8>, CompileError> {
     let mut parser = parser::Parser::new(source)?;
