@@ -721,6 +721,8 @@ impl core::fmt::Debug for GcHook {
 /// recolector Mark-and-Sweep preciso.
 #[derive(Debug)]
 pub struct Heap {
+    #[cfg(feature = "fixed-handles")]
+    fixed_limits: Option<(usize, usize)>,
     config: HeapConfig,
     pub shapes: ShapeTable,
     objects: Vec<HandleSlot<HeapObject>>,
@@ -749,6 +751,8 @@ impl Heap {
             next_gc_threshold: config.initial_gc_threshold.min(config.heap_limit_bytes),
             config,
             shapes: ShapeTable::new(),
+            #[cfg(feature = "fixed-handles")]
+            fixed_limits: None,
             objects: Vec::new(),
             strings: Vec::new(),
             bigints: Vec::new(),
@@ -767,6 +771,35 @@ impl Heap {
             last_cycle: None,
             gc_hook: None,
         }
+    }
+
+    /// Reserva las tablas de Nano. BigInt pertenece a la capa moderna.
+    #[cfg(feature = "fixed-handles")]
+    pub fn with_fixed_handles(
+        config: HeapConfig,
+        objects: usize,
+        strings: usize,
+    ) -> Result<Self, GcError> {
+        if objects.max(strings) > FREE_END as usize {
+            return Err(GcError::HandleTableExhausted);
+        }
+        let mut heap = Self::new(config);
+        heap.objects
+            .try_reserve_exact(objects)
+            .map_err(|_| GcError::OutOfMemory)?;
+        heap.strings
+            .try_reserve_exact(strings)
+            .map_err(|_| GcError::OutOfMemory)?;
+        heap.fixed_limits = Some((objects, strings));
+        Ok(heap)
+    }
+
+    /// Capacidad de los vectores, sin los datos indirectos de cada entrada.
+    #[cfg(feature = "fixed-handles")]
+    pub fn handle_storage_bytes(&self) -> usize {
+        self.objects.capacity() * size_of::<HandleSlot<HeapObject>>()
+            + self.strings.capacity() * size_of::<HandleSlot<StringEntry>>()
+            + self.bigints.capacity() * size_of::<HandleSlot<JsBigInt>>()
     }
 
     pub fn set_gc_hook(&mut self, hook: Option<Box<dyn FnMut(GcCycleStats)>>) {
@@ -894,6 +927,13 @@ impl Heap {
         kind: ObjectKind,
         roots: &dyn TraceRoots,
     ) -> Result<ObjectHandle, GcError> {
+        #[cfg(feature = "fixed-handles")]
+        if self
+            .fixed_limits
+            .is_some_and(|(limit, _)| self.live_objects >= limit)
+        {
+            return Err(GcError::HandleTableExhausted);
+        }
         let size = OBJECT_HEADER_BYTES.saturating_add(object_extra_bytes(&kind));
         self.charge_bytes(size, roots)?;
         let shape = if let Some(proto) = prototype {
@@ -918,6 +958,10 @@ impl Heap {
         value: JsBigInt,
         roots: &dyn TraceRoots,
     ) -> Result<BigIntHandle, GcError> {
+        #[cfg(feature = "fixed-handles")]
+        if self.fixed_limits.is_some() {
+            return Err(GcError::HandleTableExhausted);
+        }
         let size = BIGINT_HEADER_BYTES.saturating_add(value.byte_len());
         self.charge_bytes(size, roots)?;
         let res = if self.free_bigint_head != FREE_END {
@@ -1283,6 +1327,13 @@ impl Heap {
         entry: StringEntry,
         roots: &dyn TraceRoots,
     ) -> Result<StringHandle, GcError> {
+        #[cfg(feature = "fixed-handles")]
+        if self
+            .fixed_limits
+            .is_some_and(|(_, limit)| self.live_strings >= limit)
+        {
+            return Err(GcError::HandleTableExhausted);
+        }
         let size = STRING_HEADER_BYTES.saturating_add(entry.byte_cost());
         self.charge_bytes(size, roots)?;
         let res = if self.free_str_head != FREE_END {

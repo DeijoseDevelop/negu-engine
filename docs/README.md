@@ -156,3 +156,4 @@ ADRs existentes:
 - [ADR-0039](adr/0039-depuracion-full.md) — inspección síncrona desde el host.
 - [ADR-0040](adr/0040-prototipos-opcionales-nano.md) — prototipos de capa 2 opcionales en Nano.
 - [ADR-0041](adr/0041-despacho-nano.md) — despacho especializado de Nano y control de símbolos.
+- [ADR-0042](adr/0042-tablas-fijas-nano.md) — preasignación opcional de tablas en Nano.

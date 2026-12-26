@@ -9,6 +9,7 @@ workspace = true
 
 [features]
 nano = ["negu-vm/nano"]
+fixed-handles = ["nano", "negu-gc/fixed-handles"]
 aot-hooks = ["negu-vm/aot-hooks"]
 default = ["core"]
 core = ["compiler"]

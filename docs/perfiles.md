@@ -100,3 +100,18 @@ diferentes. Sus tamaños no miden el coste marginal de la biblioteca.
    reconstrucción frente a T0 y raíces precisas en cada safepoint. Exigir
    W^X y compatibilidad de plataforma. Auditar las puertas anteriores antes de T2.
    T3 requiere estabilidad T0/T1 y evidencia de necesidad.
+
+## Dimensionar las tablas de Nano
+
+Activar `--no-default-features --features fixed-handles` y crear la instancia
+con `Nano::with_fixed_handles(10000, HeapConfig::default(), 192, 256)`.
+Los dos últimos argumentos limitan objetos y cadenas respectivamente.
+Son valores de ejemplo para el experimento de [ADR-0042](adr/0042-tablas-fijas-nano.md).
+Medir la carga real con `heap_diagnostics()` y consultar la reserva de las
+tablas con `handle_storage_bytes()`. Los bytes vivos y los de las tablas
+se solapan y no se deben sumar.
+
+Al agotarse una tabla, Nano devuelve `Error::OutOfMemory`. Entre ejecuciones
+se puede llamar a `collect_garbage()` tras consumir los valores devueltos al
+host. El GC puede invalidar esos valores. Las constantes de módulos cargados
+siguen vivas. Reintentar un programa puede repetir efectos ya ejecutados.

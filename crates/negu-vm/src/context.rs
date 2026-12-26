@@ -194,20 +194,24 @@ impl VmContext {
         tier: ExecutionTier,
         ic_budget_bytes: usize,
     ) -> Result<Self, VmError> {
-        Self::initialize::<true>(config, tier, ic_budget_bytes)
+        Self::initialize::<true>(Heap::new(config), tier, ic_budget_bytes)
     }
 
     #[cfg(feature = "nano")]
     pub fn nano(config: HeapConfig) -> Result<Self, VmError> {
-        Self::initialize::<false>(config, ExecutionTier::T0, 0)
+        Self::nano_with_heap(Heap::new(config))
+    }
+
+    #[cfg(feature = "nano")]
+    pub fn nano_with_heap(heap: Heap) -> Result<Self, VmError> {
+        Self::initialize::<false>(heap, ExecutionTier::T0, 0)
     }
 
     fn initialize<const MODERN: bool>(
-        config: HeapConfig,
+        mut heap: Heap,
         tier: ExecutionTier,
         ic_budget_bytes: usize,
     ) -> Result<Self, VmError> {
-        let mut heap = Heap::new(config);
         let mut atoms = AtomTable::with_builtins();
         let intrinsics = bootstrap_with_library::<MODERN>(&mut heap, &mut atoms)?;
         let base_proto_epoch = heap.proto_epoch();
@@ -474,6 +478,19 @@ impl VmContext {
         if self.modules.len() >= self.max_modules {
             return Err(VmError::ModuleLimitExceeded);
         }
+        // Las constantes sólo se convierten en raíces permanentes al publicar el módulo.
+        let scope = self.roots.open_scope();
+        let result = self.install_module::<NANO>(module);
+        if result.is_err() {
+            self.roots.close_scope(scope);
+        }
+        result
+    }
+
+    fn install_module<const NANO: bool>(
+        &mut self,
+        module: Arc<VerifiedModule>,
+    ) -> Result<u32, VmError> {
         let mut atom_map = Vec::with_capacity(module.atoms().len());
         for entry in module.atoms() {
             let js = match entry {
@@ -486,13 +503,20 @@ impl VmContext {
         let mut string_consts = Vec::with_capacity(module.constants().len());
         let mut bigint_consts = Vec::with_capacity(if NANO { 0 } else { module.constants().len() });
         for c in module.constants() {
+            let roots = ContextRoots {
+                intrinsics: &self.intrinsics,
+                extra: &self.roots,
+                jobs: &self.jobs,
+                #[cfg(feature = "aot-hooks")]
+                aot_roots: self.aot_root_tracer.as_deref(),
+            };
             match *c {
                 Constant::String(atom_idx) => {
                     let s = match &module.atoms()[atom_idx as usize] {
                         AtomEntry::Latin1(bytes) => JsString::from_latin1(bytes.to_vec()),
                         AtomEntry::Utf16(units) => JsString::from_utf16(units),
                     };
-                    let handle = self.heap.alloc_string(s, &self.intrinsics)?;
+                    let handle = self.heap.alloc_string(s, &roots)?;
                     // Raíz permanente para constantes string del módulo.
                     self.roots.push(Value::from_string(handle));
                     string_consts.push(Some(handle));
@@ -507,7 +531,7 @@ impl VmContext {
                     };
                     let raw = s.to_utf8_lossy();
                     let bi = JsBigInt::parse_str(&raw).ok_or(VmError::InvalidBytecode)?;
-                    let handle = self.heap.alloc_bigint(bi, &self.intrinsics)?;
+                    let handle = self.heap.alloc_bigint(bi, &roots)?;
                     self.roots.push(Value::from_bigint(handle));
                     string_consts.push(None);
                     bigint_consts.push(Some(handle));

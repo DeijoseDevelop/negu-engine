@@ -23,6 +23,8 @@ jobs:
       - run: cargo test --workspace --features negu-engine/intl
       - run: cargo test -p negu-engine --no-default-features
       - run: cargo test -p negu-engine --features full,nano --test profiles --test debug
+      - run: cargo test -p negu-engine -p negu-gc --features negu-engine/fixed-handles --test fixed_handles
+      - run: cargo check -p negu-engine --no-default-features --features fixed-handles --target wasm32-unknown-unknown
       - run: cargo check -p negu-engine --no-default-features --features nano --target wasm32-unknown-unknown
       - run: cargo check -p negu-engine --no-default-features --features debug --target wasm32-unknown-unknown
       - run: cargo build -p negu-cli --features full

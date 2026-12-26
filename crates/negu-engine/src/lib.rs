@@ -414,6 +414,34 @@ impl Nano {
         })
     }
 
+    /// Límites independientes del presupuesto de bytes vivos. Incluyen los
+    /// objetos y cadenas de la biblioteca esencial.
+    #[cfg(feature = "fixed-handles")]
+    pub fn with_fixed_handles(
+        budget: usize,
+        config: HeapConfig,
+        objects: usize,
+        strings: usize,
+    ) -> Result<Self, Error> {
+        let heap =
+            negu_gc::Heap::with_fixed_handles(config, objects, strings).map_err(VmError::from)?;
+        Ok(Self {
+            ctx: VmContext::nano_with_heap(heap)?,
+            budget,
+        })
+    }
+
+    #[cfg(feature = "fixed-handles")]
+    pub fn handle_storage_bytes(&self) -> usize {
+        self.ctx.heap.handle_storage_bytes()
+    }
+
+    /// Los valores devueltos al host por run no son raíces permanentes.
+    #[cfg(feature = "fixed-handles")]
+    pub fn collect_garbage(&mut self) -> usize {
+        self.ctx.collect_garbage()
+    }
+
     pub fn run(&mut self, bytes: Arc<[u8]>) -> Result<Value, Error> {
         let module = decode_and_verify_arc(bytes).map_err(Error::VerifyError)?;
         self.run_module(Arc::new(module))
