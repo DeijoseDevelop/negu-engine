@@ -42,7 +42,7 @@ Negu Engine es un motor ECMAScript independiente y biblioteca embebible escrita 
 ## Estado actual
 
 **Consolidación previa a Fase 7 en curso.** [Perfiles y comandos de verificación](docs/perfiles.md).
-Core conserva T0/T1. Nano experimental ejecuta bytecode externo en T0.
+Core conserva T0/T1. Nano experimental ejecuta bytecode externo en T0 sin reservar los prototipos de capa 2.
 Full incorpora depuración síncrona opcional. Performance sigue en investigación.
 
 **Versión `0.1.0` — Fases 0 a 6 cerradas sin deudas pendientes** ([`ADR-0001`](docs/adr/0001-esqueleto-inicial.md)–[`ADR-0035`](docs/adr/0035-cierre-fase-6-aot-y-comparativa.md)).
@@ -284,7 +284,7 @@ Próximas prioridades para **Fase 7+**:
 ## Documentación y gobernanza
 
 - [`AGENTS.md`](AGENTS.md) — invariantes arquitectónicos, convenciones de código y disciplina obligatoria de ADRs.
-- [`docs/README.md`](docs/README.md) — índice completo de decisiones (`ADR-0001`–`ADR-0039`) y guías técnicas.
+- [`docs/README.md`](docs/README.md) — índice completo de decisiones (`ADR-0001`–`ADR-0040`) y guías técnicas.
 - `Negu Engine — Especificación Técnica de Arquitectura v4.0.pdf` — fuente de verdad normativa del proyecto.
 
 ---

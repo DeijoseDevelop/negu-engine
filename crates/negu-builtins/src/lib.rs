@@ -379,6 +379,18 @@ pub struct Intrinsics {
     pub reference_error_proto: ObjectHandle,
     pub math_obj: ObjectHandle,
     pub json_obj: ObjectHandle,
+    modern: Option<ModernIntrinsics>,
+}
+
+impl Intrinsics {
+    pub fn modern(&self) -> Result<&ModernIntrinsics, GcError> {
+        self.modern.as_ref().ok_or(GcError::InvalidHandle)
+    }
+}
+
+/// Prototipos creados y trazados juntos sólo cuando se instala la capa 2.
+#[derive(Clone, Copy, Debug)]
+pub struct ModernIntrinsics {
     // Capa 2 (`ADR-0022`)
     pub symbol_proto: ObjectHandle,
     pub map_proto: ObjectHandle,
@@ -422,6 +434,14 @@ impl TraceRoots for Intrinsics {
         tracer.mark_object(self.reference_error_proto);
         tracer.mark_object(self.math_obj);
         tracer.mark_object(self.json_obj);
+        if let Some(modern) = &self.modern {
+            modern.trace(tracer);
+        }
+    }
+}
+
+impl TraceRoots for ModernIntrinsics {
+    fn trace(&self, tracer: &mut Tracer<'_>) {
         tracer.mark_object(self.symbol_proto);
         tracer.mark_object(self.map_proto);
         tracer.mark_object(self.set_proto);
@@ -519,41 +539,71 @@ pub fn bootstrap_with_library<const MODERN: bool>(
     let math_obj = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
     let json_obj = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
     let global_obj = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
-    let symbol_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
-    let map_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
-    let set_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
-    let weak_map_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
-    let weak_set_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
-    let weak_ref_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
-    let finalization_registry_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
-    let bigint_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
-    let array_buffer_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
-    let shared_array_buffer_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
-    let data_view_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
-    let typed_array_base_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
-    let typed_array_protos = [
-        heap.alloc_ordinary(Some(typed_array_base_proto), &empty_roots)?,
-        heap.alloc_ordinary(Some(typed_array_base_proto), &empty_roots)?,
-        heap.alloc_ordinary(Some(typed_array_base_proto), &empty_roots)?,
-        heap.alloc_ordinary(Some(typed_array_base_proto), &empty_roots)?,
-        heap.alloc_ordinary(Some(typed_array_base_proto), &empty_roots)?,
-        heap.alloc_ordinary(Some(typed_array_base_proto), &empty_roots)?,
-        heap.alloc_ordinary(Some(typed_array_base_proto), &empty_roots)?,
-        heap.alloc_ordinary(Some(typed_array_base_proto), &empty_roots)?,
-        heap.alloc_ordinary(Some(typed_array_base_proto), &empty_roots)?,
-    ];
-    let regexp_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
-    let promise_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
-    let generator_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
-    #[cfg(feature = "intl")]
-    let intl_locale_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
-    #[cfg(feature = "intl")]
-    let intl_number_format_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
-    #[cfg(feature = "intl")]
-    let intl_collator_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
-    #[cfg(feature = "intl")]
-    let intl_plural_rules_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
+    let modern = if MODERN {
+        let symbol_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
+        let map_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
+        let set_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
+        let weak_map_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
+        let weak_set_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
+        let weak_ref_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
+        let finalization_registry_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
+        let bigint_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
+        let array_buffer_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
+        let shared_array_buffer_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
+        let data_view_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
+        let typed_array_base_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
+        let typed_array_protos = [
+            heap.alloc_ordinary(Some(typed_array_base_proto), &empty_roots)?,
+            heap.alloc_ordinary(Some(typed_array_base_proto), &empty_roots)?,
+            heap.alloc_ordinary(Some(typed_array_base_proto), &empty_roots)?,
+            heap.alloc_ordinary(Some(typed_array_base_proto), &empty_roots)?,
+            heap.alloc_ordinary(Some(typed_array_base_proto), &empty_roots)?,
+            heap.alloc_ordinary(Some(typed_array_base_proto), &empty_roots)?,
+            heap.alloc_ordinary(Some(typed_array_base_proto), &empty_roots)?,
+            heap.alloc_ordinary(Some(typed_array_base_proto), &empty_roots)?,
+            heap.alloc_ordinary(Some(typed_array_base_proto), &empty_roots)?,
+        ];
+        let regexp_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
+        let promise_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
+        let generator_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
+        #[cfg(feature = "intl")]
+        let intl_locale_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
+        #[cfg(feature = "intl")]
+        let intl_number_format_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
+        #[cfg(feature = "intl")]
+        let intl_collator_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
+        #[cfg(feature = "intl")]
+        let intl_plural_rules_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
 
+        Some(ModernIntrinsics {
+            symbol_proto,
+            map_proto,
+            set_proto,
+            weak_map_proto,
+            weak_set_proto,
+            weak_ref_proto,
+            finalization_registry_proto,
+            bigint_proto,
+            array_buffer_proto,
+            shared_array_buffer_proto,
+            data_view_proto,
+            typed_array_base_proto,
+            typed_array_protos,
+            regexp_proto,
+            promise_proto,
+            generator_proto,
+            #[cfg(feature = "intl")]
+            intl_locale_proto,
+            #[cfg(feature = "intl")]
+            intl_number_format_proto,
+            #[cfg(feature = "intl")]
+            intl_collator_proto,
+            #[cfg(feature = "intl")]
+            intl_plural_rules_proto,
+        })
+    } else {
+        None
+    };
     let mut intrinsics = Intrinsics {
         global_obj,
         object_proto,
@@ -569,30 +619,7 @@ pub fn bootstrap_with_library<const MODERN: bool>(
         reference_error_proto,
         math_obj,
         json_obj,
-        symbol_proto,
-        map_proto,
-        set_proto,
-        weak_map_proto,
-        weak_set_proto,
-        weak_ref_proto,
-        finalization_registry_proto,
-        bigint_proto,
-        array_buffer_proto,
-        shared_array_buffer_proto,
-        data_view_proto,
-        typed_array_base_proto,
-        typed_array_protos,
-        regexp_proto,
-        promise_proto,
-        generator_proto,
-        #[cfg(feature = "intl")]
-        intl_locale_proto,
-        #[cfg(feature = "intl")]
-        intl_number_format_proto,
-        #[cfg(feature = "intl")]
-        intl_collator_proto,
-        #[cfg(feature = "intl")]
-        intl_plural_rules_proto,
+        modern,
     };
 
     // Globales básicas.

@@ -291,6 +291,7 @@ pub fn bootstrap_intl(
     atoms: &mut AtomTable,
     intrinsics: &Intrinsics,
 ) -> Result<(), GcError> {
+    let modern = intrinsics.modern()?;
     let intl_obj = heap.alloc_ordinary(Some(intrinsics.object_proto), intrinsics)?;
     def_native(
         heap,
@@ -309,13 +310,13 @@ pub fn bootstrap_intl(
         intl_obj,
         "Locale",
         native::INTL_LOCALE_CTOR,
-        intrinsics.intl_locale_proto,
+        modern.intl_locale_proto,
     )?;
     def_native(
         heap,
         atoms,
         intrinsics,
-        intrinsics.intl_locale_proto,
+        modern.intl_locale_proto,
         "toString",
         native::INTL_LOCALE_TO_STRING,
         0,
@@ -328,13 +329,13 @@ pub fn bootstrap_intl(
         intl_obj,
         "NumberFormat",
         native::INTL_NUMBER_FORMAT_CTOR,
-        intrinsics.intl_number_format_proto,
+        modern.intl_number_format_proto,
     )?;
     def_native(
         heap,
         atoms,
         intrinsics,
-        intrinsics.intl_number_format_proto,
+        modern.intl_number_format_proto,
         "format",
         native::INTL_NF_FORMAT,
         1,
@@ -343,7 +344,7 @@ pub fn bootstrap_intl(
         heap,
         atoms,
         intrinsics,
-        intrinsics.intl_number_format_proto,
+        modern.intl_number_format_proto,
         "resolvedOptions",
         native::INTL_RESOLVED_OPTIONS,
         0,
@@ -356,13 +357,13 @@ pub fn bootstrap_intl(
         intl_obj,
         "Collator",
         native::INTL_COLLATOR_CTOR,
-        intrinsics.intl_collator_proto,
+        modern.intl_collator_proto,
     )?;
     def_native(
         heap,
         atoms,
         intrinsics,
-        intrinsics.intl_collator_proto,
+        modern.intl_collator_proto,
         "compare",
         native::INTL_COLLATOR_COMPARE,
         2,
@@ -371,7 +372,7 @@ pub fn bootstrap_intl(
         heap,
         atoms,
         intrinsics,
-        intrinsics.intl_collator_proto,
+        modern.intl_collator_proto,
         "resolvedOptions",
         native::INTL_RESOLVED_OPTIONS,
         0,
@@ -384,13 +385,13 @@ pub fn bootstrap_intl(
         intl_obj,
         "PluralRules",
         native::INTL_PLURAL_RULES_CTOR,
-        intrinsics.intl_plural_rules_proto,
+        modern.intl_plural_rules_proto,
     )?;
     def_native(
         heap,
         atoms,
         intrinsics,
-        intrinsics.intl_plural_rules_proto,
+        modern.intl_plural_rules_proto,
         "select",
         native::INTL_PR_SELECT,
         1,
@@ -399,7 +400,7 @@ pub fn bootstrap_intl(
         heap,
         atoms,
         intrinsics,
-        intrinsics.intl_plural_rules_proto,
+        modern.intl_plural_rules_proto,
         "resolvedOptions",
         native::INTL_RESOLVED_OPTIONS,
         0,

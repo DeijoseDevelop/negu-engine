@@ -32,7 +32,7 @@ La feature aditiva `nano` expone el constructor. Usar `Engine::new` sigue
 creando Core. Para comprobar que el compilador está ausente se construye el
 ejemplo en una invocación aislada de Cargo. T0 se inicializa sin caché.
 Parte del código de T1 y de las operaciones modernas sigue compartido.
-Todavía se reservan prototipos internos. El límite de heap actual permite
+Los prototipos modernos se omiten en Nano (ADR-0040). El límite de heap actual permite
 OOM controlado. Un buffer fijo requiere trabajo adicional.
 
 El verificador infiere requisitos de tablas, constantes, indicadores de función

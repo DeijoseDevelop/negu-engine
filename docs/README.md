@@ -154,3 +154,4 @@ ADRs existentes:
 - [ADR-0037](adr/0037-laboratorio-perfiles.md) — mediciones por perfil y nivel.
 - [ADR-0038](adr/0038-capacidades-nano.md) — validación de bytecode externo para Nano.
 - [ADR-0039](adr/0039-depuracion-full.md) — inspección síncrona desde el host.
+- [ADR-0040](adr/0040-prototipos-opcionales-nano.md) — prototipos de capa 2 opcionales en Nano.

@@ -136,7 +136,6 @@ pub struct LoadedModule {
 
 /// Estado mutable aislado de una instancia de VM (§19).
 pub struct VmContext {
-    modern: bool,
     pub heap: Heap,
     pub atoms: AtomTable,
     pub intrinsics: Intrinsics,
@@ -220,7 +219,6 @@ impl VmContext {
             Some(String::from("Symbol.asyncIterator")),
         ];
         Ok(Self {
-            modern: MODERN,
             heap,
             atoms,
             intrinsics,
@@ -463,7 +461,7 @@ impl VmContext {
     /// Registra un `Arc<VerifiedModule>` en esta instancia, remapeando sus
     /// átomos locales a los `AtomId` de esta instancia.
     pub fn load_module(&mut self, module: Arc<VerifiedModule>) -> Result<u32, VmError> {
-        if !self.modern && module.requires_modern_runtime() {
+        if module.requires_modern_runtime() && self.intrinsics.modern().is_err() {
             return Err(VmError::InvalidBytecode);
         }
         if self.modules.len() >= self.max_modules {

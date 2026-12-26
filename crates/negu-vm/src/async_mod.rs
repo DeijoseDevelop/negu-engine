@@ -353,7 +353,7 @@ fn attach_then_in_ctx(
                 runner: runner.copied(),
             };
             ctx.heap
-                .alloc_promise(Some(ctx.intrinsics.promise_proto), &roots)?
+                .alloc_promise(Some(ctx.intrinsics.modern()?.promise_proto), &roots)?
         };
         ctx.roots.push(Value::from_object(child));
         let reaction = PromiseReaction {
@@ -501,11 +501,10 @@ impl Runner<'_> {
         }
         let is_async_gen = is_async && is_gen;
         let async_promise = if is_async && !is_gen {
-            Some(
-                self.ctx
-                    .heap
-                    .alloc_promise(Some(self.ctx.intrinsics.promise_proto), &roots!(self))?,
-            )
+            Some(self.ctx.heap.alloc_promise(
+                Some(self.ctx.intrinsics.modern()?.promise_proto),
+                &roots!(self),
+            )?)
         } else {
             None
         };
@@ -524,7 +523,7 @@ impl Runner<'_> {
             last_suspend_was_await: false,
         };
         let gen_h = self.ctx.heap.alloc_generator(
-            Some(self.ctx.intrinsics.generator_proto),
+            Some(self.ctx.intrinsics.modern()?.generator_proto),
             gen_data,
             &roots!(self),
         )?;
@@ -578,7 +577,7 @@ impl Runner<'_> {
                         oh
                     } else {
                         let p = self.ctx.heap.alloc_promise(
-                            Some(self.ctx.intrinsics.promise_proto),
+                            Some(self.ctx.intrinsics.modern()?.promise_proto),
                             &roots!(self),
                         )?;
                         self.ctx.roots.push(Value::from_object(p));
@@ -708,7 +707,7 @@ impl Runner<'_> {
                         oh
                     } else {
                         let p = self.ctx.heap.alloc_promise(
-                            Some(self.ctx.intrinsics.promise_proto),
+                            Some(self.ctx.intrinsics.modern()?.promise_proto),
                             &roots!(self),
                         )?;
                         self.ctx.roots.push(Value::from_object(p));
@@ -1107,7 +1106,7 @@ impl Runner<'_> {
                 if is_async_gen {
                     let res = (|| {
                         let p = self.ctx.heap.alloc_promise(
-                            Some(self.ctx.intrinsics.promise_proto),
+                            Some(self.ctx.intrinsics.modern()?.promise_proto),
                             &roots!(self),
                         )?;
                         self.drive_async_gen(gh, p, arg0, false)?;
@@ -1153,7 +1152,7 @@ impl Runner<'_> {
                     let res = (|| {
                         let v = iter_res?;
                         let p = self.ctx.heap.alloc_promise(
-                            Some(self.ctx.intrinsics.promise_proto),
+                            Some(self.ctx.intrinsics.modern()?.promise_proto),
                             &roots!(self),
                         )?;
                         let s = snap!(self);
@@ -1175,7 +1174,7 @@ impl Runner<'_> {
                 if is_async_gen {
                     let res = (|| {
                         let p = self.ctx.heap.alloc_promise(
-                            Some(self.ctx.intrinsics.promise_proto),
+                            Some(self.ctx.intrinsics.modern()?.promise_proto),
                             &roots!(self),
                         )?;
                         self.drive_async_gen(gh, p, arg0, true)?;
@@ -1240,10 +1239,10 @@ impl Runner<'_> {
         }
         let scope = self.ctx.roots.open_scope();
         let res = (|| {
-            let promise = self
-                .ctx
-                .heap
-                .alloc_promise(Some(self.ctx.intrinsics.promise_proto), &roots!(self))?;
+            let promise = self.ctx.heap.alloc_promise(
+                Some(self.ctx.intrinsics.modern()?.promise_proto),
+                &roots!(self),
+            )?;
             self.ctx.roots.push(Value::from_object(promise));
             let s = snap!(self);
             let (resolve_fn, reject_fn) = make_resolve_reject(self.ctx, promise, Some(&s))?;
@@ -1295,10 +1294,10 @@ impl Runner<'_> {
         let scope = self.ctx.roots.open_scope();
         self.ctx.roots.push(val);
         let res = (|| {
-            let p = self
-                .ctx
-                .heap
-                .alloc_promise(Some(self.ctx.intrinsics.promise_proto), &roots!(self))?;
+            let p = self.ctx.heap.alloc_promise(
+                Some(self.ctx.intrinsics.modern()?.promise_proto),
+                &roots!(self),
+            )?;
             self.ctx.roots.push(Value::from_object(p));
             let s = snap!(self);
             resolve_promise_in_ctx(self.ctx, p, val, Some(&s))?;
@@ -1312,10 +1311,10 @@ impl Runner<'_> {
         let scope = self.ctx.roots.open_scope();
         self.ctx.roots.push(reason);
         let res = (|| {
-            let p = self
-                .ctx
-                .heap
-                .alloc_promise(Some(self.ctx.intrinsics.promise_proto), &roots!(self))?;
+            let p = self.ctx.heap.alloc_promise(
+                Some(self.ctx.intrinsics.modern()?.promise_proto),
+                &roots!(self),
+            )?;
             self.ctx.roots.push(Value::from_object(p));
             let s = snap!(self);
             settle_promise_in_ctx(self.ctx, p, PromiseState::Rejected, reason, Some(&s))?;
@@ -1403,10 +1402,10 @@ impl Runner<'_> {
     fn promise_combinator(&mut self, iterable: Value, mode: u8) -> Result<Value, VmError> {
         let scope = self.ctx.roots.open_scope();
         let res = (|| {
-            let out = self
-                .ctx
-                .heap
-                .alloc_promise(Some(self.ctx.intrinsics.promise_proto), &roots!(self))?;
+            let out = self.ctx.heap.alloc_promise(
+                Some(self.ctx.intrinsics.modern()?.promise_proto),
+                &roots!(self),
+            )?;
             self.ctx.roots.push(Value::from_object(out));
             let mut items = Vec::new();
             if let Some(arr) = iterable.as_object()
@@ -1697,10 +1696,10 @@ impl Runner<'_> {
             }
         };
         let (lang, script, region) = negu_builtins::intl::split_locale(&canon);
-        let obj = self
-            .ctx
-            .heap
-            .alloc_ordinary(Some(self.ctx.intrinsics.intl_locale_proto), &roots!(self))?;
+        let obj = self.ctx.heap.alloc_ordinary(
+            Some(self.ctx.intrinsics.modern()?.intl_locale_proto),
+            &roots!(self),
+        )?;
         let set_s = |s: &mut Self, k: &str, v: &str| -> Result<(), VmError> {
             let a = s.ctx.atoms.intern_str(k);
             let h = s.ctx.heap.alloc_str(v, &roots!(s))?;
@@ -1774,7 +1773,7 @@ impl Runner<'_> {
             }
         }
         let obj = self.ctx.heap.alloc_ordinary(
-            Some(self.ctx.intrinsics.intl_number_format_proto),
+            Some(self.ctx.intrinsics.modern()?.intl_number_format_proto),
             &roots!(self),
         )?;
         let a_loc = self.ctx.atoms.intern_str("_locale");
@@ -1871,10 +1870,10 @@ impl Runner<'_> {
                 sens = ops::to_string_lossy(&self.ctx.heap, v);
             }
         }
-        let obj = self
-            .ctx
-            .heap
-            .alloc_ordinary(Some(self.ctx.intrinsics.intl_collator_proto), &roots!(self))?;
+        let obj = self.ctx.heap.alloc_ordinary(
+            Some(self.ctx.intrinsics.modern()?.intl_collator_proto),
+            &roots!(self),
+        )?;
         let a_loc = self.ctx.atoms.intern_str("_locale");
         let a_sens = self.ctx.atoms.intern_str("_sensitivity");
         let lh = self.ctx.heap.alloc_str(&loc, &roots!(self))?;
@@ -1929,7 +1928,7 @@ impl Runner<'_> {
             }
         }
         let obj = self.ctx.heap.alloc_ordinary(
-            Some(self.ctx.intrinsics.intl_plural_rules_proto),
+            Some(self.ctx.intrinsics.modern()?.intl_plural_rules_proto),
             &roots!(self),
         )?;
         let a_loc = self.ctx.atoms.intern_str("_locale");

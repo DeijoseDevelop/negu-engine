@@ -1,6 +1,6 @@
 #![cfg(all(feature = "nano", feature = "compiler"))]
 
-use negu_engine::{Engine, Error, Nano, VerifyError};
+use negu_engine::{Engine, Error, Nano, VerifyError, VmContext};
 use std::sync::Arc;
 
 #[test]
@@ -74,4 +74,26 @@ fn nano_enforces_limits_and_rejects_module_bindings() {
         nano.run(Arc::from(image)),
         Err(Error::Interrupted)
     ));
+}
+
+#[test]
+fn only_installed_prototypes_survive_collection() {
+    let engine = Engine::new(10000);
+    let mut nano = VmContext::nano(Default::default()).unwrap();
+    let mut core = engine.create_context().unwrap();
+    assert!(nano.intrinsics.modern().is_err());
+    assert!(core.intrinsics.modern().is_ok());
+    let object_count = nano.heap_diagnostics().live_objects;
+    nano.collect_garbage();
+    core.collect_garbage();
+    assert_eq!(nano.heap_diagnostics().live_objects, object_count);
+    let bytes = engine.compile_to_nbc("[1,2].join('-');").unwrap();
+    let value = engine
+        .run_module(&mut nano, engine.load_nbc(&bytes).unwrap())
+        .unwrap();
+    assert_eq!(nano.format_value(value), "1-2");
+    let value = engine
+        .eval_in(&mut core, "var m = new Map(); m.set('k', 42); m.get('k');")
+        .unwrap();
+    assert_eq!(core.format_value(value), "42");
 }

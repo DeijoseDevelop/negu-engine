@@ -2014,13 +2014,13 @@ impl<'a> Runner<'a> {
             return Ok(self
                 .ctx
                 .heap
-                .get_property(self.ctx.intrinsics.symbol_proto, atom)?);
+                .get_property(self.ctx.intrinsics.modern()?.symbol_proto, atom)?);
         }
         if obj_val.is_bigint() {
             return Ok(self
                 .ctx
                 .heap
-                .get_property(self.ctx.intrinsics.bigint_proto, atom)?);
+                .get_property(self.ctx.intrinsics.modern()?.bigint_proto, atom)?);
         }
         let Some(oh) = obj_val.as_object() else {
             return Err(VmError::TypeError);

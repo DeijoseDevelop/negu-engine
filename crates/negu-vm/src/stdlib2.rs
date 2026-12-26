@@ -689,7 +689,7 @@ impl Runner<'_> {
             .alloc_string(JsString::from_utf16(pattern), &roots!(self))?;
         let fh = self.ctx.heap.alloc_str(flags, &roots!(self))?;
         let re = self.ctx.heap.alloc_regexp(
-            Some(self.ctx.intrinsics.regexp_proto),
+            Some(self.ctx.intrinsics.modern()?.regexp_proto),
             ph,
             fh,
             &roots!(self),
@@ -1231,7 +1231,10 @@ impl Runner<'_> {
             native::WEAK_MAP_CTOR => self
                 .ctx
                 .heap
-                .alloc_weak_map(Some(self.ctx.intrinsics.weak_map_proto), &roots!(self))
+                .alloc_weak_map(
+                    Some(self.ctx.intrinsics.modern().ok()?.weak_map_proto),
+                    &roots!(self),
+                )
                 .map(Value::from_object)
                 .map_err(VmError::from),
             native::WEAK_MAP_GET => self.wm_get(this_val, arg0),
@@ -1241,7 +1244,10 @@ impl Runner<'_> {
             native::WEAK_SET_CTOR => self
                 .ctx
                 .heap
-                .alloc_weak_set(Some(self.ctx.intrinsics.weak_set_proto), &roots!(self))
+                .alloc_weak_set(
+                    Some(self.ctx.intrinsics.modern().ok()?.weak_set_proto),
+                    &roots!(self),
+                )
                 .map(Value::from_object)
                 .map_err(VmError::from),
             native::WEAK_SET_ADD => self.ws_add(this_val, arg0, stop_depth),
@@ -1538,7 +1544,7 @@ impl Runner<'_> {
                 self.ctx
                     .heap
                     .alloc_weak_ref(
-                        Some(self.ctx.intrinsics.weak_ref_proto),
+                        Some(self.ctx.intrinsics.modern().ok()?.weak_ref_proto),
                         target,
                         &roots!(self),
                     )
@@ -1579,7 +1585,13 @@ impl Runner<'_> {
                 self.ctx
                     .heap
                     .alloc_finalization_registry(
-                        Some(self.ctx.intrinsics.finalization_registry_proto),
+                        Some(
+                            self.ctx
+                                .intrinsics
+                                .modern()
+                                .ok()?
+                                .finalization_registry_proto,
+                        ),
                         arg0,
                         &roots!(self),
                     )
@@ -1650,7 +1662,7 @@ impl Runner<'_> {
         let m = self
             .ctx
             .heap
-            .alloc_map(Some(self.ctx.intrinsics.map_proto), &roots!(self))?;
+            .alloc_map(Some(self.ctx.intrinsics.modern()?.map_proto), &roots!(self))?;
         if let Some(oh) = iter.as_object()
             && let Ok(len) = self.ctx.heap.array_len(oh)
         {
@@ -1809,7 +1821,7 @@ impl Runner<'_> {
         let s = self
             .ctx
             .heap
-            .alloc_set(Some(self.ctx.intrinsics.set_proto), &roots!(self))?;
+            .alloc_set(Some(self.ctx.intrinsics.modern()?.set_proto), &roots!(self))?;
         if let Some(oh) = iter.as_object()
             && let Ok(len) = self.ctx.heap.array_len(oh)
         {
@@ -2149,7 +2161,7 @@ impl Runner<'_> {
         }
         let len = if n.is_nan() { 0 } else { n as usize };
         let ab = self.ctx.heap.alloc_array_buffer(
-            Some(self.ctx.intrinsics.array_buffer_proto),
+            Some(self.ctx.intrinsics.modern()?.array_buffer_proto),
             len,
             &roots!(self),
         )?;
@@ -2184,7 +2196,7 @@ impl Runner<'_> {
         let s = norm(start_v, 0);
         let e = norm(end_v, len).max(s);
         let new_ab = self.ctx.heap.alloc_array_buffer(
-            Some(self.ctx.intrinsics.array_buffer_proto),
+            Some(self.ctx.intrinsics.modern()?.array_buffer_proto),
             e - s,
             &roots!(self),
         )?;
@@ -2248,7 +2260,7 @@ impl Runner<'_> {
             return Ok(Value::UNDEFINED);
         }
         let dv = self.ctx.heap.alloc_data_view(
-            Some(self.ctx.intrinsics.data_view_proto),
+            Some(self.ctx.intrinsics.modern()?.data_view_proto),
             buf_h,
             offset,
             byte_length,
@@ -2387,7 +2399,7 @@ impl Runner<'_> {
         stop_depth: usize,
     ) -> Result<Value, VmError> {
         let kind = TYPED_ARRAY_KINDS[kind_idx];
-        let proto = self.ctx.intrinsics.typed_array_protos[kind_idx];
+        let proto = self.ctx.intrinsics.modern()?.typed_array_protos[kind_idx];
         let w = kind.byte_width();
         if let Some(oh) = arg0.as_object() {
             let is_ab = matches!(
@@ -2437,7 +2449,7 @@ impl Runner<'_> {
             }
             if let Ok(len) = self.ctx.heap.array_len(oh) {
                 let buf = self.ctx.heap.alloc_array_buffer(
-                    Some(self.ctx.intrinsics.array_buffer_proto),
+                    Some(self.ctx.intrinsics.modern()?.array_buffer_proto),
                     len.saturating_mul(w),
                     &roots!(self),
                 )?;
@@ -2462,7 +2474,7 @@ impl Runner<'_> {
             ops::to_number(&self.ctx.heap, arg0).max(0.0) as usize
         };
         let buf = self.ctx.heap.alloc_array_buffer(
-            Some(self.ctx.intrinsics.array_buffer_proto),
+            Some(self.ctx.intrinsics.modern()?.array_buffer_proto),
             len.saturating_mul(w),
             &roots!(self),
         )?;
@@ -2542,7 +2554,7 @@ impl Runner<'_> {
             _ => return Err(VmError::TypeError),
         };
         let new_buf = self.ctx.heap.alloc_array_buffer(
-            Some(self.ctx.intrinsics.array_buffer_proto),
+            Some(self.ctx.intrinsics.modern()?.array_buffer_proto),
             copy_len,
             &roots!(self),
         )?;
@@ -3060,7 +3072,7 @@ impl Runner<'_> {
         }
         let len = if n.is_nan() { 0 } else { n as usize };
         let sab = self.ctx.heap.alloc_shared_array_buffer(
-            Some(self.ctx.intrinsics.shared_array_buffer_proto),
+            Some(self.ctx.intrinsics.modern()?.shared_array_buffer_proto),
             len,
             &roots!(self),
         )?;
@@ -3098,7 +3110,7 @@ impl Runner<'_> {
         let s = norm(start_v, 0);
         let e = norm(end_v, len).max(s);
         let new_sab = self.ctx.heap.alloc_shared_array_buffer(
-            Some(self.ctx.intrinsics.shared_array_buffer_proto),
+            Some(self.ctx.intrinsics.modern()?.shared_array_buffer_proto),
             e - s,
             &roots!(self),
         )?;
