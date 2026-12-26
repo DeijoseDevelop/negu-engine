@@ -34,6 +34,12 @@ use crate::tier1::{DEFAULT_IC_BUDGET_BYTES, ExecutionTier, Tier1State};
 pub const DEFAULT_MAX_JOBS: usize = 4096;
 /// Límite por defecto de módulos `.nbc` enlazados por contexto.
 pub const DEFAULT_MAX_MODULES: usize = 1024;
+/// Límite por defecto de reentrada recursiva en la pila nativa de Rust para
+/// evitar `SIGABRT` por desbordamiento en hilos de 1–2 MiB (`ADR-0043`).
+#[cfg(debug_assertions)]
+pub const DEFAULT_MAX_NATIVE_DEPTH: usize = 8;
+#[cfg(not(debug_assertions))]
+pub const DEFAULT_MAX_NATIVE_DEPTH: usize = 128;
 
 /// Manejador compartible entre hilos para solicitar cancelación asíncrona
 /// (`VmError::Interrupted`, no capturable por `try`/`catch` en JS).
@@ -149,6 +155,8 @@ pub struct VmContext {
     pub max_modules: usize,
     pub max_call_depth: usize,
     pub active_call_depth: usize,
+    pub max_native_depth: usize,
+    pub active_native_depth: usize,
     pub active_budget: Option<usize>,
     pub last_budget_left: usize,
     pub symbol_descs: Vec<Option<String>>,
@@ -236,6 +244,8 @@ impl VmContext {
             max_modules: DEFAULT_MAX_MODULES,
             max_call_depth: 1024,
             active_call_depth: 0,
+            max_native_depth: DEFAULT_MAX_NATIVE_DEPTH,
+            active_native_depth: 0,
             active_budget: None,
             last_budget_left: 0,
             symbol_descs,
@@ -327,6 +337,11 @@ impl VmContext {
 
     pub fn with_max_call_depth(mut self, depth: usize) -> Self {
         self.max_call_depth = depth;
+        self
+    }
+
+    pub fn with_max_native_depth(mut self, depth: usize) -> Self {
+        self.max_native_depth = depth;
         self
     }
 

@@ -94,6 +94,23 @@ fn exposes_abi_version_and_executes_precompiled_nbc_in_all_feature_modes() {
     negu_engine_free(engine);
 }
 
+#[cfg(feature = "compiler")]
+#[test]
+fn reentrant_generator_returns_js_error_across_c_abi() {
+    let mut cfg = negu_config_default();
+    cfg.instruction_budget = 100_000;
+    let mut engine = ptr::null_mut();
+    assert_eq!(negu_engine_new(&cfg, &mut engine), NeguStatus::Ok);
+    let mut ctx = ptr::null_mut();
+    assert_eq!(negu_context_new(engine, &mut ctx), NeguStatus::Ok);
+    let src = b"function* g() { it.next(); yield 1; } var it = g(); it.next();";
+    let mut out_val = NeguValue::UNDEFINED;
+    let status = negu::negu_eval(ctx, src.as_ptr().cast(), src.len(), &mut out_val);
+    assert_eq!(status, NeguStatus::Exception);
+    assert_eq!(negu_context_free(ctx), NeguStatus::Ok);
+    negu_engine_free(engine);
+}
+
 #[cfg(not(feature = "compiler"))]
 fn include_bytes_minimal_add() -> Vec<u8> {
     use negu_bytecode::{AtomEntry, FunctionDesc, Module, NO_ATOM, NO_PARENT_FN, encode, op};

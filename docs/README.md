@@ -157,3 +157,4 @@ ADRs existentes:
 - [ADR-0040](adr/0040-prototipos-opcionales-nano.md) — prototipos de capa 2 opcionales en Nano.
 - [ADR-0041](adr/0041-despacho-nano.md) — despacho especializado de Nano y control de símbolos.
 - [ADR-0042](adr/0042-tablas-fijas-nano.md) — preasignación opcional de tablas en Nano.
+- [ADR-0043](adr/0043-seguridad-pila-nativa-y-reentrada-generadores.md) — rechazo de reentrada en generadores activos (`TypeError`), eliminación de clonado de `GeneratorData` y guarda `max_native_depth` en `1–2 MiB`.

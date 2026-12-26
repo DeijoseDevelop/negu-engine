@@ -214,7 +214,7 @@ fn recursive_reentrancy_preserves_outer_frame_across_gc() {
 #[test]
 fn reentrant_calls_share_instruction_budget_and_stack_limit() {
     let budget_engine = Engine::builder()
-        .instruction_budget(200)
+        .instruction_budget(35)
         .stack_limit(64)
         .build();
     let mut ctx = budget_engine.create_context().unwrap();

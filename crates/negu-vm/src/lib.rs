@@ -257,6 +257,7 @@ struct HostCallGuard<'r> {
     ctx: &'r mut VmContext,
     scope: RootScope,
     prev_depth: usize,
+    prev_native_depth: usize,
     prev_budget: Option<usize>,
     budget_out: &'r mut usize,
 }
@@ -267,6 +268,7 @@ impl Drop for HostCallGuard<'_> {
             *self.budget_out = remaining;
         }
         self.ctx.active_call_depth = self.prev_depth;
+        self.ctx.active_native_depth = self.prev_native_depth;
         self.ctx.active_budget = self.prev_budget;
         self.ctx.roots.close_scope(self.scope);
     }
@@ -540,27 +542,44 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
         }
     }
 
+    #[inline]
+    pub(crate) fn with_native_depth<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, VmError>,
+    ) -> Result<T, VmError> {
+        if self.ctx.active_native_depth >= self.ctx.max_native_depth {
+            return Err(VmError::StackOverflow);
+        }
+        let prev = self.ctx.active_native_depth;
+        self.ctx.active_native_depth = prev + 1;
+        let res = f(self);
+        self.ctx.active_native_depth = prev;
+        res
+    }
+
     fn invoke_callback(
         &mut self,
         callee: Value,
         this_val: Value,
         args: &[Value],
     ) -> Result<Value, VmError> {
-        let stop_depth = self.frames.len();
-        let saved_regs_len = self.regs.len();
-        let res = (|| {
-            self.push_call(callee, this_val, args, false, stop_depth)?;
-            if self.frames.len() > stop_depth {
-                self.run_until_depth(stop_depth)
-            } else {
-                Ok(self.acc)
+        self.with_native_depth(|s| {
+            let stop_depth = s.frames.len();
+            let saved_regs_len = s.regs.len();
+            let res = (|| {
+                s.push_call(callee, this_val, args, false, stop_depth)?;
+                if s.frames.len() > stop_depth {
+                    s.run_until_depth(stop_depth)
+                } else {
+                    Ok(s.acc)
+                }
+            })();
+            if res.is_err() {
+                s.frames.truncate(stop_depth);
+                s.regs.truncate(saved_regs_len);
             }
-        })();
-        if res.is_err() {
-            self.frames.truncate(stop_depth);
-            self.regs.truncate(saved_regs_len);
-        }
-        res
+            res
+        })
     }
 
     #[cfg(feature = "aot-hooks")]
@@ -808,16 +827,22 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
         this_val: Value,
         args: &[Value],
     ) -> Result<Value, VmError> {
+        if self.ctx.active_native_depth >= self.ctx.max_native_depth {
+            return Err(VmError::StackOverflow);
+        }
         let cb = alloc::rc::Rc::clone(&self.ctx.host_fns[host_id.0 as usize]);
         let scope = self.root_runner_state(this_val, args);
         let prev_depth = self.ctx.active_call_depth;
+        let prev_native_depth = self.ctx.active_native_depth;
         let prev_budget = self.ctx.active_budget;
         self.ctx.active_call_depth = prev_depth + self.frames.len();
+        self.ctx.active_native_depth = prev_native_depth + 1;
         self.ctx.active_budget = Some(self.budget);
         let guard = HostCallGuard {
             ctx: self.ctx,
             scope,
             prev_depth,
+            prev_native_depth,
             prev_budget,
             budget_out: &mut self.budget,
         };

@@ -178,20 +178,22 @@ impl<const NANO: bool> Runner<'_, NANO> {
         receiver: Value,
         stop_depth: usize,
     ) -> Result<Value, VmError> {
-        let Some((target, handler)) = self.proxy_parts(proxy, stop_depth)? else {
-            return Ok(Value::UNDEFINED);
-        };
-        let a_get = self.ctx.atoms.intern_str("get");
-        let trap = self.ctx.heap.get_property(handler, a_get)?;
-        if !trap.is_undefined() && !trap.is_null() {
-            let key_v = self.key_to_value(atom)?;
-            return self.invoke_callback(
-                trap,
-                Value::from_object(handler),
-                &[Value::from_object(target), key_v, receiver],
-            );
-        }
-        self.read_prop_value(Value::from_object(target), atom, stop_depth)
+        self.with_native_depth(|s| {
+            let Some((target, handler)) = s.proxy_parts(proxy, stop_depth)? else {
+                return Ok(Value::UNDEFINED);
+            };
+            let a_get = s.ctx.atoms.intern_str("get");
+            let trap = s.ctx.heap.get_property(handler, a_get)?;
+            if !trap.is_undefined() && !trap.is_null() {
+                let key_v = s.key_to_value(atom)?;
+                return s.invoke_callback(
+                    trap,
+                    Value::from_object(handler),
+                    &[Value::from_object(target), key_v, receiver],
+                );
+            }
+            s.read_prop_value(Value::from_object(target), atom, stop_depth)
+        })
     }
 
     #[inline(never)]
@@ -203,30 +205,32 @@ impl<const NANO: bool> Runner<'_, NANO> {
         receiver: Value,
         stop_depth: usize,
     ) -> Result<bool, VmError> {
-        let Some((target, handler)) = self.proxy_parts(proxy, stop_depth)? else {
-            return Ok(false);
-        };
-        let a_set = self.ctx.atoms.intern_str("set");
-        let trap = self.ctx.heap.get_property(handler, a_set)?;
-        if !trap.is_undefined() && !trap.is_null() {
-            let key_v = self.key_to_value(atom)?;
-            let res = self.invoke_callback(
-                trap,
-                Value::from_object(handler),
-                &[Value::from_object(target), key_v, val, receiver],
-            )?;
-            return Ok(ops::to_boolean(&self.ctx.heap, res));
-        }
-        if self.is_proxy(target) {
-            return self.proxy_set(target, atom, val, receiver, stop_depth);
-        }
-        Ok(self.ctx.heap.set_property_attrs_checked(
-            target,
-            atom,
-            val,
-            PropertyAttrs::DATA_DEFAULT,
-            &roots!(self),
-        )?)
+        self.with_native_depth(|s| {
+            let Some((target, handler)) = s.proxy_parts(proxy, stop_depth)? else {
+                return Ok(false);
+            };
+            let a_set = s.ctx.atoms.intern_str("set");
+            let trap = s.ctx.heap.get_property(handler, a_set)?;
+            if !trap.is_undefined() && !trap.is_null() {
+                let key_v = s.key_to_value(atom)?;
+                let res = s.invoke_callback(
+                    trap,
+                    Value::from_object(handler),
+                    &[Value::from_object(target), key_v, val, receiver],
+                )?;
+                return Ok(ops::to_boolean(&s.ctx.heap, res));
+            }
+            if s.is_proxy(target) {
+                return s.proxy_set(target, atom, val, receiver, stop_depth);
+            }
+            Ok(s.ctx.heap.set_property_attrs_checked(
+                target,
+                atom,
+                val,
+                PropertyAttrs::DATA_DEFAULT,
+                &roots!(s),
+            )?)
+        })
     }
 
     pub(crate) fn proxy_has(
@@ -235,24 +239,26 @@ impl<const NANO: bool> Runner<'_, NANO> {
         atom: AtomId,
         stop_depth: usize,
     ) -> Result<bool, VmError> {
-        let Some((target, handler)) = self.proxy_parts(proxy, stop_depth)? else {
-            return Ok(false);
-        };
-        let a_has = self.ctx.atoms.intern_str("has");
-        let trap = self.ctx.heap.get_property(handler, a_has)?;
-        if !trap.is_undefined() && !trap.is_null() {
-            let key_v = self.key_to_value(atom)?;
-            let res = self.invoke_callback(
-                trap,
-                Value::from_object(handler),
-                &[Value::from_object(target), key_v],
-            )?;
-            return Ok(ops::to_boolean(&self.ctx.heap, res));
-        }
-        if self.is_proxy(target) {
-            return self.proxy_has(target, atom, stop_depth);
-        }
-        Ok(self.ctx.heap.has_property(target, atom)?)
+        self.with_native_depth(|s| {
+            let Some((target, handler)) = s.proxy_parts(proxy, stop_depth)? else {
+                return Ok(false);
+            };
+            let a_has = s.ctx.atoms.intern_str("has");
+            let trap = s.ctx.heap.get_property(handler, a_has)?;
+            if !trap.is_undefined() && !trap.is_null() {
+                let key_v = s.key_to_value(atom)?;
+                let res = s.invoke_callback(
+                    trap,
+                    Value::from_object(handler),
+                    &[Value::from_object(target), key_v],
+                )?;
+                return Ok(ops::to_boolean(&s.ctx.heap, res));
+            }
+            if s.is_proxy(target) {
+                return s.proxy_has(target, atom, stop_depth);
+            }
+            Ok(s.ctx.heap.has_property(target, atom)?)
+        })
     }
 
     pub(crate) fn proxy_delete(
@@ -306,24 +312,25 @@ impl<const NANO: bool> Runner<'_, NANO> {
         proxy: ObjectHandle,
         stop_depth: usize,
     ) -> Result<Value, VmError> {
-        let Some((target, handler)) = self.proxy_parts(proxy, stop_depth)? else {
-            return Ok(Value::NULL);
-        };
-        let a_gp = self.ctx.atoms.intern_str("getPrototypeOf");
-        let trap = self.ctx.heap.get_property(handler, a_gp)?;
-        if !trap.is_undefined() && !trap.is_null() {
-            return self.invoke_callback(
-                trap,
-                Value::from_object(handler),
-                &[Value::from_object(target)],
-            );
-        }
-        Ok(self
-            .ctx
-            .heap
-            .get_prototype(target)?
-            .map(Value::from_object)
-            .unwrap_or(Value::NULL))
+        self.with_native_depth(|s| {
+            let Some((target, handler)) = s.proxy_parts(proxy, stop_depth)? else {
+                return Ok(Value::NULL);
+            };
+            let a_gp = s.ctx.atoms.intern_str("getPrototypeOf");
+            let trap = s.ctx.heap.get_property(handler, a_gp)?;
+            if !trap.is_undefined() && !trap.is_null() {
+                return s.invoke_callback(
+                    trap,
+                    Value::from_object(handler),
+                    &[Value::from_object(target)],
+                );
+            }
+            Ok(s.ctx
+                .heap
+                .get_prototype(target)?
+                .map(Value::from_object)
+                .unwrap_or(Value::NULL))
+        })
     }
 
     pub(crate) fn proxy_set_proto(
@@ -332,22 +339,24 @@ impl<const NANO: bool> Runner<'_, NANO> {
         proto: Option<ObjectHandle>,
         stop_depth: usize,
     ) -> Result<bool, VmError> {
-        let Some((target, handler)) = self.proxy_parts(proxy, stop_depth)? else {
-            return Ok(false);
-        };
-        let a_sp = self.ctx.atoms.intern_str("setPrototypeOf");
-        let trap = self.ctx.heap.get_property(handler, a_sp)?;
-        if !trap.is_undefined() && !trap.is_null() {
-            let pv = proto.map(Value::from_object).unwrap_or(Value::NULL);
-            let res = self.invoke_callback(
-                trap,
-                Value::from_object(handler),
-                &[Value::from_object(target), pv],
-            )?;
-            return Ok(ops::to_boolean(&self.ctx.heap, res));
-        }
-        self.ctx.heap.set_prototype(target, proto)?;
-        Ok(true)
+        self.with_native_depth(|s| {
+            let Some((target, handler)) = s.proxy_parts(proxy, stop_depth)? else {
+                return Ok(false);
+            };
+            let a_sp = s.ctx.atoms.intern_str("setPrototypeOf");
+            let trap = s.ctx.heap.get_property(handler, a_sp)?;
+            if !trap.is_undefined() && !trap.is_null() {
+                let pv = proto.map(Value::from_object).unwrap_or(Value::NULL);
+                let res = s.invoke_callback(
+                    trap,
+                    Value::from_object(handler),
+                    &[Value::from_object(target), pv],
+                )?;
+                return Ok(ops::to_boolean(&s.ctx.heap, res));
+            }
+            s.ctx.heap.set_prototype(target, proto)?;
+            Ok(true)
+        })
     }
 
     #[inline(never)]
@@ -359,41 +368,43 @@ impl<const NANO: bool> Runner<'_, NANO> {
         is_construct: bool,
         stop_depth: usize,
     ) -> Result<Option<Value>, VmError> {
-        let Some((target, handler)) = self.proxy_parts(proxy, stop_depth)? else {
-            return Ok(None);
-        };
-        let trap_name = if is_construct { "construct" } else { "apply" };
-        let a_trap = self.ctx.atoms.intern_str(trap_name);
-        let trap = self.ctx.heap.get_property(handler, a_trap)?;
-        if !trap.is_undefined() && !trap.is_null() {
-            let arr = self
-                .ctx
-                .heap
-                .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?;
-            for &a in args {
-                self.ctx.heap.array_push(arr, a, &roots!(self))?;
-            }
-            let call_args = if is_construct {
-                alloc::vec![
-                    Value::from_object(target),
-                    Value::from_object(arr),
-                    Value::from_object(proxy)
-                ]
-            } else {
-                alloc::vec![
-                    Value::from_object(target),
-                    this_val,
-                    Value::from_object(arr)
-                ]
+        self.with_native_depth(|s| {
+            let Some((target, handler)) = s.proxy_parts(proxy, stop_depth)? else {
+                return Ok(None);
             };
-            return Ok(Some(self.invoke_callback(
-                trap,
-                Value::from_object(handler),
-                &call_args,
-            )?));
-        }
-        let res = self.invoke_callback(Value::from_object(target), this_val, args)?;
-        Ok(Some(res))
+            let trap_name = if is_construct { "construct" } else { "apply" };
+            let a_trap = s.ctx.atoms.intern_str(trap_name);
+            let trap = s.ctx.heap.get_property(handler, a_trap)?;
+            if !trap.is_undefined() && !trap.is_null() {
+                let arr = s
+                    .ctx
+                    .heap
+                    .alloc_array(Some(s.ctx.intrinsics.array_proto), &roots!(s))?;
+                for &a in args {
+                    s.ctx.heap.array_push(arr, a, &roots!(s))?;
+                }
+                let call_args = if is_construct {
+                    alloc::vec![
+                        Value::from_object(target),
+                        Value::from_object(arr),
+                        Value::from_object(proxy)
+                    ]
+                } else {
+                    alloc::vec![
+                        Value::from_object(target),
+                        this_val,
+                        Value::from_object(arr)
+                    ]
+                };
+                return Ok(Some(s.invoke_callback(
+                    trap,
+                    Value::from_object(handler),
+                    &call_args,
+                )?));
+            }
+            let res = s.invoke_callback(Value::from_object(target), this_val, args)?;
+            Ok(Some(res))
+        })
     }
 
     pub(crate) fn typed_array_get(&self, oh: ObjectHandle, idx: usize) -> Result<Value, VmError> {
@@ -2939,16 +2950,22 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 return Ok(Value::UNDEFINED);
             }
         };
+        if self.ctx.active_native_depth >= self.ctx.max_native_depth {
+            return Err(VmError::StackOverflow);
+        }
         let budget = self.budget;
         let scope = self.root_runner_state(Value::UNDEFINED, &[]);
         let prev_depth = self.ctx.active_call_depth;
+        let prev_native_depth = self.ctx.active_native_depth;
         let prev_budget = self.ctx.active_budget;
         self.ctx.active_call_depth = prev_depth + self.frames.len();
+        self.ctx.active_native_depth = prev_native_depth + 1;
         self.ctx.active_budget = Some(budget);
         let guard = crate::HostCallGuard {
             ctx: self.ctx,
             scope,
             prev_depth,
+            prev_native_depth,
             prev_budget,
             budget_out: &mut self.budget,
         };

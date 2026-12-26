@@ -61,6 +61,11 @@ macro_rules! snap {
     };
 }
 
+enum ResumeOutcome {
+    Stepped(Value, bool),
+    AlreadyRunning,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct RunnerSnapshot<'a> {
     regs: &'a [Value],
@@ -553,7 +558,27 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 _ => false,
             };
             match step_res {
-                Ok((val, true)) => {
+                Ok(ResumeOutcome::AlreadyRunning) => {
+                    let eo = negu_builtins::error::create(
+                        &mut self.ctx.heap,
+                        &self.ctx.atoms,
+                        &self.ctx.intrinsics,
+                        JsErrorKind::TypeError,
+                        "Generator is already running",
+                        &roots!(self),
+                    )
+                    .map_err(|_| VmError::OutOfMemory)?;
+                    self.ctx.roots.push(Value::from_object(eo));
+                    let s = snap!(self);
+                    settle_promise_in_ctx(
+                        self.ctx,
+                        promise_h,
+                        PromiseState::Rejected,
+                        Value::from_object(eo),
+                        Some(&s),
+                    )?;
+                }
+                Ok(ResumeOutcome::Stepped(val, true)) => {
                     self.ctx.roots.push(val);
                     let s = snap!(self);
                     let iter_res = make_iter_result(self.ctx, val, true, Some(&s))?;
@@ -561,7 +586,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
                     let s = snap!(self);
                     resolve_promise_in_ctx(self.ctx, promise_h, iter_res, Some(&s))?;
                 }
-                Ok((val, false)) if !was_await => {
+                Ok(ResumeOutcome::Stepped(val, false)) if !was_await => {
                     self.ctx.roots.push(val);
                     let s = snap!(self);
                     let iter_res = make_iter_result(self.ctx, val, false, Some(&s))?;
@@ -569,7 +594,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
                     let s = snap!(self);
                     resolve_promise_in_ctx(self.ctx, promise_h, iter_res, Some(&s))?;
                 }
-                Ok((awaited, false)) => {
+                Ok(ResumeOutcome::Stepped(awaited, false)) => {
                     self.ctx.roots.push(awaited);
                     let p_obj = if let Some(oh) = awaited.as_object()
                         && matches!(self.ctx.heap.get_object(oh)?.kind, ObjectKind::Promise(_))
@@ -695,11 +720,31 @@ impl<const NANO: bool> Runner<'_, NANO> {
         let res = (|| {
             let step_res = self.resume_generator_raw(gen_h, sent, is_throw);
             match step_res {
-                Ok((val, true)) => {
+                Ok(ResumeOutcome::AlreadyRunning) => {
+                    let eo = negu_builtins::error::create(
+                        &mut self.ctx.heap,
+                        &self.ctx.atoms,
+                        &self.ctx.intrinsics,
+                        JsErrorKind::TypeError,
+                        "Generator is already running",
+                        &roots!(self),
+                    )
+                    .map_err(|_| VmError::OutOfMemory)?;
+                    self.ctx.roots.push(Value::from_object(eo));
+                    let s = snap!(self);
+                    settle_promise_in_ctx(
+                        self.ctx,
+                        promise_h,
+                        PromiseState::Rejected,
+                        Value::from_object(eo),
+                        Some(&s),
+                    )?;
+                }
+                Ok(ResumeOutcome::Stepped(val, true)) => {
                     let s = snap!(self);
                     resolve_promise_in_ctx(self.ctx, promise_h, val, Some(&s))?;
                 }
-                Ok((awaited, false)) => {
+                Ok(ResumeOutcome::Stepped(awaited, false)) => {
                     self.ctx.roots.push(awaited);
                     let p_obj = if let Some(oh) = awaited.as_object()
                         && matches!(self.ctx.heap.get_object(oh)?.kind, ObjectKind::Promise(_))
@@ -811,39 +856,70 @@ impl<const NANO: bool> Runner<'_, NANO> {
         gen_h: ObjectHandle,
         sent: Value,
         is_throw: bool,
-    ) -> Result<(Value, bool), VmError> {
-        let mut g = match &mut self.ctx.heap.get_object_mut(gen_h)?.kind {
-            ObjectKind::Generator(gd) => gd.clone(),
-            _ => return Err(VmError::TypeError),
-        };
-        if g.state == GeneratorState::Completed {
-            return Ok((Value::UNDEFINED, true));
+    ) -> Result<ResumeOutcome, VmError> {
+        let (state, module_id, fn_idx, pc, closure, this_val) =
+            match &self.ctx.heap.get_object(gen_h)?.kind {
+                ObjectKind::Generator(gd) => (
+                    gd.state,
+                    gd.module_id,
+                    gd.fn_idx,
+                    gd.pc,
+                    gd.closure,
+                    gd.this_val,
+                ),
+                _ => return Err(VmError::TypeError),
+            };
+        match state {
+            GeneratorState::Completed => {
+                return Ok(ResumeOutcome::Stepped(Value::UNDEFINED, true));
+            }
+            GeneratorState::Executing => {
+                // ECMA-262 §27.5.3.3: reanudar un generador en ejecución lanza TypeError.
+                return Ok(ResumeOutcome::AlreadyRunning);
+            }
+            GeneratorState::SuspendedStart | GeneratorState::SuspendedYield => {}
         }
-        let was_yield = g.state == GeneratorState::SuspendedYield;
-        if let ObjectKind::Generator(gd) = &mut self.ctx.heap.get_object_mut(gen_h)?.kind {
-            gd.state = GeneratorState::Executing;
+        if self.ctx.active_call_depth + self.frames.len() >= self.ctx.max_call_depth
+            || self.ctx.active_native_depth >= self.ctx.max_native_depth
+        {
+            return Err(VmError::StackOverflow);
         }
+        let was_yield = state == GeneratorState::SuspendedYield;
+        let (gen_regs, gen_saved_iters, gen_args) =
+            match &mut self.ctx.heap.get_object_mut(gen_h)?.kind {
+                ObjectKind::Generator(gd) => {
+                    gd.state = GeneratorState::Executing;
+                    (
+                        core::mem::take(&mut gd.regs),
+                        core::mem::take(&mut gd.saved_iters),
+                        gd.args.take(),
+                    )
+                }
+                _ => return Err(VmError::TypeError),
+            };
         let saved_regs = core::mem::take(&mut self.regs);
         let saved_iters = core::mem::take(&mut self.iter_stack);
         let saved_acc = self.acc;
         let stop_depth = self.frames.len();
-        let frame_size = g.regs.len();
-        self.regs = core::mem::take(&mut g.regs);
-        self.iter_stack = restore_iters(&g.saved_iters);
+        let frame_size = gen_regs.len();
+        self.regs = gen_regs;
+        self.iter_stack = restore_iters(&gen_saved_iters);
         self.acc = if was_yield { sent } else { Value::UNDEFINED };
         self.frames.push(CallFrame {
-            module_id: g.module_id,
-            fn_idx: g.fn_idx,
-            pc: g.pc,
+            module_id,
+            fn_idx,
+            pc,
             reg_base: 0,
             frame_size,
-            closure: g.closure,
-            this_val: g.this_val,
+            closure,
+            this_val,
             construct_obj: None,
             generator_obj: Some(gen_h),
             pending: None,
-            args: g.args.take(),
+            args: gen_args,
         });
+        let prev_native_depth = self.ctx.active_native_depth;
+        self.ctx.active_native_depth = prev_native_depth + 1;
         let run_res = if is_throw && was_yield {
             match self.unwind(sent, stop_depth) {
                 Ok(true) => self.run_until_depth(stop_depth),
@@ -853,6 +929,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
         } else {
             self.run_until_depth(stop_depth)
         };
+        self.ctx.active_native_depth = prev_native_depth;
         let done = match &self.ctx.heap.get_object(gen_h)?.kind {
             ObjectKind::Generator(gd) => gd.state != GeneratorState::SuspendedYield,
             _ => true,
@@ -866,7 +943,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
         self.regs = saved_regs;
         self.iter_stack = saved_iters;
         self.acc = saved_acc;
-        run_res.map(|v| (v, done))
+        run_res.map(|v| ResumeOutcome::Stepped(v, done))
     }
 
     #[inline(never)]
@@ -1115,7 +1192,14 @@ impl<const NANO: bool> Runner<'_, NANO> {
                     return Some(res);
                 }
                 match self.resume_generator_raw(gh, arg0, false) {
-                    Ok((v, done)) => {
+                    Ok(ResumeOutcome::AlreadyRunning) => self
+                        .throw_new_error(
+                            JsErrorKind::TypeError,
+                            "Generator is already running",
+                            stop_depth,
+                        )
+                        .map(|_| Value::UNDEFINED),
+                    Ok(ResumeOutcome::Stepped(v, done)) => {
                         let s = snap!(self);
                         make_iter_result(self.ctx, v, done, Some(&s))
                     }
@@ -1183,7 +1267,14 @@ impl<const NANO: bool> Runner<'_, NANO> {
                     return Some(res);
                 }
                 match self.resume_generator_raw(gh, arg0, true) {
-                    Ok((v, done)) => {
+                    Ok(ResumeOutcome::AlreadyRunning) => self
+                        .throw_new_error(
+                            JsErrorKind::TypeError,
+                            "Generator is already running",
+                            stop_depth,
+                        )
+                        .map(|_| Value::UNDEFINED),
+                    Ok(ResumeOutcome::Stepped(v, done)) => {
                         let s = snap!(self);
                         make_iter_result(self.ctx, v, done, Some(&s))
                     }
