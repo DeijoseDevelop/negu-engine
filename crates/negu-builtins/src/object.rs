@@ -15,11 +15,11 @@ pub fn is(a: Value, b: Value) -> bool {
 
 pub fn create(
     heap: &mut Heap,
-    intrinsics: &Intrinsics,
+    _intrinsics: &Intrinsics,
     proto: Option<ObjectHandle>,
     roots: &dyn TraceRoots,
 ) -> Result<ObjectHandle, BuiltinError> {
-    Ok(heap.alloc_ordinary(proto.or(Some(intrinsics.object_proto)), roots)?)
+    Ok(heap.alloc_ordinary(proto, roots)?)
 }
 
 pub fn has_own(heap: &Heap, obj: ObjectHandle, key: AtomId) -> Result<bool, BuiltinError> {

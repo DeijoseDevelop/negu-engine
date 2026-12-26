@@ -728,6 +728,14 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                         &self.ctx.modules[module_id as usize].module.functions()[fn_idx as usize];
                     (fd.frame_size as usize, fd.arity as usize, fd.flags)
                 };
+                if is_construct && (flags & fn_flags::ARROW) != 0 {
+                    self.throw_new_error(
+                        JsErrorKind::TypeError,
+                        "Arrow function is not a constructor",
+                        stop_depth,
+                    )?;
+                    return Ok(());
+                }
                 if !NANO && (flags & (fn_flags::GENERATOR | fn_flags::ASYNC)) != 0 {
                     let end = args_start
                         .checked_add(argc)
@@ -912,6 +920,14 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                         &self.ctx.modules[module_id as usize].module.functions()[fn_idx as usize];
                     (fd.frame_size as usize, fd.arity as usize, fd.flags)
                 };
+                if is_construct && (flags & fn_flags::ARROW) != 0 {
+                    self.throw_new_error(
+                        JsErrorKind::TypeError,
+                        "Arrow function is not a constructor",
+                        stop_depth,
+                    )?;
+                    return Ok(());
+                }
                 if !NANO && (flags & (fn_flags::GENERATOR | fn_flags::ASYNC)) != 0 {
                     let is_async = (flags & fn_flags::ASYNC) != 0;
                     let is_gen = (flags & fn_flags::GENERATOR) != 0;
@@ -1057,7 +1073,18 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 Ok(Value::from_object(target))
             }
             native::OBJECT_CREATE => {
-                let proto = arg0.as_object();
+                let proto = if arg0.is_null() {
+                    None
+                } else if let Some(oh) = arg0.as_object() {
+                    Some(oh)
+                } else {
+                    self.throw_new_error(
+                        JsErrorKind::TypeError,
+                        "Object prototype may only be an Object or null",
+                        _stop_depth,
+                    )?;
+                    return Ok(Value::UNDEFINED);
+                };
                 let h = negu_builtins::object::create(
                     &mut self.ctx.heap,
                     &self.ctx.intrinsics,
@@ -1666,11 +1693,30 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             native::FN_APPLY => {
                 let recv = arg0;
                 let mut call_args = Vec::new();
-                if let Some(arr) = arg1.as_object()
-                    && let Ok(len) = self.ctx.heap.array_len(arr)
-                {
-                    for i in 0..len {
-                        call_args.push(self.ctx.heap.array_get(arr, i)?);
+                if let Some(arr) = arg1.as_object() {
+                    if let Ok(len) = self.ctx.heap.array_len(arr) {
+                        for i in 0..len {
+                            call_args.push(self.ctx.heap.array_get(arr, i)?);
+                        }
+                    } else {
+                        let len_v = self
+                            .ctx
+                            .heap
+                            .get_property(arr, well_known::LENGTH)
+                            .unwrap_or(Value::UNDEFINED);
+                        let raw_len = ops::to_number(&self.ctx.heap, len_v);
+                        if raw_len.is_finite() && raw_len > 0.0 {
+                            let len = (raw_len as usize).min(65_536);
+                            for i in 0..len {
+                                let atom = self.ctx.atoms.intern_str(&alloc::format!("{i}"));
+                                call_args.push(
+                                    self.ctx
+                                        .heap
+                                        .get_property(arr, atom)
+                                        .unwrap_or(Value::UNDEFINED),
+                                );
+                            }
+                        }
                     }
                 }
                 self.invoke_callback(this_val, recv, &call_args)
@@ -2233,6 +2279,31 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 op::LD_UNINIT => self.acc = Value::UNINITIALIZED,
                 op::LD_HOLE => self.acc = Value::HOLE,
                 op::LD_THIS => self.acc = self.frames[top].this_val,
+                op::LD_ARGS => {
+                    let args_copy = self.frames[top].args.clone().unwrap_or_default();
+                    let obj = self
+                        .ctx
+                        .heap
+                        .alloc_ordinary(Some(self.ctx.intrinsics.object_proto), &vm_roots!(self))?;
+                    for (i, &arg) in args_copy.iter().enumerate() {
+                        let atom = self.ctx.atoms.intern_str(&alloc::format!("{i}"));
+                        self.ctx.heap.set_property_attrs(
+                            obj,
+                            atom,
+                            arg,
+                            negu_runtime::PropertyAttrs::DATA_DEFAULT,
+                            &vm_roots!(self),
+                        )?;
+                    }
+                    self.ctx.heap.set_property_attrs(
+                        obj,
+                        well_known::LENGTH,
+                        Value::from_int32(args_copy.len() as i32),
+                        negu_runtime::PropertyAttrs::NON_ENUM,
+                        &vm_roots!(self),
+                    )?;
+                    self.acc = Value::from_object(obj);
+                }
                 op::LDI8 => {
                     let c = &self.ctx.modules[mod_id as usize].module.code()[code_start..code_end];
                     self.acc = Value::from_int32(read_u8(c, &mut pc)? as i8 as i32);
@@ -2488,12 +2559,23 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                         ObjectKind::Function(fd) => fd.upvalues[u],
                         _ => return Err(VmError::TypeError),
                     };
-                    if let Some(cell) = uv.as_object()
+                    let val = if let Some(cell) = uv.as_object()
                         && matches!(self.ctx.heap.get_object(cell)?.kind, ObjectKind::Upvalue(_))
                     {
-                        self.acc = self.ctx.heap.get_upvalue(cell)?;
+                        self.ctx.heap.get_upvalue(cell)?
                     } else {
-                        self.acc = uv;
+                        uv
+                    };
+                    if val.is_uninitialized() {
+                        self.frames[top].pc = pc;
+                        self.throw_new_error(
+                            JsErrorKind::ReferenceError,
+                            "no se puede acceder a la variable antes de inicializarla",
+                            stop_depth,
+                        )?;
+                        reload_frame = true;
+                    } else {
+                        self.acc = val;
                     }
                 }
                 op::STORE_UPVAL => {
@@ -2506,7 +2588,17 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     if let Some(cell) = uv.as_object()
                         && matches!(self.ctx.heap.get_object(cell)?.kind, ObjectKind::Upvalue(_))
                     {
-                        self.ctx.heap.set_upvalue(cell, self.acc)?;
+                        if self.ctx.heap.get_upvalue(cell)?.is_uninitialized() {
+                            self.frames[top].pc = pc;
+                            self.throw_new_error(
+                                JsErrorKind::ReferenceError,
+                                "no se puede acceder a la variable antes de inicializarla",
+                                stop_depth,
+                            )?;
+                            reload_frame = true;
+                        } else {
+                            self.ctx.heap.set_upvalue(cell, self.acc)?;
+                        }
                     } else if let ObjectKind::Function(fd) =
                         &mut self.ctx.heap.get_object_mut(cl)?.kind
                     {

@@ -158,3 +158,4 @@ ADRs existentes:
 - [ADR-0041](adr/0041-despacho-nano.md) — despacho especializado de Nano y control de símbolos.
 - [ADR-0042](adr/0042-tablas-fijas-nano.md) — preasignación opcional de tablas en Nano.
 - [ADR-0043](adr/0043-seguridad-pila-nativa-y-reentrada-generadores.md) — rechazo de reentrada en generadores activos (`TypeError`), eliminación de clonado de `GeneratorData` y guarda `max_native_depth` en `1–2 MiB`.
+- [ADR-0044](adr/0044-correcciones-semantica-closures-arrow-labels-delete.md) — análisis `hir` por span, entornos por iteración en `for (let)`, `this` léxico y rechazo de `new` en arrows, etiquetas `break`/`continue`, `arguments`/`...rest`, TDZ de bloque, expresiones nombradas, `delete` con slot libre en diccionario, `Object.create(null)`, `Function.prototype.apply` y `String(undefined)`.

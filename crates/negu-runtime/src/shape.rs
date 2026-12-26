@@ -201,7 +201,13 @@ impl ShapeTable {
         if let Some(desc) = base.lookup(name) {
             return Some((id, desc.slot));
         }
-        let slot = base.properties.len() as u32;
+        let slot = if base.is_dictionary {
+            (0..=base.properties.len() as u32)
+                .find(|&s| !base.properties.iter().any(|p| p.slot == s))
+                .unwrap_or(base.properties.len() as u32)
+        } else {
+            base.properties.len() as u32
+        };
         let mut props = base.properties.clone();
         props.push(PropertyDescriptor { name, slot, attrs });
         let is_dictionary = base.is_dictionary || props.len() >= DICT_THRESHOLD;

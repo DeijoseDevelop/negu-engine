@@ -1,7 +1,10 @@
-//! HIR / análisis léxico de ámbitos para `negu-compiler` (`ADR-0012`, §08):
-//! hoisting de `var`/`function`, TDZ para `let`/`const` y detección de
-//! variables capturadas por closures (para promover solo las capturadas a
-//! `UpvalueCell`).
+//! HIR / análisis léxico de ámbitos para `negu-compiler` (`ADR-0012`, `ADR-0044`):
+//! hoisting de `var`/`function`, ámbitos léxicos por bloque, TDZ para
+//! `let`/`const`, captura léxica de `this` en arrow functions, uso de
+//! `arguments` y detección de variables capturadas por closures.
+//!
+//! Los resultados se indexan por `(span.start, span.end)` para eliminar todo
+//! desajuste entre orden de visita (postorder/preorder/hoisting) y codegen.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -9,40 +12,37 @@ use crate::ast::*;
 
 /// Metadatos de ámbito recolectados para una función o script completo.
 #[derive(Clone, Debug, Default)]
-pub struct FnScopeInfo {
-    /// Variables declaradas con `var` / `let` / `const` / parámetros / funciones
-    /// en este frame que deben promoverse a `UpvalueCell` porque una función
-    /// anidada las referencia.
+pub struct FnAnalysis {
+    /// Variables declaradas en este frame que deben promoverse a `UpvalueCell`
+    /// porque una función anidada las referencia.
     pub captured: BTreeSet<String>,
-    /// Variables declaradas con `var` o `function` elevadas (*hoisted*) al
-    /// principio de la función/script.
-    pub hoisted_vars: BTreeSet<String>,
-    /// Declaraciones `function` en el nivel superior de esta función.
-    pub hoisted_funcs: Vec<String>,
+    /// `true` si la función (o una arrow anidada) referencia `arguments`.
+    pub uses_args: bool,
+    /// `true` si una arrow anidada referencia el `this` léxico de este frame.
+    pub captures_this: bool,
 }
 
-/// Mapa de análisis por función (indexado por orden de visita en preorder,
-/// coincidiendo con el codegen).
+/// Mapa de análisis por función indexado por `(span.start, span.end)`.
+#[derive(Clone, Debug, Default)]
 pub struct ScopeAnalysis {
-    pub fn_captured: Vec<BTreeSet<String>>,
-    pub fn_uses_args: Vec<bool>,
+    pub root: FnAnalysis,
+    pub by_span: BTreeMap<(u32, u32), FnAnalysis>,
 }
 
 pub fn analyze_script(script: &Script) -> ScopeAnalysis {
     let mut analyzer = Analyzer::new();
-    analyzer.push_fn(false);
+    analyzer.push_fn(false, false);
     analyzer.collect_hoisted(&script.body);
+    analyzer.push_lex();
+    analyzer.predeclare_lex(&script.body);
     for stmt in &script.body {
         analyzer.visit_stmt(stmt);
     }
-    let (root_captured, root_uses_args) = analyzer.pop_fn();
-    let mut out = vec![root_captured];
-    out.extend(analyzer.finished);
-    let mut uses_args = vec![root_uses_args];
-    uses_args.extend(analyzer.finished_uses_args);
+    analyzer.pop_lex();
+    let root = analyzer.pop_fn();
     ScopeAnalysis {
-        fn_captured: out,
-        fn_uses_args: uses_args,
+        root,
+        by_span: analyzer.by_span,
     }
 }
 
@@ -150,6 +150,59 @@ fn collect_hoisted_stmt(stmt: &Stmt, vars: &mut BTreeSet<String>, funcs: &mut BT
     }
 }
 
+/// Recolecta declaraciones léxicas directas (`let`, `const`, `class`) en una
+/// lista de sentencias de un bloque (sin descender a bloques hijos).
+pub fn collect_block_lexicals(stmts: &[Stmt]) -> Vec<(String, VarKind)> {
+    let mut out = Vec::new();
+    for s in stmts {
+        match &s.kind {
+            StmtKind::VarDecl {
+                kind: kind @ (VarKind::Let | VarKind::Const),
+                decls,
+            } => {
+                for d in decls {
+                    let mut names = BTreeSet::new();
+                    collect_pattern_names(&d.pattern, &mut names);
+                    for n in names {
+                        out.push((n, *kind));
+                    }
+                }
+            }
+            StmtKind::ClassDecl(c) => {
+                if let Some(n) = &c.name {
+                    out.push((n.clone(), VarKind::Let));
+                }
+            }
+            StmtKind::Export(ExportKind::Named {
+                decl: Some(d),
+                source: None,
+                ..
+            }) => match &d.kind {
+                StmtKind::VarDecl {
+                    kind: kind @ (VarKind::Let | VarKind::Const),
+                    decls,
+                } => {
+                    for decl in decls {
+                        let mut names = BTreeSet::new();
+                        collect_pattern_names(&decl.pattern, &mut names);
+                        for n in names {
+                            out.push((n, *kind));
+                        }
+                    }
+                }
+                StmtKind::ClassDecl(c) => {
+                    if let Some(n) = &c.name {
+                        out.push((n.clone(), VarKind::Let));
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    out
+}
+
 pub fn collect_pattern_names(pat: &Pattern, out: &mut BTreeSet<String>) {
     match &pat.kind {
         PatternKind::Ident(n) => {
@@ -170,43 +223,66 @@ pub fn collect_pattern_names(pat: &Pattern, out: &mut BTreeSet<String>) {
 
 struct FnFrame {
     locals: BTreeSet<String>,
+    lex_scopes: Vec<BTreeSet<String>>,
     captured: BTreeSet<String>,
     is_nested: bool,
+    is_arrow: bool,
     uses_args: bool,
+    captures_this: bool,
+}
+
+impl FnFrame {
+    fn has_local(&self, name: &str) -> bool {
+        self.lex_scopes.iter().any(|s| s.contains(name)) || self.locals.contains(name)
+    }
 }
 
 struct Analyzer {
     stack: Vec<FnFrame>,
-    finished: Vec<BTreeSet<String>>,
-    finished_uses_args: Vec<bool>,
-    /// Mapa auxiliar de declaración léxica (por ahora solo para captura).
-    _lexical: BTreeMap<String, usize>,
+    by_span: BTreeMap<(u32, u32), FnAnalysis>,
 }
 
 impl Analyzer {
     fn new() -> Self {
         Self {
             stack: Vec::new(),
-            finished: Vec::new(),
-            finished_uses_args: Vec::new(),
-            _lexical: BTreeMap::new(),
+            by_span: BTreeMap::new(),
         }
     }
 
-    fn push_fn(&mut self, is_nested: bool) {
+    fn push_fn(&mut self, is_nested: bool, is_arrow: bool) {
         self.stack.push(FnFrame {
             locals: BTreeSet::new(),
+            lex_scopes: Vec::new(),
             captured: BTreeSet::new(),
             is_nested,
+            is_arrow,
             uses_args: false,
+            captures_this: false,
         });
     }
 
-    fn pop_fn(&mut self) -> (BTreeSet<String>, bool) {
+    fn pop_fn(&mut self) -> FnAnalysis {
         self.stack
             .pop()
-            .map(|f| (f.captured, f.uses_args))
+            .map(|f| FnAnalysis {
+                captured: f.captured,
+                uses_args: f.uses_args,
+                captures_this: f.captures_this,
+            })
             .unwrap_or_default()
+    }
+
+    fn push_lex(&mut self) {
+        if let Some(f) = self.stack.last_mut() {
+            f.lex_scopes.push(BTreeSet::new());
+        }
+    }
+
+    fn pop_lex(&mut self) {
+        if let Some(f) = self.stack.last_mut() {
+            f.lex_scopes.pop();
+        }
     }
 
     fn declare(&mut self, name: &str) {
@@ -215,21 +291,65 @@ impl Analyzer {
         }
     }
 
-    fn reference(&mut self, name: &str) {
-        if name == "arguments"
-            && let Some(f) = self.stack.last_mut()
-        {
-            f.uses_args = true;
+    fn declare_lex(&mut self, name: &str) {
+        if let Some(f) = self.stack.last_mut() {
+            if let Some(scope) = f.lex_scopes.last_mut() {
+                scope.insert(name.to_string());
+            } else {
+                f.locals.insert(name.to_string());
+            }
         }
-        if self.stack.len() <= 1 {
+    }
+
+    fn predeclare_lex(&mut self, stmts: &[Stmt]) {
+        for (n, _) in collect_block_lexicals(stmts) {
+            self.declare_lex(&n);
+        }
+    }
+
+    fn reference_this(&mut self) {
+        let top = self.stack.len().saturating_sub(1);
+        for i in (0..self.stack.len()).rev() {
+            if self.stack[i].is_arrow && i > 0 {
+                continue;
+            }
+            if i < top {
+                self.stack[i].captures_this = true;
+            }
+            return;
+        }
+    }
+
+    fn reference(&mut self, name: &str) {
+        if self.stack.is_empty() {
             return;
         }
         let top = self.stack.len() - 1;
-        if self.stack[top].locals.contains(name) {
+        if name == "arguments" {
+            for i in (0..=top).rev() {
+                if self.stack[i].has_local("arguments") {
+                    if i < top && (self.stack[i].is_nested || i == 0) {
+                        self.stack[i].captured.insert(String::from("arguments"));
+                    }
+                    return;
+                }
+                if !self.stack[i].is_arrow {
+                    if i > 0 {
+                        self.stack[i].uses_args = true;
+                        if i < top {
+                            self.stack[i].captured.insert(String::from("arguments"));
+                        }
+                    }
+                    return;
+                }
+            }
+            return;
+        }
+        if self.stack[top].has_local(name) {
             return;
         }
         for i in (0..top).rev() {
-            if self.stack[i].locals.contains(name) {
+            if self.stack[i].has_local(name) {
                 if self.stack[i].is_nested || i == 0 {
                     self.stack[i].captured.insert(name.to_string());
                 }
@@ -249,16 +369,23 @@ impl Analyzer {
         match &stmt.kind {
             StmtKind::Empty | StmtKind::Debugger | StmtKind::Break(_) | StmtKind::Continue(_) => {}
             StmtKind::Block(b) => {
+                self.push_lex();
+                self.predeclare_lex(b);
                 for s in b {
                     self.visit_stmt(s);
                 }
+                self.pop_lex();
             }
-            StmtKind::VarDecl { decls, .. } => {
+            StmtKind::VarDecl { kind, decls } => {
                 for d in decls {
                     let mut names = BTreeSet::new();
                     collect_pattern_names(&d.pattern, &mut names);
                     for n in names {
-                        self.declare(&n);
+                        if matches!(kind, VarKind::Let | VarKind::Const) {
+                            self.declare_lex(&n);
+                        } else {
+                            self.declare(&n);
+                        }
                     }
                     if let Some(init) = &d.init {
                         self.visit_expr(init);
@@ -273,7 +400,7 @@ impl Analyzer {
             }
             StmtKind::ClassDecl(c) => {
                 if let Some(n) = &c.name {
-                    self.declare(n);
+                    self.declare_lex(n);
                 }
                 self.visit_class(c);
             }
@@ -301,14 +428,19 @@ impl Analyzer {
                 update,
                 body,
             } => {
+                self.push_lex();
                 if let Some(init) = init {
                     match init {
-                        ForInit::Var { decls, .. } => {
+                        ForInit::Var { kind, decls } => {
                             for d in decls {
                                 let mut names = BTreeSet::new();
                                 collect_pattern_names(&d.pattern, &mut names);
                                 for n in names {
-                                    self.declare(&n);
+                                    if matches!(kind, VarKind::Let | VarKind::Const) {
+                                        self.declare_lex(&n);
+                                    } else {
+                                        self.declare(&n);
+                                    }
                                 }
                                 if let Some(e) = &d.init {
                                     self.visit_expr(e);
@@ -325,29 +457,40 @@ impl Analyzer {
                     self.visit_expr(u);
                 }
                 self.visit_stmt(body);
+                self.pop_lex();
             }
             StmtKind::ForIn { left, right, body }
             | StmtKind::ForOf {
                 left, right, body, ..
             } => {
+                self.visit_expr(right);
+                self.push_lex();
                 match left {
-                    ForEachLeft::Var { pattern, .. } => {
+                    ForEachLeft::Var { kind, pattern } => {
                         let mut names = BTreeSet::new();
                         collect_pattern_names(pattern, &mut names);
                         for n in names {
-                            self.declare(&n);
+                            if matches!(kind, VarKind::Let | VarKind::Const) {
+                                self.declare_lex(&n);
+                            } else {
+                                self.declare(&n);
+                            }
                         }
                     }
                     ForEachLeft::Expr(e) => self.visit_expr(e),
                 }
-                self.visit_expr(right);
                 self.visit_stmt(body);
+                self.pop_lex();
             }
             StmtKind::Switch {
                 discriminant,
                 cases,
             } => {
                 self.visit_expr(discriminant);
+                self.push_lex();
+                for c in cases {
+                    self.predeclare_lex(&c.consequent);
+                }
                 for c in cases {
                     if let Some(t) = &c.test {
                         self.visit_expr(t);
@@ -356,31 +499,41 @@ impl Analyzer {
                         self.visit_stmt(s);
                     }
                 }
+                self.pop_lex();
             }
             StmtKind::Try {
                 block,
                 catch,
                 finally,
             } => {
+                self.push_lex();
+                self.predeclare_lex(block);
                 for s in block {
                     self.visit_stmt(s);
                 }
+                self.pop_lex();
                 if let Some(c) = catch {
+                    self.push_lex();
                     if let Some(p) = &c.param {
                         let mut names = BTreeSet::new();
                         collect_pattern_names(p, &mut names);
                         for n in names {
-                            self.declare(&n);
+                            self.declare_lex(&n);
                         }
                     }
+                    self.predeclare_lex(&c.body);
                     for s in &c.body {
                         self.visit_stmt(s);
                     }
+                    self.pop_lex();
                 }
                 if let Some(f) = finally {
+                    self.push_lex();
+                    self.predeclare_lex(f);
                     for s in f {
                         self.visit_stmt(s);
                     }
+                    self.pop_lex();
                 }
             }
             StmtKind::Labeled { body, .. } => self.visit_stmt(body),
@@ -407,7 +560,7 @@ impl Analyzer {
     }
 
     fn visit_function(&mut self, f: &Function) {
-        self.push_fn(true);
+        self.push_fn(true, f.is_arrow);
         if let Some(n) = &f.name {
             self.declare(n);
         }
@@ -422,12 +575,14 @@ impl Analyzer {
             }
         }
         self.collect_hoisted(&f.body);
+        self.push_lex();
+        self.predeclare_lex(&f.body);
         for s in &f.body {
             self.visit_stmt(s);
         }
-        let (cap, uses_args) = self.pop_fn();
-        self.finished.push(cap);
-        self.finished_uses_args.push(uses_args);
+        self.pop_lex();
+        let analysis = self.pop_fn();
+        self.by_span.insert((f.span.start, f.span.end), analysis);
     }
 
     fn visit_class(&mut self, c: &ClassDef) {
@@ -455,9 +610,12 @@ impl Analyzer {
             self.visit_function(&m.func);
         }
         for blk in &c.static_blocks {
+            self.push_lex();
+            self.predeclare_lex(blk);
             for s in blk {
                 self.visit_stmt(s);
             }
+            self.pop_lex();
         }
     }
 
@@ -469,8 +627,8 @@ impl Analyzer {
             | ExprKind::Number(_)
             | ExprKind::BigInt(_)
             | ExprKind::String(_)
-            | ExprKind::RegExp { .. }
-            | ExprKind::This => {}
+            | ExprKind::RegExp { .. } => {}
+            ExprKind::This => self.reference_this(),
             ExprKind::Ident(n) => self.reference(n),
             ExprKind::Array(elems) => {
                 for el in elems {

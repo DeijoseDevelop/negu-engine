@@ -45,7 +45,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
             // --- Constructores Capa 1 ---
             native::OBJECT_CTOR => self.ctor_object(arg0),
             native::ARRAY_CTOR => self.ctor_array(args),
-            native::STRING_CTOR => self.ctor_string(arg0, is_construct),
+            native::STRING_CTOR => self.ctor_string(args, is_construct),
             native::NUMBER_CTOR => self.ctor_number(arg0, is_construct),
             native::BOOLEAN_CTOR => self.ctor_boolean(arg0, is_construct),
             native::BOOLEAN_TO_STRING => self.prim_bool_to_string(this_val),
@@ -415,12 +415,17 @@ impl<const NANO: bool> Runner<'_, NANO> {
         Ok(Value::from_object(arr))
     }
 
-    fn ctor_string(&mut self, arg0: Value, is_construct: bool) -> Result<Value, VmError> {
-        let s_val = if arg0.is_undefined() {
+    fn ctor_string(&mut self, args: &[Value], is_construct: bool) -> Result<Value, VmError> {
+        let s_val = if args.is_empty() {
             Value::from_string(self.ctx.heap.alloc_str("", &roots!(self))?)
         } else {
-            let p = self.coerce_primitive(arg0, true)?;
-            Value::from_string(ops::to_js_string(&mut self.ctx.heap, p, &roots!(self))?)
+            let arg0 = args[0];
+            if !is_construct && arg0.is_undefined() {
+                Value::from_string(self.ctx.heap.alloc_str("undefined", &roots!(self))?)
+            } else {
+                let p = self.coerce_primitive(arg0, true)?;
+                Value::from_string(ops::to_js_string(&mut self.ctx.heap, p, &roots!(self))?)
+            }
         };
         if is_construct {
             Ok(Value::from_object(self.ctx.heap.alloc_primitive_wrapper(

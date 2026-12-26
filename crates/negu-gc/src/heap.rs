@@ -1582,16 +1582,26 @@ impl Heap {
 
     pub fn delete_property(&mut self, handle: ObjectHandle, name: AtomId) -> Result<bool, GcError> {
         let shape_id = self.get_object(handle)?.shape;
-        let shape = self.shapes.get(shape_id).ok_or(GcError::InvalidHandle)?;
-        let Some(desc) = shape.lookup(name) else {
+        let old_shape = self
+            .shapes
+            .get(shape_id)
+            .ok_or(GcError::InvalidHandle)?
+            .clone();
+        let Some(desc) = old_shape.lookup(name) else {
             return Ok(true);
         };
         if !desc.attrs.is_configurable() {
             return Ok(false);
         }
         let slot = desc.slot as usize;
+        let mut next = old_shape;
+        next.transitions.clear();
+        next.properties.retain(|p| p.name != name);
+        next.is_dictionary = true;
+        let new_shape_id = self.shapes.alloc_shape(next);
         let obj = self.get_object_mut(handle)?;
         let was_proto = obj.is_proto;
+        obj.shape = new_shape_id;
         let _ = obj.set_slot(slot, Value::UNDEFINED);
         if was_proto {
             self.bump_proto_epoch();
