@@ -138,3 +138,32 @@ fn deep_rope_concat_survives_gc_and_flattens_iteratively() {
     );
     ctx.roots.close_scope(scope2);
 }
+
+#[test]
+fn invalidates_dictionary_and_prototype_stores() {
+    eval_both_tiers_eq(
+        "var x=1;function set(v){x=v;return x;}set(2);Object.defineProperty(globalThis,'x',{writable:false});set(3);",
+        "2",
+    );
+    eval_both_tiers_eq(
+        "var y=0;function set(o){o.x=9;}set({});Object.defineProperty(Object.prototype,'x',{set:function(v){y=v;}});set({});y;",
+        "9",
+    );
+    eval_both_tiers_eq(
+        "var a=[1,2],b=['x',null];function f(){let i='0';for(;i<2;i++){a[i]=i;b[i]=a[i];}i--;return i+b[1];} f();",
+        "2",
+    );
+}
+#[test]
+fn dictionary_epoch() {
+    let e = Engine::new(10000);
+    let mut ctx = e.create_context().unwrap();
+    e.eval_in(
+        &mut ctx,
+        "for(var i=0;i<80;i++){globalThis['p'+i]=i;}globalThis.temp55=1",
+    )
+    .unwrap();
+    let before = ctx.heap.proto_epoch();
+    e.eval_in(&mut ctx, "delete globalThis.temp55").unwrap();
+    assert!(ctx.heap.proto_epoch() > before);
+}

@@ -1362,6 +1362,47 @@ impl Heap {
         )
     }
 
+    #[inline]
+    fn closure_slot(&self, cl: ObjectHandle, idx: usize) -> Result<Value, GcError> {
+        let ObjectKind::Function(fd) = &self.get_object(cl)?.kind else {
+            return Err(GcError::InvalidHandle);
+        };
+        fd.upvalues.get(idx).copied().ok_or(GcError::InvalidHandle)
+    }
+    #[inline]
+    pub fn get_closure_upvalue(&self, cl: ObjectHandle, idx: usize) -> Result<Value, GcError> {
+        let value = self.closure_slot(cl, idx)?;
+        if let Some(h) = value.as_object()
+            && let ObjectKind::Upvalue(v) = self.get_object(h)?.kind
+        {
+            return Ok(v);
+        }
+        Ok(value)
+    }
+    #[inline]
+    pub fn set_closure_upvalue(
+        &mut self,
+        cl: ObjectHandle,
+        idx: usize,
+        value: Value,
+    ) -> Result<bool, GcError> {
+        if let Some(h) = self.closure_slot(cl, idx)?.as_object() {
+            self.write_barrier(h, value);
+            if let ObjectKind::Upvalue(v) = &mut self.get_object_mut(h)?.kind {
+                if v.is_uninitialized() {
+                    return Ok(false);
+                }
+                *v = value;
+                return Ok(true);
+            }
+        }
+        self.write_barrier(cl, value);
+        let ObjectKind::Function(fd) = &mut self.get_object_mut(cl)?.kind else {
+            return Err(GcError::InvalidHandle);
+        };
+        fd.upvalues[idx] = value;
+        Ok(true)
+    }
     pub fn get_upvalue(&self, handle: ObjectHandle) -> Result<Value, GcError> {
         match self.get_object(handle)?.kind {
             ObjectKind::Upvalue(v) => Ok(v),

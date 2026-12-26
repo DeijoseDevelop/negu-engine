@@ -169,3 +169,4 @@ ADRs existentes:
 - [ADR-0052](adr/0052-cargas-richards-y-deltablue-en-laboratorio.md) — integración standalone de `richards.js` (BSD-3-Clause) y `deltablue.js` (GPL-2.0-or-later, aislada en `benchmarks/workloads/`) en `negu-lab` (`80/80` series, validación cruzada `10/10` y nueva línea base OO).
 - [ADR-0053](adr/0053-alcance-var-desestructuracion-rest-y-registros.md) — alcance de `var` en bloques/`for`/`catch` (Annex B.3.5)/`static {}`, predeclaración de patrones sin clobbering, opcodes `COPY_DATA_PROPS`/`CHECK_OBJ_COERCIBLE`/`TO_PROP_KEY`, `Object.assign`/`slow_get_elem`, Octane sin `NaN`, diferencial 3 vías (`57` casos) y Test262 (`14 551` base / `16 409` ampliada).
 - [ADR-0054](adr/0054-consolidacion-y-formalizacion-de-perfiles.md) — contratos de perfiles, presupuestos de Nano, mapas externos y locales en Full.
+- [ADR-0055](adr/0055-optimizacion-bucle-caliente-t1-e-ics-inline.md) — bucle T1, invalidación de IC y medición de diez cargas.

@@ -30,6 +30,7 @@ pub enum ExecutionTier {
 pub enum PropIcKind {
     Empty,
     GetOwn {
+        dict_epoch: u64,
         entries: [(u32, u16); POLY_CAP],
         len: u8,
     },
@@ -41,10 +42,12 @@ pub enum PropIcKind {
         epoch: u64,
     },
     SetOwn {
+        dict_epoch: u64,
         entries: [(u32, u16); POLY_CAP],
         len: u8,
     },
     SetTransition {
+        epoch: u64,
         from_shape: u32,
         to_shape: u32,
         slot: u16,
@@ -181,7 +184,11 @@ impl Tier1State {
             return None;
         }
         match slot.kind {
-            PropIcKind::GetOwn { entries, len } => {
+            PropIcKind::GetOwn {
+                entries,
+                len,
+                dict_epoch,
+            } if dict_epoch == 0 || dict_epoch == proto_epoch => {
                 for &(sh, prop_slot) in &entries[..len as usize] {
                     if sh == recv_shape.0 {
                         return Some(GetIcHit::Own(prop_slot as usize));
@@ -212,6 +219,7 @@ impl Tier1State {
         pc: usize,
         shape: ShapeId,
         slot: u16,
+        dict_epoch: u64,
     ) {
         if !self.enabled || self.slots.is_empty() {
             return;
@@ -219,7 +227,12 @@ impl Tier1State {
         let (h, tag) = Self::site_key(mod_id, fn_idx, pc);
         let entry = &mut self.slots[h & self.mask];
         if entry.tag == tag
-            && let PropIcKind::GetOwn { entries, len } = &mut entry.kind
+            && let PropIcKind::GetOwn {
+                entries,
+                len,
+                dict_epoch: old,
+            } = &mut entry.kind
+            && *old == dict_epoch
         {
             for &(sh, _) in &entries[..*len as usize] {
                 if sh == shape.0 {
@@ -236,7 +249,11 @@ impl Tier1State {
         entries[0] = (shape.0, slot);
         *entry = PropIcSlot {
             tag,
-            kind: PropIcKind::GetOwn { entries, len: 1 },
+            kind: PropIcKind::GetOwn {
+                entries,
+                len: 1,
+                dict_epoch,
+            },
         };
     }
 
@@ -276,6 +293,7 @@ impl Tier1State {
         fn_idx: u32,
         pc: usize,
         recv_shape: ShapeId,
+        proto_epoch: u64,
     ) -> Option<SetIcHit> {
         if !self.enabled || self.slots.is_empty() {
             return None;
@@ -286,7 +304,11 @@ impl Tier1State {
             return None;
         }
         match slot.kind {
-            PropIcKind::SetOwn { entries, len } => {
+            PropIcKind::SetOwn {
+                entries,
+                len,
+                dict_epoch,
+            } if dict_epoch == 0 || dict_epoch == proto_epoch => {
                 for &(sh, prop_slot) in &entries[..len as usize] {
                     if sh == recv_shape.0 {
                         return Some(SetIcHit::Own(prop_slot as usize));
@@ -295,10 +317,11 @@ impl Tier1State {
                 None
             }
             PropIcKind::SetTransition {
+                epoch,
                 from_shape,
                 to_shape,
                 slot,
-            } if from_shape == recv_shape.0 => Some(SetIcHit::Transition {
+            } if epoch == proto_epoch && from_shape == recv_shape.0 => Some(SetIcHit::Transition {
                 to_shape: ShapeId(to_shape),
                 slot: slot as usize,
             }),
@@ -314,6 +337,7 @@ impl Tier1State {
         pc: usize,
         shape: ShapeId,
         slot: u16,
+        dict_epoch: u64,
     ) {
         if !self.enabled || self.slots.is_empty() {
             return;
@@ -321,7 +345,12 @@ impl Tier1State {
         let (h, tag) = Self::site_key(mod_id, fn_idx, pc);
         let entry = &mut self.slots[h & self.mask];
         if entry.tag == tag
-            && let PropIcKind::SetOwn { entries, len } = &mut entry.kind
+            && let PropIcKind::SetOwn {
+                entries,
+                len,
+                dict_epoch: old,
+            } = &mut entry.kind
+            && *old == dict_epoch
         {
             for &(sh, _) in &entries[..*len as usize] {
                 if sh == shape.0 {
@@ -338,11 +367,16 @@ impl Tier1State {
         entries[0] = (shape.0, slot);
         *entry = PropIcSlot {
             tag,
-            kind: PropIcKind::SetOwn { entries, len: 1 },
+            kind: PropIcKind::SetOwn {
+                entries,
+                len: 1,
+                dict_epoch,
+            },
         };
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub fn record_set_transition(
         &mut self,
         mod_id: u32,
@@ -351,6 +385,7 @@ impl Tier1State {
         from_shape: ShapeId,
         to_shape: ShapeId,
         slot: u16,
+        dict_epoch: u64,
     ) {
         if !self.enabled || self.slots.is_empty() {
             return;
@@ -359,6 +394,7 @@ impl Tier1State {
         self.slots[h & self.mask] = PropIcSlot {
             tag,
             kind: PropIcKind::SetTransition {
+                epoch: dict_epoch,
                 from_shape: from_shape.0,
                 to_shape: to_shape.0,
                 slot,

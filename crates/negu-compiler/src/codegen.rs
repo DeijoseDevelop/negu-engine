@@ -1682,7 +1682,11 @@ impl Compiler {
                 self.fns[fn_idx].free_to(ctor_reg);
             }
             StmtKind::Expr(e) => {
-                self.emit_expr(fn_idx, e)?;
+                if is_script {
+                    self.emit_expr(fn_idx, e)?
+                } else {
+                    self.emit_discarded(fn_idx, e)?
+                }
                 if is_script && let Some(r) = self.fns[fn_idx].script_result_reg {
                     self.fns[fn_idx].emit_reg_op(op::STA, r);
                 }
@@ -1837,7 +1841,7 @@ impl Compiler {
                     self.fns[fn_idx].emit_reg_op(op::MAKE_CELL, r);
                 }
                 if let Some(u) = update {
-                    self.emit_expr(fn_idx, u)?;
+                    self.emit_discarded(fn_idx, u)?;
                 }
                 self.fns[fn_idx].emit_jump_to(op::JMP, head);
                 let end = self.fns[fn_idx].pc();
@@ -2548,6 +2552,40 @@ impl Compiler {
         Ok(ctor_reg)
     }
 
+    fn emit_discarded(&mut self, fn_idx: usize, expr: &Expr) -> Result<(), CompileError> {
+        if let ExprKind::Update {
+            op: up,
+            prefix: false,
+            arg,
+        } = &expr.kind
+            && let ExprKind::Ident(name) = &arg.kind
+        {
+            self.check_strict_ident(
+                fn_idx,
+                arg.span,
+                name,
+                "no se puede modificar 'eval' o 'arguments' en modo estricto",
+            )?;
+            self.emit_load_binding(fn_idx, name)?;
+            let fb = &mut self.fns[fn_idx];
+            let reg = fb.alloc_reg()?;
+            fb.emit_op(op::POS);
+            fb.emit_reg_op(op::STA, reg);
+            fb.emit_op(op::LDI8);
+            fb.emit_u8(1);
+            fb.emit_reg_op(
+                if *up == UpdateOp::Inc {
+                    op::ADD
+                } else {
+                    op::SUB
+                },
+                reg,
+            );
+            fb.free_to(reg);
+            return self.emit_store_binding(fn_idx, name);
+        }
+        self.emit_expr(fn_idx, expr)
+    }
     fn emit_expr(&mut self, fn_idx: usize, expr: &Expr) -> Result<(), CompileError> {
         const MAX_CODEGEN_DEPTH: usize = 256;
         if self.expr_depth >= MAX_CODEGEN_DEPTH {

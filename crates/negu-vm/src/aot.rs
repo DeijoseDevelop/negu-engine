@@ -661,7 +661,10 @@ fn try_set_prop_ic(
     if !is_fast_kind || is_proto {
         return false;
     }
-    let Some(hit) = ctx.tier1.lookup_set(mod_id, fn_idx, site_pc, recv_shape) else {
+    let Some(hit) =
+        ctx.tier1
+            .lookup_set(mod_id, fn_idx, site_pc, recv_shape, ctx.heap.proto_epoch())
+    else {
         return false;
     };
     match hit {

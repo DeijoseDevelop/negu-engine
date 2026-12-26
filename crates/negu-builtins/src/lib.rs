@@ -411,6 +411,7 @@ pub struct Intrinsics {
     pub object_proto: ObjectHandle,
     pub function_proto: ObjectHandle,
     pub array_proto: ObjectHandle,
+    pub array_base_shape: negu_runtime::ShapeId,
     pub string_proto: ObjectHandle,
     pub number_proto: ObjectHandle,
     pub boolean_proto: ObjectHandle,
@@ -726,6 +727,10 @@ pub fn bootstrap_with_library<const MODERN: bool>(
         object_proto,
         function_proto,
         array_proto,
+        array_base_shape: heap
+            .shapes
+            .try_create_with_proto(Some(array_proto))
+            .ok_or(GcError::OutOfMemory)?,
         string_proto,
         number_proto,
         boolean_proto,

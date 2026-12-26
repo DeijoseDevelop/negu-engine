@@ -109,12 +109,13 @@ opcional aislado `backends/negu-aot/` únicamente en
 `crates/negu-aot-rt/src/abi.rs`), medición de RSS vía `rss-run` (incluyendo
 estudio multi-instancia en `ADR-0018`, comparativa AOT en `ADR-0034` y
 re-medición `20261226T142608Z` en `ADR-0051` y ampliación `20261226T145700Z` en `ADR-0052`), y decisiones
-`ADR-0001`..`ADR-0054`.
+`ADR-0001`..`ADR-0055`.
 
 [Perfiles](docs/perfiles.md) formalizados en ADR-0054. Core predeterminado,
 Nano T0 con estado moderno ausente y presupuesto opcional para handles, shapes
 y marcado, Full con mapas v3 externos y locales por función. Performance
 reservado para Fase 7. El heap aún utiliza memoria dinámica indirecta.
+T1 valida escrituras por época (ADR-0055).
 El runtime nativo activa `aot-hooks` de forma explícita. El laboratorio admite
 `negu-nano`, `negu` y `negu-full`.
 

@@ -23,7 +23,6 @@ pub mod tier1;
 
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::Write;
 
@@ -42,6 +41,20 @@ pub use context::{
 use frame::{CallFrame, IterState, PendingCompletion, VmRoots};
 pub use tier1::{DEFAULT_IC_BUDGET_BYTES, ExecutionTier};
 
+#[inline]
+fn fast_to_bool(v: Value) -> Option<bool> {
+    if let Some(b) = v.as_bool() {
+        Some(b)
+    } else if let Some(i) = v.as_int32() {
+        Some(i != 0)
+    } else if v.is_null() || v.is_undefined() {
+        Some(false)
+    } else if v.is_object() {
+        Some(true)
+    } else {
+        None
+    }
+}
 #[inline]
 fn read_u8(code: &[u8], pc: &mut usize) -> Result<u8, VmError> {
     let b = *code.get(*pc).ok_or(VmError::InvalidBytecode)?;
@@ -153,20 +166,28 @@ fn run_loaded<const NANO: bool>(
     let mut runner = Runner::<NANO> {
         ctx,
         budget: effective_budget,
-        regs: vec![Value::UNDEFINED; frame_size],
-        frames: vec![CallFrame {
-            module_id: mod_id,
-            fn_idx: entry_fn,
-            pc: 0,
-            reg_base: 0,
-            frame_size,
-            closure: None,
-            this_val,
-            construct_obj: None,
-            generator_obj: None,
-            pending: None,
-            args: None,
-        }],
+        regs: {
+            let mut regs = Vec::with_capacity(256.max(frame_size));
+            regs.resize(frame_size, Value::UNDEFINED);
+            regs
+        },
+        frames: {
+            let mut frames = Vec::with_capacity(32);
+            frames.push(CallFrame {
+                module_id: mod_id,
+                fn_idx: entry_fn,
+                pc: 0,
+                reg_base: 0,
+                frame_size,
+                closure: None,
+                this_val,
+                construct_obj: None,
+                generator_obj: None,
+                pending: None,
+                args: None,
+            });
+            frames
+        },
         iter_stack: Vec::new(),
         acc: Value::UNDEFINED,
         temp: Value::UNDEFINED,
@@ -204,8 +225,8 @@ pub fn call_function(
     let mut runner = Runner::<false> {
         ctx,
         budget: effective_budget,
-        regs: Vec::new(),
-        frames: Vec::new(),
+        regs: Vec::with_capacity(256),
+        frames: Vec::with_capacity(32),
         iter_stack: Vec::new(),
         acc: Value::UNDEFINED,
         temp: Value::UNDEFINED,
@@ -821,7 +842,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
         Ok(true)
     }
 
-    #[inline(never)]
+    #[inline]
     fn push_call_from_regs(
         &mut self,
         callee: Value,
@@ -832,6 +853,73 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
         stop_depth: usize,
     ) -> Result<(), VmError> {
         self.check_interrupt()?;
+        #[cfg(feature = "aot-hooks")]
+        let aot = self.ctx.aot_dispatcher.is_some();
+        #[cfg(not(feature = "aot-hooks"))]
+        let aot = false;
+        if !is_construct
+            && !aot
+            && let Some(oh) = callee.as_object()
+            && let ObjectKind::Function(fd) = &self.ctx.heap.get_object(oh)?.kind
+            && let FunctionTarget::Bytecode { module_id, fn_idx } = fd.target
+            && self.ctx.active_call_depth + self.frames.len() < self.ctx.max_call_depth
+        {
+            let fd = &self.ctx.modules[module_id as usize].module.functions()[fn_idx as usize];
+            let (frame_size, arity, flags) = (fd.frame_size as usize, fd.arity as usize, fd.flags);
+            if flags & (fn_flags::GENERATOR | fn_flags::ASYNC) == 0 {
+                let end = args_start
+                    .checked_add(argc)
+                    .filter(|&n| n <= self.regs.len())
+                    .ok_or(VmError::InvalidBytecode)?;
+                let captured_args = if (flags & fn_flags::USES_ARGS) != 0 {
+                    Some(self.regs[args_start..end].to_vec())
+                } else {
+                    None
+                };
+                let reg_base = self.regs.len();
+                let copy_n = arity.min(frame_size).min(argc);
+                self.regs
+                    .extend_from_within(args_start..args_start + copy_n);
+                self.regs
+                    .extend(core::iter::repeat_n(Value::UNDEFINED, frame_size - copy_n));
+                let effective_this = if (flags & (fn_flags::STRICT | fn_flags::ARROW)) == 0
+                    && (this_val.is_null() || this_val.is_undefined())
+                {
+                    Value::from_object(self.ctx.intrinsics.global_obj)
+                } else {
+                    this_val
+                };
+                if !NANO {
+                    self.ctx.tier1.record_call(module_id, fn_idx);
+                }
+                self.frames.push(CallFrame {
+                    module_id,
+                    fn_idx,
+                    pc: 0,
+                    reg_base,
+                    frame_size,
+                    closure: Some(oh),
+                    this_val: effective_this,
+                    construct_obj: None,
+                    generator_obj: None,
+                    pending: None,
+                    args: captured_args,
+                });
+                return Ok(());
+            }
+        }
+        self.push_call_from_regs_slow(callee, this_val, args_start, argc, is_construct, stop_depth)
+    }
+    #[inline(never)]
+    fn push_call_from_regs_slow(
+        &mut self,
+        callee: Value,
+        this_val: Value,
+        args_start: usize,
+        argc: usize,
+        is_construct: bool,
+        stop_depth: usize,
+    ) -> Result<(), VmError> {
         let Some(oh) = callee.as_object() else {
             self.throw_new_error(
                 JsErrorKind::TypeError,
@@ -979,11 +1067,11 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     None
                 };
                 let reg_base = self.regs.len();
-                self.regs.resize(reg_base + frame_size, Value::UNDEFINED);
                 let copy_n = arity.min(frame_size).min(argc);
-                for i in 0..copy_n {
-                    self.regs[reg_base + i] = self.regs[args_start + i];
-                }
+                self.regs
+                    .extend_from_within(args_start..args_start + copy_n);
+                self.regs
+                    .extend(core::iter::repeat_n(Value::UNDEFINED, frame_size - copy_n));
                 let (effective_this, construct_obj) = if is_construct {
                     let proto = self
                         .ctx
@@ -1263,6 +1351,28 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
         &mut self,
         id: NativeFnId,
         _fn_obj: ObjectHandle,
+        this_val: Value,
+        args: &[Value],
+        _is_construct: bool,
+        _stop_depth: usize,
+    ) -> Result<Value, VmError> {
+        if !NANO && id.0 >= 200 {
+            if let Some(res) =
+                self.call_native_layer2(id, this_val, args, _is_construct, _stop_depth)
+            {
+                return res;
+            }
+            if let Some(res) = self.call_native_async_intl(id, this_val, args, _stop_depth) {
+                return res;
+            }
+        }
+        self.call_native_base(id, this_val, args, _is_construct, _stop_depth)
+    }
+    #[inline(never)]
+    fn call_native_base(
+        &mut self,
+        id: NativeFnId,
+
         this_val: Value,
         args: &[Value],
         _is_construct: bool,
@@ -2206,14 +2316,6 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     } else {
                         Err(VmError::TypeError)
                     }
-                } else if let Some(res) =
-                    self.call_native_layer2(id, this_val, args, _is_construct, _stop_depth)
-                {
-                    res
-                } else if let Some(res) =
-                    self.call_native_async_intl(id, this_val, args, _stop_depth)
-                {
-                    res
                 } else {
                     Err(VmError::TypeError)
                 }
@@ -2356,9 +2458,14 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                         }
                         if let Ok(slot_u16) = u16::try_from(desc.slot) {
                             if h == oh {
-                                self.ctx
-                                    .tier1
-                                    .record_get_own(mod_id, fn_idx, site_pc, recv_shape, slot_u16);
+                                self.ctx.tier1.record_get_own(
+                                    mod_id,
+                                    fn_idx,
+                                    site_pc,
+                                    recv_shape,
+                                    slot_u16,
+                                    if recv_is_dict { epoch } else { 0 },
+                                );
                             } else if !recv_is_dict {
                                 self.ctx.tier1.record_get_proto(
                                     mod_id,
@@ -2497,11 +2604,13 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 (o.shape, fast, o.is_proto, o.extensible)
             };
             if is_fast_kind && !is_proto {
-                if let Some(hit) = self
-                    .ctx
-                    .tier1
-                    .lookup_set(mod_id, fn_idx, site_pc, recv_shape)
-                {
+                if let Some(hit) = self.ctx.tier1.lookup_set(
+                    mod_id,
+                    fn_idx,
+                    site_pc,
+                    recv_shape,
+                    self.ctx.heap.proto_epoch(),
+                ) {
                     match hit {
                         tier1::SetIcHit::Own(slot) => {
                             self.ctx.heap.write_barrier(obj, val);
@@ -2551,9 +2660,24 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     && let Ok(slot_u16) = u16::try_from(desc.slot)
                 {
                     if after_shape == recv_shape {
-                        self.ctx
-                            .tier1
-                            .record_set_own(mod_id, fn_idx, site_pc, recv_shape, slot_u16);
+                        self.ctx.tier1.record_set_own(
+                            mod_id,
+                            fn_idx,
+                            site_pc,
+                            recv_shape,
+                            slot_u16,
+                            if self
+                                .ctx
+                                .heap
+                                .shapes
+                                .get(recv_shape)
+                                .is_some_and(|s| s.is_dictionary)
+                            {
+                                self.ctx.heap.proto_epoch()
+                            } else {
+                                0
+                            },
+                        );
                     } else if (desc.slot as usize) < negu_runtime::INLINE_SLOTS {
                         self.ctx.tier1.record_set_transition(
                             mod_id,
@@ -2562,6 +2686,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                             recv_shape,
                             after_shape,
                             slot_u16,
+                            self.ctx.heap.proto_epoch(),
                         );
                     }
                 }
@@ -2738,6 +2863,103 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
         Ok(Value::UNDEFINED)
     }
 
+    #[inline]
+    fn inline_store(
+        &mut self,
+        h: ObjectHandle,
+        module: u32,
+        function: u32,
+        pc: usize,
+        global: bool,
+    ) -> Result<bool, VmError> {
+        let o = self.ctx.heap.get_object(h)?;
+        if o.is_proto
+            || !global
+                && !matches!(
+                    o.kind,
+                    ObjectKind::Ordinary | ObjectKind::Array(_) | ObjectKind::Function(_)
+                )
+        {
+            return Ok(false);
+        }
+        let hit =
+            self.ctx
+                .tier1
+                .lookup_set(module, function, pc, o.shape, self.ctx.heap.proto_epoch());
+        let (slot, shape) = match hit {
+            Some(tier1::SetIcHit::Own(i)) => (i, None),
+            Some(tier1::SetIcHit::Transition { to_shape, slot })
+                if !global && o.extensible && slot < negu_runtime::INLINE_SLOTS =>
+            {
+                (slot, Some(to_shape))
+            }
+            _ => return Ok(false),
+        };
+        self.ctx.heap.write_barrier(h, self.acc);
+        let o = self.ctx.heap.get_object_mut(h)?;
+        if let Some(shape) = shape {
+            o.shape = shape
+        }
+        if slot < negu_runtime::INLINE_SLOTS {
+            o.inline_slots[slot] = self.acc
+        } else if let Some(v) = o
+            .overflow
+            .as_mut()
+            .and_then(|v| v.get_mut(slot - negu_runtime::INLINE_SLOTS))
+        {
+            *v = self.acc
+        } else {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+    #[inline(never)]
+    fn load_arguments(&mut self, top: usize) -> Result<(), VmError> {
+        let args_copy = self.frames[top].args.clone().unwrap_or_default();
+        let obj = self
+            .ctx
+            .heap
+            .alloc_ordinary(Some(self.ctx.intrinsics.object_proto), &vm_roots!(self))?;
+        let scope = self.ctx.roots.open_scope();
+        self.ctx.roots.push(Value::from_object(obj));
+        let res = (|| -> Result<(), VmError> {
+            for (i, &arg) in args_copy.iter().enumerate() {
+                let atom = self.ctx.atoms.intern_str(&alloc::format!("{i}"));
+                self.ctx.heap.set_property_attrs(
+                    obj,
+                    atom,
+                    arg,
+                    negu_runtime::PropertyAttrs::DATA_DEFAULT,
+                    &vm_roots!(self),
+                )?;
+            }
+            self.ctx.heap.set_property_attrs(
+                obj,
+                well_known::LENGTH,
+                Value::from_int32(args_copy.len() as i32),
+                negu_runtime::PropertyAttrs::NON_ENUM,
+                &vm_roots!(self),
+            )?;
+            if !NANO && let Ok(m) = self.ctx.intrinsics.modern() {
+                let a_iter = self
+                    .ctx
+                    .atoms
+                    .intern_symbol(negu_builtins::layer2::sym::ITERATOR);
+                self.ctx.heap.set_property_attrs(
+                    obj,
+                    a_iter,
+                    Value::from_object(m.array_values_fn),
+                    negu_runtime::PropertyAttrs::NON_ENUM,
+                    &vm_roots!(self),
+                )?;
+            }
+            Ok(())
+        })();
+        self.ctx.roots.close_scope(scope);
+        res?;
+        self.acc = Value::from_object(obj);
+        Ok(())
+    }
     #[inline(never)]
     fn run_until_depth(&mut self, stop_depth: usize) -> Result<Value, VmError> {
         let mut top = self.frames.len() - 1;
@@ -2745,8 +2967,9 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             let f = &self.frames[top];
             (f.module_id, f.fn_idx, f.reg_base, f.pc)
         };
+        let mut cur_mod = Arc::clone(&self.ctx.modules[mod_id as usize].module);
         let (mut code_start, mut code_end) = {
-            let fd = &self.ctx.modules[mod_id as usize].module.functions()[fn_idx as usize];
+            let fd = &cur_mod.functions()[fn_idx as usize];
             (
                 fd.code_offset as usize,
                 (fd.code_offset + fd.code_len) as usize,
@@ -2800,31 +3023,14 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             self.budget -= 1;
 
             let site_pc = pc;
+            let code = &cur_mod.code()[code_start..code_end];
             let (opcode, wide) = {
-                let code = &self.ctx.modules[mod_id as usize].module.code()[code_start..code_end];
                 let first = read_u8(code, &mut pc)?;
                 if first == op::WIDE {
                     (read_u8(code, &mut pc)?, true)
                 } else {
                     (first, false)
                 }
-            };
-
-            let read_reg = |ctx: &VmContext, pc: &mut usize| -> Result<usize, VmError> {
-                let c = &ctx.modules[mod_id as usize].module.code()[code_start..code_end];
-                Ok(reg_base + read_u16_w(c, pc, wide)? as usize)
-            };
-            let read_u16w = |ctx: &VmContext, pc: &mut usize| -> Result<u16, VmError> {
-                let c = &ctx.modules[mod_id as usize].module.code()[code_start..code_end];
-                read_u16_w(c, pc, wide)
-            };
-            let read_u32w = |ctx: &VmContext, pc: &mut usize| -> Result<u32, VmError> {
-                let c = &ctx.modules[mod_id as usize].module.code()[code_start..code_end];
-                read_u32_w(c, pc, wide)
-            };
-            let read_jmp = |ctx: &VmContext, pc: &mut usize| -> Result<usize, VmError> {
-                let c = &ctx.modules[mod_id as usize].module.code()[code_start..code_end];
-                Ok(read_u32(c, pc)? as usize)
             };
 
             let mut reload_frame = false;
@@ -2837,57 +3043,13 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 op::LD_UNINIT => self.acc = Value::UNINITIALIZED,
                 op::LD_HOLE => self.acc = Value::HOLE,
                 op::LD_THIS => self.acc = self.frames[top].this_val,
-                op::LD_ARGS => {
-                    let args_copy = self.frames[top].args.clone().unwrap_or_default();
-                    let obj = self
-                        .ctx
-                        .heap
-                        .alloc_ordinary(Some(self.ctx.intrinsics.object_proto), &vm_roots!(self))?;
-                    let scope = self.ctx.roots.open_scope();
-                    self.ctx.roots.push(Value::from_object(obj));
-                    let res = (|| -> Result<(), VmError> {
-                        for (i, &arg) in args_copy.iter().enumerate() {
-                            let atom = self.ctx.atoms.intern_str(&alloc::format!("{i}"));
-                            self.ctx.heap.set_property_attrs(
-                                obj,
-                                atom,
-                                arg,
-                                negu_runtime::PropertyAttrs::DATA_DEFAULT,
-                                &vm_roots!(self),
-                            )?;
-                        }
-                        self.ctx.heap.set_property_attrs(
-                            obj,
-                            well_known::LENGTH,
-                            Value::from_int32(args_copy.len() as i32),
-                            negu_runtime::PropertyAttrs::NON_ENUM,
-                            &vm_roots!(self),
-                        )?;
-                        if !NANO && let Ok(m) = self.ctx.intrinsics.modern() {
-                            let a_iter = self
-                                .ctx
-                                .atoms
-                                .intern_symbol(negu_builtins::layer2::sym::ITERATOR);
-                            self.ctx.heap.set_property_attrs(
-                                obj,
-                                a_iter,
-                                Value::from_object(m.array_values_fn),
-                                negu_runtime::PropertyAttrs::NON_ENUM,
-                                &vm_roots!(self),
-                            )?;
-                        }
-                        Ok(())
-                    })();
-                    self.ctx.roots.close_scope(scope);
-                    res?;
-                    self.acc = Value::from_object(obj);
-                }
+                op::LD_ARGS => self.load_arguments(top)?,
                 op::LDI8 => {
-                    let c = &self.ctx.modules[mod_id as usize].module.code()[code_start..code_end];
+                    let c = code;
                     self.acc = Value::from_int32(read_u8(c, &mut pc)? as i8 as i32);
                 }
                 op::LDK => {
-                    let k = read_u32w(self.ctx, &mut pc)? as usize;
+                    let k = read_u32_w(code, &mut pc, wide)? as usize;
                     let loaded = &self.ctx.modules[mod_id as usize];
                     self.acc = match loaded.module.constants()[k] {
                         Constant::Undefined => Value::UNDEFINED,
@@ -2912,20 +3074,20 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     };
                 }
                 op::LDA => {
-                    let r = read_reg(self.ctx, &mut pc)?;
+                    let r = reg_base + read_u16_w(code, &mut pc, wide)? as usize;
                     self.acc = self.regs[r];
                 }
                 op::STA => {
-                    let r = read_reg(self.ctx, &mut pc)?;
+                    let r = reg_base + read_u16_w(code, &mut pc, wide)? as usize;
                     self.regs[r] = self.acc;
                 }
                 op::MOV => {
-                    let dst = read_reg(self.ctx, &mut pc)?;
-                    let src = read_reg(self.ctx, &mut pc)?;
+                    let dst = reg_base + read_u16_w(code, &mut pc, wide)? as usize;
+                    let src = reg_base + read_u16_w(code, &mut pc, wide)? as usize;
                     self.regs[dst] = self.regs[src];
                 }
                 op::LOAD_GLOBAL => {
-                    let a_idx = read_u32w(self.ctx, &mut pc)? as usize;
+                    let a_idx = read_u32_w(code, &mut pc, wide)? as usize;
                     let atom = self.ctx.modules[mod_id as usize].atom_map[a_idx];
                     let g_oh = self.ctx.intrinsics.global_obj;
                     if tier1_on
@@ -2981,9 +3143,12 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     }
                 }
                 op::STORE_GLOBAL => {
-                    let a_idx = read_u32w(self.ctx, &mut pc)? as usize;
+                    let a_idx = read_u32_w(code, &mut pc, wide)? as usize;
                     let atom = self.ctx.modules[mod_id as usize].atom_map[a_idx];
                     let g = self.ctx.intrinsics.global_obj;
+                    if tier1_on && self.inline_store(g, mod_id, fn_idx, site_pc, true)? {
+                        continue;
+                    }
                     self.frames[top].pc = pc;
                     if self.is_strict_fn(mod_id, fn_idx) && !self.ctx.heap.has_property(g, atom)? {
                         let name = self
@@ -3007,7 +3172,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     }
                 }
                 op::ADD => {
-                    let r = read_reg(self.ctx, &mut pc)?;
+                    let r = reg_base + read_u16_w(code, &mut pc, wide)? as usize;
                     let lhs = self.regs[r];
                     if tier1_on
                         && let (Some(a), Some(b)) = (lhs.as_int32(), self.acc.as_int32())
@@ -3023,7 +3188,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     }
                 }
                 op::SUB => {
-                    let r = read_reg(self.ctx, &mut pc)?;
+                    let r = reg_base + read_u16_w(code, &mut pc, wide)? as usize;
                     let lhs = self.regs[r];
                     if tier1_on
                         && let (Some(a), Some(b)) = (lhs.as_int32(), self.acc.as_int32())
@@ -3039,7 +3204,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     }
                 }
                 op::MUL => {
-                    let r = read_reg(self.ctx, &mut pc)?;
+                    let r = reg_base + read_u16_w(code, &mut pc, wide)? as usize;
                     let lhs = self.regs[r];
                     if tier1_on
                         && let (Some(a), Some(b)) = (lhs.as_int32(), self.acc.as_int32())
@@ -3057,7 +3222,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     }
                 }
                 op::DIV => {
-                    let r = read_reg(self.ctx, &mut pc)?;
+                    let r = reg_base + read_u16_w(code, &mut pc, wide)? as usize;
                     let lhs = self.regs[r];
                     if tier1_on
                         && let (Some(a), Some(b)) = (lhs.as_int32(), self.acc.as_int32())
@@ -3076,7 +3241,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     }
                 }
                 op::REM => {
-                    let r = read_reg(self.ctx, &mut pc)?;
+                    let r = reg_base + read_u16_w(code, &mut pc, wide)? as usize;
                     let lhs = self.regs[r];
                     if tier1_on
                         && let (Some(a), Some(b)) = (lhs.as_int32(), self.acc.as_int32())
@@ -3094,7 +3259,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     }
                 }
                 op::BIT_AND | op::BIT_OR | op::BIT_XOR | op::SHL | op::SHR | op::USHR => {
-                    let r = read_reg(self.ctx, &mut pc)?;
+                    let r = reg_base + read_u16_w(code, &mut pc, wide)? as usize;
                     let lhs = self.regs[r];
                     if tier1_on && let (Some(a), Some(b)) = (lhs.as_int32(), self.acc.as_int32()) {
                         self.acc = match opcode {
@@ -3155,29 +3320,19 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     }
                 }
                 op::LOAD_CELL => {
-                    let r = read_reg(self.ctx, &mut pc)?;
+                    let r = reg_base + read_u16_w(code, &mut pc, wide)? as usize;
                     let cell = self.regs[r].as_object().ok_or(VmError::TypeError)?;
                     self.acc = self.ctx.heap.get_upvalue(cell)?;
                 }
                 op::STORE_CELL => {
-                    let r = read_reg(self.ctx, &mut pc)?;
+                    let r = reg_base + read_u16_w(code, &mut pc, wide)? as usize;
                     let cell = self.regs[r].as_object().ok_or(VmError::TypeError)?;
                     self.ctx.heap.set_upvalue(cell, self.acc)?;
                 }
                 op::LOAD_UPVAL => {
-                    let u = read_u16w(self.ctx, &mut pc)? as usize;
+                    let u = read_u16_w(code, &mut pc, wide)? as usize;
                     let cl = self.frames[top].closure.ok_or(VmError::TypeError)?;
-                    let uv = match &self.ctx.heap.get_object(cl)?.kind {
-                        ObjectKind::Function(fd) => fd.upvalues[u],
-                        _ => return Err(VmError::TypeError),
-                    };
-                    let val = if let Some(cell) = uv.as_object()
-                        && matches!(self.ctx.heap.get_object(cell)?.kind, ObjectKind::Upvalue(_))
-                    {
-                        self.ctx.heap.get_upvalue(cell)?
-                    } else {
-                        uv
-                    };
+                    let val = self.ctx.heap.get_closure_upvalue(cl, u)?;
                     if val.is_uninitialized() {
                         self.frames[top].pc = pc;
                         self.throw_new_error(
@@ -3191,37 +3346,27 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     }
                 }
                 op::STORE_UPVAL => {
-                    let u = read_u16w(self.ctx, &mut pc)? as usize;
+                    let u = read_u16_w(code, &mut pc, wide)? as usize;
                     let cl = self.frames[top].closure.ok_or(VmError::TypeError)?;
-                    let uv = match &self.ctx.heap.get_object(cl)?.kind {
-                        ObjectKind::Function(fd) => fd.upvalues[u],
-                        _ => return Err(VmError::TypeError),
-                    };
-                    if let Some(cell) = uv.as_object()
-                        && matches!(self.ctx.heap.get_object(cell)?.kind, ObjectKind::Upvalue(_))
-                    {
-                        if self.ctx.heap.get_upvalue(cell)?.is_uninitialized() {
-                            self.frames[top].pc = pc;
-                            self.throw_new_error(
-                                JsErrorKind::ReferenceError,
-                                "no se puede acceder a la variable antes de inicializarla",
-                                stop_depth,
-                            )?;
-                            reload_frame = true;
-                        } else {
-                            self.ctx.heap.set_upvalue(cell, self.acc)?;
-                        }
-                    } else if let ObjectKind::Function(fd) =
-                        &mut self.ctx.heap.get_object_mut(cl)?.kind
-                    {
-                        fd.upvalues[u] = self.acc;
+                    if !self.ctx.heap.set_closure_upvalue(cl, u, self.acc)? {
+                        self.frames[top].pc = pc;
+                        self.throw_new_error(
+                            JsErrorKind::ReferenceError,
+                            "no se puede acceder a la variable antes de inicializarla",
+                            stop_depth,
+                        )?;
+                        reload_frame = true;
                     }
                 }
+                op::POS if self.acc.is_number() => {}
                 op::LOG_NOT => {
-                    self.acc = Value::from_bool(!ops::to_boolean(&self.ctx.heap, self.acc));
+                    self.acc = Value::from_bool(
+                        !fast_to_bool(self.acc)
+                            .unwrap_or_else(|| ops::to_boolean(&self.ctx.heap, self.acc)),
+                    );
                 }
                 op::LT => {
-                    let r = read_reg(self.ctx, &mut pc)?;
+                    let r = reg_base + read_u16_w(code, &mut pc, wide)? as usize;
                     let lhs = self.regs[r];
                     if tier1_on && let (Some(a), Some(b)) = (lhs.as_int32(), self.acc.as_int32()) {
                         self.acc = Value::from_bool(a < b);
@@ -3234,7 +3379,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     }
                 }
                 op::LE => {
-                    let r = read_reg(self.ctx, &mut pc)?;
+                    let r = reg_base + read_u16_w(code, &mut pc, wide)? as usize;
                     let lhs = self.regs[r];
                     if tier1_on && let (Some(a), Some(b)) = (lhs.as_int32(), self.acc.as_int32()) {
                         self.acc = Value::from_bool(a <= b);
@@ -3247,7 +3392,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     }
                 }
                 op::GT => {
-                    let r = read_reg(self.ctx, &mut pc)?;
+                    let r = reg_base + read_u16_w(code, &mut pc, wide)? as usize;
                     let lhs = self.regs[r];
                     if tier1_on && let (Some(a), Some(b)) = (lhs.as_int32(), self.acc.as_int32()) {
                         self.acc = Value::from_bool(a > b);
@@ -3260,7 +3405,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     }
                 }
                 op::GE => {
-                    let r = read_reg(self.ctx, &mut pc)?;
+                    let r = reg_base + read_u16_w(code, &mut pc, wide)? as usize;
                     let lhs = self.regs[r];
                     if tier1_on && let (Some(a), Some(b)) = (lhs.as_int32(), self.acc.as_int32()) {
                         self.acc = Value::from_bool(a >= b);
@@ -3273,7 +3418,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     }
                 }
                 op::EQ => {
-                    let r = read_reg(self.ctx, &mut pc)?;
+                    let r = reg_base + read_u16_w(code, &mut pc, wide)? as usize;
                     let lhs = self.regs[r];
                     if lhs.is_object() != self.acc.is_object() {
                         self.frames[top].pc = pc;
@@ -3290,7 +3435,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     }
                 }
                 op::NE => {
-                    let r = read_reg(self.ctx, &mut pc)?;
+                    let r = reg_base + read_u16_w(code, &mut pc, wide)? as usize;
                     let lhs = self.regs[r];
                     if lhs.is_object() != self.acc.is_object() {
                         self.frames[top].pc = pc;
@@ -3307,25 +3452,27 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     }
                 }
                 op::STRICT_EQ => {
-                    let r = read_reg(self.ctx, &mut pc)?;
+                    let r = reg_base + read_u16_w(code, &mut pc, wide)? as usize;
                     let eq = ops::strict_eq(&self.ctx.heap, self.regs[r], self.acc)?;
                     self.acc = Value::from_bool(eq);
                 }
                 op::STRICT_NE => {
-                    let r = read_reg(self.ctx, &mut pc)?;
+                    let r = reg_base + read_u16_w(code, &mut pc, wide)? as usize;
                     let eq = ops::strict_eq(&self.ctx.heap, self.regs[r], self.acc)?;
                     self.acc = Value::from_bool(!eq);
                 }
                 op::JMP => {
-                    let target = read_jmp(self.ctx, &mut pc)?;
+                    let target = read_u32(code, &mut pc)? as usize;
                     if !NANO && target < pc {
                         self.ctx.tier1.record_back_edge();
                     }
                     pc = target;
                 }
                 op::JMP_FALSE => {
-                    let target = read_jmp(self.ctx, &mut pc)?;
-                    if !ops::to_boolean(&self.ctx.heap, self.acc) {
+                    let target = read_u32(code, &mut pc)? as usize;
+                    if !fast_to_bool(self.acc)
+                        .unwrap_or_else(|| ops::to_boolean(&self.ctx.heap, self.acc))
+                    {
                         if !NANO && target < pc {
                             self.ctx.tier1.record_back_edge();
                         }
@@ -3333,8 +3480,10 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     }
                 }
                 op::JMP_TRUE => {
-                    let target = read_jmp(self.ctx, &mut pc)?;
-                    if ops::to_boolean(&self.ctx.heap, self.acc) {
+                    let target = read_u32(code, &mut pc)? as usize;
+                    if fast_to_bool(self.acc)
+                        .unwrap_or_else(|| ops::to_boolean(&self.ctx.heap, self.acc))
+                    {
                         if !NANO && target < pc {
                             self.ctx.tier1.record_back_edge();
                         }
@@ -3342,13 +3491,13 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     }
                 }
                 op::JMP_NULLISH => {
-                    let target = read_jmp(self.ctx, &mut pc)?;
+                    let target = read_u32(code, &mut pc)? as usize;
                     if !self.acc.is_null() && !self.acc.is_undefined() {
                         pc = target;
                     }
                 }
                 op::GET_PROP => {
-                    let a_idx = read_u32w(self.ctx, &mut pc)? as usize;
+                    let a_idx = read_u32_w(code, &mut pc, wide)? as usize;
                     let atom = self.ctx.modules[mod_id as usize].atom_map[a_idx];
                     if self.acc.is_null() || self.acc.is_undefined() {
                         self.frames[top].pc = pc;
@@ -3408,10 +3557,13 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     }
                 }
                 op::SET_PROP => {
-                    let r_obj = read_reg(self.ctx, &mut pc)?;
-                    let a_idx = read_u32w(self.ctx, &mut pc)? as usize;
+                    let r_obj = reg_base + read_u16_w(code, &mut pc, wide)? as usize;
+                    let a_idx = read_u32_w(code, &mut pc, wide)? as usize;
                     let atom = self.ctx.modules[mod_id as usize].atom_map[a_idx];
                     if let Some(obj) = self.regs[r_obj].as_object() {
+                        if tier1_on && self.inline_store(obj, mod_id, fn_idx, site_pc, false)? {
+                            continue;
+                        }
                         self.frames[top].pc = pc;
                         self.write_prop_cached(
                             obj, atom, self.acc, mod_id, fn_idx, site_pc, stop_depth,
@@ -3433,7 +3585,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     }
                 }
                 op::GET_ELEM => {
-                    let r_obj = read_reg(self.ctx, &mut pc)?;
+                    let r_obj = reg_base + read_u16_w(code, &mut pc, wide)? as usize;
                     let obj_val = self.regs[r_obj];
                     let key = self.acc;
                     if tier1_on
@@ -3463,10 +3615,34 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     }
                 }
                 op::SET_ELEM => {
-                    let r_obj = read_reg(self.ctx, &mut pc)?;
-                    let r_key = read_reg(self.ctx, &mut pc)?;
+                    let r_obj = reg_base + read_u16_w(code, &mut pc, wide)? as usize;
+                    let r_key = reg_base + read_u16_w(code, &mut pc, wide)? as usize;
                     let obj_val = self.regs[r_obj];
                     let key = self.regs[r_key];
+                    if tier1_on
+                        && let (Some(h), Some(i)) = (obj_val.as_object(), key.as_int32())
+                        && i >= 0
+                        && self.ctx.heap.get_object(h)?.shape
+                            == self.ctx.intrinsics.array_base_shape
+                    {
+                        let i = i as usize;
+                        self.ctx.heap.write_barrier(h, self.acc);
+                        if let ObjectKind::Array(arr) = &mut self.ctx.heap.get_object_mut(h)?.kind {
+                            match arr.as_mut() {
+                                ArrayStorage::UnboxedI32(v)
+                                    if i < v.len() && self.acc.as_int32().is_some() =>
+                                {
+                                    v[i] = self.acc.as_int32().unwrap_or_default();
+                                    continue;
+                                }
+                                ArrayStorage::Compact64(v) if i < v.len() && !v[i].is_hole() => {
+                                    v[i] = self.acc;
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                     self.frames[top].pc = pc;
                     self.slow_set_elem(obj_val, key, self.acc, stop_depth)?;
                     if self.frames.len() - 1 != top || self.frames[top].pc != pc {
@@ -3474,8 +3650,8 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     }
                 }
                 op::CALL => {
-                    let base = read_reg(self.ctx, &mut pc)?;
-                    let argc = read_u16w(self.ctx, &mut pc)? as usize;
+                    let base = reg_base + read_u16_w(code, &mut pc, wide)? as usize;
+                    let argc = read_u16_w(code, &mut pc, wide)? as usize;
                     let callee = self.acc;
                     self.frames[top].pc = pc;
                     self.push_call_from_regs(
@@ -3489,9 +3665,9 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     reload_frame = true;
                 }
                 op::CALL_METHOD => {
-                    let r_callee = read_reg(self.ctx, &mut pc)?;
-                    let r_recv = read_reg(self.ctx, &mut pc)?;
-                    let argc = read_u16w(self.ctx, &mut pc)? as usize;
+                    let r_callee = reg_base + read_u16_w(code, &mut pc, wide)? as usize;
+                    let r_recv = reg_base + read_u16_w(code, &mut pc, wide)? as usize;
+                    let argc = read_u16_w(code, &mut pc, wide)? as usize;
                     let base = r_recv.checked_add(1).ok_or(VmError::InvalidBytecode)?;
                     let args_start = if base == r_callee {
                         base.checked_add(1).ok_or(VmError::InvalidBytecode)?
@@ -3505,8 +3681,8 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     reload_frame = true;
                 }
                 op::CONSTRUCT => {
-                    let base = read_reg(self.ctx, &mut pc)?;
-                    let argc = read_u16w(self.ctx, &mut pc)? as usize;
+                    let base = reg_base + read_u16_w(code, &mut pc, wide)? as usize;
+                    let argc = read_u16_w(code, &mut pc, wide)? as usize;
                     let callee = self.acc;
                     self.frames[top].pc = pc;
                     self.push_call_from_regs(
@@ -3560,11 +3736,14 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             if reload_frame {
                 top = self.frames.len() - 1;
                 let f = &self.frames[top];
-                mod_id = f.module_id;
+                if mod_id != f.module_id {
+                    mod_id = f.module_id;
+                    cur_mod = Arc::clone(&self.ctx.modules[mod_id as usize].module);
+                }
                 fn_idx = f.fn_idx;
                 reg_base = f.reg_base;
                 pc = f.pc;
-                let fd = &self.ctx.modules[mod_id as usize].module.functions()[fn_idx as usize];
+                let fd = &cur_mod.functions()[fn_idx as usize];
                 code_start = fd.code_offset as usize;
                 code_end = (fd.code_offset + fd.code_len) as usize;
             }
