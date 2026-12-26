@@ -1536,6 +1536,78 @@ impl<'a> Parser<'a> {
                         },
                     };
                 }
+                TokenKind::QuestionDot => {
+                    let mut ops = Vec::new();
+                    loop {
+                        let optional = self.eat(&TokenKind::QuestionDot)?;
+                        if optional {
+                            if let TokenKind::PrivateIdent(_) = &self.cur.kind {
+                                if let TokenKind::PrivateIdent(name) = self.bump()?.kind {
+                                    ops.push(OptionalOp::PrivateMember { name, optional });
+                                }
+                            } else if self.eat(&TokenKind::LBracket)? {
+                                let index = self.parse_expr(true)?;
+                                self.expect(&TokenKind::RBracket)?;
+                                ops.push(OptionalOp::Index { index, optional });
+                            } else if matches!(self.cur.kind, TokenKind::LParen) {
+                                let args = self.parse_call_args()?;
+                                ops.push(OptionalOp::Call { args, optional });
+                            } else {
+                                let property = self.parse_prop_name()?;
+                                ops.push(OptionalOp::Member { property, optional });
+                            }
+                        } else if self.eat(&TokenKind::Dot)? {
+                            if let TokenKind::PrivateIdent(_) = &self.cur.kind {
+                                if let TokenKind::PrivateIdent(name) = self.bump()?.kind {
+                                    ops.push(OptionalOp::PrivateMember {
+                                        name,
+                                        optional: false,
+                                    });
+                                }
+                            } else {
+                                let property = self.parse_prop_name()?;
+                                ops.push(OptionalOp::Member {
+                                    property,
+                                    optional: false,
+                                });
+                            }
+                        } else if self.eat(&TokenKind::LBracket)? {
+                            let index = self.parse_expr(true)?;
+                            self.expect(&TokenKind::RBracket)?;
+                            ops.push(OptionalOp::Index {
+                                index,
+                                optional: false,
+                            });
+                        } else if matches!(self.cur.kind, TokenKind::LParen) {
+                            let args = self.parse_call_args()?;
+                            ops.push(OptionalOp::Call {
+                                args,
+                                optional: false,
+                            });
+                        } else {
+                            break;
+                        }
+                    }
+                    expr = Expr {
+                        span: start.merge(self.cur.span),
+                        kind: ExprKind::OptionalChain {
+                            base: Box::new(expr),
+                            ops,
+                        },
+                    };
+                }
+                TokenKind::TemplateNoSub(_, _) | TokenKind::TemplateHead(_, _) => {
+                    let (quasis, raw_quasis, exprs) = self.parse_template_parts()?;
+                    expr = Expr {
+                        span: start.merge(self.cur.span),
+                        kind: ExprKind::TaggedTemplate {
+                            tag: Box::new(expr),
+                            quasis,
+                            raw_quasis,
+                            exprs,
+                        },
+                    };
+                }
                 _ => break,
             }
         }
@@ -1586,6 +1658,70 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(expr)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn parse_template_parts(
+        &mut self,
+    ) -> Result<(Vec<JsLitStr>, Vec<JsLitStr>, Vec<Expr>), CompileError> {
+        match &self.cur.kind {
+            TokenKind::TemplateNoSub(_, _) => {
+                if let TokenKind::TemplateNoSub(cooked, raw) = self.bump()?.kind {
+                    Ok((vec![cooked], vec![raw], Vec::new()))
+                } else {
+                    Ok((
+                        vec![JsLitStr(Vec::new())],
+                        vec![JsLitStr(Vec::new())],
+                        Vec::new(),
+                    ))
+                }
+            }
+            TokenKind::TemplateHead(_, _) => {
+                let (first, first_raw) = match self.bump()?.kind {
+                    TokenKind::TemplateHead(c, r) => (c, r),
+                    _ => (JsLitStr(Vec::new()), JsLitStr(Vec::new())),
+                };
+                let mut quasis = vec![first];
+                let mut raw_quasis = vec![first_raw];
+                let mut exprs = Vec::new();
+                loop {
+                    self.lexer.push_template_brace();
+                    let expr = self.parse_expr(true)?;
+                    self.lexer.pop_template_brace();
+                    exprs.push(expr);
+                    if !matches!(self.cur.kind, TokenKind::RBrace) {
+                        return Err(CompileError::syntax(
+                            self.cur.span,
+                            "se esperaba '}' en template literal",
+                        ));
+                    }
+                    let cont = self.lexer.continue_template()?;
+                    self.cur = self.lexer.next_token()?;
+                    match cont.kind {
+                        TokenKind::TemplateMiddle(c, r) => {
+                            quasis.push(c);
+                            raw_quasis.push(r);
+                        }
+                        TokenKind::TemplateTail(c, r) => {
+                            quasis.push(c);
+                            raw_quasis.push(r);
+                            break;
+                        }
+                        _ => {
+                            return Err(CompileError::syntax(
+                                cont.span,
+                                "template literal inválido",
+                            ));
+                        }
+                    }
+                }
+                Ok((quasis, raw_quasis, exprs))
+            }
+            _ => Err(CompileError::syntax(
+                self.cur.span,
+                "template literal esperado",
+            )),
+        }
     }
 
     fn parse_call_args(&mut self) -> Result<Vec<CallArg>, CompileError> {
@@ -1685,50 +1821,8 @@ impl<'a> Parser<'a> {
                     ExprKind::Undefined
                 }
             }
-            TokenKind::TemplateNoSub(_) => {
-                if let TokenKind::TemplateNoSub(s) = self.bump()?.kind {
-                    ExprKind::Template {
-                        quasis: vec![s],
-                        exprs: Vec::new(),
-                    }
-                } else {
-                    ExprKind::Undefined
-                }
-            }
-            TokenKind::TemplateHead(_) => {
-                let first = match self.bump()?.kind {
-                    TokenKind::TemplateHead(s) => s,
-                    _ => JsLitStr(Vec::new()),
-                };
-                let mut quasis = vec![first];
-                let mut exprs = Vec::new();
-                loop {
-                    self.lexer.push_template_brace();
-                    let expr = self.parse_expr(true)?;
-                    self.lexer.pop_template_brace();
-                    exprs.push(expr);
-                    if !matches!(self.cur.kind, TokenKind::RBrace) {
-                        return Err(CompileError::syntax(
-                            self.cur.span,
-                            "se esperaba '}' en template literal",
-                        ));
-                    }
-                    let cont = self.lexer.continue_template()?;
-                    self.cur = self.lexer.next_token()?;
-                    match cont.kind {
-                        TokenKind::TemplateMiddle(s) => quasis.push(s),
-                        TokenKind::TemplateTail(s) => {
-                            quasis.push(s);
-                            break;
-                        }
-                        _ => {
-                            return Err(CompileError::syntax(
-                                cont.span,
-                                "template literal inválido",
-                            ));
-                        }
-                    }
-                }
+            TokenKind::TemplateNoSub(_, _) | TokenKind::TemplateHead(_, _) => {
+                let (quasis, _raw, exprs) = self.parse_template_parts()?;
                 ExprKind::Template { quasis, exprs }
             }
             TokenKind::Ident(s) if s == "async" => {
@@ -1892,14 +1986,26 @@ impl<'a> Parser<'a> {
                                 true,
                             )
                         } else if let PropKey::Ident(ref name) = key {
-                            (
-                                key.clone(),
+                            let val = if self.eat(&TokenKind::Eq)? {
+                                let def = self.parse_assign_expr(true)?;
+                                Expr {
+                                    span: pstart.merge(def.span),
+                                    kind: ExprKind::Assign {
+                                        op: AssignOp::Assign,
+                                        left: Box::new(Expr {
+                                            span: pstart,
+                                            kind: ExprKind::Ident(name.clone()),
+                                        }),
+                                        right: Box::new(def),
+                                    },
+                                }
+                            } else {
                                 Expr {
                                     span: pstart,
                                     kind: ExprKind::Ident(name.clone()),
-                                },
-                                false,
-                            )
+                                }
+                            };
+                            (key.clone(), val, false)
                         } else {
                             return Err(CompileError::syntax(
                                 pstart,

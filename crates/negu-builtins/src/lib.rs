@@ -8,6 +8,7 @@
 extern crate alloc;
 
 pub mod array;
+pub mod date;
 pub mod error;
 #[cfg(feature = "intl")]
 pub mod intl;
@@ -359,6 +360,37 @@ pub mod native {
     pub const NUMBER_TO_FIXED: NativeFnId = NativeFnId(433);
     pub const NUMBER_TO_PRECISION: NativeFnId = NativeFnId(434);
     pub const NUMBER_TO_EXPONENTIAL: NativeFnId = NativeFnId(435);
+
+    // `Date` `#![no_std]` (`ADR-0046`)
+    pub const DATE_CTOR: NativeFnId = NativeFnId(440);
+    pub const DATE_NOW: NativeFnId = NativeFnId(441);
+    pub const DATE_PARSE: NativeFnId = NativeFnId(442);
+    pub const DATE_UTC: NativeFnId = NativeFnId(443);
+    pub const DATE_GET_TIME: NativeFnId = NativeFnId(444);
+    pub const DATE_SET_TIME: NativeFnId = NativeFnId(445);
+    pub const DATE_GET_FULL_YEAR: NativeFnId = NativeFnId(446);
+    pub const DATE_GET_MONTH: NativeFnId = NativeFnId(447);
+    pub const DATE_GET_DATE: NativeFnId = NativeFnId(448);
+    pub const DATE_GET_DAY: NativeFnId = NativeFnId(449);
+    pub const DATE_GET_HOURS: NativeFnId = NativeFnId(450);
+    pub const DATE_GET_MINUTES: NativeFnId = NativeFnId(451);
+    pub const DATE_GET_SECONDS: NativeFnId = NativeFnId(452);
+    pub const DATE_GET_MILLISECONDS: NativeFnId = NativeFnId(453);
+    pub const DATE_GET_TZ_OFFSET: NativeFnId = NativeFnId(454);
+    pub const DATE_SET_FULL_YEAR: NativeFnId = NativeFnId(455);
+    pub const DATE_SET_MONTH: NativeFnId = NativeFnId(456);
+    pub const DATE_SET_DATE: NativeFnId = NativeFnId(457);
+    pub const DATE_SET_HOURS: NativeFnId = NativeFnId(458);
+    pub const DATE_SET_MINUTES: NativeFnId = NativeFnId(459);
+    pub const DATE_SET_SECONDS: NativeFnId = NativeFnId(460);
+    pub const DATE_SET_MILLISECONDS: NativeFnId = NativeFnId(461);
+    pub const DATE_TO_ISO_STRING: NativeFnId = NativeFnId(462);
+    pub const DATE_TO_UTC_STRING: NativeFnId = NativeFnId(463);
+    pub const DATE_TO_STRING: NativeFnId = NativeFnId(464);
+    pub const DATE_TO_DATE_STRING: NativeFnId = NativeFnId(465);
+    pub const DATE_TO_TIME_STRING: NativeFnId = NativeFnId(466);
+    pub const DATE_TO_JSON: NativeFnId = NativeFnId(467);
+    pub const DATE_VALUE_OF: NativeFnId = NativeFnId(468);
 }
 
 /// Handles raíz de todos los prototipos, constructores y el objeto global base
@@ -408,6 +440,7 @@ pub struct ModernIntrinsics {
     pub regexp_proto: ObjectHandle,
     pub promise_proto: ObjectHandle,
     pub generator_proto: ObjectHandle,
+    pub date_proto: ObjectHandle,
     #[cfg(feature = "intl")]
     pub intl_locale_proto: ObjectHandle,
     #[cfg(feature = "intl")]
@@ -460,12 +493,29 @@ impl TraceRoots for ModernIntrinsics {
         tracer.mark_object(self.regexp_proto);
         tracer.mark_object(self.promise_proto);
         tracer.mark_object(self.generator_proto);
+        tracer.mark_object(self.date_proto);
         #[cfg(feature = "intl")]
         {
             tracer.mark_object(self.intl_locale_proto);
             tracer.mark_object(self.intl_number_format_proto);
             tracer.mark_object(self.intl_collator_proto);
             tracer.mark_object(self.intl_plural_rules_proto);
+        }
+    }
+}
+
+struct DefNativeRoots<'a> {
+    intrinsics: &'a Intrinsics,
+    func: ObjectHandle,
+    name_sh: Option<negu_runtime::StringHandle>,
+}
+
+impl TraceRoots for DefNativeRoots<'_> {
+    fn trace(&self, tracer: &mut Tracer<'_>) {
+        self.intrinsics.trace(tracer);
+        tracer.mark_object(self.func);
+        if let Some(sh) = self.name_sh {
+            tracer.mark_string(sh);
         }
     }
 }
@@ -490,27 +540,37 @@ fn def_native(
     )?;
     let a_len = atoms.intern_str("length");
     let a_name = atoms.intern_str("name");
-    let name_sh = heap.alloc_str(prop_name, intrinsics)?;
+    let roots_fn = DefNativeRoots {
+        intrinsics,
+        func,
+        name_sh: None,
+    };
+    let name_sh = heap.alloc_str(prop_name, &roots_fn)?;
+    let roots = DefNativeRoots {
+        intrinsics,
+        func,
+        name_sh: Some(name_sh),
+    };
     let _ = heap.define_property(
         func,
         a_len,
         Value::from_int32(arity as i32),
         PropertyAttrs(PropertyAttrs::CONFIGURABLE),
-        intrinsics,
+        &roots,
     )?;
     let _ = heap.define_property(
         func,
         a_name,
         Value::from_string(name_sh),
         PropertyAttrs(PropertyAttrs::CONFIGURABLE),
-        intrinsics,
+        &roots,
     )?;
     heap.set_property_attrs(
         target,
         atom,
         Value::from_object(func),
         PropertyAttrs::DATA_DEFAULT,
-        intrinsics,
+        &roots,
     )
 }
 
@@ -566,6 +626,7 @@ pub fn bootstrap_with_library<const MODERN: bool>(
         let regexp_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
         let promise_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
         let generator_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
+        let date_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
         #[cfg(feature = "intl")]
         let intl_locale_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
         #[cfg(feature = "intl")]
@@ -592,6 +653,7 @@ pub fn bootstrap_with_library<const MODERN: bool>(
             regexp_proto,
             promise_proto,
             generator_proto,
+            date_proto,
             #[cfg(feature = "intl")]
             intl_locale_proto,
             #[cfg(feature = "intl")]

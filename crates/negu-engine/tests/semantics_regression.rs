@@ -452,3 +452,104 @@ fn super_static_inheritance_error_subclass_and_stack() {
         "Rex!:lab|animal:dog|Bo!|true|true|CustomError|fallo|CustomError: fallo|Error|boom|true|true"
     );
 }
+
+#[test]
+fn optional_chaining_destructuring_assign_and_tagged_templates() {
+    let src = r#"
+        const obj = {
+            a: { b: 42 },
+            x: 10,
+            m(d) { return this.x + d; },
+        };
+        const missing = null;
+        const delObj = { k: 1 };
+        const d1 = delete missing?.k;
+        const d2 = delete delObj?.k;
+
+        const tern = true ? .5 : 1;
+
+        let a = 1, b = 2;
+        [a, b] = [b, a];
+        let p = 0, q = 0, r = [];
+        [p, q = 9, ...r] = [5, undefined, 7, 8];
+        let oa = 0, ob = 0, orest = {};
+        ({ a: oa, b: ob = 99, ...orest } = { a: 3, c: 4 });
+        let sd = 0;
+        ({ sd = 17 } = {});
+
+        function tag(strings, x, y) {
+            return strings[0] + "<" + x + ">" + strings[1] + "<" + y + ">" + strings.raw[0];
+        }
+        const host = {
+            prefix: "H:",
+            t(strings, v) { return this.prefix + strings[0] + v + strings.raw[1]; },
+        };
+        const t1 = tag`hi\n${1}:${2}`;
+        const t2 = host.t`a=${5}\nb`;
+
+        [
+            obj?.a?.b,
+            String(missing?.a?.b),
+            obj?.m?.(5),
+            String(obj?.nope?.()),
+            d1,
+            d2,
+            "k" in delObj,
+            tern,
+            a + ":" + b,
+            p + ":" + q + ":" + r.join(","),
+            oa + ":" + ob + ":" + Object.keys(orest).join(","),
+            sd,
+            t1,
+            t2,
+        ].join("|");
+    "#;
+    assert_eq!(
+        eval_str(src),
+        "42|undefined|15|undefined|true|true|false|0.5|2:1|5:9:7,8|3:99:c|17|hi\n<1>:<2>hi\\n|H:a=5\\nb"
+    );
+}
+
+#[test]
+fn date_nostd_clock_injection_and_object_kind_size() {
+    let engine = Engine::builder().instruction_budget(1_000_000).build();
+    let mut ctx = engine.create_context().unwrap();
+    ctx.set_clock(std::rc::Rc::new(|| 1_700_000_000_123.0));
+    let out = engine
+        .eval_in(
+            &mut ctx,
+            r#"
+            const epoch = new Date(0);
+            const parsed = new Date("2024-02-29T12:34:56.789Z");
+            const utc = Date.UTC(2020, 0, 15, 8, 30, 0, 500);
+            const mutD = new Date(Date.UTC(2021, 5, 1, 0, 0, 0));
+            mutD.setUTCFullYear(2022, 6, 2);
+            const inv = new Date("not-a-date");
+            let isoErr = "";
+            try { inv.toISOString(); } catch (e) { isoErr = e.name; }
+            const twoDigit = new Date(Date.UTC(99, 0, 1)).getUTCFullYear();
+            [
+                Date.now(),
+                epoch.toISOString(),
+                parsed.getUTCFullYear(),
+                parsed.getUTCMonth(),
+                parsed.getUTCDate(),
+                parsed.getUTCHours(),
+                parsed.getUTCDay(),
+                new Date(utc).toISOString(),
+                mutD.toISOString(),
+                isNaN(inv.getTime()),
+                inv.toString(),
+                String(inv.toJSON()),
+                isoErr,
+                twoDigit,
+            ].join("|");
+            "#,
+        )
+        .unwrap();
+    assert_eq!(
+        ctx.format_value(out),
+        "1700000000123|1970-01-01T00:00:00.000Z|2024|1|29|12|4|2020-01-15T08:30:00.500Z|2022-07-02T00:00:00.000Z|true|Invalid Date|null|RangeError|1999"
+    );
+    assert!(core::mem::size_of::<negu_gc::ObjectKind>() <= 16);
+}

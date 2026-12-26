@@ -677,6 +677,26 @@ impl Analyzer {
                     self.visit_expr(e);
                 }
             }
+            ExprKind::TaggedTemplate { tag, exprs, .. } => {
+                self.visit_expr(tag);
+                for e in exprs {
+                    self.visit_expr(e);
+                }
+            }
+            ExprKind::OptionalChain { base, ops } => {
+                self.visit_expr(base);
+                for op in ops {
+                    match op {
+                        OptionalOp::Member { .. } | OptionalOp::PrivateMember { .. } => {}
+                        OptionalOp::Index { index, .. } => self.visit_expr(index),
+                        OptionalOp::Call { args, .. } => {
+                            for a in args {
+                                self.visit_expr(&a.expr);
+                            }
+                        }
+                    }
+                }
+            }
             ExprKind::Yield { value, .. } => {
                 if let Some(e) = value {
                     self.visit_expr(e);

@@ -958,6 +958,87 @@ pub fn bootstrap_layer2(
         intrinsics,
     )?;
 
+    // `Date` (`ADR-0046`): prototipo vive en `ModernIntrinsics` para no alterar Nano.
+    let a_date = atoms.intern_str("Date");
+    let date_ctor = heap.alloc_function(
+        Some(function_proto),
+        a_date,
+        7,
+        FunctionTarget::Native(native::DATE_CTOR),
+        Vec::new(),
+        intrinsics,
+    )?;
+    heap.set_property(
+        date_ctor,
+        a_proto,
+        Value::from_object(modern.date_proto),
+        intrinsics,
+    )?;
+    heap.set_property(
+        modern.date_proto,
+        a_ctor,
+        Value::from_object(date_ctor),
+        intrinsics,
+    )?;
+    for (name, id, arity) in [
+        ("now", native::DATE_NOW, 0),
+        ("parse", native::DATE_PARSE, 1),
+        ("UTC", native::DATE_UTC, 7),
+    ] {
+        def_native(heap, atoms, intrinsics, date_ctor, name, id, arity)?;
+    }
+    for (name, id, arity) in [
+        ("getTime", native::DATE_GET_TIME, 0),
+        ("valueOf", native::DATE_VALUE_OF, 0),
+        ("setTime", native::DATE_SET_TIME, 1),
+        ("getFullYear", native::DATE_GET_FULL_YEAR, 0),
+        ("getUTCFullYear", native::DATE_GET_FULL_YEAR, 0),
+        ("getMonth", native::DATE_GET_MONTH, 0),
+        ("getUTCMonth", native::DATE_GET_MONTH, 0),
+        ("getDate", native::DATE_GET_DATE, 0),
+        ("getUTCDate", native::DATE_GET_DATE, 0),
+        ("getDay", native::DATE_GET_DAY, 0),
+        ("getUTCDay", native::DATE_GET_DAY, 0),
+        ("getHours", native::DATE_GET_HOURS, 0),
+        ("getUTCHours", native::DATE_GET_HOURS, 0),
+        ("getMinutes", native::DATE_GET_MINUTES, 0),
+        ("getUTCMinutes", native::DATE_GET_MINUTES, 0),
+        ("getSeconds", native::DATE_GET_SECONDS, 0),
+        ("getUTCSeconds", native::DATE_GET_SECONDS, 0),
+        ("getMilliseconds", native::DATE_GET_MILLISECONDS, 0),
+        ("getUTCMilliseconds", native::DATE_GET_MILLISECONDS, 0),
+        ("getTimezoneOffset", native::DATE_GET_TZ_OFFSET, 0),
+        ("setFullYear", native::DATE_SET_FULL_YEAR, 3),
+        ("setUTCFullYear", native::DATE_SET_FULL_YEAR, 3),
+        ("setMonth", native::DATE_SET_MONTH, 2),
+        ("setUTCMonth", native::DATE_SET_MONTH, 2),
+        ("setDate", native::DATE_SET_DATE, 1),
+        ("setUTCDate", native::DATE_SET_DATE, 1),
+        ("setHours", native::DATE_SET_HOURS, 4),
+        ("setUTCHours", native::DATE_SET_HOURS, 4),
+        ("setMinutes", native::DATE_SET_MINUTES, 3),
+        ("setUTCMinutes", native::DATE_SET_MINUTES, 3),
+        ("setSeconds", native::DATE_SET_SECONDS, 2),
+        ("setUTCSeconds", native::DATE_SET_SECONDS, 2),
+        ("setMilliseconds", native::DATE_SET_MILLISECONDS, 1),
+        ("setUTCMilliseconds", native::DATE_SET_MILLISECONDS, 1),
+        ("toISOString", native::DATE_TO_ISO_STRING, 0),
+        ("toUTCString", native::DATE_TO_UTC_STRING, 0),
+        ("toGMTString", native::DATE_TO_UTC_STRING, 0),
+        ("toString", native::DATE_TO_STRING, 0),
+        ("toDateString", native::DATE_TO_DATE_STRING, 0),
+        ("toTimeString", native::DATE_TO_TIME_STRING, 0),
+        ("toJSON", native::DATE_TO_JSON, 1),
+    ] {
+        def_native(heap, atoms, intrinsics, modern.date_proto, name, id, arity)?;
+    }
+    heap.set_property(
+        global_obj,
+        a_date,
+        Value::from_object(date_ctor),
+        intrinsics,
+    )?;
+
     // Silencia warning de import si `SymbolId` no se menciona directamente.
     let _: SymbolId = sym::ITERATOR;
 

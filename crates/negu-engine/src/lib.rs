@@ -467,6 +467,10 @@ impl Nano {
         self.ctx.interrupt_handle()
     }
 
+    pub fn set_clock(&mut self, clock: Rc<dyn Fn() -> f64>) {
+        self.ctx.set_clock(clock);
+    }
+
     pub fn format_value(&self, value: Value) -> String {
         self.ctx.format_value(value)
     }

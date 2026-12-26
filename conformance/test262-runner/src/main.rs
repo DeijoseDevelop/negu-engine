@@ -189,6 +189,12 @@ fn run_single_test(
     if is_module {
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             let mut ctx = engine.create_context()?;
+            ctx.set_clock(Rc::new(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs_f64() * 1000.0)
+                    .unwrap_or(0.0)
+            }));
             let done_state: Rc<RefCell<Option<Option<String>>>> = Rc::new(RefCell::new(None));
             if is_async {
                 let done_flag = Rc::clone(&done_state);
@@ -251,6 +257,12 @@ fn run_single_test(
     if is_async {
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             let mut ctx = engine.create_context()?;
+            ctx.set_clock(Rc::new(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs_f64() * 1000.0)
+                    .unwrap_or(0.0)
+            }));
             let done_state: Rc<RefCell<Option<Option<String>>>> = Rc::new(RefCell::new(None));
             let done_flag = Rc::clone(&done_state);
             Engine::register_native(
@@ -288,7 +300,16 @@ fn run_single_test(
         };
     }
 
-    let outcome = catch_unwind(AssertUnwindSafe(|| engine.eval(&full)));
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        let mut ctx = engine.create_context()?;
+        ctx.set_clock(Rc::new(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs_f64() * 1000.0)
+                .unwrap_or(0.0)
+        }));
+        engine.eval_in(&mut ctx, &full)
+    }));
     let Ok(res) = outcome else {
         return Err(());
     };

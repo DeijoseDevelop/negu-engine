@@ -365,6 +365,16 @@ pub enum ExprKind {
         quasis: Vec<JsLitStr>,
         exprs: Vec<Expr>,
     },
+    TaggedTemplate {
+        tag: Box<Expr>,
+        quasis: Vec<JsLitStr>,
+        raw_quasis: Vec<JsLitStr>,
+        exprs: Vec<Expr>,
+    },
+    OptionalChain {
+        base: Box<Expr>,
+        ops: Vec<OptionalOp>,
+    },
     Member {
         object: Box<Expr>,
         property: String,
@@ -424,4 +434,12 @@ pub enum ExprKind {
     },
     Await(Box<Expr>),
     Sequence(Vec<Expr>),
+}
+
+#[derive(Clone, Debug)]
+pub enum OptionalOp {
+    Member { property: String, optional: bool },
+    PrivateMember { name: String, optional: bool },
+    Index { index: Expr, optional: bool },
+    Call { args: Vec<CallArg>, optional: bool },
 }

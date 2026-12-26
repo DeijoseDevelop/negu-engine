@@ -169,6 +169,7 @@ pub struct VmContext {
     pub eval_compiler: Option<EvalCompiler>,
     pub observer: Option<Rc<RefCell<Box<dyn Observer>>>>,
     pub sample_interval: u64,
+    pub(crate) clock: Option<Rc<dyn Fn() -> f64>>,
     #[cfg(feature = "debug")]
     pub(crate) debug_hook: Option<Box<crate::debug::DebugHook>>,
     #[cfg(feature = "aot-hooks")]
@@ -258,6 +259,7 @@ impl VmContext {
             eval_compiler: None,
             observer: None,
             sample_interval: 0,
+            clock: None,
             #[cfg(feature = "debug")]
             debug_hook: None,
             #[cfg(feature = "aot-hooks")]
@@ -292,6 +294,14 @@ impl VmContext {
         })));
         self.observer = Some(shared);
         self.sample_interval = sample_interval;
+    }
+
+    pub fn set_clock(&mut self, clock: Rc<dyn Fn() -> f64>) {
+        self.clock = Some(clock);
+    }
+
+    pub fn now_ms(&self) -> f64 {
+        self.clock.as_ref().map_or(0.0, |c| c())
     }
 
     pub fn heap_diagnostics(&self) -> HeapDiagnostics {

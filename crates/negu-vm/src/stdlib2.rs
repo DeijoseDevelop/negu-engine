@@ -1708,6 +1708,137 @@ impl<const NANO: bool> Runner<'_, NANO> {
             }
             native::ATOMICS_WAIT => self.atomics_wait(arg0, arg1, arg2, stop_depth),
             native::ATOMICS_NOTIFY => Ok(Value::from_int32(0)),
+
+            // --- Date (`ADR-0046`) ---
+            native::DATE_CTOR => self.date_ctor(args, is_construct),
+            native::DATE_NOW => Ok(Value::from_f64(negu_builtins::date::time_clip(
+                self.ctx.now_ms(),
+            ))),
+            native::DATE_PARSE => {
+                let s = ops::to_string_lossy(&self.ctx.heap, arg0);
+                Ok(Value::from_f64(negu_builtins::date::parse_date_str(&s)))
+            }
+            native::DATE_UTC => Ok(Value::from_f64(self.date_from_fields(args))),
+            native::DATE_GET_TIME | native::DATE_VALUE_OF => self.date_get_ms(this_val, stop_depth),
+            native::DATE_SET_TIME => self.date_set_ms_raw(this_val, arg0, stop_depth),
+            native::DATE_GET_FULL_YEAR => self.date_part(this_val, 0, stop_depth),
+            native::DATE_GET_MONTH => self.date_part(this_val, 1, stop_depth),
+            native::DATE_GET_DATE => self.date_part(this_val, 2, stop_depth),
+            native::DATE_GET_DAY => self.date_part(this_val, 3, stop_depth),
+            native::DATE_GET_HOURS => self.date_part(this_val, 4, stop_depth),
+            native::DATE_GET_MINUTES => self.date_part(this_val, 5, stop_depth),
+            native::DATE_GET_SECONDS => self.date_part(this_val, 6, stop_depth),
+            native::DATE_GET_MILLISECONDS => self.date_part(this_val, 7, stop_depth),
+            native::DATE_GET_TZ_OFFSET => match self.date_get_ms(this_val, stop_depth) {
+                Ok(v) => Ok(if v.as_number().is_some_and(f64::is_finite) {
+                    Value::from_int32(0)
+                } else {
+                    Value::NAN
+                }),
+                Err(e) => Err(e),
+            },
+            native::DATE_SET_FULL_YEAR => self.date_set_parts(this_val, args, 0, stop_depth),
+            native::DATE_SET_MONTH => self.date_set_parts(this_val, args, 1, stop_depth),
+            native::DATE_SET_DATE => self.date_set_parts(this_val, args, 2, stop_depth),
+            native::DATE_SET_HOURS => self.date_set_parts(this_val, args, 3, stop_depth),
+            native::DATE_SET_MINUTES => self.date_set_parts(this_val, args, 4, stop_depth),
+            native::DATE_SET_SECONDS => self.date_set_parts(this_val, args, 5, stop_depth),
+            native::DATE_SET_MILLISECONDS => self.date_set_parts(this_val, args, 6, stop_depth),
+            native::DATE_TO_ISO_STRING => {
+                let ms_v = match self.date_get_ms(this_val, stop_depth) {
+                    Ok(v) => v,
+                    Err(e) => return Some(Err(e)),
+                };
+                let ms = ms_v.as_number().unwrap_or(f64::NAN);
+                match negu_builtins::date::to_iso_string(ms) {
+                    Some(s) => Ok(Value::from_string(
+                        match self.ctx.heap.alloc_str(&s, &roots!(self)) {
+                            Ok(h) => h,
+                            Err(e) => return Some(Err(e.into())),
+                        },
+                    )),
+                    None => {
+                        let _ = self.throw_new_error(
+                            JsErrorKind::RangeError,
+                            "Invalid time value",
+                            stop_depth,
+                        );
+                        Ok(Value::UNDEFINED)
+                    }
+                }
+            }
+            native::DATE_TO_UTC_STRING => {
+                let ms = match self.date_get_ms(this_val, stop_depth) {
+                    Ok(v) => v.as_number().unwrap_or(f64::NAN),
+                    Err(e) => return Some(Err(e)),
+                };
+                let s = negu_builtins::date::to_utc_string(ms);
+                self.ctx
+                    .heap
+                    .alloc_str(&s, &roots!(self))
+                    .map(Value::from_string)
+                    .map_err(VmError::from)
+            }
+            native::DATE_TO_STRING => {
+                let ms = match self.date_get_ms(this_val, stop_depth) {
+                    Ok(v) => v.as_number().unwrap_or(f64::NAN),
+                    Err(e) => return Some(Err(e)),
+                };
+                let s = negu_builtins::date::to_string(ms);
+                self.ctx
+                    .heap
+                    .alloc_str(&s, &roots!(self))
+                    .map(Value::from_string)
+                    .map_err(VmError::from)
+            }
+            native::DATE_TO_DATE_STRING => {
+                let ms = match self.date_get_ms(this_val, stop_depth) {
+                    Ok(v) => v.as_number().unwrap_or(f64::NAN),
+                    Err(e) => return Some(Err(e)),
+                };
+                let s = negu_builtins::date::to_date_string(ms);
+                self.ctx
+                    .heap
+                    .alloc_str(&s, &roots!(self))
+                    .map(Value::from_string)
+                    .map_err(VmError::from)
+            }
+            native::DATE_TO_TIME_STRING => {
+                let ms = match self.date_get_ms(this_val, stop_depth) {
+                    Ok(v) => v.as_number().unwrap_or(f64::NAN),
+                    Err(e) => return Some(Err(e)),
+                };
+                let s = negu_builtins::date::to_time_string(ms);
+                self.ctx
+                    .heap
+                    .alloc_str(&s, &roots!(self))
+                    .map(Value::from_string)
+                    .map_err(VmError::from)
+            }
+            native::DATE_TO_JSON => {
+                let ms = match self.date_read_ms_opt(this_val) {
+                    Some(v) => v,
+                    None => {
+                        let n = ops::to_number(&self.ctx.heap, this_val);
+                        if !n.is_finite() {
+                            return Some(Ok(Value::NULL));
+                        }
+                        n
+                    }
+                };
+                if !ms.is_finite() {
+                    return Some(Ok(Value::NULL));
+                }
+                match negu_builtins::date::to_iso_string(ms) {
+                    Some(s) => self
+                        .ctx
+                        .heap
+                        .alloc_str(&s, &roots!(self))
+                        .map(Value::from_string)
+                        .map_err(VmError::from),
+                    None => Ok(Value::NULL),
+                }
+            }
             _ => return None,
         };
         Some(res)
@@ -3805,5 +3936,269 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
         state.indent = stepback;
         state.stack.pop();
         Ok(Some(out))
+    }
+
+    fn date_from_fields(&self, args: &[Value]) -> f64 {
+        let mut y = ops::to_number(&self.ctx.heap, args.first().copied().unwrap_or(Value::NAN));
+        let m = ops::to_number(
+            &self.ctx.heap,
+            args.get(1).copied().unwrap_or(Value::from_int32(0)),
+        );
+        let dt = ops::to_number(
+            &self.ctx.heap,
+            args.get(2).copied().unwrap_or(Value::from_int32(1)),
+        );
+        let h = ops::to_number(
+            &self.ctx.heap,
+            args.get(3).copied().unwrap_or(Value::from_int32(0)),
+        );
+        let min = ops::to_number(
+            &self.ctx.heap,
+            args.get(4).copied().unwrap_or(Value::from_int32(0)),
+        );
+        let sec = ops::to_number(
+            &self.ctx.heap,
+            args.get(5).copied().unwrap_or(Value::from_int32(0)),
+        );
+        let ms = ops::to_number(
+            &self.ctx.heap,
+            args.get(6).copied().unwrap_or(Value::from_int32(0)),
+        );
+        if y.is_finite() {
+            let yi = negu_builtins::math::trunc(y);
+            if (0.0..=99.0).contains(&yi) {
+                y = 1900.0 + yi;
+            }
+        }
+        negu_builtins::date::time_clip(negu_builtins::date::make_date(
+            negu_builtins::date::make_day(y, m, dt),
+            negu_builtins::date::make_time(h, min, sec, ms),
+        ))
+    }
+
+    fn date_read_ms_opt(&self, this_val: Value) -> Option<f64> {
+        let oh = this_val.as_object()?;
+        let date_proto = self.ctx.intrinsics.modern().ok()?.date_proto;
+        if !self.ctx.heap.instance_of(oh, date_proto).unwrap_or(false) {
+            return None;
+        }
+        match self.ctx.heap.get_object(oh).ok()?.kind {
+            ObjectKind::PrimitiveWrapper(v) => Some(v.as_number().unwrap_or(f64::NAN)),
+            _ => None,
+        }
+    }
+
+    fn date_ctor(&mut self, args: &[Value], is_construct: bool) -> Result<Value, VmError> {
+        if !is_construct {
+            let s =
+                negu_builtins::date::to_string(negu_builtins::date::time_clip(self.ctx.now_ms()));
+            return Ok(Value::from_string(
+                self.ctx.heap.alloc_str(&s, &roots!(self))?,
+            ));
+        }
+        let ms = match args.len() {
+            0 => negu_builtins::date::time_clip(self.ctx.now_ms()),
+            1 => {
+                let v = args[0];
+                if let Some(d_ms) = self.date_read_ms_opt(v) {
+                    negu_builtins::date::time_clip(d_ms)
+                } else if v.is_string() {
+                    let s = ops::to_string_lossy(&self.ctx.heap, v);
+                    negu_builtins::date::parse_date_str(&s)
+                } else {
+                    negu_builtins::date::time_clip(ops::to_number(&self.ctx.heap, v))
+                }
+            }
+            _ => self.date_from_fields(args),
+        };
+        let date_proto = self.ctx.intrinsics.modern()?.date_proto;
+        let obj = self.ctx.heap.alloc_primitive_wrapper(
+            Some(date_proto),
+            Value::from_f64(ms),
+            &roots!(self),
+        )?;
+        Ok(Value::from_object(obj))
+    }
+
+    fn date_get_ms(&mut self, this_val: Value, stop_depth: usize) -> Result<Value, VmError> {
+        match self.date_read_ms_opt(this_val) {
+            Some(ms) => Ok(Value::from_f64(ms)),
+            None => {
+                self.throw_new_error(
+                    JsErrorKind::TypeError,
+                    "this is not a Date object",
+                    stop_depth,
+                )?;
+                Ok(Value::UNDEFINED)
+            }
+        }
+    }
+
+    fn date_set_ms_raw(
+        &mut self,
+        this_val: Value,
+        arg0: Value,
+        stop_depth: usize,
+    ) -> Result<Value, VmError> {
+        let Some(oh) = this_val.as_object() else {
+            self.throw_new_error(
+                JsErrorKind::TypeError,
+                "this is not a Date object",
+                stop_depth,
+            )?;
+            return Ok(Value::UNDEFINED);
+        };
+        if self.date_read_ms_opt(this_val).is_none() {
+            self.throw_new_error(
+                JsErrorKind::TypeError,
+                "this is not a Date object",
+                stop_depth,
+            )?;
+            return Ok(Value::UNDEFINED);
+        }
+        let next = negu_builtins::date::time_clip(ops::to_number(&self.ctx.heap, arg0));
+        if let ObjectKind::PrimitiveWrapper(slot) = &mut self.ctx.heap.get_object_mut(oh)?.kind {
+            *slot = Value::from_f64(next);
+        }
+        Ok(Value::from_f64(next))
+    }
+
+    fn date_part(
+        &mut self,
+        this_val: Value,
+        which: u8,
+        stop_depth: usize,
+    ) -> Result<Value, VmError> {
+        let ms = self
+            .date_get_ms(this_val, stop_depth)?
+            .as_number()
+            .unwrap_or(f64::NAN);
+        let Some(p) = negu_builtins::date::decompose(ms) else {
+            return Ok(Value::NAN);
+        };
+        let n = match which {
+            0 => p.year as f64,
+            1 => p.month as f64,
+            2 => p.date as f64,
+            3 => p.day as f64,
+            4 => p.hour as f64,
+            5 => p.minute as f64,
+            6 => p.second as f64,
+            _ => p.ms as f64,
+        };
+        Ok(Value::from_f64(n))
+    }
+
+    fn date_set_parts(
+        &mut self,
+        this_val: Value,
+        args: &[Value],
+        kind: u8,
+        stop_depth: usize,
+    ) -> Result<Value, VmError> {
+        let Some(oh) = this_val.as_object() else {
+            self.throw_new_error(
+                JsErrorKind::TypeError,
+                "this is not a Date object",
+                stop_depth,
+            )?;
+            return Ok(Value::UNDEFINED);
+        };
+        let Some(cur_ms) = self.date_read_ms_opt(this_val) else {
+            self.throw_new_error(
+                JsErrorKind::TypeError,
+                "this is not a Date object",
+                stop_depth,
+            )?;
+            return Ok(Value::UNDEFINED);
+        };
+        let parts = negu_builtins::date::decompose(cur_ms);
+        let mut y = parts.map(|p| p.year as f64).unwrap_or(f64::NAN);
+        let mut m = parts.map(|p| p.month as f64).unwrap_or(0.0);
+        let mut dt = parts.map(|p| p.date as f64).unwrap_or(1.0);
+        let mut h = parts.map(|p| p.hour as f64).unwrap_or(0.0);
+        let mut min = parts.map(|p| p.minute as f64).unwrap_or(0.0);
+        let mut sec = parts.map(|p| p.second as f64).unwrap_or(0.0);
+        let mut ms = parts.map(|p| p.ms as f64).unwrap_or(0.0);
+        let arg = |i: usize| {
+            args.get(i)
+                .copied()
+                .map(|v| ops::to_number(&self.ctx.heap, v))
+        };
+        match kind {
+            0 => {
+                if y.is_nan() {
+                    y = 1970.0;
+                }
+                if let Some(v) = arg(0) {
+                    y = v;
+                }
+                if let Some(v) = arg(1) {
+                    m = v;
+                }
+                if let Some(v) = arg(2) {
+                    dt = v;
+                }
+            }
+            1 => {
+                if let Some(v) = arg(0) {
+                    m = v;
+                }
+                if let Some(v) = arg(1) {
+                    dt = v;
+                }
+            }
+            2 => {
+                if let Some(v) = arg(0) {
+                    dt = v;
+                }
+            }
+            3 => {
+                if let Some(v) = arg(0) {
+                    h = v;
+                }
+                if let Some(v) = arg(1) {
+                    min = v;
+                }
+                if let Some(v) = arg(2) {
+                    sec = v;
+                }
+                if let Some(v) = arg(3) {
+                    ms = v;
+                }
+            }
+            4 => {
+                if let Some(v) = arg(0) {
+                    min = v;
+                }
+                if let Some(v) = arg(1) {
+                    sec = v;
+                }
+                if let Some(v) = arg(2) {
+                    ms = v;
+                }
+            }
+            5 => {
+                if let Some(v) = arg(0) {
+                    sec = v;
+                }
+                if let Some(v) = arg(1) {
+                    ms = v;
+                }
+            }
+            _ => {
+                if let Some(v) = arg(0) {
+                    ms = v;
+                }
+            }
+        }
+        let next = negu_builtins::date::time_clip(negu_builtins::date::make_date(
+            negu_builtins::date::make_day(y, m, dt),
+            negu_builtins::date::make_time(h, min, sec, ms),
+        ));
+        if let ObjectKind::PrimitiveWrapper(slot) = &mut self.ctx.heap.get_object_mut(oh)?.kind {
+            *slot = Value::from_f64(next);
+        }
+        Ok(Value::from_f64(next))
     }
 }

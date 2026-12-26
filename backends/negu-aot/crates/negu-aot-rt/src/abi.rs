@@ -384,6 +384,12 @@ fn run_main_inner(
     let mut ctx = engine
         .create_context()
         .map_err(|e: Error| format!("{e:?}"))?;
+    ctx.set_clock(Rc::new(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64() * 1000.0)
+            .unwrap_or(0.0)
+    }));
 
     let printed = Rc::new(Cell::new(false));
     let printed_flag = Rc::clone(&printed);

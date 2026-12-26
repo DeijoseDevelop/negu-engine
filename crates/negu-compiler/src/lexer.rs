@@ -13,10 +13,10 @@ pub enum TokenKind {
     Number(f64),
     BigInt(String),
     String(JsLitStr),
-    TemplateHead(JsLitStr),
-    TemplateMiddle(JsLitStr),
-    TemplateTail(JsLitStr),
-    TemplateNoSub(JsLitStr),
+    TemplateHead(JsLitStr, JsLitStr),
+    TemplateMiddle(JsLitStr, JsLitStr),
+    TemplateTail(JsLitStr, JsLitStr),
+    TemplateNoSub(JsLitStr, JsLitStr),
     // Palabras clave
     Var,
     Let,
@@ -66,6 +66,7 @@ pub enum TokenKind {
     Semi,
     Colon,
     Question,
+    QuestionDot,
     Nullish,
     Arrow,
     Plus,
@@ -356,6 +357,11 @@ impl<'a> Lexer<'a> {
                     } else {
                         TokenKind::Nullish
                     }
+                } else if self.peek() == Some(b'.')
+                    && !self.peek_at(1).is_some_and(|c| c.is_ascii_digit())
+                {
+                    self.pos += 1;
+                    TokenKind::QuestionDot
                 } else {
                     TokenKind::Question
                 }
@@ -726,34 +732,52 @@ impl<'a> Lexer<'a> {
         if is_head {
             self.pos += 1; // '`'
         }
-        let mut out = Vec::new();
+        let mut cooked = Vec::new();
+        let mut raw = Vec::new();
         while let Some(ch) = self.bump_char() {
             if ch == '`' {
                 return Ok(if is_head {
-                    TokenKind::TemplateNoSub(JsLitStr(out))
+                    TokenKind::TemplateNoSub(JsLitStr(cooked), JsLitStr(raw))
                 } else {
-                    TokenKind::TemplateTail(JsLitStr(out))
+                    TokenKind::TemplateTail(JsLitStr(cooked), JsLitStr(raw))
                 });
             }
             if ch == '$' && self.peek() == Some(b'{') {
                 self.pos += 1;
                 return Ok(if is_head {
-                    TokenKind::TemplateHead(JsLitStr(out))
+                    TokenKind::TemplateHead(JsLitStr(cooked), JsLitStr(raw))
                 } else {
-                    TokenKind::TemplateMiddle(JsLitStr(out))
+                    TokenKind::TemplateMiddle(JsLitStr(cooked), JsLitStr(raw))
                 });
             }
             if ch == '\r' {
                 if self.peek() == Some(b'\n') {
                     self.pos += 1;
                 }
-                out.push(b'\n' as u16);
+                cooked.push(b'\n' as u16);
+                raw.push(b'\n' as u16);
             } else if ch == '\\' {
-                out.extend(self.read_escape(start)?);
+                raw.push(b'\\' as u16);
+                let esc_start = self.pos;
+                cooked.extend(self.read_escape(start)?);
+                let raw_slice = &self.src[esc_start..self.pos];
+                let mut chars = raw_slice.chars().peekable();
+                while let Some(rc) = chars.next() {
+                    if rc == '\r' {
+                        if chars.peek() == Some(&'\n') {
+                            chars.next();
+                        }
+                        raw.push(b'\n' as u16);
+                    } else {
+                        let mut buf = [0u16; 2];
+                        raw.extend_from_slice(rc.encode_utf16(&mut buf));
+                    }
+                }
             } else {
                 let mut buf = [0u16; 2];
                 for &u in ch.encode_utf16(&mut buf).iter() {
-                    out.push(u);
+                    cooked.push(u);
+                    raw.push(u);
                 }
             }
         }

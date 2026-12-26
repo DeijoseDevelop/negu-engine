@@ -442,6 +442,12 @@ fn run_file(
     let bytes = fs::read(&path).map_err(|e| format!("{path:?}: {e}"))?;
     let engine = build_engine(budget, heap_limit, stack_limit, tier);
     let mut ctx = engine.create_context().map_err(format_error)?;
+    ctx.set_clock(Rc::new(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64() * 1000.0)
+            .unwrap_or(0.0)
+    }));
     let obs_data = if trace_gc || profile_json.is_some() {
         let data = Rc::new(RefCell::new(CliObsData {
             gc_cycles: Vec::new(),
@@ -522,6 +528,12 @@ fn run_file(
             String::from_utf8(bytes).map_err(|e| format!("{path:?}: UTF-8 inválido: {e}"))?;
         engine.eval_in(&mut ctx, &source).map_err(format_error)?
     };
+
+    while engine
+        .poll_jobs(&mut ctx, usize::MAX)
+        .map_err(format_error)?
+        > 0
+    {}
 
     if !printed.get() && !value.is_undefined() {
         if let Some(n) = value.as_number() {
@@ -787,6 +799,12 @@ fn run_single_sample(
     nbc_bytes: Option<&[u8]>,
 ) -> Result<(f64, HeapStats), String> {
     let mut ctx = engine.create_context().map_err(format_error)?;
+    ctx.set_clock(Rc::new(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64() * 1000.0)
+            .unwrap_or(0.0)
+    }));
     Engine::register_native(
         &mut ctx,
         "print",

@@ -2601,6 +2601,180 @@ impl Compiler {
                 self.fns[fn_idx].emit_reg_op(op::LDA, acc_reg);
                 self.fns[fn_idx].free_to(acc_reg);
             }
+            ExprKind::TaggedTemplate {
+                tag,
+                quasis,
+                raw_quasis,
+                exprs,
+            } => {
+                let (callee_reg, recv_opt) = match &tag.kind {
+                    ExprKind::Member { object, property } => {
+                        let recv_reg = self.fns[fn_idx].alloc_reg()?;
+                        self.emit_expr(fn_idx, object)?;
+                        self.fns[fn_idx].emit_reg_op(op::STA, recv_reg);
+                        let callee_reg = self.fns[fn_idx].alloc_reg()?;
+                        let atom = self.atoms.intern_str(property)?;
+                        self.fns[fn_idx].emit_reg_op(op::LDA, recv_reg);
+                        self.fns[fn_idx].emit_u16_idx_op(op::GET_PROP, atom);
+                        self.fns[fn_idx].emit_reg_op(op::STA, callee_reg);
+                        (callee_reg, Some(recv_reg))
+                    }
+                    ExprKind::PrivateMember { object, name } => {
+                        let recv_reg = self.fns[fn_idx].alloc_reg()?;
+                        self.emit_expr(fn_idx, object)?;
+                        self.fns[fn_idx].emit_reg_op(op::STA, recv_reg);
+                        let callee_reg = self.fns[fn_idx].alloc_reg()?;
+                        let atom = self.resolve_private_atom(tag.span, name)?;
+                        self.fns[fn_idx].emit_reg_op(op::LDA, recv_reg);
+                        self.fns[fn_idx].emit_u16_idx_op(op::GET_PROP, atom);
+                        self.fns[fn_idx].emit_reg_op(op::STA, callee_reg);
+                        (callee_reg, Some(recv_reg))
+                    }
+                    ExprKind::Index { object, index } => {
+                        let recv_reg = self.fns[fn_idx].alloc_reg()?;
+                        self.emit_expr(fn_idx, object)?;
+                        self.fns[fn_idx].emit_reg_op(op::STA, recv_reg);
+                        let callee_reg = self.fns[fn_idx].alloc_reg()?;
+                        self.emit_expr(fn_idx, index)?;
+                        self.fns[fn_idx].emit_reg_op(op::GET_ELEM, recv_reg);
+                        self.fns[fn_idx].emit_reg_op(op::STA, callee_reg);
+                        (callee_reg, Some(recv_reg))
+                    }
+                    _ => {
+                        let callee_reg = self.fns[fn_idx].alloc_reg()?;
+                        self.emit_expr(fn_idx, tag)?;
+                        self.fns[fn_idx].emit_reg_op(op::STA, callee_reg);
+                        (callee_reg, None)
+                    }
+                };
+                let strings_reg = self.fns[fn_idx].alloc_reg()?;
+                self.fns[fn_idx].emit_op(op::NEW_ARRAY);
+                self.fns[fn_idx].emit_reg_op(op::STA, strings_reg);
+                for q in quasis {
+                    let a = self.atoms.intern_utf16(&q.0)?;
+                    let k = self.consts.intern(Constant::String(a))?;
+                    self.fns[fn_idx].emit_u16_idx_op(op::LDK, k);
+                    self.fns[fn_idx].emit_reg_op(op::ARRAY_PUSH, strings_reg);
+                }
+                let raw_reg = self.fns[fn_idx].alloc_reg()?;
+                self.fns[fn_idx].emit_op(op::NEW_ARRAY);
+                self.fns[fn_idx].emit_reg_op(op::STA, raw_reg);
+                for rq in raw_quasis {
+                    let a = self.atoms.intern_utf16(&rq.0)?;
+                    let k = self.consts.intern(Constant::String(a))?;
+                    self.fns[fn_idx].emit_u16_idx_op(op::LDK, k);
+                    self.fns[fn_idx].emit_reg_op(op::ARRAY_PUSH, raw_reg);
+                }
+                let raw_atom = self.atoms.intern_str("raw")?;
+                self.fns[fn_idx].emit_reg_op(op::LDA, raw_reg);
+                self.fns[fn_idx].emit_reg_atom(op::SET_PROP, strings_reg, raw_atom);
+                self.fns[fn_idx].free_to(raw_reg);
+
+                let argc = u16::try_from(1 + exprs.len())
+                    .map_err(|_| CompileError::resource(expr.span, "demasiados argumentos"))?;
+                let call_callee = self.fns[fn_idx].alloc_reg()?;
+                let base_r = self.fns[fn_idx].alloc_contiguous(argc)?;
+                self.fns[fn_idx].emit_reg_op(op::LDA, callee_reg);
+                self.fns[fn_idx].emit_reg_op(op::STA, call_callee);
+                self.fns[fn_idx].emit_reg_op(op::LDA, strings_reg);
+                self.fns[fn_idx].emit_reg_op(op::STA, base_r);
+                for (i, e) in exprs.iter().enumerate() {
+                    self.emit_expr(fn_idx, e)?;
+                    self.fns[fn_idx].emit_reg_op(op::STA, base_r + 1 + i as u16);
+                }
+                if let Some(recv_reg) = recv_opt {
+                    self.fns[fn_idx].emit_reg_reg_cnt(op::CALL_METHOD, call_callee, recv_reg, argc);
+                    self.fns[fn_idx].free_to(recv_reg);
+                } else {
+                    self.fns[fn_idx].emit_reg_op(op::LDA, call_callee);
+                    self.fns[fn_idx].emit_reg_cnt(op::CALL, base_r, argc);
+                    self.fns[fn_idx].free_to(callee_reg);
+                }
+            }
+            ExprKind::OptionalChain { base, ops } => {
+                let cur_reg = self.fns[fn_idx].alloc_reg()?;
+                let recv_reg = self.fns[fn_idx].alloc_reg()?;
+                let mut short_jmps = Vec::new();
+                self.emit_expr(fn_idx, base)?;
+                self.fns[fn_idx].emit_reg_op(op::STA, cur_reg);
+                self.fns[fn_idx].emit_op(op::LD_UNDEF);
+                self.fns[fn_idx].emit_reg_op(op::STA, recv_reg);
+                for step in ops {
+                    let is_opt = match step {
+                        OptionalOp::Member { optional, .. }
+                        | OptionalOp::PrivateMember { optional, .. }
+                        | OptionalOp::Index { optional, .. }
+                        | OptionalOp::Call { optional, .. } => *optional,
+                    };
+                    if is_opt {
+                        self.fns[fn_idx].emit_reg_op(op::LDA, cur_reg);
+                        let ok = self.fns[fn_idx].emit_jump(op::JMP_NULLISH);
+                        self.fns[fn_idx].emit_op(op::LD_UNDEF);
+                        short_jmps.push(self.fns[fn_idx].emit_jump(op::JMP));
+                        let cont = self.fns[fn_idx].pc();
+                        self.fns[fn_idx].patch_jump(ok, cont);
+                    }
+                    match step {
+                        OptionalOp::Member { property, .. } => {
+                            self.fns[fn_idx].emit_reg_op(op::LDA, cur_reg);
+                            self.fns[fn_idx].emit_reg_op(op::STA, recv_reg);
+                            let atom = self.atoms.intern_str(property)?;
+                            self.fns[fn_idx].emit_u16_idx_op(op::GET_PROP, atom);
+                            self.fns[fn_idx].emit_reg_op(op::STA, cur_reg);
+                        }
+                        OptionalOp::PrivateMember { name, .. } => {
+                            let atom = self.resolve_private_atom(expr.span, name)?;
+                            self.fns[fn_idx].emit_reg_op(op::LDA, cur_reg);
+                            self.fns[fn_idx].emit_reg_op(op::STA, recv_reg);
+                            self.fns[fn_idx].emit_u16_idx_op(op::GET_PROP, atom);
+                            self.fns[fn_idx].emit_reg_op(op::STA, cur_reg);
+                        }
+                        OptionalOp::Index { index, .. } => {
+                            self.fns[fn_idx].emit_reg_op(op::LDA, cur_reg);
+                            self.fns[fn_idx].emit_reg_op(op::STA, recv_reg);
+                            self.emit_expr(fn_idx, index)?;
+                            self.fns[fn_idx].emit_reg_op(op::GET_ELEM, recv_reg);
+                            self.fns[fn_idx].emit_reg_op(op::STA, cur_reg);
+                        }
+                        OptionalOp::Call { args, .. } => {
+                            if args.iter().any(|a| a.is_spread) {
+                                let arr_reg = self.emit_args_array(fn_idx, args)?;
+                                self.fns[fn_idx].emit_reg_op(op::LDA, recv_reg);
+                                self.fns[fn_idx].emit_reg_reg(op::CALL_SPREAD, cur_reg, arr_reg);
+                                self.fns[fn_idx].free_to(arr_reg);
+                            } else {
+                                let argc = u16::try_from(args.len()).map_err(|_| {
+                                    CompileError::resource(expr.span, "demasiados argumentos")
+                                })?;
+                                let call_callee = self.fns[fn_idx].alloc_reg()?;
+                                let base_r = self.fns[fn_idx].alloc_contiguous(argc)?;
+                                self.fns[fn_idx].emit_reg_op(op::LDA, cur_reg);
+                                self.fns[fn_idx].emit_reg_op(op::STA, call_callee);
+                                for (i, a) in args.iter().enumerate() {
+                                    self.emit_expr(fn_idx, &a.expr)?;
+                                    self.fns[fn_idx].emit_reg_op(op::STA, base_r + i as u16);
+                                }
+                                self.fns[fn_idx].emit_reg_reg_cnt(
+                                    op::CALL_METHOD,
+                                    call_callee,
+                                    recv_reg,
+                                    argc,
+                                );
+                                self.fns[fn_idx].free_to(call_callee);
+                            }
+                            self.fns[fn_idx].emit_reg_op(op::STA, cur_reg);
+                            self.fns[fn_idx].emit_op(op::LD_UNDEF);
+                            self.fns[fn_idx].emit_reg_op(op::STA, recv_reg);
+                        }
+                    }
+                }
+                self.fns[fn_idx].emit_reg_op(op::LDA, cur_reg);
+                let end = self.fns[fn_idx].pc();
+                for j in short_jmps {
+                    self.fns[fn_idx].patch_jump(j, end);
+                }
+                self.fns[fn_idx].free_to(cur_reg);
+            }
             ExprKind::Member { object, property } => {
                 self.emit_expr(fn_idx, object)?;
                 let atom = self.atoms.intern_str(property)?;
@@ -2880,6 +3054,116 @@ impl Compiler {
                         self.emit_expr(fn_idx, index)?;
                         self.fns[fn_idx].emit_reg_op(op::DEL_ELEM, obj_reg);
                         self.fns[fn_idx].free_to(obj_reg);
+                    }
+                    ExprKind::OptionalChain { base, ops } => {
+                        let cur_reg = self.fns[fn_idx].alloc_reg()?;
+                        let recv_reg = self.fns[fn_idx].alloc_reg()?;
+                        let mut short_jmps = Vec::new();
+                        self.emit_expr(fn_idx, base)?;
+                        self.fns[fn_idx].emit_reg_op(op::STA, cur_reg);
+                        self.fns[fn_idx].emit_op(op::LD_UNDEF);
+                        self.fns[fn_idx].emit_reg_op(op::STA, recv_reg);
+                        if let Some((last, prefix)) = ops.split_last() {
+                            for step in prefix {
+                                let is_opt = match step {
+                                    OptionalOp::Member { optional, .. }
+                                    | OptionalOp::PrivateMember { optional, .. }
+                                    | OptionalOp::Index { optional, .. }
+                                    | OptionalOp::Call { optional, .. } => *optional,
+                                };
+                                if is_opt {
+                                    self.fns[fn_idx].emit_reg_op(op::LDA, cur_reg);
+                                    let ok = self.fns[fn_idx].emit_jump(op::JMP_NULLISH);
+                                    self.fns[fn_idx].emit_op(op::LD_TRUE);
+                                    short_jmps.push(self.fns[fn_idx].emit_jump(op::JMP));
+                                    let cont = self.fns[fn_idx].pc();
+                                    self.fns[fn_idx].patch_jump(ok, cont);
+                                }
+                                match step {
+                                    OptionalOp::Member { property, .. } => {
+                                        self.fns[fn_idx].emit_reg_op(op::LDA, cur_reg);
+                                        self.fns[fn_idx].emit_reg_op(op::STA, recv_reg);
+                                        let atom = self.atoms.intern_str(property)?;
+                                        self.fns[fn_idx].emit_u16_idx_op(op::GET_PROP, atom);
+                                        self.fns[fn_idx].emit_reg_op(op::STA, cur_reg);
+                                    }
+                                    OptionalOp::PrivateMember { name, .. } => {
+                                        let atom = self.resolve_private_atom(arg.span, name)?;
+                                        self.fns[fn_idx].emit_reg_op(op::LDA, cur_reg);
+                                        self.fns[fn_idx].emit_reg_op(op::STA, recv_reg);
+                                        self.fns[fn_idx].emit_u16_idx_op(op::GET_PROP, atom);
+                                        self.fns[fn_idx].emit_reg_op(op::STA, cur_reg);
+                                    }
+                                    OptionalOp::Index { index, .. } => {
+                                        self.fns[fn_idx].emit_reg_op(op::LDA, cur_reg);
+                                        self.fns[fn_idx].emit_reg_op(op::STA, recv_reg);
+                                        self.emit_expr(fn_idx, index)?;
+                                        self.fns[fn_idx].emit_reg_op(op::GET_ELEM, recv_reg);
+                                        self.fns[fn_idx].emit_reg_op(op::STA, cur_reg);
+                                    }
+                                    OptionalOp::Call { args, .. } => {
+                                        let argc = u16::try_from(args.len()).map_err(|_| {
+                                            CompileError::resource(
+                                                arg.span,
+                                                "demasiados argumentos",
+                                            )
+                                        })?;
+                                        let call_callee = self.fns[fn_idx].alloc_reg()?;
+                                        let base_r = self.fns[fn_idx].alloc_contiguous(argc)?;
+                                        self.fns[fn_idx].emit_reg_op(op::LDA, cur_reg);
+                                        self.fns[fn_idx].emit_reg_op(op::STA, call_callee);
+                                        for (i, a) in args.iter().enumerate() {
+                                            self.emit_expr(fn_idx, &a.expr)?;
+                                            self.fns[fn_idx]
+                                                .emit_reg_op(op::STA, base_r + i as u16);
+                                        }
+                                        self.fns[fn_idx].emit_reg_reg_cnt(
+                                            op::CALL_METHOD,
+                                            call_callee,
+                                            recv_reg,
+                                            argc,
+                                        );
+                                        self.fns[fn_idx].free_to(call_callee);
+                                        self.fns[fn_idx].emit_reg_op(op::STA, cur_reg);
+                                        self.fns[fn_idx].emit_op(op::LD_UNDEF);
+                                        self.fns[fn_idx].emit_reg_op(op::STA, recv_reg);
+                                    }
+                                }
+                            }
+                            let last_opt = match last {
+                                OptionalOp::Member { optional, .. }
+                                | OptionalOp::PrivateMember { optional, .. }
+                                | OptionalOp::Index { optional, .. }
+                                | OptionalOp::Call { optional, .. } => *optional,
+                            };
+                            if last_opt {
+                                self.fns[fn_idx].emit_reg_op(op::LDA, cur_reg);
+                                let ok = self.fns[fn_idx].emit_jump(op::JMP_NULLISH);
+                                self.fns[fn_idx].emit_op(op::LD_TRUE);
+                                short_jmps.push(self.fns[fn_idx].emit_jump(op::JMP));
+                                let cont = self.fns[fn_idx].pc();
+                                self.fns[fn_idx].patch_jump(ok, cont);
+                            }
+                            match last {
+                                OptionalOp::Member { property, .. } => {
+                                    self.fns[fn_idx].emit_reg_op(op::LDA, cur_reg);
+                                    let atom = self.atoms.intern_str(property)?;
+                                    self.fns[fn_idx].emit_u16_idx_op(op::DEL_PROP, atom);
+                                }
+                                OptionalOp::Index { index, .. } => {
+                                    self.emit_expr(fn_idx, index)?;
+                                    self.fns[fn_idx].emit_reg_op(op::DEL_ELEM, cur_reg);
+                                }
+                                _ => self.fns[fn_idx].emit_op(op::LD_TRUE),
+                            }
+                        } else {
+                            self.fns[fn_idx].emit_op(op::LD_TRUE);
+                        }
+                        let end = self.fns[fn_idx].pc();
+                        for j in short_jmps {
+                            self.fns[fn_idx].patch_jump(j, end);
+                        }
+                        self.fns[fn_idx].free_to(cur_reg);
                     }
                     _ => {
                         self.emit_expr(fn_idx, arg)?;
@@ -3189,6 +3473,14 @@ impl Compiler {
                         }
                         self.fns[fn_idx].free_to(obj_reg);
                     }
+                    ExprKind::Array(_) | ExprKind::Object(_) if *aop == AssignOp::Assign => {
+                        let rhs_reg = self.fns[fn_idx].alloc_reg()?;
+                        self.emit_expr(fn_idx, right)?;
+                        self.fns[fn_idx].emit_reg_op(op::STA, rhs_reg);
+                        self.emit_destructure_assign(fn_idx, left, rhs_reg)?;
+                        self.fns[fn_idx].emit_reg_op(op::LDA, rhs_reg);
+                        self.fns[fn_idx].free_to(rhs_reg);
+                    }
                     _ => {
                         return Err(CompileError::syntax(
                             left.span,
@@ -3204,6 +3496,183 @@ impl Compiler {
             }
         }
         Ok(())
+    }
+
+    fn emit_destructure_assign(
+        &mut self,
+        fn_idx: usize,
+        lhs: &Expr,
+        rhs_reg: u16,
+    ) -> Result<(), CompileError> {
+        match &lhs.kind {
+            ExprKind::Array(elems) => {
+                for (i, el) in elems.iter().enumerate() {
+                    match el {
+                        ArrayElem::Hole => {}
+                        ArrayElem::Spread(target) => {
+                            let rest_arr = self.fns[fn_idx].alloc_reg()?;
+                            let len_reg = self.fns[fn_idx].alloc_reg()?;
+                            let loop_i = self.fns[fn_idx].alloc_reg()?;
+                            let one = self.fns[fn_idx].alloc_reg()?;
+                            self.fns[fn_idx].emit_op(op::NEW_ARRAY);
+                            self.fns[fn_idx].emit_reg_op(op::STA, rest_arr);
+                            let len_atom = self.atoms.intern_str("length")?;
+                            self.fns[fn_idx].emit_reg_op(op::LDA, rhs_reg);
+                            self.fns[fn_idx].emit_u16_idx_op(op::GET_PROP, len_atom);
+                            self.fns[fn_idx].emit_reg_op(op::STA, len_reg);
+                            self.fns[fn_idx].emit_number(i as f64, &mut self.consts)?;
+                            self.fns[fn_idx].emit_reg_op(op::STA, loop_i);
+                            self.fns[fn_idx].emit_op(op::LDI8);
+                            self.fns[fn_idx].emit_u8(1);
+                            self.fns[fn_idx].emit_reg_op(op::STA, one);
+                            let head = self.fns[fn_idx].pc();
+                            self.fns[fn_idx].emit_reg_op(op::LDA, len_reg);
+                            self.fns[fn_idx].emit_reg_op(op::LT, loop_i);
+                            let done = self.fns[fn_idx].emit_jump(op::JMP_FALSE);
+                            self.fns[fn_idx].emit_reg_op(op::LDA, loop_i);
+                            self.fns[fn_idx].emit_reg_op(op::GET_ELEM, rhs_reg);
+                            self.fns[fn_idx].emit_reg_op(op::ARRAY_PUSH, rest_arr);
+                            self.fns[fn_idx].emit_reg_op(op::LDA, loop_i);
+                            self.fns[fn_idx].emit_reg_op(op::ADD, one);
+                            self.fns[fn_idx].emit_reg_op(op::STA, loop_i);
+                            self.fns[fn_idx].emit_jump_to(op::JMP, head);
+                            let end = self.fns[fn_idx].pc();
+                            self.fns[fn_idx].patch_jump(done, end);
+                            self.emit_assign_target(fn_idx, target, rest_arr)?;
+                            self.fns[fn_idx].free_to(rest_arr);
+                        }
+                        ArrayElem::Expr(elem) => {
+                            let val_reg = self.fns[fn_idx].alloc_reg()?;
+                            self.fns[fn_idx].emit_number(i as f64, &mut self.consts)?;
+                            self.fns[fn_idx].emit_reg_op(op::GET_ELEM, rhs_reg);
+                            self.fns[fn_idx].emit_reg_op(op::STA, val_reg);
+                            if let ExprKind::Assign {
+                                op: AssignOp::Assign,
+                                left,
+                                right: def,
+                            } = &elem.kind
+                            {
+                                self.emit_default_if_undef(fn_idx, val_reg, def)?;
+                                self.emit_assign_target(fn_idx, left, val_reg)?;
+                            } else {
+                                self.emit_assign_target(fn_idx, elem, val_reg)?;
+                            }
+                            self.fns[fn_idx].free_to(val_reg);
+                        }
+                    }
+                }
+            }
+            ExprKind::Object(props) => {
+                let mut excluded_atoms: Vec<u32> = Vec::new();
+                for p in props {
+                    if p.is_spread {
+                        let out_reg = self.fns[fn_idx].alloc_reg()?;
+                        self.fns[fn_idx].emit_op(op::NEW_OBJ);
+                        self.fns[fn_idx].emit_reg_op(op::STA, out_reg);
+                        self.fns[fn_idx].emit_reg_op(op::LDA, rhs_reg);
+                        self.fns[fn_idx].emit_reg_op(op::OBJ_SPREAD, out_reg);
+                        for &ea in &excluded_atoms {
+                            self.fns[fn_idx].emit_reg_op(op::LDA, out_reg);
+                            self.fns[fn_idx].emit_u16_idx_op(op::DEL_PROP, ea);
+                        }
+                        self.emit_assign_target(fn_idx, &p.value, out_reg)?;
+                        self.fns[fn_idx].free_to(out_reg);
+                        continue;
+                    }
+                    let val_reg = self.fns[fn_idx].alloc_reg()?;
+                    match &p.key {
+                        PropKey::Ident(n) => {
+                            let atom = self.atoms.intern_str(n)?;
+                            excluded_atoms.push(atom);
+                            self.fns[fn_idx].emit_reg_op(op::LDA, rhs_reg);
+                            self.fns[fn_idx].emit_u16_idx_op(op::GET_PROP, atom);
+                        }
+                        PropKey::String(s) => {
+                            let atom = self.atoms.intern_utf16(&s.0)?;
+                            excluded_atoms.push(atom);
+                            self.fns[fn_idx].emit_reg_op(op::LDA, rhs_reg);
+                            self.fns[fn_idx].emit_u16_idx_op(op::GET_PROP, atom);
+                        }
+                        PropKey::Number(n) => {
+                            self.fns[fn_idx].emit_number(*n, &mut self.consts)?;
+                            self.fns[fn_idx].emit_reg_op(op::GET_ELEM, rhs_reg);
+                        }
+                        PropKey::Computed(e) => {
+                            self.emit_expr(fn_idx, e)?;
+                            self.fns[fn_idx].emit_reg_op(op::GET_ELEM, rhs_reg);
+                        }
+                    }
+                    self.fns[fn_idx].emit_reg_op(op::STA, val_reg);
+                    if let ExprKind::Assign {
+                        op: AssignOp::Assign,
+                        left,
+                        right: def,
+                    } = &p.value.kind
+                    {
+                        self.emit_default_if_undef(fn_idx, val_reg, def)?;
+                        self.emit_assign_target(fn_idx, left, val_reg)?;
+                    } else {
+                        self.emit_assign_target(fn_idx, &p.value, val_reg)?;
+                    }
+                    self.fns[fn_idx].free_to(val_reg);
+                }
+            }
+            _ => return self.emit_assign_target(fn_idx, lhs, rhs_reg),
+        }
+        Ok(())
+    }
+
+    fn emit_assign_target(
+        &mut self,
+        fn_idx: usize,
+        target: &Expr,
+        val_reg: u16,
+    ) -> Result<(), CompileError> {
+        match &target.kind {
+            ExprKind::Array(_) | ExprKind::Object(_) => {
+                self.emit_destructure_assign(fn_idx, target, val_reg)
+            }
+            ExprKind::Ident(name) => {
+                self.fns[fn_idx].emit_reg_op(op::LDA, val_reg);
+                self.emit_store_binding(fn_idx, name)
+            }
+            ExprKind::Member { object, property } => {
+                let obj_reg = self.fns[fn_idx].alloc_reg()?;
+                let atom = self.atoms.intern_str(property)?;
+                self.emit_expr(fn_idx, object)?;
+                self.fns[fn_idx].emit_reg_op(op::STA, obj_reg);
+                self.fns[fn_idx].emit_reg_op(op::LDA, val_reg);
+                self.fns[fn_idx].emit_reg_atom(op::SET_PROP, obj_reg, atom);
+                self.fns[fn_idx].free_to(obj_reg);
+                Ok(())
+            }
+            ExprKind::PrivateMember { object, name } => {
+                let obj_reg = self.fns[fn_idx].alloc_reg()?;
+                let atom = self.resolve_private_atom(target.span, name)?;
+                self.emit_expr(fn_idx, object)?;
+                self.fns[fn_idx].emit_reg_op(op::STA, obj_reg);
+                self.fns[fn_idx].emit_reg_op(op::LDA, val_reg);
+                self.fns[fn_idx].emit_reg_atom(op::SET_PROP, obj_reg, atom);
+                self.fns[fn_idx].free_to(obj_reg);
+                Ok(())
+            }
+            ExprKind::Index { object, index } => {
+                let obj_reg = self.fns[fn_idx].alloc_reg()?;
+                let idx_reg = self.fns[fn_idx].alloc_reg()?;
+                self.emit_expr(fn_idx, object)?;
+                self.fns[fn_idx].emit_reg_op(op::STA, obj_reg);
+                self.emit_expr(fn_idx, index)?;
+                self.fns[fn_idx].emit_reg_op(op::STA, idx_reg);
+                self.fns[fn_idx].emit_reg_op(op::LDA, val_reg);
+                self.fns[fn_idx].emit_reg_reg(op::SET_ELEM, obj_reg, idx_reg);
+                self.fns[fn_idx].free_to(obj_reg);
+                Ok(())
+            }
+            _ => Err(CompileError::syntax(
+                target.span,
+                "destino de asignación inválido",
+            )),
+        }
     }
 
     fn emit_args_array(&mut self, fn_idx: usize, args: &[CallArg]) -> Result<u16, CompileError> {
