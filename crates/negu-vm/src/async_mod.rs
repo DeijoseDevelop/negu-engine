@@ -226,6 +226,8 @@ fn enqueue_reaction_job(
                                 "RangeError" => JsErrorKind::RangeError,
                                 "SyntaxError" => JsErrorKind::SyntaxError,
                                 "ReferenceError" => JsErrorKind::ReferenceError,
+                                "EvalError" => JsErrorKind::EvalError,
+                                "URIError" => JsErrorKind::URIError,
                                 _ => JsErrorKind::Error,
                             };
                             let eo = negu_builtins::error::create(
@@ -673,6 +675,8 @@ impl<const NANO: bool> Runner<'_, NANO> {
                         "RangeError" => JsErrorKind::RangeError,
                         "SyntaxError" => JsErrorKind::SyntaxError,
                         "ReferenceError" => JsErrorKind::ReferenceError,
+                        "EvalError" => JsErrorKind::EvalError,
+                        "URIError" => JsErrorKind::URIError,
                         _ => JsErrorKind::Error,
                     };
                     let eo = negu_builtins::error::create(
@@ -845,6 +849,8 @@ impl<const NANO: bool> Runner<'_, NANO> {
                         "RangeError" => JsErrorKind::RangeError,
                         "SyntaxError" => JsErrorKind::SyntaxError,
                         "ReferenceError" => JsErrorKind::ReferenceError,
+                        "EvalError" => JsErrorKind::EvalError,
+                        "URIError" => JsErrorKind::URIError,
                         _ => JsErrorKind::Error,
                     };
                     let eo = negu_builtins::error::create(
@@ -1302,6 +1308,8 @@ impl<const NANO: bool> Runner<'_, NANO> {
                             "RangeError" => JsErrorKind::RangeError,
                             "SyntaxError" => JsErrorKind::SyntaxError,
                             "ReferenceError" => JsErrorKind::ReferenceError,
+                            "EvalError" => JsErrorKind::EvalError,
+                            "URIError" => JsErrorKind::URIError,
                             _ => JsErrorKind::Error,
                         };
                         self.throw_new_error(kind, &message, stop_depth)
@@ -1377,6 +1385,8 @@ impl<const NANO: bool> Runner<'_, NANO> {
                             "RangeError" => JsErrorKind::RangeError,
                             "SyntaxError" => JsErrorKind::SyntaxError,
                             "ReferenceError" => JsErrorKind::ReferenceError,
+                            "EvalError" => JsErrorKind::EvalError,
+                            "URIError" => JsErrorKind::URIError,
                             _ => JsErrorKind::Error,
                         };
                         self.throw_new_error(kind, &message, stop_depth)
@@ -1440,6 +1450,8 @@ impl<const NANO: bool> Runner<'_, NANO> {
                         "RangeError" => JsErrorKind::RangeError,
                         "SyntaxError" => JsErrorKind::SyntaxError,
                         "ReferenceError" => JsErrorKind::ReferenceError,
+                        "EvalError" => JsErrorKind::EvalError,
+                        "URIError" => JsErrorKind::URIError,
                         _ => JsErrorKind::Error,
                     };
                     let eo = negu_builtins::error::create(

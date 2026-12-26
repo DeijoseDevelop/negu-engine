@@ -447,6 +447,22 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
         res
     }
 
+    #[inline]
+    fn is_strict_fn(&self, mod_id: u32, fn_idx: u32) -> bool {
+        self.ctx
+            .modules
+            .get(mod_id as usize)
+            .and_then(|m| m.module.functions().get(fn_idx as usize))
+            .is_some_and(|f| (f.flags & fn_flags::STRICT) != 0)
+    }
+
+    #[inline]
+    fn is_strict_top(&self) -> bool {
+        self.frames
+            .last()
+            .is_some_and(|f| self.is_strict_fn(f.module_id, f.fn_idx))
+    }
+
     fn throw_new_error(
         &mut self,
         kind: JsErrorKind,
@@ -459,6 +475,18 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             JsErrorKind::RangeError => self.ctx.intrinsics.range_error_proto,
             JsErrorKind::SyntaxError => self.ctx.intrinsics.syntax_error_proto,
             JsErrorKind::ReferenceError => self.ctx.intrinsics.reference_error_proto,
+            JsErrorKind::EvalError => self
+                .ctx
+                .intrinsics
+                .modern()
+                .map(|m| m.eval_error_proto)
+                .unwrap_or(self.ctx.intrinsics.error_proto),
+            JsErrorKind::URIError => self
+                .ctx
+                .intrinsics
+                .modern()
+                .map(|m| m.uri_error_proto)
+                .unwrap_or(self.ctx.intrinsics.error_proto),
         };
         let msg_h = { self.ctx.heap.alloc_str(message, &vm_roots!(self))? };
         let err_h = {
@@ -638,6 +666,8 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                         "RangeError" => JsErrorKind::RangeError,
                         "SyntaxError" => JsErrorKind::SyntaxError,
                         "ReferenceError" => JsErrorKind::ReferenceError,
+                        "EvalError" => JsErrorKind::EvalError,
+                        "URIError" => JsErrorKind::URIError,
                         _ => JsErrorKind::Error,
                     };
                     self.throw_new_error(kind, &message, stop_depth)?;
@@ -944,6 +974,10 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                         .heap
                         .alloc_ordinary(Some(proto), &vm_roots!(self))?;
                     (Value::from_object(inst), Some(inst))
+                } else if (flags & (fn_flags::STRICT | fn_flags::ARROW)) == 0
+                    && (this_val.is_null() || this_val.is_undefined())
+                {
+                    (Value::from_object(self.ctx.intrinsics.global_obj), None)
                 } else {
                     (this_val, None)
                 };
@@ -1150,6 +1184,10 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                         .heap
                         .alloc_ordinary(Some(proto), &vm_roots!(self))?;
                     (Value::from_object(inst), Some(inst))
+                } else if (flags & (fn_flags::STRICT | fn_flags::ARROW)) == 0
+                    && (this_val.is_null() || this_val.is_undefined())
+                {
+                    (Value::from_object(self.ctx.intrinsics.global_obj), None)
                 } else {
                     (this_val, None)
                 };
@@ -1884,16 +1922,55 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     Ok(res)
                 }
             }
+            native::FUNCTION_TO_STRING => {
+                let Some(oh) = this_val.as_object() else {
+                    self.throw_new_error(
+                        JsErrorKind::TypeError,
+                        "Function.prototype.toString requires that 'this' be a Function",
+                        _stop_depth,
+                    )?;
+                    return Ok(Value::UNDEFINED);
+                };
+                let text = match &self.ctx.heap.get_object(oh)?.kind {
+                    ObjectKind::Function(fd) => {
+                        let name = self.ctx.atoms.get_utf8_lossy(fd.name).unwrap_or_default();
+                        match fd.target {
+                            FunctionTarget::Bytecode { .. } => {
+                                alloc::format!("function {name}() {{ ... }}")
+                            }
+                            FunctionTarget::Native(_) | FunctionTarget::Host(_) => {
+                                alloc::format!("function {name}() {{ [native code] }}")
+                            }
+                        }
+                    }
+                    ObjectKind::BoundFunction(_) => String::from("function () { [native code] }"),
+                    _ => {
+                        self.throw_new_error(
+                            JsErrorKind::TypeError,
+                            "Function.prototype.toString requires that 'this' be a Function",
+                            _stop_depth,
+                        )?;
+                        return Ok(Value::UNDEFINED);
+                    }
+                };
+                Ok(Value::from_string(
+                    self.ctx.heap.alloc_str(&text, &vm_roots!(self))?,
+                ))
+            }
             native::ERROR_CTOR
             | native::TYPE_ERROR_CTOR
             | native::RANGE_ERROR_CTOR
             | native::SYNTAX_ERROR_CTOR
-            | native::REF_ERROR_CTOR => {
+            | native::REF_ERROR_CTOR
+            | native::EVAL_ERROR_CTOR
+            | native::URI_ERROR_CTOR => {
                 let kind = match id {
                     native::TYPE_ERROR_CTOR => JsErrorKind::TypeError,
                     native::RANGE_ERROR_CTOR => JsErrorKind::RangeError,
                     native::SYNTAX_ERROR_CTOR => JsErrorKind::SyntaxError,
                     native::REF_ERROR_CTOR => JsErrorKind::ReferenceError,
+                    native::EVAL_ERROR_CTOR => JsErrorKind::EvalError,
+                    native::URI_ERROR_CTOR => JsErrorKind::URIError,
                     _ => JsErrorKind::Error,
                 };
                 let msg = if arg0.is_undefined() {
@@ -2280,8 +2357,16 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
         site_pc: usize,
         stop_depth: usize,
     ) -> Result<(), VmError> {
+        let is_strict = self.is_strict_fn(mod_id, fn_idx);
         if self.is_proxy(obj) {
-            let _ = self.proxy_set(obj, atom, val, Value::from_object(obj), stop_depth)?;
+            let ok = self.proxy_set(obj, atom, val, Value::from_object(obj), stop_depth)?;
+            if !ok && is_strict {
+                self.throw_new_error(
+                    JsErrorKind::TypeError,
+                    "Proxy set trap returned falsish",
+                    stop_depth,
+                )?;
+            }
             return Ok(());
         }
         if let Some(brand) = self.private_brand_atom(atom) {
@@ -2319,6 +2404,12 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             if let Some(setter) = setter_opt {
                 let r = self.invoke_callback(setter, Value::from_object(obj), &[val]);
                 let _ = self.handle_callback_err(r, stop_depth)?;
+            } else if is_strict {
+                self.throw_new_error(
+                    JsErrorKind::TypeError,
+                    "Cannot set property with only a getter",
+                    stop_depth,
+                )?;
             }
             return Ok(());
         }
@@ -2356,9 +2447,23 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                         }
                     }
                 }
-                self.ctx
-                    .heap
-                    .set_property(obj, atom, val, &vm_roots!(self))?;
+                let ok = self.ctx.heap.set_property_attrs_checked(
+                    obj,
+                    atom,
+                    val,
+                    negu_runtime::PropertyAttrs::DATA_DEFAULT,
+                    &vm_roots!(self),
+                )?;
+                if !ok {
+                    if is_strict {
+                        self.throw_new_error(
+                            JsErrorKind::TypeError,
+                            "Cannot assign to read only property or non-extensible object",
+                            stop_depth,
+                        )?;
+                    }
+                    return Ok(());
+                }
                 let after_obj = self.ctx.heap.get_object(obj)?;
                 let after_shape = after_obj.shape;
                 if let Some(desc) = self
@@ -2389,9 +2494,20 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 return Ok(());
             }
         }
-        self.ctx
-            .heap
-            .set_property(obj, atom, val, &vm_roots!(self))?;
+        let ok = self.ctx.heap.set_property_attrs_checked(
+            obj,
+            atom,
+            val,
+            negu_runtime::PropertyAttrs::DATA_DEFAULT,
+            &vm_roots!(self),
+        )?;
+        if !ok && is_strict {
+            self.throw_new_error(
+                JsErrorKind::TypeError,
+                "Cannot assign to read only property or non-extensible object",
+                stop_depth,
+            )?;
+        }
         Ok(())
     }
 
@@ -2751,9 +2867,25 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     let atom = self.ctx.modules[mod_id as usize].atom_map[a_idx];
                     let g = self.ctx.intrinsics.global_obj;
                     self.frames[top].pc = pc;
-                    self.write_prop_cached(g, atom, self.acc, mod_id, fn_idx, site_pc, stop_depth)?;
-                    if self.frames.len() - 1 != top || self.frames[top].pc != pc {
+                    if self.is_strict_fn(mod_id, fn_idx) && !self.ctx.heap.has_property(g, atom)? {
+                        let name = self
+                            .ctx
+                            .atoms
+                            .get_utf8_lossy(atom)
+                            .unwrap_or_else(|| String::from("<global>"));
+                        self.throw_new_error(
+                            JsErrorKind::ReferenceError,
+                            &alloc::format!("{name} is not defined"),
+                            stop_depth,
+                        )?;
                         reload_frame = true;
+                    } else {
+                        self.write_prop_cached(
+                            g, atom, self.acc, mod_id, fn_idx, site_pc, stop_depth,
+                        )?;
+                        if self.frames.len() - 1 != top || self.frames[top].pc != pc {
+                            reload_frame = true;
+                        }
                     }
                 }
                 op::ADD => {
@@ -3169,7 +3301,10 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                         if self.frames.len() - 1 != top || self.frames[top].pc != pc {
                             reload_frame = true;
                         }
-                    } else {
+                    } else if self.regs[r_obj].is_null()
+                        || self.regs[r_obj].is_undefined()
+                        || self.is_strict_fn(mod_id, fn_idx)
+                    {
                         self.frames[top].pc = pc;
                         self.throw_new_error(
                             JsErrorKind::TypeError,
@@ -3227,7 +3362,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     self.frames[top].pc = pc;
                     self.push_call_from_regs(
                         callee,
-                        Value::from_object(self.ctx.intrinsics.global_obj),
+                        Value::UNDEFINED,
                         base,
                         argc,
                         false,
@@ -3607,18 +3742,47 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
         val: Value,
         stop_depth: usize,
     ) -> Result<(), VmError> {
-        let obj = obj_val.as_object().ok_or(VmError::TypeError)?;
+        let is_strict = self.is_strict_top();
+        let Some(obj) = obj_val.as_object() else {
+            if obj_val.is_null() || obj_val.is_undefined() || is_strict {
+                self.throw_new_error(
+                    JsErrorKind::TypeError,
+                    "no se puede asignar propiedad a un valor no objeto",
+                    stop_depth,
+                )?;
+            }
+            return Ok(());
+        };
         if self.is_proxy(obj) {
             let atom = self.key_to_atom(key);
-            let _ = self.proxy_set(obj, atom, val, Value::from_object(obj), stop_depth)?;
+            let ok = self.proxy_set(obj, atom, val, Value::from_object(obj), stop_depth)?;
+            if !ok && is_strict {
+                self.throw_new_error(
+                    JsErrorKind::TypeError,
+                    "Proxy set trap returned falsish",
+                    stop_depth,
+                )?;
+            }
         } else if matches!(self.ctx.heap.get_object(obj)?.kind, ObjectKind::Array(_))
             && let Some(n) = key.as_number()
             && n >= 0.0
             && negu_builtins::math::trunc(n) == n
         {
-            self.ctx
-                .heap
-                .array_set(obj, n as usize, val, &vm_roots!(self))?;
+            let idx = n as usize;
+            let frozen = self.ctx.heap.is_frozen(obj)?;
+            let ext = self.ctx.heap.is_extensible(obj)?;
+            let len = self.ctx.heap.array_len(obj)?;
+            if frozen || (!ext && idx >= len) {
+                if is_strict {
+                    self.throw_new_error(
+                        JsErrorKind::TypeError,
+                        "Cannot assign to read only property or non-extensible object",
+                        stop_depth,
+                    )?;
+                }
+                return Ok(());
+            }
+            self.ctx.heap.array_set(obj, idx, val, &vm_roots!(self))?;
         } else if !NANO
             && matches!(
                 self.ctx.heap.get_object(obj)?.kind,
@@ -3631,9 +3795,20 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             let _ = self.typed_array_set(obj, n as usize, val)?;
         } else {
             let atom = self.key_to_atom(key);
-            self.ctx
-                .heap
-                .set_property(obj, atom, val, &vm_roots!(self))?;
+            let ok = self.ctx.heap.set_property_attrs_checked(
+                obj,
+                atom,
+                val,
+                negu_runtime::PropertyAttrs::DATA_DEFAULT,
+                &vm_roots!(self),
+            )?;
+            if !ok && is_strict {
+                self.throw_new_error(
+                    JsErrorKind::TypeError,
+                    "Cannot assign to read only property or non-extensible object",
+                    stop_depth,
+                )?;
+            }
         }
         Ok(())
     }
@@ -3996,12 +4171,22 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 let atom = self.ctx.modules[s.mod_id as usize].atom_map[a_idx];
                 if let Some(obj) = self.acc.as_object() {
                     self.frames[s.top].pc = *pc;
-                    self.acc = Value::from_bool(if self.is_proxy(obj) {
+                    let deleted = if self.is_proxy(obj) {
                         reload_frame = true;
                         self.proxy_delete(obj, atom, s.stop_depth)?
                     } else {
                         self.ctx.heap.delete_property(obj, atom)?
-                    });
+                    };
+                    if !deleted && self.is_strict_fn(s.mod_id, self.frames[s.top].fn_idx) {
+                        self.throw_new_error(
+                            JsErrorKind::TypeError,
+                            "Cannot delete non-configurable property",
+                            s.stop_depth,
+                        )?;
+                        reload_frame = true;
+                    } else {
+                        self.acc = Value::from_bool(deleted);
+                    }
                 } else {
                     self.acc = Value::TRUE;
                 }
@@ -4010,22 +4195,57 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 let r_obj = read_reg(self.ctx, pc)?;
                 let obj = self.regs[r_obj].as_object().ok_or(VmError::TypeError)?;
                 let key = self.acc;
+                let is_strict = self.is_strict_fn(s.mod_id, self.frames[s.top].fn_idx);
                 if self.is_proxy(obj) {
                     let atom = self.key_to_atom(key);
                     self.frames[s.top].pc = *pc;
-                    self.acc = Value::from_bool(self.proxy_delete(obj, atom, s.stop_depth)?);
+                    let deleted = self.proxy_delete(obj, atom, s.stop_depth)?;
                     reload_frame = true;
+                    if !deleted && is_strict {
+                        self.throw_new_error(
+                            JsErrorKind::TypeError,
+                            "Cannot delete non-configurable property",
+                            s.stop_depth,
+                        )?;
+                    } else {
+                        self.acc = Value::from_bool(deleted);
+                    }
                 } else if matches!(self.ctx.heap.get_object(obj)?.kind, ObjectKind::Array(_))
                     && let Some(n) = key.as_number()
                     && n >= 0.0
                 {
-                    self.ctx
-                        .heap
-                        .array_set(obj, n as usize, Value::HOLE, &vm_roots!(self))?;
-                    self.acc = Value::TRUE;
+                    if self.ctx.heap.is_sealed(obj)? {
+                        if is_strict {
+                            self.frames[s.top].pc = *pc;
+                            self.throw_new_error(
+                                JsErrorKind::TypeError,
+                                "Cannot delete non-configurable property",
+                                s.stop_depth,
+                            )?;
+                            reload_frame = true;
+                        } else {
+                            self.acc = Value::FALSE;
+                        }
+                    } else {
+                        self.ctx
+                            .heap
+                            .array_set(obj, n as usize, Value::HOLE, &vm_roots!(self))?;
+                        self.acc = Value::TRUE;
+                    }
                 } else {
                     let atom = self.key_to_atom(key);
-                    self.acc = Value::from_bool(self.ctx.heap.delete_property(obj, atom)?);
+                    let deleted = self.ctx.heap.delete_property(obj, atom)?;
+                    if !deleted && is_strict {
+                        self.frames[s.top].pc = *pc;
+                        self.throw_new_error(
+                            JsErrorKind::TypeError,
+                            "Cannot delete non-configurable property",
+                            s.stop_depth,
+                        )?;
+                        reload_frame = true;
+                    } else {
+                        self.acc = Value::from_bool(deleted);
+                    }
                 }
             }
             op::SET_PROTO => {

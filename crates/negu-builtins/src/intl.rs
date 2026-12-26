@@ -11,10 +11,10 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
-use negu_gc::{FunctionTarget, GcError, Heap, NativeFnId};
+use negu_gc::{GcError, Heap, NativeFnId};
 use negu_runtime::{AtomTable, ObjectHandle, Value};
 
-use crate::{Intrinsics, def_native, native};
+use crate::{Intrinsics, alloc_native_fn, def_native, native};
 
 /// Canonicaliza una etiqueta BCP 47 mínima (`en-us` → `en-US`, `zh_hans_cn` → `zh-Hans-CN`).
 pub fn canonicalize_locale(raw: &str) -> Result<String, &'static str> {
@@ -273,14 +273,7 @@ fn def_intl_ctor(
     let a_name = atoms.intern_str(name);
     let a_proto = atoms.intern_str("prototype");
     let a_ctor = atoms.intern_str("constructor");
-    let ctor = heap.alloc_function(
-        Some(intrinsics.function_proto),
-        a_name,
-        1,
-        FunctionTarget::Native(ctor_id),
-        Vec::new(),
-        intrinsics,
-    )?;
+    let ctor = alloc_native_fn(heap, atoms, intrinsics, name, ctor_id, 1)?;
     heap.set_property(ctor, a_proto, Value::from_object(proto), intrinsics)?;
     heap.set_property(proto, a_ctor, Value::from_object(ctor), intrinsics)?;
     heap.set_property(intl_obj, a_name, Value::from_object(ctor), intrinsics)

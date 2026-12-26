@@ -28,6 +28,8 @@ pub enum JsErrorKind {
     RangeError,
     SyntaxError,
     ReferenceError,
+    EvalError,
+    URIError,
 }
 
 impl JsErrorKind {
@@ -38,6 +40,8 @@ impl JsErrorKind {
             Self::RangeError => "RangeError",
             Self::SyntaxError => "SyntaxError",
             Self::ReferenceError => "ReferenceError",
+            Self::EvalError => "EvalError",
+            Self::URIError => "URIError",
         }
     }
 }

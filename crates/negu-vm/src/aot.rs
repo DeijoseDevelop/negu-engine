@@ -711,6 +711,35 @@ pub fn store_global(
         return AotCallOutcome::MotorErr(VmError::InvalidBytecode);
     };
     let g = ctx.intrinsics.global_obj;
+    let is_strict = ctx
+        .modules
+        .get(mod_id as usize)
+        .and_then(|m| m.module.functions().get(fn_idx as usize))
+        .is_some_and(|f| (f.flags & negu_bytecode::fn_flags::STRICT) != 0);
+    if is_strict && !ctx.heap.has_property(g, atom).unwrap_or(false) {
+        return with_runner_val(
+            ctx,
+            mod_id,
+            fn_idx,
+            site_pc,
+            closure,
+            this_val,
+            budget,
+            |r| {
+                let name = r
+                    .ctx
+                    .atoms
+                    .get_utf8_lossy(atom)
+                    .unwrap_or_else(|| String::from("<global>"));
+                r.throw_new_error(
+                    JsErrorKind::ReferenceError,
+                    &alloc::format!("{name} is not defined"),
+                    0,
+                )?;
+                Ok(Value::UNDEFINED)
+            },
+        );
+    }
     if try_set_prop_ic(ctx, mod_id, fn_idx, site_pc, g, atom, val) {
         return AotCallOutcome::Ok(val);
     }

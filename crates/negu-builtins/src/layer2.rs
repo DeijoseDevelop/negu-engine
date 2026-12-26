@@ -4,11 +4,10 @@
 
 extern crate alloc;
 
-use alloc::vec::Vec;
-use negu_gc::{FunctionTarget, GcError, Heap, NativeFnId, TypedArrayKind};
+use negu_gc::{GcError, Heap, NativeFnId, TypedArrayKind};
 use negu_runtime::{AtomTable, ObjectHandle, PropertyAttrs, SymbolId, Value};
 
-use crate::{Intrinsics, def_native, native};
+use crate::{Intrinsics, alloc_native_fn, alloc_native_fn_with_atom, def_native, native};
 
 /// Identificadores estables de los símbolos conocidos (`well-known`).
 pub mod sym {
@@ -43,14 +42,7 @@ fn def_getter(
     getter_id: NativeFnId,
 ) -> Result<(), GcError> {
     let atom = atoms.intern_str(prop_name);
-    let getter = heap.alloc_function(
-        Some(intrinsics.function_proto),
-        atom,
-        0,
-        FunctionTarget::Native(getter_id),
-        Vec::new(),
-        intrinsics,
-    )?;
+    let getter = alloc_native_fn_with_atom(heap, atoms, intrinsics, atom, prop_name, getter_id, 0)?;
     let acc = heap.alloc_accessor(Some(Value::from_object(getter)), None, intrinsics)?;
     heap.define_property(
         target,
@@ -67,11 +59,10 @@ pub fn bootstrap_layer2(
     atoms: &mut AtomTable,
     intrinsics: &mut Intrinsics,
 ) -> Result<(), GcError> {
-    let modern = intrinsics.modern()?;
+    let modern = *intrinsics.modern()?;
     let a_proto = atoms.intern_str("prototype");
     let a_ctor = atoms.intern_str("constructor");
     let global_obj = intrinsics.global_obj;
-    let function_proto = intrinsics.function_proto;
 
     // Métodos adicionales de capa 1 que exponen capa 2.
     let a_obj = atoms.intern_str("Object");
@@ -117,14 +108,7 @@ pub fn bootstrap_layer2(
 
     // `Symbol`
     let a_sym = atoms.intern_str("Symbol");
-    let sym_ctor = heap.alloc_function(
-        Some(function_proto),
-        a_sym,
-        0,
-        FunctionTarget::Native(native::SYMBOL_CTOR),
-        Vec::new(),
-        intrinsics,
-    )?;
+    let sym_ctor = alloc_native_fn(heap, atoms, intrinsics, "Symbol", native::SYMBOL_CTOR, 0)?;
     heap.set_property(
         sym_ctor,
         a_proto,
@@ -193,14 +177,7 @@ pub fn bootstrap_layer2(
 
     // `Map`
     let a_map = atoms.intern_str("Map");
-    let map_ctor = heap.alloc_function(
-        Some(function_proto),
-        a_map,
-        0,
-        FunctionTarget::Native(native::MAP_CTOR),
-        Vec::new(),
-        intrinsics,
-    )?;
+    let map_ctor = alloc_native_fn(heap, atoms, intrinsics, "Map", native::MAP_CTOR, 0)?;
     heap.set_property(
         map_ctor,
         a_proto,
@@ -238,14 +215,7 @@ pub fn bootstrap_layer2(
 
     // `Set`
     let a_set = atoms.intern_str("Set");
-    let set_ctor = heap.alloc_function(
-        Some(function_proto),
-        a_set,
-        0,
-        FunctionTarget::Native(native::SET_CTOR),
-        Vec::new(),
-        intrinsics,
-    )?;
+    let set_ctor = alloc_native_fn(heap, atoms, intrinsics, "Set", native::SET_CTOR, 0)?;
     heap.set_property(
         set_ctor,
         a_proto,
@@ -282,14 +252,7 @@ pub fn bootstrap_layer2(
 
     // `WeakMap`
     let a_wm = atoms.intern_str("WeakMap");
-    let wm_ctor = heap.alloc_function(
-        Some(function_proto),
-        a_wm,
-        0,
-        FunctionTarget::Native(native::WEAK_MAP_CTOR),
-        Vec::new(),
-        intrinsics,
-    )?;
+    let wm_ctor = alloc_native_fn(heap, atoms, intrinsics, "WeakMap", native::WEAK_MAP_CTOR, 0)?;
     heap.set_property(
         wm_ctor,
         a_proto,
@@ -322,14 +285,7 @@ pub fn bootstrap_layer2(
 
     // `WeakSet`
     let a_ws = atoms.intern_str("WeakSet");
-    let ws_ctor = heap.alloc_function(
-        Some(function_proto),
-        a_ws,
-        0,
-        FunctionTarget::Native(native::WEAK_SET_CTOR),
-        Vec::new(),
-        intrinsics,
-    )?;
+    let ws_ctor = alloc_native_fn(heap, atoms, intrinsics, "WeakSet", native::WEAK_SET_CTOR, 0)?;
     heap.set_property(
         ws_ctor,
         a_proto,
@@ -361,14 +317,7 @@ pub fn bootstrap_layer2(
 
     // `BigInt`
     let a_bi = atoms.intern_str("BigInt");
-    let bi_ctor = heap.alloc_function(
-        Some(function_proto),
-        a_bi,
-        1,
-        FunctionTarget::Native(native::BIGINT_CTOR),
-        Vec::new(),
-        intrinsics,
-    )?;
+    let bi_ctor = alloc_native_fn(heap, atoms, intrinsics, "BigInt", native::BIGINT_CTOR, 1)?;
     heap.set_property(
         bi_ctor,
         a_proto,
@@ -421,13 +370,13 @@ pub fn bootstrap_layer2(
 
     // `ArrayBuffer`
     let a_ab = atoms.intern_str("ArrayBuffer");
-    let ab_ctor = heap.alloc_function(
-        Some(function_proto),
-        a_ab,
-        1,
-        FunctionTarget::Native(native::ARRAY_BUFFER_CTOR),
-        Vec::new(),
+    let ab_ctor = alloc_native_fn(
+        heap,
+        atoms,
         intrinsics,
+        "ArrayBuffer",
+        native::ARRAY_BUFFER_CTOR,
+        1,
     )?;
     heap.set_property(
         ab_ctor,
@@ -471,13 +420,13 @@ pub fn bootstrap_layer2(
 
     // `DataView`
     let a_dv = atoms.intern_str("DataView");
-    let dv_ctor = heap.alloc_function(
-        Some(function_proto),
-        a_dv,
-        1,
-        FunctionTarget::Native(native::DATA_VIEW_CTOR),
-        Vec::new(),
+    let dv_ctor = alloc_native_fn(
+        heap,
+        atoms,
         intrinsics,
+        "DataView",
+        native::DATA_VIEW_CTOR,
+        1,
     )?;
     heap.set_property(
         dv_ctor,
@@ -592,13 +541,13 @@ pub fn bootstrap_layer2(
     for (idx, kind) in TYPED_ARRAY_KINDS.iter().enumerate() {
         let a_name = atoms.intern_str(kind.name());
         let proto = modern.typed_array_protos[idx];
-        let ctor = heap.alloc_function(
-            Some(function_proto),
-            a_name,
-            3,
-            FunctionTarget::Native(NativeFnId(native::TYPED_ARRAY_CTOR_BASE + idx as u16)),
-            Vec::new(),
+        let ctor = alloc_native_fn(
+            heap,
+            atoms,
             intrinsics,
+            kind.name(),
+            NativeFnId(native::TYPED_ARRAY_CTOR_BASE + idx as u16),
+            3,
         )?;
         heap.set_property(ctor, a_proto, Value::from_object(proto), intrinsics)?;
         heap.set_property(proto, a_ctor, Value::from_object(ctor), intrinsics)?;
@@ -610,14 +559,7 @@ pub fn bootstrap_layer2(
 
     // `Proxy`
     let a_proxy = atoms.intern_str("Proxy");
-    let proxy_ctor = heap.alloc_function(
-        Some(function_proto),
-        a_proxy,
-        2,
-        FunctionTarget::Native(native::PROXY_CTOR),
-        Vec::new(),
-        intrinsics,
-    )?;
+    let proxy_ctor = alloc_native_fn(heap, atoms, intrinsics, "Proxy", native::PROXY_CTOR, 2)?;
     def_native(
         heap,
         atoms,
@@ -667,14 +609,7 @@ pub fn bootstrap_layer2(
 
     // `RegExp`
     let a_re = atoms.intern_str("RegExp");
-    let re_ctor = heap.alloc_function(
-        Some(function_proto),
-        a_re,
-        2,
-        FunctionTarget::Native(native::REGEXP_CTOR),
-        Vec::new(),
-        intrinsics,
-    )?;
+    let re_ctor = alloc_native_fn(heap, atoms, intrinsics, "RegExp", native::REGEXP_CTOR, 2)?;
     heap.set_property(
         re_ctor,
         a_proto,
@@ -722,14 +657,7 @@ pub fn bootstrap_layer2(
 
     // `Promise` (`ADR-0023`)
     let a_prom = atoms.intern_str("Promise");
-    let prom_ctor = heap.alloc_function(
-        Some(function_proto),
-        a_prom,
-        1,
-        FunctionTarget::Native(native::PROMISE_CTOR),
-        Vec::new(),
-        intrinsics,
-    )?;
+    let prom_ctor = alloc_native_fn(heap, atoms, intrinsics, "Promise", native::PROMISE_CTOR, 1)?;
     heap.set_property(
         prom_ctor,
         a_proto,
@@ -791,13 +719,14 @@ pub fn bootstrap_layer2(
         )?;
     }
     let a_iter = atoms.intern_symbol(sym::ITERATOR);
-    let self_iter_fn = heap.alloc_function(
-        Some(function_proto),
-        a_iter,
-        0,
-        FunctionTarget::Native(native::GEN_SELF_ITER),
-        Vec::new(),
+    let self_iter_fn = alloc_native_fn_with_atom(
+        heap,
+        atoms,
         intrinsics,
+        a_iter,
+        "[Symbol.iterator]",
+        native::GEN_SELF_ITER,
+        0,
     )?;
     heap.set_property(
         modern.generator_proto,
@@ -806,13 +735,14 @@ pub fn bootstrap_layer2(
         intrinsics,
     )?;
     let a_aiter = atoms.intern_symbol(sym::ASYNC_ITERATOR);
-    let self_aiter_fn = heap.alloc_function(
-        Some(function_proto),
-        a_aiter,
-        0,
-        FunctionTarget::Native(native::GEN_SELF_ITER),
-        Vec::new(),
+    let self_aiter_fn = alloc_native_fn_with_atom(
+        heap,
+        atoms,
         intrinsics,
+        a_aiter,
+        "[Symbol.asyncIterator]",
+        native::GEN_SELF_ITER,
+        0,
     )?;
     heap.set_property(
         modern.generator_proto,
@@ -823,14 +753,7 @@ pub fn bootstrap_layer2(
 
     // `WeakRef` (`ADR-0028`)
     let a_wr = atoms.intern_str("WeakRef");
-    let wr_ctor = heap.alloc_function(
-        Some(function_proto),
-        a_wr,
-        1,
-        FunctionTarget::Native(native::WEAK_REF_CTOR),
-        Vec::new(),
-        intrinsics,
-    )?;
+    let wr_ctor = alloc_native_fn(heap, atoms, intrinsics, "WeakRef", native::WEAK_REF_CTOR, 1)?;
     heap.set_property(
         wr_ctor,
         a_proto,
@@ -856,13 +779,13 @@ pub fn bootstrap_layer2(
 
     // `FinalizationRegistry` (`ADR-0028`)
     let a_fr = atoms.intern_str("FinalizationRegistry");
-    let fr_ctor = heap.alloc_function(
-        Some(function_proto),
-        a_fr,
-        1,
-        FunctionTarget::Native(native::FINAL_REG_CTOR),
-        Vec::new(),
+    let fr_ctor = alloc_native_fn(
+        heap,
+        atoms,
         intrinsics,
+        "FinalizationRegistry",
+        native::FINAL_REG_CTOR,
+        1,
     )?;
     heap.set_property(
         fr_ctor,
@@ -894,13 +817,13 @@ pub fn bootstrap_layer2(
 
     // `SharedArrayBuffer` y `Atomics` (`ADR-0028`)
     let a_sab = atoms.intern_str("SharedArrayBuffer");
-    let sab_ctor = heap.alloc_function(
-        Some(function_proto),
-        a_sab,
-        1,
-        FunctionTarget::Native(native::SHARED_ARRAY_BUFFER_CTOR),
-        Vec::new(),
+    let sab_ctor = alloc_native_fn(
+        heap,
+        atoms,
         intrinsics,
+        "SharedArrayBuffer",
+        native::SHARED_ARRAY_BUFFER_CTOR,
+        1,
     )?;
     heap.set_property(
         sab_ctor,
@@ -960,14 +883,7 @@ pub fn bootstrap_layer2(
 
     // `Date` (`ADR-0046`): prototipo vive en `ModernIntrinsics` para no alterar Nano.
     let a_date = atoms.intern_str("Date");
-    let date_ctor = heap.alloc_function(
-        Some(function_proto),
-        a_date,
-        7,
-        FunctionTarget::Native(native::DATE_CTOR),
-        Vec::new(),
-        intrinsics,
-    )?;
+    let date_ctor = alloc_native_fn(heap, atoms, intrinsics, "Date", native::DATE_CTOR, 7)?;
     heap.set_property(
         date_ctor,
         a_proto,
@@ -1033,13 +949,14 @@ pub fn bootstrap_layer2(
         def_native(heap, atoms, intrinsics, modern.date_proto, name, id, arity)?;
     }
     let a_tp = atoms.intern_symbol(sym::TO_PRIMITIVE);
-    let date_tp_fn = heap.alloc_function(
-        Some(function_proto),
-        a_tp,
-        1,
-        FunctionTarget::Native(native::DATE_TO_PRIMITIVE),
-        Vec::new(),
+    let date_tp_fn = alloc_native_fn_with_atom(
+        heap,
+        atoms,
         intrinsics,
+        a_tp,
+        "[Symbol.toPrimitive]",
+        native::DATE_TO_PRIMITIVE,
+        1,
     )?;
     let _ = heap.define_property(
         modern.date_proto,
@@ -1057,14 +974,8 @@ pub fn bootstrap_layer2(
 
     // Iteradores de `Array`/`arguments` y `flatMap` (`ADR-0049`).
     let a_values = atoms.intern_str("values");
-    let array_values_fn = heap.alloc_function(
-        Some(function_proto),
-        a_values,
-        0,
-        FunctionTarget::Native(native::ARRAY_VALUES),
-        Vec::new(),
-        intrinsics,
-    )?;
+    let array_values_fn =
+        alloc_native_fn(heap, atoms, intrinsics, "values", native::ARRAY_VALUES, 0)?;
     let _ = heap.define_property(
         intrinsics.array_proto,
         a_values,
@@ -1096,6 +1007,53 @@ pub fn bootstrap_layer2(
             id,
             arity,
         )?;
+    }
+
+    // `EvalError` y `URIError` (`ADR-0050`): viven en `ModernIntrinsics` para no alterar Nano.
+    let a_err = atoms.intern_str("Error");
+    let err_ctor = heap
+        .get_own_property(global_obj, a_err)?
+        .and_then(Value::as_object);
+    let a_name = atoms.intern_str("name");
+    let a_message = atoms.intern_str("message");
+    let empty_msg = heap.alloc_str("", intrinsics)?;
+    for (name, id, proto) in [
+        (
+            "EvalError",
+            native::EVAL_ERROR_CTOR,
+            modern.eval_error_proto,
+        ),
+        ("URIError", native::URI_ERROR_CTOR, modern.uri_error_proto),
+    ] {
+        let atom = atoms.intern_str(name);
+        let ctor = alloc_native_fn(heap, atoms, intrinsics, name, id, 1)?;
+        if let Some(ec) = err_ctor {
+            heap.set_prototype(ctor, Some(ec))?;
+        }
+        let name_str = heap.alloc_str(name, intrinsics)?;
+        heap.set_property_attrs(
+            proto,
+            a_name,
+            Value::from_string(name_str),
+            PropertyAttrs::NON_ENUM,
+            intrinsics,
+        )?;
+        heap.set_property_attrs(
+            proto,
+            a_message,
+            Value::from_string(empty_msg),
+            PropertyAttrs::NON_ENUM,
+            intrinsics,
+        )?;
+        heap.set_property_attrs(
+            proto,
+            a_ctor,
+            Value::from_object(ctor),
+            PropertyAttrs::NON_ENUM,
+            intrinsics,
+        )?;
+        heap.set_property(ctor, a_proto, Value::from_object(proto), intrinsics)?;
+        heap.set_property(global_obj, atom, Value::from_object(ctor), intrinsics)?;
     }
 
     // Silencia warning de import si `SymbolId` no se menciona directamente.

@@ -655,6 +655,19 @@ struct Compiler {
 }
 
 impl Compiler {
+    fn check_strict_ident(
+        &self,
+        fn_idx: usize,
+        span: Span,
+        name: &str,
+        msg: &str,
+    ) -> Result<(), CompileError> {
+        if self.fns[fn_idx].is_strict && matches!(name, "eval" | "arguments") {
+            return Err(CompileError::syntax(span, msg));
+        }
+        Ok(())
+    }
+
     fn resolve_private_atom(&mut self, span: Span, name: &str) -> Result<u32, CompileError> {
         let mut found = None;
         for (_, map) in self.private_scopes.iter().rev() {
@@ -1072,6 +1085,33 @@ impl Compiler {
             }
 
             // Enlazar parámetros (promoviendo a Cell si fueron capturados).
+            let mut seen_params = BTreeSet::new();
+            for param in &func.params {
+                if let PatternKind::Ident(ref name) = param.pattern.kind {
+                    if (self.fns[child_idx].is_strict || func.is_arrow)
+                        && !seen_params.insert(name.as_str())
+                    {
+                        return Err(CompileError::syntax(
+                            param.span,
+                            "parámetro duplicado no permitido",
+                        ));
+                    }
+                    self.check_strict_ident(
+                        child_idx,
+                        param.span,
+                        name,
+                        "nombre de parámetro reservado en modo estricto",
+                    )?;
+                }
+            }
+            if let Some(fname) = &func.name {
+                self.check_strict_ident(
+                    child_idx,
+                    func.span,
+                    fname,
+                    "nombre de función reservado en modo estricto",
+                )?;
+            }
             for (i, param) in func.params.iter().enumerate() {
                 let param_reg = i as u16;
                 if param_reg >= self.fns[child_idx].next_reg {
@@ -1463,6 +1503,12 @@ impl Compiler {
             StmtKind::VarDecl { kind, decls } => {
                 for d in decls {
                     if let PatternKind::Ident(ref name) = d.pattern.kind {
+                        self.check_strict_ident(
+                            fn_idx,
+                            d.span,
+                            name,
+                            "no se puede declarar 'eval' o 'arguments' en modo estricto",
+                        )?;
                         let b = self.declare_var(fn_idx, name, *kind)?;
                         if let Some(init) = &d.init {
                             self.emit_expr(fn_idx, init)?;
@@ -1914,6 +1960,14 @@ impl Compiler {
                     let h_pc = self.fns[fn_idx].pc();
                     self.fns[fn_idx].push_scope();
                     if let Some(p) = &c.param {
+                        if let PatternKind::Ident(ref name) = p.kind {
+                            self.check_strict_ident(
+                                fn_idx,
+                                p.span,
+                                name,
+                                "no se puede declarar 'eval' o 'arguments' en catch estricto",
+                            )?;
+                        }
                         self.emit_pattern_bind(fn_idx, p, catch_reg, VarKind::Let)?;
                     }
                     self.predeclare_block_lexicals(fn_idx, &c.body)?;
@@ -3083,6 +3137,12 @@ impl Compiler {
                     self.fns[fn_idx].emit_op(op::LD_UNDEF);
                 }
                 UnaryOp::Delete => match &arg.kind {
+                    ExprKind::Ident(_) if self.fns[fn_idx].is_strict => {
+                        return Err(CompileError::syntax(
+                            arg.span,
+                            "delete de identificador no permitido en modo estricto",
+                        ));
+                    }
                     ExprKind::Member { object, property } => {
                         self.emit_expr(fn_idx, object)?;
                         let atom = self.atoms.intern_str(property)?;
@@ -3245,6 +3305,12 @@ impl Compiler {
                 self.fns[fn_idx].emit_reg_op(op::STA, one_reg);
                 match &arg.kind {
                     ExprKind::Ident(name) => {
+                        self.check_strict_ident(
+                            fn_idx,
+                            arg.span,
+                            name,
+                            "no se puede modificar 'eval' o 'arguments' en modo estricto",
+                        )?;
                         self.emit_load_binding(fn_idx, name)?;
                         self.fns[fn_idx].emit_op(op::POS);
                         self.fns[fn_idx].emit_reg_op(op::STA, old_reg);
@@ -3412,6 +3478,12 @@ impl Compiler {
                 };
                 match &left.kind {
                     ExprKind::Ident(name) => {
+                        self.check_strict_ident(
+                            fn_idx,
+                            left.span,
+                            name,
+                            "no se puede asignar a 'eval' o 'arguments' en modo estricto",
+                        )?;
                         if let Some(jmp_op) = log_jmp {
                             self.emit_load_binding(fn_idx, name)?;
                             let skip = self.fns[fn_idx].emit_jump(jmp_op);

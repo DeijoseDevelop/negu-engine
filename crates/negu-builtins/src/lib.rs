@@ -398,6 +398,9 @@ pub mod native {
     pub const ARRAY_ENTRIES: NativeFnId = NativeFnId(472);
     pub const ARRAY_ITER_NEXT: NativeFnId = NativeFnId(473);
     pub const ARRAY_FLAT_MAP: NativeFnId = NativeFnId(474);
+    pub const EVAL_ERROR_CTOR: NativeFnId = NativeFnId(475);
+    pub const URI_ERROR_CTOR: NativeFnId = NativeFnId(476);
+    pub const FUNCTION_TO_STRING: NativeFnId = NativeFnId(477);
 }
 
 /// Handles raíz de todos los prototipos, constructores y el objeto global base
@@ -453,6 +456,8 @@ pub struct ModernIntrinsics {
     pub generator_proto: ObjectHandle,
     pub date_proto: ObjectHandle,
     pub array_values_fn: ObjectHandle,
+    pub eval_error_proto: ObjectHandle,
+    pub uri_error_proto: ObjectHandle,
     #[cfg(feature = "intl")]
     pub intl_locale_proto: ObjectHandle,
     #[cfg(feature = "intl")]
@@ -507,6 +512,8 @@ impl TraceRoots for ModernIntrinsics {
         tracer.mark_object(self.generator_proto);
         tracer.mark_object(self.date_proto);
         tracer.mark_object(self.array_values_fn);
+        tracer.mark_object(self.eval_error_proto);
+        tracer.mark_object(self.uri_error_proto);
         #[cfg(feature = "intl")]
         {
             tracer.mark_object(self.intl_locale_proto);
@@ -533,19 +540,18 @@ impl TraceRoots for DefNativeRoots<'_> {
     }
 }
 
-fn def_native(
+pub(crate) fn alloc_native_fn_with_atom(
     heap: &mut Heap,
     atoms: &mut AtomTable,
     intrinsics: &Intrinsics,
-    target: ObjectHandle,
-    prop_name: &str,
+    name_atom: negu_runtime::AtomId,
+    display_name: &str,
     id: NativeFnId,
     arity: u8,
-) -> Result<(), GcError> {
-    let atom = atoms.intern_str(prop_name);
+) -> Result<ObjectHandle, GcError> {
     let func = heap.alloc_function(
         Some(intrinsics.function_proto),
-        atom,
+        name_atom,
         arity,
         FunctionTarget::Native(id),
         Vec::new(),
@@ -558,7 +564,7 @@ fn def_native(
         func,
         name_sh: None,
     };
-    let name_sh = heap.alloc_str(prop_name, &roots_fn)?;
+    let name_sh = heap.alloc_str(display_name, &roots_fn)?;
     let roots = DefNativeRoots {
         intrinsics,
         func,
@@ -578,6 +584,37 @@ fn def_native(
         PropertyAttrs(PropertyAttrs::CONFIGURABLE),
         &roots,
     )?;
+    Ok(func)
+}
+
+pub(crate) fn alloc_native_fn(
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    intrinsics: &Intrinsics,
+    prop_name: &str,
+    id: NativeFnId,
+    arity: u8,
+) -> Result<ObjectHandle, GcError> {
+    let atom = atoms.intern_str(prop_name);
+    alloc_native_fn_with_atom(heap, atoms, intrinsics, atom, prop_name, id, arity)
+}
+
+fn def_native(
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    intrinsics: &Intrinsics,
+    target: ObjectHandle,
+    prop_name: &str,
+    id: NativeFnId,
+    arity: u8,
+) -> Result<(), GcError> {
+    let atom = atoms.intern_str(prop_name);
+    let func = alloc_native_fn_with_atom(heap, atoms, intrinsics, atom, prop_name, id, arity)?;
+    let roots = DefNativeRoots {
+        intrinsics,
+        func,
+        name_sh: None,
+    };
     heap.set_property_attrs(
         target,
         atom,
@@ -640,6 +677,8 @@ pub fn bootstrap_with_library<const MODERN: bool>(
         let promise_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
         let generator_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
         let date_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
+        let eval_error_proto = heap.alloc_ordinary(Some(error_proto), &empty_roots)?;
+        let uri_error_proto = heap.alloc_ordinary(Some(error_proto), &empty_roots)?;
         #[cfg(feature = "intl")]
         let intl_locale_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
         #[cfg(feature = "intl")]
@@ -668,6 +707,8 @@ pub fn bootstrap_with_library<const MODERN: bool>(
             generator_proto,
             date_proto,
             array_values_fn: object_proto,
+            eval_error_proto,
+            uri_error_proto,
             #[cfg(feature = "intl")]
             intl_locale_proto,
             #[cfg(feature = "intl")]
@@ -817,14 +858,7 @@ pub fn bootstrap_with_library<const MODERN: bool>(
     let a_proto = atoms.intern_str("prototype");
     let a_ctor = atoms.intern_str("constructor");
     let a_obj = atoms.intern_str("Object");
-    let object_ctor = heap.alloc_function(
-        Some(function_proto),
-        a_obj,
-        1,
-        FunctionTarget::Native(native::OBJECT_CTOR),
-        Vec::new(),
-        &intrinsics,
-    )?;
+    let object_ctor = alloc_native_fn(heap, atoms, &intrinsics, "Object", native::OBJECT_CTOR, 1)?;
     heap.set_property(
         object_ctor,
         a_proto,
@@ -883,13 +917,13 @@ pub fn bootstrap_with_library<const MODERN: bool>(
 
     // `Function` y `Function.prototype`.
     let a_fn = atoms.intern_str("Function");
-    let fn_ctor = heap.alloc_function(
-        Some(function_proto),
-        a_fn,
-        1,
-        FunctionTarget::Native(native::FUNCTION_CTOR),
-        Vec::new(),
+    let fn_ctor = alloc_native_fn(
+        heap,
+        atoms,
         &intrinsics,
+        "Function",
+        native::FUNCTION_CTOR,
+        1,
     )?;
     heap.set_property(
         fn_ctor,
@@ -931,17 +965,19 @@ pub fn bootstrap_with_library<const MODERN: bool>(
         native::FN_BIND,
         1,
     )?;
+    def_native(
+        heap,
+        atoms,
+        &intrinsics,
+        function_proto,
+        "toString",
+        native::FUNCTION_TO_STRING,
+        0,
+    )?;
 
     // `Boolean` y `Boolean.prototype`.
     let a_bool = atoms.intern_str("Boolean");
-    let bool_ctor = heap.alloc_function(
-        Some(function_proto),
-        a_bool,
-        1,
-        FunctionTarget::Native(native::BOOLEAN_CTOR),
-        Vec::new(),
-        &intrinsics,
-    )?;
+    let bool_ctor = alloc_native_fn(heap, atoms, &intrinsics, "Boolean", native::BOOLEAN_CTOR, 1)?;
     heap.set_property(
         bool_ctor,
         a_proto,
@@ -981,14 +1017,7 @@ pub fn bootstrap_with_library<const MODERN: bool>(
 
     // `Array` y `Array.prototype`.
     let a_arr = atoms.intern_str("Array");
-    let array_ctor = heap.alloc_function(
-        Some(function_proto),
-        a_arr,
-        1,
-        FunctionTarget::Native(native::ARRAY_CTOR),
-        Vec::new(),
-        &intrinsics,
-    )?;
+    let array_ctor = alloc_native_fn(heap, atoms, &intrinsics, "Array", native::ARRAY_CTOR, 1)?;
     heap.set_property(
         array_ctor,
         a_proto,
@@ -1048,14 +1077,7 @@ pub fn bootstrap_with_library<const MODERN: bool>(
 
     // `String` y `String.prototype`.
     let a_str = atoms.intern_str("String");
-    let string_ctor = heap.alloc_function(
-        Some(function_proto),
-        a_str,
-        1,
-        FunctionTarget::Native(native::STRING_CTOR),
-        Vec::new(),
-        &intrinsics,
-    )?;
+    let string_ctor = alloc_native_fn(heap, atoms, &intrinsics, "String", native::STRING_CTOR, 1)?;
     heap.set_property(
         string_ctor,
         a_proto,
@@ -1124,14 +1146,7 @@ pub fn bootstrap_with_library<const MODERN: bool>(
 
     // `Number` y `Number.prototype`.
     let a_num = atoms.intern_str("Number");
-    let number_ctor = heap.alloc_function(
-        Some(function_proto),
-        a_num,
-        1,
-        FunctionTarget::Native(native::NUMBER_CTOR),
-        Vec::new(),
-        &intrinsics,
-    )?;
+    let number_ctor = alloc_native_fn(heap, atoms, &intrinsics, "Number", native::NUMBER_CTOR, 1)?;
     heap.set_property(
         number_ctor,
         a_proto,
@@ -1330,6 +1345,7 @@ pub fn bootstrap_with_library<const MODERN: bool>(
     let a_message = atoms.intern_str("message");
     let a_ctor = atoms.intern_str("constructor");
     let empty_msg = heap.alloc_str("", &intrinsics)?;
+    let mut base_error_ctor: Option<ObjectHandle> = None;
     for (name, id, proto) in [
         ("Error", native::ERROR_CTOR, error_proto),
         ("TypeError", native::TYPE_ERROR_CTOR, type_error_proto),
@@ -1342,14 +1358,12 @@ pub fn bootstrap_with_library<const MODERN: bool>(
         ),
     ] {
         let atom = atoms.intern_str(name);
-        let ctor = heap.alloc_function(
-            Some(function_proto),
-            atom,
-            1,
-            FunctionTarget::Native(id),
-            Vec::new(),
-            &intrinsics,
-        )?;
+        let ctor = alloc_native_fn(heap, atoms, &intrinsics, name, id, 1)?;
+        if let Some(err_ctor) = base_error_ctor {
+            heap.set_prototype(ctor, Some(err_ctor))?;
+        } else {
+            base_error_ctor = Some(ctor);
+        }
         let name_str = heap.alloc_str(name, &intrinsics)?;
         heap.set_property_attrs(
             proto,

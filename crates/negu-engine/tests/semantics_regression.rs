@@ -669,3 +669,96 @@ fn arguments_iterables_json_getters_reviver_and_class_field_arrows() {
         "6:1,2,3|10,20|0,1|0=10,1=20|1,10,2,20,3,30|4,5|{\"a\":42,\"b\":7}|RangeError|{\"x\":9}|2:4:false|42|9|14"
     );
 }
+
+#[test]
+fn builtin_metadata_error_subtypes_and_strict_receivers() {
+    let src = r#"
+        const e1 = new EvalError("bad");
+        const e2 = new URIError("uri");
+        let uriErr = "";
+        try { decodeURI("%"); } catch (e) { uriErr = e.name; }
+        let numValErr = "";
+        try { Number.prototype.valueOf.call("a"); } catch (e) { numValErr = e.name; }
+        let numStrErr = "";
+        try { Number.prototype.toString.call("a"); } catch (e) { numStrErr = e.name; }
+        let boolStrErr = "";
+        try { Boolean.prototype.toString.call(1); } catch (e) { boolStrErr = e.name; }
+        let fnStrErr = "";
+        try { Function.prototype.toString.call({}); } catch (e) { fnStrErr = e.name; }
+        function sample() {}
+        [
+            TypeError.name + ":" + TypeError.length,
+            RangeError.name + ":" + RangeError.length,
+            EvalError.name + ":" + (e1 instanceof Error) + ":" + (e1 instanceof EvalError),
+            URIError.name + ":" + (e2 instanceof Error) + ":" + (e2 instanceof URIError),
+            Object.getPrototypeOf(TypeError) === Error,
+            Object.getPrototypeOf(URIError) === Error,
+            Object.name + ":" + Object.length,
+            Array.name + ":" + Array.length,
+            Date.name + ":" + Date.length,
+            Map.name + ":" + Map.length,
+            Promise.name + ":" + Promise.length,
+            Function.prototype.toString.call(sample).indexOf("sample") >= 0,
+            Function.prototype.toString.call(Object).indexOf("native code") >= 0,
+            uriErr,
+            numValErr,
+            numStrErr,
+            boolStrErr,
+            fnStrErr,
+        ].join("|");
+    "#;
+    assert_eq!(
+        eval_str(src),
+        "TypeError:1|RangeError:1|EvalError:true:true|URIError:true:true|true|true|Object:1|Array:1|Date:7|Map:0|Promise:1|true|true|URIError|TypeError|TypeError|TypeError|TypeError"
+    );
+}
+
+#[test]
+fn strict_mode_enforces_runtime_and_compile_time_rules() {
+    let src = r#"
+        function sloppyThis() { return this !== undefined; }
+        function strictThis() { "use strict"; return this === undefined; }
+        let undefErr = "";
+        try { (function() { "use strict"; undeclaredGlobalXYZ = 1; })(); } catch (e) { undefErr = e.name; }
+        let roErr = "";
+        try { (function() { "use strict"; const o = Object.freeze({ a: 1 }); o.a = 2; })(); } catch (e) { roErr = e.name; }
+        let getOnlyErr = "";
+        try { (function() { "use strict"; const o = { get x() { return 1; } }; o.x = 2; })(); } catch (e) { getOnlyErr = e.name; }
+        let delErr = "";
+        try { (function() { "use strict"; const o = {}; Object.defineProperty(o, "k", { value: 1, configurable: false }); delete o.k; })(); } catch (e) { delErr = e.name; }
+        let primErr = "";
+        try { (function() { "use strict"; (1).x = 2; })(); } catch (e) { primErr = e.name; }
+        let arrFrozenErr = "";
+        try { (function() { "use strict"; const a = Object.freeze([1]); a[0] = 2; })(); } catch (e) { arrFrozenErr = e.name; }
+        [
+            sloppyThis(),
+            strictThis(),
+            undefErr,
+            roErr,
+            getOnlyErr,
+            delErr,
+            primErr,
+            arrFrozenErr,
+        ].join("|");
+    "#;
+    assert_eq!(
+        eval_str(src),
+        "true|true|ReferenceError|TypeError|TypeError|TypeError|TypeError|TypeError"
+    );
+
+    let engine = Engine::new(100_000);
+    for bad in [
+        "'use strict'; var x = 1; delete x;",
+        "'use strict'; function f(a, a) {}",
+        "'use strict'; var eval = 1;",
+        "'use strict'; var arguments = 1;",
+        "'use strict'; eval = 1;",
+        "'use strict'; arguments++;",
+        "'use strict'; try {} catch (eval) {}",
+    ] {
+        assert!(
+            matches!(engine.eval(bad), Err(negu_engine::Error::SyntaxError(_))),
+            "esperaba SyntaxError para: {bad}"
+        );
+    }
+}

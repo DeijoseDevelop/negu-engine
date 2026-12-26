@@ -18,7 +18,15 @@ pub fn create(
         JsErrorKind::RangeError => intrinsics.range_error_proto,
         JsErrorKind::SyntaxError => intrinsics.syntax_error_proto,
         JsErrorKind::ReferenceError => intrinsics.reference_error_proto,
-        _ => intrinsics.error_proto,
+        JsErrorKind::EvalError => intrinsics
+            .modern()
+            .map(|m| m.eval_error_proto)
+            .unwrap_or(intrinsics.error_proto),
+        JsErrorKind::URIError => intrinsics
+            .modern()
+            .map(|m| m.uri_error_proto)
+            .unwrap_or(intrinsics.error_proto),
+        JsErrorKind::Error => intrinsics.error_proto,
     };
     let msg_handle = heap.alloc_str(message, roots)?;
     let obj = heap.alloc_error(Some(proto), kind, msg_handle, roots)?;

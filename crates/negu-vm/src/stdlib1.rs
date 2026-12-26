@@ -141,8 +141,12 @@ impl<const NANO: bool> Runner<'_, NANO> {
                         .map_err(VmError::from),
                     Err(_) => {
                         return Some(
-                            self.throw_new_error(JsErrorKind::Error, "URIError", stop_depth)
-                                .map(|_| Value::UNDEFINED),
+                            self.throw_new_error(
+                                JsErrorKind::URIError,
+                                "URI malformed",
+                                stop_depth,
+                            )
+                            .map(|_| Value::UNDEFINED),
                         );
                     }
                 }
