@@ -285,10 +285,19 @@ pub fn build_engine(
 
     if engine.build == "cargo" {
         run(
-            &["cargo", "build", "--release", "-p", "negu-cli"],
+            &[
+                "cargo",
+                "build",
+                "--release",
+                "--locked",
+                "--target-dir",
+                "target",
+                "-p",
+                "negu-cli",
+            ],
             Some(workspace_root),
         )?;
-        return Ok("workspace".to_string());
+        return Ok(git_head(workspace_root));
     }
     if engine.build == "prebuilt" {
         let provenance = vendor.join(name).join("PROVENANCE.txt");

@@ -69,4 +69,4 @@ compile_bin = "../../target/release/negu"
 compile_args = ["build", "{src}", "--target", "bytecode", "-o", "{out}"]
 run_bc_args = ["run"]
 bc_ext = "nbc"
-# Negu ejecuta la suite completa de cargas en T0 (fuente y .nbc verificado).
+# Negu ejecuta la suite completa de cargas en T1 por defecto, configurable con measure --tier t0 (fuente y .nbc verificado).

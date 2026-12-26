@@ -62,8 +62,18 @@ fn workspace_root() -> PathBuf {
 }
 
 fn engine_binary(name: &str, engine: &Engine) -> PathBuf {
-    if engine.build == "cargo" {
-        workspace_root().join("target/release/negu")
+    if name == "negu-full" {
+        workspace_root()
+            .join("target/lab-full/release/negu")
+            .with_extension(std::env::consts::EXE_EXTENSION)
+    } else if name == "negu-nano" {
+        workspace_root()
+            .join("target/release/examples/nano")
+            .with_extension(std::env::consts::EXE_EXTENSION)
+    } else if engine.build == "cargo" {
+        workspace_root()
+            .join("target/release/negu")
+            .with_extension(std::env::consts::EXE_EXTENSION)
     } else {
         bench_dir().join("vendor").join(name).join(&engine.binary)
     }
@@ -405,7 +415,7 @@ fn compile_bytecode(
     artifact: &Path,
 ) -> Option<(f64, u64)> {
     let compile_bin = if engine.build == "cargo" {
-        engine_binary(name, engine)
+        engine_binary(if name == "negu-nano" { "negu" } else { name }, engine)
     } else {
         vendor.join(name).join(&engine.compile_bin)
     };
@@ -449,32 +459,51 @@ fn compile_bytecode(
     Some((s.median, last_bytes))
 }
 
-fn source_argv(name: &str, engine: &Engine, source: &Path) -> Vec<String> {
-    let binary = engine_binary(name, engine);
-    if engine.build == "cargo" {
-        vec![
-            binary.to_string_lossy().to_string(),
-            "run".to_string(),
-            source.to_string_lossy().to_string(),
-        ]
+fn execution_argv(
+    name: &str,
+    engine: &Engine,
+    input: &Path,
+    bytecode: bool,
+    tier: &str,
+) -> Vec<String> {
+    let binary = if bytecode && !engine.run_bc_bin.is_empty() {
+        bench_dir()
+            .join("vendor")
+            .join(name)
+            .join(&engine.run_bc_bin)
     } else {
-        std::iter::once(binary.to_string_lossy().to_string())
-            .chain(engine.run_args.iter().cloned())
-            .chain(std::iter::once(source.to_string_lossy().to_string()))
-            .collect()
+        engine_binary(name, engine)
+    };
+    if name == "negu-nano" {
+        return vec![
+            binary.to_string_lossy().into_owned(),
+            input.to_string_lossy().into_owned(),
+        ];
     }
+    let args = if bytecode {
+        &engine.run_bc_args
+    } else {
+        &engine.run_args
+    };
+    let mut argv: Vec<_> = std::iter::once(binary.to_string_lossy().into_owned())
+        .chain(args.iter().cloned())
+        .chain(std::iter::once(input.to_string_lossy().into_owned()))
+        .collect();
+    if engine.build == "cargo" {
+        argv.extend(["--tier".into(), tier.into()]);
+    }
+    argv
 }
 
-fn bytecode_argv(engine: &Engine, vendor: &Path, name: &str, artifact: &Path) -> Vec<String> {
-    let runner = if engine.run_bc_bin.is_empty() {
-        engine_binary(name, engine)
-    } else {
-        vendor.join(name).join(&engine.run_bc_bin)
-    };
-    std::iter::once(runner.to_string_lossy().to_string())
-        .chain(engine.run_bc_args.iter().cloned())
-        .chain(std::iter::once(artifact.to_string_lossy().to_string()))
-        .collect()
+fn workspace_dirty(root: &Path) -> io::Result<bool> {
+    let status = Command::new("git")
+        .args(["status", "--porcelain", "--untracked-files=normal"])
+        .current_dir(root)
+        .output()?;
+    if !status.status.success() {
+        return Err(io::Error::other("no se pudo comprobar el árbol de trabajo"));
+    }
+    Ok(!status.stdout.is_empty())
 }
 
 fn push_entry(
@@ -550,7 +579,20 @@ fn push_entry(
     ));
 }
 
-fn cmd_measure(engines: &BTreeMap<String, Engine>, selected: &[String]) -> io::Result<()> {
+fn cmd_measure(engines: &BTreeMap<String, Engine>, args: &[String]) -> io::Result<()> {
+    let (tier, selected) = match args {
+        [flag, tier, rest @ ..] if flag == "--tier" && matches!(tier.as_str(), "t0" | "t1") => {
+            (tier.as_str(), rest)
+        }
+        _ => ("t1", args),
+    };
+    for name in selected {
+        if !engines.contains_key(name) {
+            return Err(io::Error::other(format!(
+                "motor u opción desconocida: {name}. Uso: measure [--tier t0|t1] [motores...]"
+            )));
+        }
+    }
     let vendor = bench_dir().join("vendor");
     let workloads_dir = bench_dir().join("workloads");
     let rss_shim = measure::ensure_rss_shim(
@@ -573,11 +615,60 @@ fn cmd_measure(engines: &BTreeMap<String, Engine>, selected: &[String]) -> io::R
 
     let mut engine_meta: BTreeMap<String, EngineMeta> = BTreeMap::new();
     let mut provenances: BTreeMap<String, String> = BTreeMap::new();
+    let mut dirty = None;
     for (name, engine) in engines {
+        if !selected.is_empty() && !selected.contains(name) {
+            continue;
+        }
         let provenance =
             fs::read_to_string(vendor.join(name).join("PROVENANCE.txt")).unwrap_or_default();
         let mut sha = if engine.build == "cargo" {
-            "workspace".to_string()
+            let root = workspace_root();
+            let head = if name == "negu-full" {
+                setup::run(
+                    &[
+                        "cargo",
+                        "build",
+                        "--release",
+                        "--locked",
+                        "--target-dir",
+                        "target/lab-full",
+                        "-p",
+                        "negu-cli",
+                        "--features",
+                        "full",
+                    ],
+                    Some(&root),
+                )?;
+                git_head(&root)
+            } else {
+                build_engine(name, engine, &vendor, &root)?
+            };
+            if head.is_empty() {
+                return Err(io::Error::other("no se pudo identificar HEAD"));
+            }
+            if name == "negu-nano" {
+                setup::run(
+                    &[
+                        "cargo",
+                        "build",
+                        "--release",
+                        "--locked",
+                        "--target-dir",
+                        "target",
+                        "-p",
+                        "negu-engine",
+                        "--no-default-features",
+                        "--features",
+                        "nano",
+                        "--example",
+                        "nano",
+                    ],
+                    Some(&root),
+                )?;
+            }
+            dirty = Some(workspace_dirty(&root)?);
+            head
         } else {
             git_head(&vendor.join(name).join("src"))
         };
@@ -597,8 +688,23 @@ fn cmd_measure(engines: &BTreeMap<String, Engine>, selected: &[String]) -> io::R
         } else {
             Vec::new()
         };
-        let (compiler, flags) =
+        let (compiler, mut flags) =
             engine_compiler_and_flags(name, engine, &vendor, host_gcc, host_rustc);
+        if engine.build == "cargo" {
+            let recipe = if name == "negu-full" {
+                format!("-p negu-cli --features full (Full, --tier {tier})")
+            } else if name == "negu-nano" {
+                "-p negu-engine --no-default-features --features nano --example nano (T0)"
+                    .to_string()
+            } else {
+                format!("-p negu-cli (Core, --tier {tier})")
+            };
+            flags.push_str(&format!(
+                " {recipe} (dirty={}, RUSTFLAGS={})",
+                dirty.unwrap_or_default(),
+                std::env::var("RUSTFLAGS").unwrap_or_default()
+            ));
+        }
         let extras = engine
             .extra_measure_files
             .iter()
@@ -665,25 +771,27 @@ fn cmd_measure(engines: &BTreeMap<String, Engine>, selected: &[String]) -> io::R
             if !source.exists() {
                 continue;
             }
-            let argv = source_argv(name, engine, &source);
+
             let is_cold = matches!(workload, "startup" | "negu-suma");
             let runs = if is_cold {
                 COLD_START_RUNS
             } else {
                 WORKLOAD_RUNS
             };
-            log(&format!("{name} × {workload} (fuente): {runs} ejecuciones"));
-            let series = measure_series(&rss_shim, &argv, None, runs, is_cold);
-            push_entry(
-                &mut rows,
-                &mut omitted,
-                &mut summary_json,
-                &mut raw_entries,
-                &format!("{name}/{workload}"),
-                &series,
-                None,
-            );
-
+            if name != "negu-nano" {
+                let argv = execution_argv(name, engine, &source, false, tier);
+                log(&format!("{name} × {workload} (fuente): {runs} ejecuciones"));
+                let series = measure_series(&rss_shim, &argv, None, runs, is_cold);
+                push_entry(
+                    &mut rows,
+                    &mut omitted,
+                    &mut summary_json,
+                    &mut raw_entries,
+                    &format!("{name}/{workload}"),
+                    &series,
+                    None,
+                );
+            }
             if !engine.has_bytecode_pipeline() {
                 continue;
             }
@@ -711,7 +819,7 @@ fn cmd_measure(engines: &BTreeMap<String, Engine>, selected: &[String]) -> io::R
                 fmt_ns(compile_ns),
                 artifact_bytes,
             ));
-            let bc_argv = bytecode_argv(engine, &vendor, name, &artifact);
+            let bc_argv = execution_argv(name, engine, &artifact, true, tier);
             let series_bc = measure_series(&rss_shim, &bc_argv, None, runs, is_cold);
             push_entry(
                 &mut rows,
@@ -791,10 +899,25 @@ fn cmd_measure(engines: &BTreeMap<String, Engine>, selected: &[String]) -> io::R
             .get(name)
             .map(|p| format!(", \"provenance\": \"{}\"", json_escape(p)))
             .unwrap_or_default();
+        let profile_json = if engines[name].build == "cargo" {
+            let (profile, tier, features) = if name == "negu-full" {
+                ("full", tier, "full")
+            } else if name == "negu-nano" {
+                ("nano", "t0", "nano")
+            } else {
+                ("core", tier, "default")
+            };
+            format!(
+                r#", "profile": "{profile}", "tier": "{tier}", "workspace_dirty": {}, "cargo_profile": "release", "features": ["{features}"]"#,
+                dirty.ok_or_else(|| io::Error::other("falta el estado del workspace"))?
+            )
+        } else {
+            String::new()
+        };
         engine_jsons.push(format!(
             "    \"{}\": {{\"family\": \"{}\", \"ref\": \"{}\", \"resolved_commit\": \"{}\", \
              \"binary_size_bytes\": {}{sections_json}, \"compiler\": \"{}\", \"flags\": \"{}\", \
-             \"linked_libs\": [{}]{extras_json}{provenance_json}}}",
+             \"linked_libs\": [{}]{extras_json}{provenance_json}{profile_json}}}",
             json_escape(name),
             json_escape(&meta.family),
             json_escape(&meta.reference),
@@ -873,13 +996,23 @@ fn main() -> io::Result<()> {
     let Some(command) = args.first() else {
         eprintln!(
             "negu-lab — laboratorio comparativo (Fase 0)\n\
-             uso: negu-lab <setup|measure> [motores...]\n\
+             uso: negu-lab setup [motores...] | measure [--tier t0|t1] [negu|negu-nano|negu-full|otros...]\n\
              sin motores: todos los del manifiesto"
         );
         return Ok(());
     };
-    let engines = manifest::load(&bench_dir().join("engines.toml"))
+    let mut engines = manifest::load(&bench_dir().join("engines.toml"))
         .map_err(|e| io::Error::other(e.to_string()))?;
+    for (name, family) in [("negu-nano", "compactos"), ("negu-full", "aplicaciones")] {
+        if command == "measure" && args[1..].iter().any(|s| s == name) {
+            let mut profile = engines
+                .get("negu")
+                .ok_or_else(|| io::Error::other("falta negu en el manifiesto"))?
+                .clone();
+            profile.family = family.into();
+            engines.insert(name.into(), profile);
+        }
+    }
     match command.as_str() {
         "setup" => cmd_setup(&engines, &args[1..]),
         "measure" => cmd_measure(&engines, &args[1..]),
@@ -888,5 +1021,39 @@ fn main() -> io::Result<()> {
             "negu-lab report no está implementado aún; ejecutar negu-lab measure",
         )),
         other => Err(io::Error::other(format!("subcomando desconocido: {other}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_profiles_use_distinct_artifacts() {
+        let engines = manifest::load(&bench_dir().join("engines.toml")).unwrap();
+        let core = &engines["negu"];
+        let input = Path::new("test.nbc");
+        let nano = execution_argv("negu-nano", core, input, true, "t1");
+        assert_eq!(nano.len(), 2);
+        assert_eq!(nano[1], "test.nbc");
+        let full = execution_argv("negu-full", core, input, true, "t0");
+        assert_ne!(nano[0], full[0]);
+        assert_ne!(Path::new(&full[0]), engine_binary("negu", core));
+        assert!(full.ends_with(&["--tier".into(), "t0".into()]));
+    }
+
+    #[test]
+    fn core_tier_is_explicit_for_both_inputs() {
+        let engines = manifest::load(&bench_dir().join("engines.toml")).unwrap();
+        let core = &engines["negu"];
+        for tier in ["t0", "t1"] {
+            for bytecode in [false, true] {
+                let input = Path::new(if bytecode { "test.nbc" } else { "test.js" });
+                let argv = execution_argv("negu", core, input, bytecode, tier);
+                assert!(argv.ends_with(&["--tier".into(), tier.into()]));
+                let other = execution_argv("mquickjs", &engines["mquickjs"], input, bytecode, tier);
+                assert!(!other.iter().any(|v| v == "--tier"));
+            }
+        }
     }
 }

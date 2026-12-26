@@ -150,3 +150,7 @@ ADRs existentes:
   `negu build --target native` delegando al binario acompañante `negu-aot`,
   trabajo opcional `verify-aot` en CI, comparativa unificada `T1 @nbc` vs.
   AOT vs. motores de `ADR-0031` y cierre formal de Fase 6.
+- [ADR-0036](adr/0036-perfiles-aditivos.md) — perfiles aditivos y contexto de ejecución.
+- [ADR-0037](adr/0037-laboratorio-perfiles.md) — mediciones por perfil y nivel.
+- [ADR-0038](adr/0038-capacidades-nano.md) — validación de bytecode externo para Nano.
+- [ADR-0039](adr/0039-depuracion-full.md) — inspección síncrona desde el host.
