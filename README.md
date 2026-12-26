@@ -46,21 +46,21 @@ Core conserva T0/T1. Nano experimental ejecuta bytecode externo con despacho T0 
 Con `fixed-handles`, Nano permite limitar y preasignar las tablas de objetos y cadenas. El resto del heap sigue siendo dinámico.
 Full incorpora depuración síncrona opcional. Performance sigue en investigación.
 
-**Versión `0.1.0` — Fases 0 a 6 cerradas sin deudas pendientes** ([`ADR-0001`](docs/adr/0001-esqueleto-inicial.md)–[`ADR-0035`](docs/adr/0035-cierre-fase-6-aot-y-comparativa.md)).
+**Versión `0.1.0` — Infraestructura de Fases 0 a 6 completa** ([`ADR-0001`](docs/adr/0001-esqueleto-inicial.md)–[`ADR-0047`](docs/adr/0047-validacion-diferencial-qjs-ratchet-test262-y-conformidad.md)). La conformidad ECMAScript sigue en desarrollo activo (`42.3%` en los 17 dirs base y `39.2%` en los 31 dirs ampliados de Test262, `0` crashes), con paridad byte a byte verificada en CI contra `quickjs-ng v0.19.0` sobre [`tests/differential/corpus.js`](tests/differential/corpus.js) y ratchet de regresión sobre `432` pruebas de Test262.
 
 **Disponible hoy:**
 
 - **Pipeline completo:** `Lexer → Parser/AST → HIR → Codegen → .nbc v1.2 verificable zero-copy (Arc<[u8]>) → VM de acumulador T0/T1`.
-- **Lenguaje y biblioteca estándar:** ES5 + núcleo ES6+, `eval`/`new Function` (opcional vía `compiler`), clases con `#privados` y bloques `static {}`, accesores, `Symbol`, `Map`, `Set`, `WeakMap`/`WeakSet` (con *ephemerons* iterativos), `WeakRef`/`FinalizationRegistry`, `BigInt`, `ArrayBuffer`/`SharedArrayBuffer`/`Atomics` (sin `unsafe`), `DataView`/9 `TypedArray`, `Proxy`/`Reflect`, `RegExp` extendido acotado (`d`, `v`, grupos nombrados, lookbehind, `\p{...}`, índices), `Promise`, generadores síncronos y asíncronos, `async`/`await`, `for await..of` y módulos ES con *live bindings*.
+- **Lenguaje y biblioteca estándar (subconjunto parcial; ver Test262 abajo):** ES5 y subconjunto creciente de ES6+/ES2020 (`for (let)` por iteración, arrow `this` léxico, etiquetas, `arguments`/`...rest`, TDZ de bloque, expresiones nombradas, `?.`, asignación destructuring, tagged templates, `super` y herencia estática, clases con `#privados` y `static {}`, subclases de `Error` con `error.stack`, `eval`/`new Function` opcional vía `compiler`, accesores, `Symbol`, `Map`, `Set`, `WeakMap`/`WeakSet` con *ephemerons* iterativos, `WeakRef`/`FinalizationRegistry`, `BigInt`, `ArrayBuffer`/`SharedArrayBuffer`/`Atomics` sin `unsafe`, `DataView`/9 `TypedArray`, `Proxy`/`Reflect`, `RegExp` extendido acotado, `Date` `#![no_std]` en UTC-0 con reloj inyectado por el host, `Promise`, generadores síncronos y asíncronos con rechazo de reentrada, `async`/`await`, `for await..of` y módulos ES con *live bindings*).
+- **Seguridad embebible y ejecución adaptativa:** guarda de profundidad nativa `max_native_depth` (`ADR-0043`), VM T0 (oráculo de referencia) y T1 (ICs acotadas e inline con `proto_epoch`, `reload_frame` condicional y rutas rápidas `Int32`/arrays densos), `Compact64`, handles indexados, `ObjectKind` comprimido (`16 B`), ropes iterativos, GC mark-and-sweep preciso con OOM controlado, observabilidad estructurada (`GcCycleStats`, `HeapDiagnostics`, `Observer`, `--trace-gc`, `--profile-json`) y paquete aislado `fuzz/` + humo determinista `fuzz_smoke.rs`.
 - **Internacionalización opcional:** feature aditiva `intl` (`#![no_std]`, tablas mínimas integradas para `getCanonicalLocales`, `Locale`, `NumberFormat`, `Collator` y `PluralRules`, `+23 840 B` en `negu` `release-size` y `+26 176 B` en `libnegu.so`).
-- **Ejecución adaptativa, memoria y observabilidad:** VM T0 (oráculo de referencia) y T1 (ICs acotadas e inline con `proto_epoch`, `reload_frame` condicional y rutas rápidas `Int32`/arrays densos), `Compact64`, handles indexados, `ObjectKind` comprimido (`16 B`), ropes iterativos, GC mark-and-sweep preciso con OOM controlado, observabilidad estructurada (`GcCycleStats`, `HeapDiagnostics`, `Observer`, `--trace-gc`, `--profile-json`) y paquete aislado `fuzz/` + humo determinista `fuzz_smoke.rs`.
-- **Integración embebible:** ABI C estable `libnegu` v1.1.0 (retrocompatible con v1.0.0), SDKs oficiales C++17 header-only RAII, Python 3 `ctypes` y Go `cgo`, CLI `negu` (incl. `build --target native`) y empaquetado P0 (Linux, Windows MSVC y macOS).
-- **Compilación nativa AOT opcional (`backends/negu-aot/`):** backend por defecto **LLVM IR + `clang`** (`0` crates Rust en modo LLVM-only, `1.30 MiB`) y alternativa **`--backend cranelift`** (`cranelift-* =0.138.2`, compilación ~6× más rápida en bundles grandes), caché inline `GlobalIcSlot`, fallback interpretado transparente (`function*`, `async`, `finally`, `eval`) y paridad diferencial `T0 == Cranelift == LLVM` (`8/8` cargas + `7/7` casos borde). Hasta **8.96×** en `arithmetic-loop` y **8.81×** en `fibonacci` frente a `T1 @nbc` ([`ADR-0034`](docs/adr/0034-decision-backend-aot-cranelift-vs-llvm.md), [`ADR-0035`](docs/adr/0035-cierre-fase-6-aot-y-comparativa.md)).
+- **Integración embebible:** ABI C estable `libnegu` v1.1.0 (retrocompatible con v1.0.0), SDKs oficiales C++17 header-only RAII, Python 3 `ctypes` y Go `cgo`, CLI `negu` (`run` drena microtasks pendientes con `poll_jobs`, `build --target native`) y empaquetado P0 (Linux, Windows MSVC y macOS).
+- **Compilación nativa AOT opcional (`backends/negu-aot/`):** backend por defecto **LLVM IR + `clang`** (`0` crates Rust en modo LLVM-only, `1.30 MiB`) y alternativa **`--backend cranelift`** (`cranelift-* =0.138.2`), caché inline `GlobalIcSlot`, fallback interpretado transparente y paridad diferencial `T0 == Cranelift == LLVM` (`8/8` cargas + `7/7` casos borde + `corpus.js`). Hasta **8.96×** en `arithmetic-loop` y **8.81×** en `fibonacci` frente a `T1 @nbc` ([`ADR-0034`](docs/adr/0034-decision-backend-aot-cranelift-vs-llvm.md), [`ADR-0035`](docs/adr/0035-cierre-fase-6-aot-y-comparativa.md)).
 
 **Todavía no implementado** (alcance de Fase 7+, sin afirmar que exista):
 
 - **T2 Baseline JIT**, **GC generacional** y **T3 Optimizing JIT**.
-- `Intl` con CLDR completo y conformidad ECMAScript completa (ver desglose transparente en [Test262](#resultados-reproducibles)).
+- Zonas horarias locales/IANA en `Date` (actualmente opera en UTC-0), `Intl` con CLDR completo y conformidad ECMAScript completa (ver desglose transparente y brechas en [Test262](#resultados-reproducibles)).
 
 ---
 
@@ -226,16 +226,22 @@ Los directorios se ejecutan completos sin *cherry-picking*.
 | 17 dirs base — Fases 1–5 cerradas ([`ADR-0031`](docs/adr/0031-cierre-deudas-fases-1-5.md)) | **10 366** | 19 845 | 1 051 | **0** |
 | 30 dirs ampliados — `ADR-0025` | 7 480 | 20 025 | 10 081 | 0 |
 | 30 dirs ampliados — Fases 1–5 cerradas ([`ADR-0031`](docs/adr/0031-cierre-deudas-fases-1-5.md)) | **11 151** | 25 383 | 1 052 | **0** |
-| 17 dirs base tras corregir `String.prototype.split` | **10 390** | 19 821 | 1 051 | **0** |
-| 30 dirs ampliados tras la corrección | **11 175** | 25 359 | 1 052 | **0** |
+| 17 dirs base tras corregir `String.prototype.split` | 10 390 | 19 821 | 1 051 | 0 |
+| 30 dirs ampliados tras la corrección | 11 175 | 25 359 | 1 052 | 0 |
+| 17 dirs base — `ADR-0043`–`ADR-0047` ([`ADR-0047`](docs/adr/0047-validacion-diferencial-qjs-ratchet-test262-y-conformidad.md)) | **12 770** (`42.3%`) | 17 441 | 1 051 | **0** |
+| 31 dirs ampliados (incl. `built-ins/Date` `361/614`) — [`ADR-0047`](docs/adr/0047-validacion-diferencial-qjs-ratchet-test262-y-conformidad.md) | **14 578** (`39.2%`) | 22 570 | 1 052 | **0** |
 
-La mejora se concentra en `built-ins/String/prototype/split`, que pasa de 52 a
-76 aprobadas sobre 120. La separación literal usa unidades UTF-16, distingue
-el separador ausente y aplica el límite. Quedan 44 fallos en ese directorio.
-La corrección añade 976 bytes al ejemplo Nano en `release-size` respecto a
-`e7af83e` (622 072 a 623 048 bytes en el entorno indicado).
+El trabajo de CI `verify-differential-qjs` verifica paridad byte a byte (`44/44`
+líneas, diff `0 B`) entre `quickjs-ng v0.19.0` y `negu run` en
+[`tests/differential/corpus.js`](tests/differential/corpus.js), además del
+ratchet [`conformance/regression_passlist.txt`](conformance/regression_passlist.txt)
+(`432/432` aprobadas, `0` regresiones). Brechas aún abiertas antes de Fase 7:
+`TypedArray` (`61/1453`), `RegExp` (`400/1897`), `Error` (`27/93`), `Promise`
+(`188/736`), zonas horarias locales en `Date` (solo UTC-0), `.return()` en
+generadores y casos borde de `Proxy`/modo estricto.
 
 ```sh
+cargo run --release -p negu-test262 -- run --check-passlist conformance/regression_passlist.txt
 cargo run --release -p negu-test262 -- run --dirs-key dirs_split
 cargo run --release -p negu-test262 -- run
 cargo run --release -p negu-test262 -- run --expanded
@@ -292,14 +298,15 @@ cargo build --release -p negu-lab -p negu-cli
 Próximas prioridades para **Fase 7+**:
 
 - Diseñar y evaluar **T2 Baseline JIT**, **GC generacional** y **T3 Optimizing JIT** solo cuando la evidencia empírica justifique su coste frente al intérprete T1 y al backend AOT opcional.
-- Seguir elevando la conformidad ECMAScript en Test262 (`11 175` aprobadas en la suite ampliada de 30 directorios) y evaluar un adaptador externo opcional para `Intl` con CLDR completo.
+- Seguir elevando la conformidad ECMAScript en Test262 (`12 770` en 17 dirs base / `14 578` en 31 dirs ampliados; ver brechas en [`ADR-0047`](docs/adr/0047-validacion-diferencial-qjs-ratchet-test262-y-conformidad.md)) y evaluar un adaptador externo opcional para `Intl` con CLDR completo.
+- Reducir la brecha de velocidad de T1 frente a `quickjs-ng` (`~3.6×–12.4×` según carga en `20261226T034141Z`).
 
 ---
 
 ## Documentación y gobernanza
 
 - [`AGENTS.md`](AGENTS.md) — invariantes arquitectónicos, convenciones de código y disciplina obligatoria de ADRs.
-- [`docs/README.md`](docs/README.md) — índice completo de decisiones (`ADR-0001`–`ADR-0042`) y guías técnicas.
+- [`docs/README.md`](docs/README.md) — índice completo de decisiones (`ADR-0001`–`ADR-0047`) y guías técnicas.
 - `Negu Engine — Especificación Técnica de Arquitectura v4.0.pdf` — fuente de verdad normativa del proyecto.
 
 ---

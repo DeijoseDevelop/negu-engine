@@ -26,24 +26,28 @@ este archivo.
 
 ## 2. Estado actual (actualizar al cambiar)
 
-Versión 0.1.0 — Fases 0, 1, 2, 3, 4, 5 y 6 cerradas sin deudas pendientes
+Versión 0.1.0 — Fases 0, 1, 2, 3, 4, 5 y 6 con infraestructura completa;
+conformidad ECMAScript todavía en progreso (sin declarar conformidad completa):
 (laboratorio + `Compact64` + handles indexados + VM de acumulador T0/T1
 adaptativo con ICs acotadas e inline + heap/GC mark-and-sweep con *ephemerons*
 y `ObjectKind` comprimido a `16 B` + ropes iterativos + shapes con caché
-`proto_roots` + strings duales + builtins completos de capa 1 y capa 2 +
-`eval`/`new Function` + clases con `#privados` y `static {}` +
-`WeakRef`/`FinalizationRegistry` + `SharedArrayBuffer`/`Atomics` sin `unsafe`
-+ `BigInt` + `RegExp` extendido acotado + `Promise`/generadores/
-`async function*`/`for await..of`/`async`/`await`/módulos ES + feature
-aditiva `intl` + formato `.nbc` v1.2 verificable zero-copy compatible con
-v1.0/v1.1 + frontend ECMAScript + ABI C estable `libnegu`/`negu.h` v1.1.0
-retrocompatible + SDKs oficiales C++17, Python 3 y Go + CLI `negu benchmark`,
-`--trace-gc`, `--profile-json` y `build --target native` + observabilidad
-estructurada `Observer`/`HeapDiagnostics` + paquete aislado `fuzz/` + humo
-determinista + backend AOT opcional aislado `backends/negu-aot/` (LLVM IR +
-`clang` por defecto y `--backend cranelift` opt-in, con caché `GlobalIcSlot`,
-fallback interpretado transparente y paridad diferencial `8/8 + 7/7`) + jobs
-`verify-go-sdk`/`verify-miri`/`verify-aot` en CI + perfiles
+`proto_roots` + strings duales + builtins de capa 1 y capa 2 incl. `Date`
+`#![no_std]` en UTC-0 + `eval`/`new Function` + clases con `#privados`,
+`static {}`, `super` y herencia estática + `WeakRef`/`FinalizationRegistry` +
+`SharedArrayBuffer`/`Atomics` sin `unsafe` + `BigInt` + `RegExp` extendido
+acotado + `Promise`/generadores/`async function*`/`for await..of`/
+`async`/`await`/módulos ES + `?.`, destructuring assignment y tagged templates
++ seguridad de pila nativa `max_native_depth` y rechazo de reentrada en
+generadores + feature aditiva `intl` + formato `.nbc` v1.2 verificable
+zero-copy compatible con v1.0/v1.1 + frontend ECMAScript + ABI C estable
+`libnegu`/`negu.h` v1.1.0 retrocompatible + SDKs oficiales C++17, Python 3 y Go
++ CLI `negu` con drenado de `poll_jobs`, `benchmark`, `--trace-gc`,
+`--profile-json` y `build --target native` + observabilidad estructurada
+`Observer`/`HeapDiagnostics` + paquete aislado `fuzz/` + humo determinista +
+backend AOT opcional aislado `backends/negu-aot/` (LLVM IR + `clang` por defecto
+y `--backend cranelift` opt-in, con caché `GlobalIcSlot`, fallback interpretado
+transparente y paridad diferencial `8/8 + 7/7`) + jobs `verify-go-sdk`/
+`verify-miri`/`verify-aot`/`verify-differential-qjs` en CI + perfiles
 `release-size`/`release-fast` + empaquetado P0).
 
 Existe: pipeline end-to-end completo (`Lexer → Parser/AST → HIR → Codegen →
@@ -78,14 +82,17 @@ y verificador `.nbc`, incluyendo verificación sin `compiler` y target
 (`ADR-0002`..`ADR-0004`, `ADR-0026`, `ADR-0027`, `ADR-0031`) con 64/64 series
 y validación cruzada 8/8 en los 4 motores, corrida real `tc39/test262`
 (`3bdf15a6e251`, incl. `flags: [async]` y `flags: [module]`):
-`10390 passed / 19821 failed / 1051 skipped / 0 crashed` en los 17 directorios
-base y `11175 passed / 25359 failed / 1052 skipped / 0 crashed` en la suite
-ampliada de 30 directorios, cero dependencias externas en el workspace raíz,
-`unsafe` aislado exclusivamente en `crates/negu-ffi/src/abi.rs` (y en el
-workspace opcional aislado `backends/negu-aot/` únicamente en
-`crates/negu-aot-rt/src/abi.rs`), medición de RSS vía `rss-run` (incluyendo
-estudio multi-instancia en `ADR-0018` y comparativa AOT en `ADR-0034`), y
-decisiones `ADR-0001`..`ADR-0042`.
+`12770 passed / 17441 failed / 1051 skipped / 0 crashed` (`42.3%`) en los 17
+directorios base y `14578 passed / 22570 failed / 1052 skipped / 0 crashed`
+(`39.2%`, incl. `built-ins/Date` `361/614`) en la suite ampliada de 31
+directorios, más corpus diferencial byte a byte contra `quickjs-ng v0.19.0`
+(`tests/differential/corpus.js`, `44/44`) y passlist de regresión Test262
+(`conformance/regression_passlist.txt`, `432/432`), cero dependencias externas
+en el workspace raíz, `unsafe` aislado exclusivamente en
+`crates/negu-ffi/src/abi.rs` (y en el workspace opcional aislado
+`backends/negu-aot/` únicamente en `crates/negu-aot-rt/src/abi.rs`), medición
+de RSS vía `rss-run` (incluyendo estudio multi-instancia en `ADR-0018` y
+comparativa AOT en `ADR-0034`), y decisiones `ADR-0001`..`ADR-0047`.
 
 Consolidación en curso ([perfiles](docs/perfiles.md)). Core es el perfil
 predeterminado. Nano experimental utiliza T0 sin IC y omite las raíces de capa 2.

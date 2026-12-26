@@ -190,3 +190,30 @@ jobs:
           ./target/release/negu build benchmarks/workloads/fibonacci.js --target native -o /tmp/fib_aot
           test "$(/tmp/fib_aot)" = "317811"
           rm -f /tmp/fib_aot
+
+  verify-differential-qjs:
+    name: Diferencial vs QuickJS-ng y ratchet Test262
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.97.1
+
+      - name: Compilar QuickJS-ng v0.19.0
+        run: |
+          git clone --depth 1 --branch v0.19.0 https://github.com/quickjs-ng/quickjs.git /tmp/qjs
+          cmake -S /tmp/qjs -B /tmp/qjs/build -DCMAKE_BUILD_TYPE=Release
+          cmake --build /tmp/qjs/build --target qjs -j
+
+      - run: cargo build --release -p negu-cli -p negu-test262
+
+      - name: Paridad byte a byte contra QuickJS-ng
+        run: |
+          /tmp/qjs/build/qjs tests/differential/corpus.js > /tmp/out_qjs.txt
+          ./target/release/negu run tests/differential/corpus.js > /tmp/out_negu.txt
+          diff -u /tmp/out_qjs.txt /tmp/out_negu.txt
+
+      - name: Ratchet de regresiones Test262
+        run: |
+          ./target/release/negu-test262 setup
+          ./target/release/negu-test262 run --check-passlist conformance/regression_passlist.txt

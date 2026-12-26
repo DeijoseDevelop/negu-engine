@@ -346,6 +346,12 @@ fn cmd_setup() -> Result<(), String> {
     Ok(())
 }
 
+fn load_base_harness(vendor: &Path) -> String {
+    let sta = fs::read_to_string(vendor.join("harness/sta.js")).unwrap_or_default();
+    let assert_js = fs::read_to_string(vendor.join("harness/assert.js")).unwrap_or_default();
+    format!("{sta}\n{assert_js}\n")
+}
+
 fn load_toml_array(path: &Path, key: &str) -> Result<Vec<String>, String> {
     let text = fs::read_to_string(path).map_err(|e| format!("{path:?}: {e}"))?;
     let mut out = Vec::new();
@@ -386,7 +392,12 @@ fn load_toml_array(path: &Path, key: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-fn cmd_run(dirs_key: &str, filter: Option<&str>, json_out: Option<&str>) -> Result<(), String> {
+fn cmd_run(
+    dirs_key: &str,
+    filter: Option<&str>,
+    json_out: Option<&str>,
+    write_passlist: Option<&str>,
+) -> Result<(), String> {
     let vendor = PathBuf::from("conformance/vendor/test262");
     if !vendor.join("test").exists() {
         return Err(
@@ -409,6 +420,8 @@ fn cmd_run(dirs_key: &str, filter: Option<&str>, json_out: Option<&str>) -> Resu
 
     let mut by_dir: BTreeMap<String, Stats> = BTreeMap::new();
     let mut total = Stats::default();
+    let mut passed_rel: Vec<String> = Vec::new();
+    let test_root = vendor.join("test");
 
     for d in dirs {
         if let Some(f) = filter
@@ -459,6 +472,11 @@ fn cmd_run(dirs_key: &str, filter: Option<&str>, json_out: Option<&str>) -> Resu
                 Ok(true) => {
                     st.passed += 1;
                     total.passed += 1;
+                    if write_passlist.is_some()
+                        && let Ok(rel) = path.strip_prefix(&test_root)
+                    {
+                        passed_rel.push(rel.to_string_lossy().replace('\\', "/"));
+                    }
                 }
                 Ok(false) => {
                     st.failed += 1;
@@ -504,6 +522,96 @@ fn cmd_run(dirs_key: &str, filter: Option<&str>, json_out: Option<&str>) -> Resu
         fs::write(out_path, j).map_err(|e| e.to_string())?;
     }
 
+    if let Some(pl_path) = write_passlist {
+        passed_rel.sort();
+        if let Some(parent) = Path::new(pl_path).parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let mut content = String::new();
+        for p in &passed_rel {
+            content.push_str(p);
+            content.push('\n');
+        }
+        fs::write(pl_path, content).map_err(|e| e.to_string())?;
+        println!(
+            "Passlist escrita: {pl_path} ({} pruebas aprobadas)",
+            passed_rel.len()
+        );
+    }
+
+    Ok(())
+}
+
+fn cmd_check_passlist(passlist_path: &str) -> Result<(), String> {
+    let vendor = PathBuf::from("conformance/vendor/test262");
+    if !vendor.exists() {
+        return Err("test262 no encontrado; ejecuta `negu-test262 setup`".into());
+    }
+    let text = fs::read_to_string(passlist_path).map_err(|e| format!("{passlist_path}: {e}"))?;
+    let entries: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    if entries.is_empty() {
+        return Err(format!("passlist vacía: {passlist_path}"));
+    }
+    let base_harness = load_base_harness(&vendor);
+    let engine = Engine::builder()
+        .instruction_budget(200_000)
+        .heap_limit(8 * 1024 * 1024)
+        .stack_limit(128)
+        .build();
+    let mut passed = 0usize;
+    let mut regressions = Vec::new();
+    for rel in &entries {
+        let path = vendor.join("test").join(rel);
+        let Ok(src) = fs::read_to_string(&path) else {
+            regressions.push(format!("MISSING: {rel}"));
+            continue;
+        };
+        let fm = parse_frontmatter(&src);
+        let is_async = fm.flags.iter().any(|f| f == "async");
+        let is_module = fm.flags.iter().any(|f| f == "module");
+        let mut h = if fm.flags.iter().any(|f| f == "raw") {
+            String::new()
+        } else {
+            base_harness.clone()
+        };
+        for inc in &fm.includes {
+            if is_async && inc == "doneprintHandle.js" {
+                continue;
+            }
+            if let Ok(extra) = fs::read_to_string(vendor.join("harness").join(inc)) {
+                h.push_str(&extra);
+                h.push('\n');
+            }
+        }
+        let strict = fm.flags.iter().any(|f| f == "onlyStrict");
+        match run_single_test(
+            &engine, &vendor, &path, &src, &h, strict, is_async, is_module, &fm,
+        ) {
+            Ok(true) => passed += 1,
+            Ok(false) => regressions.push(format!("FAIL: {rel}")),
+            Err(()) => regressions.push(format!("CRASH: {rel}")),
+        }
+    }
+    println!(
+        "Passlist {passlist_path}: {passed}/{} aprobadas, {} regresiones",
+        entries.len(),
+        regressions.len()
+    );
+    if !regressions.is_empty() {
+        for r in regressions.iter().take(40) {
+            eprintln!("  {r}");
+        }
+        return Err(format!(
+            "regresión detectada en {} pruebas de la passlist",
+            regressions.len()
+        ));
+    }
     Ok(())
 }
 
@@ -522,6 +630,8 @@ fn main() -> ExitCode {
         let mut dirs_key = "dirs";
         let mut filter: Option<&str> = None;
         let mut json_out: Option<&str> = None;
+        let mut write_passlist: Option<&str> = None;
+        let mut check_passlist: Option<&str> = None;
         let mut i = 1;
         let mut parse_err = None;
         while i < args.len() {
@@ -560,6 +670,26 @@ fn main() -> ExitCode {
                         break;
                     }
                 },
+                "--write-passlist" => match args.get(i + 1) {
+                    Some(o) => {
+                        write_passlist = Some(o.as_str());
+                        i += 2;
+                    }
+                    None => {
+                        parse_err = Some("falta valor para --write-passlist".to_string());
+                        break;
+                    }
+                },
+                "--check-passlist" => match args.get(i + 1) {
+                    Some(o) => {
+                        check_passlist = Some(o.as_str());
+                        i += 2;
+                    }
+                    None => {
+                        parse_err = Some("falta valor para --check-passlist".to_string());
+                        break;
+                    }
+                },
                 other => {
                     parse_err = Some(format!("opción desconocida: {other}"));
                     break;
@@ -568,12 +698,14 @@ fn main() -> ExitCode {
         }
         if let Some(e) = parse_err {
             Err(e)
+        } else if let Some(pl) = check_passlist {
+            cmd_check_passlist(pl)
         } else {
-            cmd_run(dirs_key, filter, json_out)
+            cmd_run(dirs_key, filter, json_out, write_passlist)
         }
     } else {
         Err(
-            "uso: negu-test262 <setup|run [--expanded] [--dirs-key <clave>] [--filter <dir>] [--json <out.json>]>"
+            "uso: negu-test262 <setup|run [--expanded] [--dirs-key <clave>] [--filter <dir>] [--json <out.json>] [--write-passlist <file>] [--check-passlist <file>]>"
                 .into(),
         )
     };
@@ -597,9 +729,10 @@ mod tests {
         let expanded = load_toml_array(path, "dirs_expanded").unwrap();
         let unsupported = load_toml_array(path, "unsupported_features").unwrap();
         assert_eq!(dirs.len(), 17);
-        assert_eq!(expanded.len(), 30);
+        assert_eq!(expanded.len(), 31);
         assert!(dirs.iter().any(|d| d == "built-ins/Array"));
         assert!(expanded.iter().any(|d| d == "built-ins/Promise"));
+        assert!(expanded.iter().any(|d| d == "built-ins/Date"));
         assert!(!unsupported.iter().any(|f| f == "BigInt"));
         assert!(!unsupported.iter().any(|f| f == "Promise"));
         assert!(!unsupported.iter().any(|f| f == "WeakRef"));

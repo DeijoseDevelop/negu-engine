@@ -58,6 +58,7 @@ dirs_expanded = [
     "built-ins/Reflect",
     "built-ins/RegExp",
     "built-ins/Promise",
+    "built-ins/Date",
 ]
 
 # Características explícitamente fuera de alcance o detrás de feature opcional
