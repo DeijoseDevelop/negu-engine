@@ -4170,14 +4170,29 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 let a_idx = read_u32w(self.ctx, pc)? as usize;
                 let atom = self.ctx.modules[s.mod_id as usize].atom_map[a_idx];
                 if let Some(obj) = self.acc.as_object() {
+                    let is_strict = self.is_strict_fn(s.mod_id, self.frames[s.top].fn_idx);
+                    let saved = (self.frames.len(), *pc);
                     self.frames[s.top].pc = *pc;
                     let deleted = if self.is_proxy(obj) {
                         reload_frame = true;
-                        self.proxy_delete(obj, atom, s.stop_depth)?
+                        match self.proxy_delete(obj, atom, s.stop_depth) {
+                            Ok(b) => b,
+                            Err(e) => {
+                                let _ = self.handle_callback_err(Err(e), s.stop_depth)?;
+                                return Ok(ColdOutcome::Reload);
+                            }
+                        }
                     } else {
                         self.ctx.heap.delete_property(obj, atom)?
                     };
-                    if !deleted && self.is_strict_fn(s.mod_id, self.frames[s.top].fn_idx) {
+                    if (
+                        self.frames.len(),
+                        self.frames.last().map(|f| f.pc).unwrap_or(0),
+                    ) != saved
+                    {
+                        return Ok(ColdOutcome::Reload);
+                    }
+                    if !deleted && is_strict {
                         self.throw_new_error(
                             JsErrorKind::TypeError,
                             "Cannot delete non-configurable property",
@@ -4198,9 +4213,23 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 let is_strict = self.is_strict_fn(s.mod_id, self.frames[s.top].fn_idx);
                 if self.is_proxy(obj) {
                     let atom = self.key_to_atom(key);
+                    let saved = (self.frames.len(), *pc);
                     self.frames[s.top].pc = *pc;
-                    let deleted = self.proxy_delete(obj, atom, s.stop_depth)?;
+                    let deleted = match self.proxy_delete(obj, atom, s.stop_depth) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            let _ = self.handle_callback_err(Err(e), s.stop_depth)?;
+                            return Ok(ColdOutcome::Reload);
+                        }
+                    };
                     reload_frame = true;
+                    if (
+                        self.frames.len(),
+                        self.frames.last().map(|f| f.pc).unwrap_or(0),
+                    ) != saved
+                    {
+                        return Ok(ColdOutcome::Reload);
+                    }
                     if !deleted && is_strict {
                         self.throw_new_error(
                             JsErrorKind::TypeError,

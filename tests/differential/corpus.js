@@ -276,5 +276,114 @@ var dInv = new Date("not-a-date");
 emit("date_iso", d0.toISOString() + "|" + dIso.getUTCFullYear() + "-" + dIso.getUTCMonth() + "-" + dIso.getUTCDate() + "|" + dUtc.toISOString() + "|" + dMut.toISOString());
 emit("date_inv", isNaN(dInv.getTime()) + "|" + dInv.toString() + "|" + String(dInv.toJSON()));
 
-// 15. Promesas (microtasks drenadas antes de salir)
+// 15. ToPrimitive / valueOf / Number('0x1F') / 0b / 0o (ADR-0049)
+var tpObj = { valueOf() { return 10; }, toString() { return "99"; } };
+var tpExotic = {
+    [Symbol.toPrimitive](hint) {
+        if (hint === "number") return 21;
+        if (hint === "string") return "S";
+        return 5;
+    },
+};
+var tpNum = new Number(3);
+tpNum.valueOf = () => 40;
+emit("date_sub", new Date(1000) - new Date(0));
+emit("top_prim", [
+    tpObj - 3,
+    tpObj * 2,
+    tpObj < 20,
+    tpObj == 10,
+    +tpObj,
+    ~tpObj,
+    Number(tpObj),
+    tpExotic + 1,
+    tpExotic * 2,
+    String(tpExotic),
+    tpNum + 2,
+].join(","));
+emit("num_parse", [
+    Number("0x1F"),
+    Number("0b101"),
+    Number("0o77"),
+    +" 0x10 ",
+    Number(""),
+    isNaN(Number("0x")),
+    isNaN(Number("inf")),
+    isNaN(Number("1_0")),
+].join(","));
+
+// 16. Iterables en arguments, spread, Array.{values,keys,entries,flatMap}
+function argsIter() {
+    let s = 0;
+    for (const x of arguments) s += x;
+    return s + ":" + [...arguments].join(",");
+}
+emit("args_iter", argsIter(2, 4, 6));
+emit("arr_iters", [
+    [...[10, 20].values()].join(","),
+    [...[10, 20].keys()].join(","),
+    [...[10, 20].entries()].map(p => p[0] + "=" + p[1]).join(","),
+    [1, 2, 3].flatMap(x => [x, x * 10]).join(","),
+    [...new Set([4, 5, 4])].join(","),
+].join("|"));
+
+// 17. JSON.stringify con getters y JSON.parse con reviver
+var jGetter = { get a() { return 42; }, b: 7 };
+var jRev = JSON.parse('{"a":1,"b":2,"drop":3}', (k, v) => k === "drop" ? undefined : (typeof v === "number" ? v * 2 : v));
+emit("json_getter_rev", JSON.stringify(jGetter) + "|" + jRev.a + ":" + jRev.b + ":" + ("drop" in jRev));
+
+// 18. Campos de clase con arrows capturando this
+class FieldNoCtor {
+    x = 42;
+    h = () => this.x;
+}
+class FieldWithCtor {
+    y = 10;
+    g = () => this.y;
+    constructor(v) { this.y = v; }
+}
+class FieldBase {
+    constructor(v) { this.b = v; }
+}
+class FieldSub extends FieldBase {
+    s = () => this.b * 2;
+}
+emit("class_field_this", [new FieldNoCtor().h(), new FieldWithCtor(9).g(), new FieldSub(7).s()].join(","));
+
+// 19. Metadatos de constructores, EvalError/URIError y modo estricto (ADR-0050)
+var eEval = new EvalError("e");
+var eUri = new URIError("u");
+var decodeErr = "";
+try { decodeURI("%"); } catch (e) { decodeErr = e.name; }
+emit("ctor_meta", [
+    TypeError.name + ":" + TypeError.length,
+    Object.name + ":" + Object.length,
+    Date.name + ":" + Date.length,
+    EvalError.name + ":" + (eEval instanceof Error),
+    URIError.name + ":" + (eUri instanceof Error),
+    Object.getPrototypeOf(TypeError) === Error,
+    decodeErr,
+].join("|"));
+
+function strictThisCheck() { "use strict"; return this === undefined; }
+var stUndef = "", stFreeze = "", stDel = "", stSyntax = "";
+try { (function() { "use strict"; undeclaredDiffXYZ = 1; })(); } catch (e) { stUndef = e.name; }
+try { (function() { "use strict"; const o = Object.freeze({ a: 1 }); o.a = 2; })(); } catch (e) { stFreeze = e.name; }
+try { (function() { "use strict"; const o = {}; Object.defineProperty(o, "k", { value: 1, configurable: false }); delete o.k; })(); } catch (e) { stDel = e.name; }
+try { eval("'use strict'; var z = 1; delete z;"); } catch (e) { stSyntax = e.name; }
+emit("strict_mode", [strictThisCheck(), stUndef, stFreeze, stDel, stSyntax].join(","));
+
+// 20. Seguridad embebible (ADR-0048): RangeError atrapable, bind encadenado, 1+1+..., flat cíclico
+var recCaught = "";
+function recBoom() { return recBoom(); }
+try { recBoom(); } catch (e) { recCaught = e.name; }
+var bFn = function(v) { return v; };
+for (var bi = 0; bi < 1000; bi++) { bFn = bFn.bind(null); }
+var cycFlat = "";
+var cycArr = [1];
+cycArr.push(cycArr);
+try { cycArr.flat(Infinity); } catch (e) { cycFlat = e.name; }
+emit("safety_range", recCaught + ":" + bFn(42) + ":" + eval(new Array(2000).fill("1").join("+")) + ":" + cycFlat);
+
+// 21. Promesas (microtasks drenadas antes de salir)
 Promise.resolve(123).then(v => emit("promise_micro", v));

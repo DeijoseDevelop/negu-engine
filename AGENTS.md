@@ -82,17 +82,28 @@ y verificador `.nbc`, incluyendo verificación sin `compiler` y target
 (`ADR-0002`..`ADR-0004`, `ADR-0026`, `ADR-0027`, `ADR-0031`) con 64/64 series
 y validación cruzada 8/8 en los 4 motores, corrida real `tc39/test262`
 (`3bdf15a6e251`, incl. `flags: [async]` y `flags: [module]`):
-`12770 passed / 17441 failed / 1051 skipped / 0 crashed` (`42.3%`) en los 17
-directorios base y `14578 passed / 22570 failed / 1052 skipped / 0 crashed`
-(`39.2%`, incl. `built-ins/Date` `361/614`) en la suite ampliada de 31
-directorios, más corpus diferencial byte a byte contra `quickjs-ng v0.19.0`
-(`tests/differential/corpus.js`, `44/44`) y passlist de regresión Test262
-(`conformance/regression_passlist.txt`, `432/432`), cero dependencias externas
-en el workspace raíz, `unsafe` aislado exclusivamente en
-`crates/negu-ffi/src/abi.rs` (y en el workspace opcional aislado
-`backends/negu-aot/` únicamente en `crates/negu-aot-rt/src/abi.rs`), medición
-de RSS vía `rss-run` (incluyendo estudio multi-instancia en `ADR-0018` y
-comparativa AOT en `ADR-0034`), y decisiones `ADR-0001`..`ADR-0047`.
+`13755 passed / 16456 failed / 1051 skipped / 0 crashed` (`45.5%`) en los 17
+directorios base y `15615 passed / 21533 failed / 1052 skipped / 0 crashed`
+(`42.0%`, incl. `built-ins/Date` `367/614`, `built-ins/Proxy` `99/310`) en la
+suite ampliada de 31 directorios, más corpus diferencial byte a byte de 3 vías
+(`quickjs-ng v0.19.0 == negu run == negu build --target native`,
+`tests/differential/corpus.js`, `54` casos, diff `0 B`), passlist completa de
+regresión Test262 (`conformance/regression_passlist.txt`, `15615/15615`,
+`10.86 s`), shapes diccionario *in-place* (8 000 `var` globales en `0.03 s`),
+blindaje iterativo de `join`/`flat`/`.bind()`/AST/`hir`/`codegen` con
+`RangeError` atrapable en VM/Proxy/async*/AOT, `ToPrimitive` completo
+(`Date[Symbol.toPrimitive]`), `parse_js_string_number` (`0x`/`0b`/`0o`),
+iterables en `arguments`/spread/`Array.prototype.{values,keys,entries,flatMap}`,
+getters/`Proxy` en JSON + `reviver`, `this` en campos de clase, metadatos
+`.name`/`.length` en constructores nativos (`EvalError`/`URIError`,
+`Function.prototype.toString`) y cumplimiento de `'use strict'` en
+VM/compilador/AOT, cero dependencias externas en el workspace raíz, `unsafe`
+aislado exclusivamente en `crates/negu-ffi/src/abi.rs` (y en el workspace
+opcional aislado `backends/negu-aot/` únicamente en
+`crates/negu-aot-rt/src/abi.rs`), medición de RSS vía `rss-run` (incluyendo
+estudio multi-instancia en `ADR-0018`, comparativa AOT en `ADR-0034` y
+re-medición `20261226T142608Z` en `ADR-0051`), y decisiones
+`ADR-0001`..`ADR-0051`.
 
 Consolidación en curso ([perfiles](docs/perfiles.md)). Core es el perfil
 predeterminado. Nano experimental utiliza T0 sin IC y omite las raíces de capa 2.

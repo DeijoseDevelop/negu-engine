@@ -583,8 +583,25 @@ pub unsafe extern "C" fn negu_aot_rt_frame_enter(
     // su ejecución y se desenlazan con `negu_aot_rt_frame_leave`.
     unsafe {
         if (*state).header.depth >= (*state).header.max_depth {
-            (*state).last_err = Some(VmError::StackOverflow);
-            return AOT_MOTOR_ERR;
+            let mod_id = (*state).mod_id;
+            let cl = closure_bits;
+            let th = this_bits;
+            let mut b = (*state).header.budget;
+            let cl_opt = Value::from_raw_bits_checked(cl).and_then(Value::as_object);
+            let th_val = Value::from_raw_bits_checked(th).unwrap_or(Value::UNDEFINED);
+            let o = aot::throw_new_error(
+                ctx_mut(state),
+                mod_id,
+                fn_idx,
+                0,
+                cl_opt,
+                th_val,
+                JsErrorKind::RangeError,
+                "Maximum call stack size exceeded",
+                &mut b,
+            );
+            (*state).header.budget = b;
+            return store_outcome(state, core::ptr::null_mut(), o);
         }
         let prev = (*state).header.top_frame.get();
         (*frame) = AotFrame {

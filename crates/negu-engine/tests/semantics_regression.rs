@@ -761,4 +761,16 @@ fn strict_mode_enforces_runtime_and_compile_time_rules() {
             "esperaba SyntaxError para: {bad}"
         );
     }
+
+    // Regression: throwing inside Proxy deleteProperty trap in strict mode must unwind cleanly.
+    let p_err = eval_str(
+        r#"
+        "use strict";
+        let out = "";
+        const p = new Proxy({}, { deleteProperty() { throw new RangeError("trap"); } });
+        try { delete p.a; } catch (e) { out = e.name; }
+        out;
+        "#,
+    );
+    assert_eq!(p_err, "RangeError");
 }
