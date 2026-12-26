@@ -3,7 +3,7 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
-use negu_gc::{ArrayStorage, GcError, Heap, ObjectKind, TraceRoots};
+use negu_gc::{ArrayStorage, CombinedRoots, GcError, Heap, ObjectKind, TraceRoots};
 use negu_runtime::{JsErrorKind, ObjectHandle, Value};
 
 use crate::{BuiltinError, Intrinsics};
@@ -39,11 +39,25 @@ pub fn slice(
     let len = heap.array_len(arr)?;
     let s = start.min(len);
     let e = end.min(len);
-    let out = heap.alloc_array(Some(intrinsics.array_proto), roots)?;
+    let out = heap.alloc_array(
+        Some(intrinsics.array_proto),
+        &CombinedRoots {
+            outer: roots,
+            local: &[Value::from_object(arr)],
+        },
+    )?;
     if s < e {
         for i in s..e {
             let v = heap.array_get(arr, i)?;
-            heap.array_push(out, v, roots)?;
+            let pinned = [Value::from_object(arr), Value::from_object(out), v];
+            heap.array_push(
+                out,
+                v,
+                &CombinedRoots {
+                    outer: roots,
+                    local: &pinned,
+                },
+            )?;
         }
     }
     Ok(out)

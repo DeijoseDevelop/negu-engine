@@ -1,6 +1,6 @@
 //! Constructores base de `Error` (`ADR-0010`).
 
-use negu_gc::{Heap, TraceRoots};
+use negu_gc::{CombinedRoots, Heap, TraceRoots};
 use negu_runtime::{AtomTable, JsErrorKind, ObjectHandle, PropertyAttrs, Value, atom::well_known};
 
 use crate::{BuiltinError, Intrinsics};
@@ -29,21 +29,46 @@ pub fn create(
         JsErrorKind::Error => intrinsics.error_proto,
     };
     let msg_handle = heap.alloc_str(message, roots)?;
-    let obj = heap.alloc_error(Some(proto), kind, msg_handle, roots)?;
-    let name_handle = heap.alloc_str(kind.as_str(), roots)?;
+    let pinned1 = [Value::from_string(msg_handle)];
+    let obj = heap.alloc_error(
+        Some(proto),
+        kind,
+        msg_handle,
+        &CombinedRoots {
+            outer: roots,
+            local: &pinned1,
+        },
+    )?;
+    let pinned2 = [Value::from_string(msg_handle), Value::from_object(obj)];
+    let name_handle = heap.alloc_str(
+        kind.as_str(),
+        &CombinedRoots {
+            outer: roots,
+            local: &pinned2,
+        },
+    )?;
+    let pinned3 = [
+        Value::from_string(msg_handle),
+        Value::from_object(obj),
+        Value::from_string(name_handle),
+    ];
+    let r3 = CombinedRoots {
+        outer: roots,
+        local: &pinned3,
+    };
     heap.set_property_attrs(
         obj,
         well_known::NAME,
         Value::from_string(name_handle),
         PropertyAttrs::NON_ENUM,
-        roots,
+        &r3,
     )?;
     heap.set_property_attrs(
         obj,
         well_known::MESSAGE,
         Value::from_string(msg_handle),
         PropertyAttrs::NON_ENUM,
-        roots,
+        &r3,
     )?;
     let _ = atoms;
     Ok(obj)

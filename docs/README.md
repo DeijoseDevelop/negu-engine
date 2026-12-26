@@ -171,3 +171,4 @@ ADRs existentes:
 - [ADR-0054](adr/0054-consolidacion-y-formalizacion-de-perfiles.md) — contratos de perfiles, presupuestos de Nano, mapas externos y locales en Full.
 - [ADR-0055](adr/0055-optimizacion-bucle-caliente-t1-e-ics-inline.md) — bucle T1, invalidación de IC y medición de diez cargas.
 - [ADR-0056](adr/0056-conformidad-fase5-object-error-typedarray-y-cobertura-por-perfil.md) — descriptores, errores, secuencias y cobertura Test262 por perfil.
+- [ADR-0057](adr/0057-blindaje-raices-gc-y-auditoria-gc-zeal.md) — blindaje integral de raíces GC (`CombinedRoots`, `AllocRoots`, `ContextRoots`/`VmRoots` completos) y auditoría determinista `gc_zeal` con cuarentena anti-ABA.

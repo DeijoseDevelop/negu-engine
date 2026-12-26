@@ -54,6 +54,7 @@ macro_rules! ctx_roots {
             intrinsics: &$ctx.intrinsics,
             extra: &$ctx.roots,
             jobs: &$ctx.jobs,
+            modern: $ctx.modern.as_deref(),
             aot_roots: $ctx.aot_root_tracer.as_deref(),
         }
     };
@@ -1235,6 +1236,7 @@ pub fn make_closure(
             let roots = ctx_roots!(ctx);
             ctx.heap.alloc_string(name_js, &roots)?
         };
+        ctx.roots.push(Value::from_string(name_sh));
         let cfg = negu_runtime::PropertyAttrs(negu_runtime::PropertyAttrs::CONFIGURABLE);
         {
             let roots = ctx_roots!(ctx);
@@ -1261,6 +1263,7 @@ pub fn make_closure(
             let roots = ctx_roots!(ctx);
             ctx.heap.alloc_ordinary(op, &roots)?
         };
+        ctx.roots.push(Value::from_object(proto_obj));
         {
             let roots = ctx_roots!(ctx);
             ctx.heap.set_property(

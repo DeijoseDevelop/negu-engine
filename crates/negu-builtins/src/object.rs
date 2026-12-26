@@ -3,7 +3,7 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
-use negu_gc::{Heap, TraceRoots};
+use negu_gc::{CombinedRoots, Heap, TraceRoots};
 use negu_runtime::{AtomId, AtomTable, JsErrorKind, ObjectHandle, PropertyAttrs, Value};
 
 use crate::{BuiltinError, Intrinsics};
@@ -43,8 +43,23 @@ pub fn keys(
             JsErrorKind::TypeError,
             "átomo inválido",
         ))?;
-        let sh = heap.alloc_string(s, roots)?;
-        heap.array_push(arr, Value::from_string(sh), roots)?;
+        let p1 = [Value::from_object(arr)];
+        let sh = heap.alloc_string(
+            s,
+            &CombinedRoots {
+                outer: roots,
+                local: &p1,
+            },
+        )?;
+        let p2 = [Value::from_object(arr), Value::from_string(sh)];
+        heap.array_push(
+            arr,
+            Value::from_string(sh),
+            &CombinedRoots {
+                outer: roots,
+                local: &p2,
+            },
+        )?;
     }
     Ok(arr)
 }
@@ -57,15 +72,35 @@ pub fn values(
     roots: &dyn TraceRoots,
 ) -> Result<ObjectHandle, BuiltinError> {
     let key_atoms = heap.own_enumerable_keys(obj, atoms)?;
-    let arr = heap.alloc_array(Some(intrinsics.array_proto), roots)?;
+    let mut vals = Vec::new();
     for atom in key_atoms {
         if atoms.is_symbol_atom(atom) || atoms.is_private_atom(atom) {
             continue;
         }
-        let val = heap
-            .get_own_property(obj, atom)?
-            .unwrap_or(Value::UNDEFINED);
-        heap.array_push(arr, val, roots)?;
+        vals.push(
+            heap.get_own_property(obj, atom)?
+                .unwrap_or(Value::UNDEFINED),
+        );
+    }
+    let arr = heap.alloc_array(
+        Some(intrinsics.array_proto),
+        &CombinedRoots {
+            outer: roots,
+            local: &vals,
+        },
+    )?;
+    let mut pinned = Vec::with_capacity(vals.len() + 1);
+    pinned.push(Value::from_object(arr));
+    pinned.extend_from_slice(&vals);
+    for val in vals {
+        heap.array_push(
+            arr,
+            val,
+            &CombinedRoots {
+                outer: roots,
+                local: &pinned,
+            },
+        )?;
     }
     Ok(arr)
 }
@@ -87,8 +122,22 @@ pub fn assign(
                 .map(|v| (atom, v))
         })
         .collect();
+    let mut pinned = Vec::with_capacity(pairs.len() + 2);
+    pinned.push(Value::from_object(target));
+    pinned.push(Value::from_object(source));
+    for &(_, val) in &pairs {
+        pinned.push(val);
+    }
     for (atom, val) in pairs {
-        heap.set_property(target, atom, val, roots)?;
+        heap.set_property(
+            target,
+            atom,
+            val,
+            &CombinedRoots {
+                outer: roots,
+                local: &pinned,
+            },
+        )?;
     }
     Ok(target)
 }

@@ -475,6 +475,7 @@ impl VmContext {
             intrinsics: &self.intrinsics,
             extra: &self.roots,
             jobs: &self.jobs,
+            modern: self.modern.as_deref(),
             #[cfg(feature = "aot-hooks")]
             aot_roots: self.aot_root_tracer.as_deref(),
         };
@@ -514,6 +515,7 @@ impl VmContext {
                 intrinsics: &self.intrinsics,
                 extra: &self.roots,
                 jobs: &self.jobs,
+                modern: self.modern.as_deref(),
                 #[cfg(feature = "aot-hooks")]
                 aot_roots: self.aot_root_tracer.as_deref(),
             };
@@ -535,6 +537,7 @@ impl VmContext {
             intrinsics: &self.intrinsics,
             extra: &self.roots,
             jobs: &self.jobs,
+            modern: self.modern.as_deref(),
             #[cfg(feature = "aot-hooks")]
             aot_roots: self.aot_root_tracer.as_deref(),
         };
@@ -591,6 +594,7 @@ impl VmContext {
                 intrinsics: &self.intrinsics,
                 extra: &self.roots,
                 jobs: &self.jobs,
+                modern: self.modern.as_deref(),
                 #[cfg(feature = "aot-hooks")]
                 aot_roots: self.aot_root_tracer.as_deref(),
             };
@@ -656,21 +660,45 @@ impl VmContext {
         let id = u16::try_from(self.host_fns.len()).map_err(|_| VmError::OutOfMemory)?;
         self.host_fns.push(callback);
         let atom = self.atoms.intern_str(name);
-        let func = self.heap.alloc_function(
-            Some(self.intrinsics.function_proto),
-            atom,
-            arity,
-            FunctionTarget::Host(HostFnId(id)),
-            Vec::new(),
-            &self.intrinsics,
-        )?;
-        self.heap.set_property_attrs(
-            self.intrinsics.global_obj,
-            atom,
-            Value::from_object(func),
-            PropertyAttrs::DATA_DEFAULT,
-            &self.intrinsics,
-        )?;
+        let func = {
+            let roots = ContextRoots {
+                intrinsics: &self.intrinsics,
+                extra: &self.roots,
+                jobs: &self.jobs,
+                modern: self.modern.as_deref(),
+                #[cfg(feature = "aot-hooks")]
+                aot_roots: self.aot_root_tracer.as_deref(),
+            };
+            self.heap.alloc_function(
+                Some(self.intrinsics.function_proto),
+                atom,
+                arity,
+                FunctionTarget::Host(HostFnId(id)),
+                Vec::new(),
+                &roots,
+            )?
+        };
+        let scope = self.roots.open_scope();
+        self.roots.push(Value::from_object(func));
+        let res = {
+            let roots = ContextRoots {
+                intrinsics: &self.intrinsics,
+                extra: &self.roots,
+                jobs: &self.jobs,
+                modern: self.modern.as_deref(),
+                #[cfg(feature = "aot-hooks")]
+                aot_roots: self.aot_root_tracer.as_deref(),
+            };
+            self.heap.set_property_attrs(
+                self.intrinsics.global_obj,
+                atom,
+                Value::from_object(func),
+                PropertyAttrs::DATA_DEFAULT,
+                &roots,
+            )
+        };
+        self.roots.close_scope(scope);
+        res?;
         Ok(())
     }
 

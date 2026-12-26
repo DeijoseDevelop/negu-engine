@@ -326,12 +326,15 @@ macro_rules! vm_roots {
             intrinsics: &$s.ctx.intrinsics,
             extra: &$s.ctx.roots,
             jobs: &$s.ctx.jobs,
+            modern: $s.ctx.modern.as_deref(),
             #[cfg(feature = "aot-hooks")]
             aot_roots: $s.ctx.aot_root_tracer.as_deref(),
             regs: &$s.regs,
             frames: &$s.frames,
             acc: $s.acc,
             temp: $s.temp,
+            last_thrown: $s.last_thrown,
+            active_joins: &$s.active_joins,
             iter_stack: &$s.iter_stack,
         }
     };
@@ -360,6 +363,12 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
         let scope = self.ctx.roots.open_scope();
         self.ctx.roots.push(self.acc);
         self.ctx.roots.push(self.temp);
+        if let Some(v) = self.last_thrown {
+            self.ctx.roots.push(v);
+        }
+        for &h in &self.active_joins {
+            self.ctx.roots.push(Value::from_object(h));
+        }
         self.ctx.roots.push(this_val);
         for &arg in args {
             self.ctx.roots.push(arg);
@@ -534,19 +543,23 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 .map(|m| m.uri_error_proto)
                 .unwrap_or(self.ctx.intrinsics.error_proto),
         };
-        let msg_h = { self.ctx.heap.alloc_str(message, &vm_roots!(self))? };
-        let err_h = {
-            self.ctx
+        let scope = self.ctx.roots.open_scope();
+        let err_res = (|| -> Result<Value, VmError> {
+            let msg_h = self.ctx.heap.alloc_str(message, &vm_roots!(self))?;
+            self.ctx.roots.push(Value::from_string(msg_h));
+            let err_h = self
+                .ctx
                 .heap
-                .alloc_error(Some(proto), kind, msg_h, &vm_roots!(self))?
-        };
-        let a_msg = self.ctx.atoms.intern_str("message");
-        let a_name = self.ctx.atoms.intern_str("name");
-        let a_stack = self.ctx.atoms.intern_str("stack");
-        let name_h = { self.ctx.heap.alloc_str(kind.as_str(), &vm_roots!(self))? };
-        let stack_text = self.format_error_stack(kind.as_str(), message);
-        let stack_h = { self.ctx.heap.alloc_str(&stack_text, &vm_roots!(self))? };
-        {
+                .alloc_error(Some(proto), kind, msg_h, &vm_roots!(self))?;
+            self.ctx.roots.push(Value::from_object(err_h));
+            let a_msg = self.ctx.atoms.intern_str("message");
+            let a_name = self.ctx.atoms.intern_str("name");
+            let a_stack = self.ctx.atoms.intern_str("stack");
+            let name_h = self.ctx.heap.alloc_str(kind.as_str(), &vm_roots!(self))?;
+            self.ctx.roots.push(Value::from_string(name_h));
+            let stack_text = self.format_error_stack(kind.as_str(), message);
+            let stack_h = self.ctx.heap.alloc_str(&stack_text, &vm_roots!(self))?;
+            self.ctx.roots.push(Value::from_string(stack_h));
             self.ctx.heap.set_property_attrs(
                 err_h,
                 a_msg,
@@ -568,8 +581,11 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 negu_runtime::PropertyAttrs::NON_ENUM,
                 &vm_roots!(self),
             )?;
-        }
-        self.unwind(Value::from_object(err_h), stop_depth)
+            Ok(Value::from_object(err_h))
+        })();
+        self.ctx.roots.close_scope(scope);
+        let err_val = err_res?;
+        self.unwind(err_val, stop_depth)
     }
 
     fn format_error_stack(&self, name: &str, message: &str) -> String {
@@ -1418,103 +1434,109 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
         if saved != (self.frames.len(), self.frames.last().map(|f| f.pc)) {
             return Ok(Value::UNDEFINED);
         }
-        let mh = self.ctx.heap.alloc_str(&msg, &vm_roots!(self))?;
-        self.ctx.roots.push(Value::from_string(mh));
-        let obj = if let Some(th) = recv.as_object()
-            && th != self.ctx.intrinsics.global_obj
-            && self
-                .ctx
-                .heap
-                .instance_of(th, self.ctx.intrinsics.error_proto)?
-        {
-            th
-        } else {
-            let intr = &self.ctx.intrinsics;
-            let proto = if aggregate {
-                intr.modern()?.aggregate_error_proto
+        let scope = self.ctx.roots.open_scope();
+        let res = (|| {
+            let mh = self.ctx.heap.alloc_str(&msg, &vm_roots!(self))?;
+            self.ctx.roots.push(Value::from_string(mh));
+            let obj = if let Some(th) = recv.as_object()
+                && th != self.ctx.intrinsics.global_obj
+                && self
+                    .ctx
+                    .heap
+                    .instance_of(th, self.ctx.intrinsics.error_proto)?
+            {
+                th
             } else {
-                match kind {
-                    JsErrorKind::TypeError => intr.type_error_proto,
-                    JsErrorKind::RangeError => intr.range_error_proto,
-                    JsErrorKind::SyntaxError => intr.syntax_error_proto,
-                    JsErrorKind::ReferenceError => intr.reference_error_proto,
-                    JsErrorKind::EvalError => intr.modern()?.eval_error_proto,
-                    JsErrorKind::URIError => intr.modern()?.uri_error_proto,
-                    JsErrorKind::Error => intr.error_proto,
-                }
+                let intr = &self.ctx.intrinsics;
+                let proto = if aggregate {
+                    intr.modern()?.aggregate_error_proto
+                } else {
+                    match kind {
+                        JsErrorKind::TypeError => intr.type_error_proto,
+                        JsErrorKind::RangeError => intr.range_error_proto,
+                        JsErrorKind::SyntaxError => intr.syntax_error_proto,
+                        JsErrorKind::ReferenceError => intr.reference_error_proto,
+                        JsErrorKind::EvalError => intr.modern()?.eval_error_proto,
+                        JsErrorKind::URIError => intr.modern()?.uri_error_proto,
+                        JsErrorKind::Error => intr.error_proto,
+                    }
+                };
+                self.ctx
+                    .heap
+                    .alloc_error(Some(proto), kind, mh, &vm_roots!(self))?
             };
-            self.ctx
-                .heap
-                .alloc_error(Some(proto), kind, mh, &vm_roots!(self))?
-        };
-        let value = Value::from_object(obj);
-        self.ctx.roots.push(value);
-        if !message.is_undefined() {
-            self.ctx.heap.set_property_attrs(
-                obj,
-                well_known::MESSAGE,
-                Value::from_string(mh),
-                negu_runtime::PropertyAttrs::NON_ENUM,
-                &vm_roots!(self),
-            )?
-        }
-        if let Some(options) = args.get(idx + 1).copied()
-            && let Some(h) = options.as_object()
-        {
-            let cause = self.ctx.atoms.intern_str("cause");
-            let has = if self.is_proxy(h) {
-                self.proxy_has(h, cause, depth)?
-            } else {
-                self.ctx.heap.has_property(h, cause)?
-            };
-            if has {
-                let v = self.read_prop_value(options, cause, depth)?;
-                if saved != (self.frames.len(), self.frames.last().map(|f| f.pc)) {
-                    return Ok(Value::UNDEFINED);
-                }
-                self.ctx.roots.push(v);
+            let value = Value::from_object(obj);
+            self.ctx.roots.push(value);
+            if !message.is_undefined() {
                 self.ctx.heap.set_property_attrs(
                     obj,
-                    cause,
-                    v,
+                    well_known::MESSAGE,
+                    Value::from_string(mh),
                     negu_runtime::PropertyAttrs::NON_ENUM,
                     &vm_roots!(self),
                 )?
             }
-        }
-        if !NANO && aggregate {
-            let src = args.first().copied().unwrap_or(Value::UNDEFINED);
-            let list = self.iterable_array(src, depth)?;
+            if let Some(options) = args.get(idx + 1).copied()
+                && let Some(h) = options.as_object()
+            {
+                let cause = self.ctx.atoms.intern_str("cause");
+                let has = if self.is_proxy(h) {
+                    self.proxy_has(h, cause, depth)?
+                } else {
+                    self.ctx.heap.has_property(h, cause)?
+                };
+                if has {
+                    let v = self.read_prop_value(options, cause, depth)?;
+                    if saved != (self.frames.len(), self.frames.last().map(|f| f.pc)) {
+                        return Ok(Value::UNDEFINED);
+                    }
+                    self.ctx.roots.push(v);
+                    self.ctx.heap.set_property_attrs(
+                        obj,
+                        cause,
+                        v,
+                        negu_runtime::PropertyAttrs::NON_ENUM,
+                        &vm_roots!(self),
+                    )?
+                }
+            }
+            if !NANO && aggregate {
+                let src = args.first().copied().unwrap_or(Value::UNDEFINED);
+                let list = self.iterable_array(src, depth)?;
+                self.ctx.roots.push(Value::from_object(list));
+                self.ctx.heap.set_property_attrs(
+                    obj,
+                    self.ctx.atoms.intern_str("errors"),
+                    Value::from_object(list),
+                    negu_runtime::PropertyAttrs::NON_ENUM,
+                    &vm_roots!(self),
+                )?
+            }
+            let text = self.format_error_stack(
+                if aggregate {
+                    "AggregateError"
+                } else {
+                    kind.as_str()
+                },
+                &msg,
+            );
+            let stack = self.ctx.heap.alloc_str(&text, &vm_roots!(self))?;
+            if let ObjectKind::Error(e) = &mut self.ctx.heap.get_object_mut(obj)?.kind {
+                e.stack = Some(stack);
+                return Ok(value);
+            }
+            self.ctx.roots.push(Value::from_string(stack));
             self.ctx.heap.set_property_attrs(
                 obj,
-                self.ctx.atoms.intern_str("errors"),
-                Value::from_object(list),
+                self.ctx.atoms.intern_str("stack"),
+                Value::from_string(stack),
                 negu_runtime::PropertyAttrs::NON_ENUM,
                 &vm_roots!(self),
-            )?
-        }
-        let text = self.format_error_stack(
-            if aggregate {
-                "AggregateError"
-            } else {
-                kind.as_str()
-            },
-            &msg,
-        );
-        let stack = self.ctx.heap.alloc_str(&text, &vm_roots!(self))?;
-        if let ObjectKind::Error(e) = &mut self.ctx.heap.get_object_mut(obj)?.kind {
-            e.stack = Some(stack);
-            return Ok(value);
-        }
-        self.ctx.roots.push(Value::from_string(stack));
-        self.ctx.heap.set_property_attrs(
-            obj,
-            self.ctx.atoms.intern_str("stack"),
-            Value::from_string(stack),
-            negu_runtime::PropertyAttrs::NON_ENUM,
-            &vm_roots!(self),
-        )?;
-        Ok(value)
+            )?;
+            Ok(value)
+        })();
+        self.ctx.roots.close_scope(scope);
+        res
     }
     fn iterable_array(&mut self, src: Value, depth: usize) -> Result<ObjectHandle, VmError> {
         let out = self
@@ -1697,8 +1719,11 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 if arg1.is_undefined() {
                     Ok(target)
                 } else {
+                    let scope = self.ctx.roots.open_scope();
                     self.ctx.roots.push(target);
-                    self.obj_define_properties(target, arg1, _stop_depth)
+                    let r = self.obj_define_properties(target, arg1, _stop_depth);
+                    self.ctx.roots.close_scope(scope);
+                    r
                 }
             }
             native::OBJECT_GET_PROTO => {
@@ -4714,63 +4739,71 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                         .to_vec();
                     (name, fd.arity as u8, uvs)
                 };
-                let mut captured = Vec::with_capacity(upvals_desc.len());
-                for u in upvals_desc {
-                    if u.is_local {
-                        captured.push(self.regs[s.reg_base + u.index as usize]);
-                    } else if let Some(cl) = self.frames[s.top].closure {
-                        let uv = match &self.ctx.heap.get_object(cl)?.kind {
-                            ObjectKind::Function(fd) => fd.upvalues[u.index as usize],
-                            _ => Value::UNDEFINED,
-                        };
-                        captured.push(uv);
-                    } else {
-                        captured.push(Value::UNDEFINED);
+                let scope = self.ctx.roots.open_scope();
+                let res = (|| {
+                    let mut captured = Vec::with_capacity(upvals_desc.len());
+                    for u in upvals_desc {
+                        if u.is_local {
+                            captured.push(self.regs[s.reg_base + u.index as usize]);
+                        } else if let Some(cl) = self.frames[s.top].closure {
+                            let uv = match &self.ctx.heap.get_object(cl)?.kind {
+                                ObjectKind::Function(fd) => fd.upvalues[u.index as usize],
+                                _ => Value::UNDEFINED,
+                            };
+                            captured.push(uv);
+                        } else {
+                            captured.push(Value::UNDEFINED);
+                        }
                     }
-                }
-                let fn_obj = self.ctx.heap.alloc_function(
-                    Some(self.ctx.intrinsics.function_proto),
-                    name_atom,
-                    arity,
-                    FunctionTarget::Bytecode {
-                        module_id: s.mod_id,
-                        fn_idx: child_fn,
-                    },
-                    captured,
-                    &vm_roots!(self),
-                )?;
-                let name_js = self
-                    .ctx
-                    .atoms
-                    .get(name_atom)
-                    .cloned()
-                    .unwrap_or_else(|| JsString::from_utf8(""));
-                let name_sh = self.ctx.heap.alloc_string(name_js, &vm_roots!(self))?;
-                let _ = self.ctx.heap.define_property(
-                    fn_obj,
-                    well_known::LENGTH,
-                    Value::from_int32(arity as i32),
-                    negu_runtime::PropertyAttrs(negu_runtime::PropertyAttrs::CONFIGURABLE),
-                    &vm_roots!(self),
-                )?;
-                let _ = self.ctx.heap.define_property(
-                    fn_obj,
-                    well_known::NAME,
-                    Value::from_string(name_sh),
-                    negu_runtime::PropertyAttrs(negu_runtime::PropertyAttrs::CONFIGURABLE),
-                    &vm_roots!(self),
-                )?;
-                let proto_obj = self
-                    .ctx
-                    .heap
-                    .alloc_ordinary(Some(self.ctx.intrinsics.object_proto), &vm_roots!(self))?;
-                self.ctx.heap.set_property(
-                    fn_obj,
-                    well_known::PROTOTYPE,
-                    Value::from_object(proto_obj),
-                    &vm_roots!(self),
-                )?;
-                self.acc = Value::from_object(fn_obj);
+                    let fn_obj = self.ctx.heap.alloc_function(
+                        Some(self.ctx.intrinsics.function_proto),
+                        name_atom,
+                        arity,
+                        FunctionTarget::Bytecode {
+                            module_id: s.mod_id,
+                            fn_idx: child_fn,
+                        },
+                        captured,
+                        &vm_roots!(self),
+                    )?;
+                    self.ctx.roots.push(Value::from_object(fn_obj));
+                    let name_js = self
+                        .ctx
+                        .atoms
+                        .get(name_atom)
+                        .cloned()
+                        .unwrap_or_else(|| JsString::from_utf8(""));
+                    let name_sh = self.ctx.heap.alloc_string(name_js, &vm_roots!(self))?;
+                    self.ctx.roots.push(Value::from_string(name_sh));
+                    let _ = self.ctx.heap.define_property(
+                        fn_obj,
+                        well_known::LENGTH,
+                        Value::from_int32(arity as i32),
+                        negu_runtime::PropertyAttrs(negu_runtime::PropertyAttrs::CONFIGURABLE),
+                        &vm_roots!(self),
+                    )?;
+                    let _ = self.ctx.heap.define_property(
+                        fn_obj,
+                        well_known::NAME,
+                        Value::from_string(name_sh),
+                        negu_runtime::PropertyAttrs(negu_runtime::PropertyAttrs::CONFIGURABLE),
+                        &vm_roots!(self),
+                    )?;
+                    let proto_obj = self
+                        .ctx
+                        .heap
+                        .alloc_ordinary(Some(self.ctx.intrinsics.object_proto), &vm_roots!(self))?;
+                    self.ctx.roots.push(Value::from_object(proto_obj));
+                    self.ctx.heap.set_property(
+                        fn_obj,
+                        well_known::PROTOTYPE,
+                        Value::from_object(proto_obj),
+                        &vm_roots!(self),
+                    )?;
+                    Ok::<_, VmError>(Value::from_object(fn_obj))
+                })();
+                self.ctx.roots.close_scope(scope);
+                self.acc = res?;
             }
             op::NEW_REGEXP if !NANO => {
                 let p_idx = read_u32w(self.ctx, pc)? as usize;

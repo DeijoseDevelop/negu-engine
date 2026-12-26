@@ -13,4 +13,4 @@ pub use heap::{
     ObjectKind, PromiseData, PromiseReaction, PromiseState, RegExpData, TypedArrayData,
     TypedArrayKind,
 };
-pub use roots::{RootScope, RootStack, TraceRoots, Tracer};
+pub use roots::{CombinedRoots, RootScope, RootStack, TraceRoots, Tracer};

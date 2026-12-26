@@ -76,6 +76,22 @@ impl TraceRoots for () {
     fn trace(&self, _tracer: &mut Tracer<'_>) {}
 }
 
+/// Compone un trazador externo con temporales vivos en la pila de Rust.
+pub struct CombinedRoots<'a> {
+    pub outer: &'a dyn TraceRoots,
+    pub local: &'a [Value],
+}
+
+impl TraceRoots for CombinedRoots<'_> {
+    #[inline]
+    fn trace(&self, tracer: &mut Tracer<'_>) {
+        self.outer.trace(tracer);
+        for &v in self.local {
+            tracer.mark_value(v);
+        }
+    }
+}
+
 /// Marcador iterativo que alimenta las worklists de objetos y strings del GC.
 pub struct Tracer<'a> {
     pub(crate) obj_worklist: &'a mut Vec<ObjectHandle>,

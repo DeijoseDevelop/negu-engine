@@ -177,54 +177,65 @@ impl<const NANO: bool> Runner<'_, NANO> {
             .checked_sub(TYPED_ARRAY_CTOR_BASE)
             .filter(|i| *i < 9)
             .ok_or(VmError::TypeError)?;
-        let out = self.sequence_array()?;
-        if id == TA_OF {
-            for &v in args {
-                self.sequence_append(out, v)?
-            }
-        } else {
-            let src = args.first().copied().unwrap_or(Value::UNDEFINED);
-            let map = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-            let this_arg = args.get(2).copied().unwrap_or(Value::UNDEFINED);
-            if !map.is_undefined() && !is_callable(self.ctx, map) {
-                return Err(VmError::TypeError);
-            }
-            let iter = self
-                .ctx
-                .atoms
-                .intern_symbol(negu_builtins::layer2::sym::ITERATOR);
-            let iterable = src.is_string()
-                || if let Some(h) = src.as_object() {
-                    self.ctx.heap.has_property(h, iter)?
-                        || matches!(
-                            self.ctx.heap.get_object(h)?.kind,
-                            ObjectKind::Set(_) | ObjectKind::Map(_)
-                        )
-                } else {
-                    false
-                };
-            let h = if iterable {
-                self.iterable_array(src, depth)?
-            } else {
-                self.require_object_this(src)?
-            };
-            let len = self.sequence_length(h, depth)?;
-            for i in 0..len {
-                self.sequence_tick()?;
-                let mut v = self.sequence_get(h, i, depth)?;
-                if !map.is_undefined() {
-                    v = self.invoke_callback(map, this_arg, &[v, Value::from_f64(i as f64)])?
+        let scope = self.ctx.roots.open_scope();
+        let res = (|| {
+            let out = self.sequence_array()?;
+            if id == TA_OF {
+                for &v in args {
+                    self.sequence_append(out, v)?
                 }
-                self.sequence_append(out, v)?;
+            } else {
+                let src = args.first().copied().unwrap_or(Value::UNDEFINED);
+                let map = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+                let this_arg = args.get(2).copied().unwrap_or(Value::UNDEFINED);
+                if !map.is_undefined() && !is_callable(self.ctx, map) {
+                    return Err(VmError::TypeError);
+                }
+                let iter = self
+                    .ctx
+                    .atoms
+                    .intern_symbol(negu_builtins::layer2::sym::ITERATOR);
+                let iterable = src.is_string()
+                    || if let Some(h) = src.as_object() {
+                        self.ctx.heap.has_property(h, iter)?
+                            || matches!(
+                                self.ctx.heap.get_object(h)?.kind,
+                                ObjectKind::Set(_) | ObjectKind::Map(_)
+                            )
+                    } else {
+                        false
+                    };
+                let h = if iterable {
+                    self.iterable_array(src, depth)?
+                } else {
+                    self.require_object_this(src)?
+                };
+                self.ctx.roots.push(Value::from_object(h));
+                let len = self.sequence_length(h, depth)?;
+                for i in 0..len {
+                    self.sequence_tick()?;
+                    let mut v = self.sequence_get(h, i, depth)?;
+                    if !map.is_undefined() {
+                        let cb_scope = self.ctx.roots.open_scope();
+                        self.ctx.roots.push(v);
+                        let mapped =
+                            self.invoke_callback(map, this_arg, &[v, Value::from_f64(i as f64)]);
+                        self.ctx.roots.close_scope(cb_scope);
+                        v = mapped?;
+                    }
+                    self.sequence_append(out, v)?;
+                }
             }
-        }
-        self.typed_array_ctor(
-            index as usize,
-            Value::from_object(out),
-            Value::UNDEFINED,
-            Value::UNDEFINED,
-            depth,
-        )
+            self.typed_array_ctor(
+                index as usize,
+                Value::from_object(out),
+                Value::UNDEFINED,
+                Value::UNDEFINED,
+                depth,
+            )
+        })();
+        self.ctx.roots.close_scope(scope);
+        res
     }
 
     fn typed_species(
@@ -233,37 +244,56 @@ impl<const NANO: bool> Runner<'_, NANO> {
         len: usize,
         depth: usize,
     ) -> Result<Option<ObjectHandle>, VmError> {
-        let key = self.ctx.atoms.intern_str("constructor");
-        let ctor = self.read_prop_value(recv, key, depth)?;
-        if ctor.is_undefined() {
-            return Ok(None);
-        }
-        if !ctor.is_object() {
-            return Err(VmError::TypeError);
-        }
-        self.ctx.roots.push(ctor);
-        let species = self
-            .ctx
-            .atoms
-            .intern_symbol(negu_builtins::layer2::sym::SPECIES);
-        let f = self.read_prop_value(ctor, species, depth)?;
-        if f.is_undefined() || f.is_null() {
-            return Ok(None);
-        }
-        if !is_callable(self.ctx, f) {
-            return Err(VmError::TypeError);
-        }
-        self.ctx.roots.push(f);
-        let v = self.invoke_function(f, Value::UNDEFINED, &[Value::from_f64(len as f64)], true)?;
-        self.ctx.roots.push(v);
-        let obj = v.as_object().ok_or(VmError::TypeError)?;
-        if !matches!(&self.ctx.heap.get_object(obj)?.kind,ObjectKind::TypedArray(t) if t.length>=len)
-        {
-            return Err(VmError::TypeError);
-        }
-        Ok(Some(obj))
+        let scope = self.ctx.roots.open_scope();
+        let res = (|| {
+            let key = self.ctx.atoms.intern_str("constructor");
+            let ctor = self.read_prop_value(recv, key, depth)?;
+            if ctor.is_undefined() {
+                return Ok(None);
+            }
+            if !ctor.is_object() {
+                return Err(VmError::TypeError);
+            }
+            self.ctx.roots.push(ctor);
+            let species = self
+                .ctx
+                .atoms
+                .intern_symbol(negu_builtins::layer2::sym::SPECIES);
+            let f = self.read_prop_value(ctor, species, depth)?;
+            if f.is_undefined() || f.is_null() {
+                return Ok(None);
+            }
+            if !is_callable(self.ctx, f) {
+                return Err(VmError::TypeError);
+            }
+            self.ctx.roots.push(f);
+            let v =
+                self.invoke_function(f, Value::UNDEFINED, &[Value::from_f64(len as f64)], true)?;
+            self.ctx.roots.push(v);
+            let obj = v.as_object().ok_or(VmError::TypeError)?;
+            if !matches!(&self.ctx.heap.get_object(obj)?.kind,ObjectKind::TypedArray(t) if t.length>=len)
+            {
+                return Err(VmError::TypeError);
+            }
+            Ok(Some(obj))
+        })();
+        self.ctx.roots.close_scope(scope);
+        res
     }
     pub(crate) fn sequence_method(
+        &mut self,
+        id: NativeFnId,
+        recv: Value,
+        args: &[Value],
+        typed: bool,
+        depth: usize,
+    ) -> Result<Value, VmError> {
+        let outer_scope = self.ctx.roots.open_scope();
+        let res = self.sequence_method_inner(id, recv, args, typed, depth);
+        self.ctx.roots.close_scope(outer_scope);
+        res
+    }
+    fn sequence_method_inner(
         &mut self,
         id: NativeFnId,
         recv: Value,
@@ -280,6 +310,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
         }
         let h = self.require_object_this(recv)?;
         let receiver = Value::from_object(h);
+        self.ctx.roots.push(receiver);
         let arg = |n: usize| args.get(n).copied().unwrap_or(Value::UNDEFINED);
         let first = arg(0);
         let second = arg(1);
@@ -538,6 +569,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 custom_map
             };
             if let Some(target) = custom {
+                self.ctx.roots.push(Value::from_object(target));
                 for i in 0..count {
                     let v = self.ctx.heap.array_get(out, i)?;
                     self.typed_array_set(target, i, v)?;

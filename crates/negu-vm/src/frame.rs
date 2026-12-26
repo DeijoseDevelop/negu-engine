@@ -41,8 +41,22 @@ pub struct ContextRoots<'a> {
     pub intrinsics: &'a Intrinsics,
     pub extra: &'a RootStack,
     pub jobs: &'a VecDeque<Job>,
+    pub modern: Option<&'a crate::context::ModernContextState>,
     #[cfg(feature = "aot-hooks")]
     pub aot_roots: Option<&'a dyn AotRootTracer>,
+}
+
+fn trace_modern(modern: Option<&crate::context::ModernContextState>, tracer: &mut Tracer<'_>) {
+    if let Some(m) = modern {
+        for exports in &m.module_exports {
+            for &v in exports.values() {
+                tracer.mark_value(v);
+            }
+        }
+        if let Some((star_obj, _)) = m.last_star_import {
+            tracer.mark_object(star_obj);
+        }
+    }
 }
 
 impl<'a> TraceRoots for ContextRoots<'a> {
@@ -56,6 +70,7 @@ impl<'a> TraceRoots for ContextRoots<'a> {
                 tracer.mark_value(arg);
             }
         }
+        trace_modern(self.modern, tracer);
         #[cfg(feature = "aot-hooks")]
         if let Some(aot) = self.aot_roots {
             aot.trace_roots(tracer);
@@ -68,12 +83,15 @@ pub struct VmRoots<'a> {
     pub intrinsics: &'a Intrinsics,
     pub extra: &'a RootStack,
     pub jobs: &'a VecDeque<Job>,
+    pub modern: Option<&'a crate::context::ModernContextState>,
     #[cfg(feature = "aot-hooks")]
     pub aot_roots: Option<&'a dyn AotRootTracer>,
     pub regs: &'a [Value],
     pub frames: &'a [CallFrame],
     pub acc: Value,
     pub temp: Value,
+    pub last_thrown: Option<Value>,
+    pub active_joins: &'a [ObjectHandle],
     pub iter_stack: &'a [IterState],
 }
 
@@ -88,12 +106,19 @@ impl<'a> TraceRoots for VmRoots<'a> {
                 tracer.mark_value(arg);
             }
         }
+        trace_modern(self.modern, tracer);
         #[cfg(feature = "aot-hooks")]
         if let Some(aot) = self.aot_roots {
             aot.trace_roots(tracer);
         }
         tracer.mark_value(self.acc);
         tracer.mark_value(self.temp);
+        if let Some(v) = self.last_thrown {
+            tracer.mark_value(v);
+        }
+        for &h in self.active_joins {
+            tracer.mark_object(h);
+        }
         for &v in self.regs {
             tracer.mark_value(v);
         }

@@ -7,7 +7,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 
-use negu_gc::{Heap, ObjectKind, TraceRoots};
+use negu_gc::{CombinedRoots, Heap, ObjectKind, TraceRoots};
 use negu_runtime::{AtomTable, JsErrorKind, ObjectHandle, Value, format_number_js};
 
 use crate::{BuiltinError, Intrinsics};
@@ -19,6 +19,7 @@ struct Parser<'a> {
     pos: usize,
     depth: usize,
     budget: &'a mut usize,
+    pinned: Vec<Value>,
 }
 
 impl<'a> Parser<'a> {
@@ -58,7 +59,11 @@ impl<'a> Parser<'a> {
             Some(b'f') => self.expect_bytes(b"false").map(|()| Value::FALSE),
             Some(b'"') => {
                 let s = self.parse_string()?;
-                Ok(Value::from_string(heap.alloc_str(&s, roots)?))
+                let r = CombinedRoots {
+                    outer: roots,
+                    local: &self.pinned,
+                };
+                Ok(Value::from_string(heap.alloc_str(&s, &r)?))
             }
             Some(b'[') => self.parse_array(heap, atoms, intrinsics, roots),
             Some(b'{') => self.parse_object(heap, atoms, intrinsics, roots),
@@ -232,32 +237,54 @@ impl<'a> Parser<'a> {
         }
         self.depth += 1;
         self.pos += 1; // '['
-        let arr = heap.alloc_array(Some(intrinsics.array_proto), roots)?;
-        self.skip_ws();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            self.depth -= 1;
-            return Ok(Value::from_object(arr));
-        }
-        loop {
-            let val = self.parse_value(heap, atoms, intrinsics, roots)?;
-            heap.array_push(arr, val, roots)?;
+        let arr = heap.alloc_array(
+            Some(intrinsics.array_proto),
+            &CombinedRoots {
+                outer: roots,
+                local: &self.pinned,
+            },
+        )?;
+        let mark = self.pinned.len();
+        self.pinned.push(Value::from_object(arr));
+        let res = (|| {
             self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b']') => {
-                    self.pos += 1;
-                    self.depth -= 1;
-                    return Ok(Value::from_object(arr));
-                }
-                _ => {
-                    return Err(BuiltinError::Throw(
-                        JsErrorKind::SyntaxError,
-                        "se esperaba ',' o ']'",
-                    ));
+            if self.peek() == Some(b']') {
+                self.pos += 1;
+                return Ok(Value::from_object(arr));
+            }
+            loop {
+                let val = self.parse_value(heap, atoms, intrinsics, roots)?;
+                let val_mark = self.pinned.len();
+                self.pinned.push(val);
+                let push_res = heap.array_push(
+                    arr,
+                    val,
+                    &CombinedRoots {
+                        outer: roots,
+                        local: &self.pinned,
+                    },
+                );
+                self.pinned.truncate(val_mark);
+                push_res?;
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => self.pos += 1,
+                    Some(b']') => {
+                        self.pos += 1;
+                        return Ok(Value::from_object(arr));
+                    }
+                    _ => {
+                        return Err(BuiltinError::Throw(
+                            JsErrorKind::SyntaxError,
+                            "se esperaba ',' o ']'",
+                        ));
+                    }
                 }
             }
-        }
+        })();
+        self.pinned.truncate(mark);
+        self.depth -= 1;
+        res
     }
 
     fn parse_object(
@@ -275,49 +302,72 @@ impl<'a> Parser<'a> {
         }
         self.depth += 1;
         self.pos += 1; // '{'
-        let obj = heap.alloc_ordinary(Some(intrinsics.object_proto), roots)?;
-        self.skip_ws();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            self.depth -= 1;
-            return Ok(Value::from_object(obj));
-        }
-        loop {
+        let obj = heap.alloc_ordinary(
+            Some(intrinsics.object_proto),
+            &CombinedRoots {
+                outer: roots,
+                local: &self.pinned,
+            },
+        )?;
+        let mark = self.pinned.len();
+        self.pinned.push(Value::from_object(obj));
+        let res = (|| {
             self.skip_ws();
-            if self.peek() != Some(b'"') {
-                return Err(BuiltinError::Throw(
-                    JsErrorKind::SyntaxError,
-                    "se esperaba clave JSON entre comillas",
-                ));
+            if self.peek() == Some(b'}') {
+                self.pos += 1;
+                return Ok(Value::from_object(obj));
             }
-            let key = self.parse_string()?;
-            self.skip_ws();
-            if self.peek() != Some(b':') {
-                return Err(BuiltinError::Throw(
-                    JsErrorKind::SyntaxError,
-                    "se esperaba ':'",
-                ));
-            }
-            self.pos += 1;
-            let val = self.parse_value(heap, atoms, intrinsics, roots)?;
-            let atom = atoms.intern_str(&key);
-            heap.set_property(obj, atom, val, roots)?;
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
-                    self.depth -= 1;
-                    return Ok(Value::from_object(obj));
-                }
-                _ => {
+            loop {
+                self.skip_ws();
+                if self.peek() != Some(b'"') {
                     return Err(BuiltinError::Throw(
                         JsErrorKind::SyntaxError,
-                        "se esperaba ',' o '}'",
+                        "se esperaba clave JSON entre comillas",
                     ));
                 }
+                let key = self.parse_string()?;
+                self.skip_ws();
+                if self.peek() != Some(b':') {
+                    return Err(BuiltinError::Throw(
+                        JsErrorKind::SyntaxError,
+                        "se esperaba ':'",
+                    ));
+                }
+                self.pos += 1;
+                let val = self.parse_value(heap, atoms, intrinsics, roots)?;
+                let atom = atoms.intern_str(&key);
+                let val_mark = self.pinned.len();
+                self.pinned.push(val);
+                let set_res = heap.set_property(
+                    obj,
+                    atom,
+                    val,
+                    &CombinedRoots {
+                        outer: roots,
+                        local: &self.pinned,
+                    },
+                );
+                self.pinned.truncate(val_mark);
+                set_res?;
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => self.pos += 1,
+                    Some(b'}') => {
+                        self.pos += 1;
+                        return Ok(Value::from_object(obj));
+                    }
+                    _ => {
+                        return Err(BuiltinError::Throw(
+                            JsErrorKind::SyntaxError,
+                            "se esperaba ',' o '}'",
+                        ));
+                    }
+                }
             }
-        }
+        })();
+        self.pinned.truncate(mark);
+        self.depth -= 1;
+        res
     }
 }
 
@@ -334,6 +384,7 @@ pub fn parse(
         pos: 0,
         depth: 0,
         budget,
+        pinned: Vec::new(),
     };
     let val = parser.parse_value(heap, atoms, intrinsics, roots)?;
     parser.skip_ws();

@@ -26,12 +26,15 @@ macro_rules! roots {
             intrinsics: &$s.ctx.intrinsics,
             extra: &$s.ctx.roots,
             jobs: &$s.ctx.jobs,
+            modern: $s.ctx.modern.as_deref(),
             #[cfg(feature = "aot-hooks")]
             aot_roots: $s.ctx.aot_root_tracer.as_deref(),
             regs: &$s.regs,
             frames: &$s.frames,
             acc: $s.acc,
             temp: $s.temp,
+            last_thrown: $s.last_thrown,
+            active_joins: &$s.active_joins,
             iter_stack: &$s.iter_stack,
         }
     };
@@ -43,6 +46,7 @@ macro_rules! ctx_roots {
             intrinsics: &$ctx.intrinsics,
             extra: &$ctx.roots,
             jobs: &$ctx.jobs,
+            modern: $ctx.modern.as_deref(),
             #[cfg(feature = "aot-hooks")]
             aot_roots: $ctx.aot_root_tracer.as_deref(),
         }
@@ -56,6 +60,8 @@ macro_rules! snap {
             frames: &$s.frames,
             acc: $s.acc,
             temp: $s.temp,
+            last_thrown: $s.last_thrown,
+            active_joins: &$s.active_joins,
             iter_stack: &$s.iter_stack,
         }
     };
@@ -72,6 +78,8 @@ pub(crate) struct RunnerSnapshot<'a> {
     frames: &'a [CallFrame],
     acc: Value,
     temp: Value,
+    last_thrown: Option<Value>,
+    active_joins: &'a [ObjectHandle],
     iter_stack: &'a [IterState],
 }
 
@@ -79,6 +87,7 @@ struct CombinedRoots<'a> {
     intrinsics: &'a negu_builtins::Intrinsics,
     extra: &'a negu_gc::RootStack,
     jobs: &'a alloc::collections::VecDeque<Job>,
+    modern: Option<&'a crate::context::ModernContextState>,
     #[cfg(feature = "aot-hooks")]
     aot_roots: Option<&'a dyn crate::aot::AotRootTracer>,
     runner: Option<RunnerSnapshot<'a>>,
@@ -91,12 +100,15 @@ impl negu_gc::TraceRoots for CombinedRoots<'_> {
                 intrinsics: self.intrinsics,
                 extra: self.extra,
                 jobs: self.jobs,
+                modern: self.modern,
                 #[cfg(feature = "aot-hooks")]
                 aot_roots: self.aot_roots,
                 regs: r.regs,
                 frames: r.frames,
                 acc: r.acc,
                 temp: r.temp,
+                last_thrown: r.last_thrown,
+                active_joins: r.active_joins,
                 iter_stack: r.iter_stack,
             }
             .trace(tracer);
@@ -105,6 +117,7 @@ impl negu_gc::TraceRoots for CombinedRoots<'_> {
                 intrinsics: self.intrinsics,
                 extra: self.extra,
                 jobs: self.jobs,
+                modern: self.modern,
                 #[cfg(feature = "aot-hooks")]
                 aot_roots: self.aot_roots,
             }
@@ -124,36 +137,43 @@ fn aggregate_rejection(
                 intrinsics: &ctx.intrinsics,
                 extra: &ctx.roots,
                 jobs: &ctx.jobs,
+                modern: ctx.modern.as_deref(),
                 #[cfg(feature = "aot-hooks")]
                 aot_roots: ctx.aot_root_tracer.as_deref(),
                 runner: runner.copied(),
             }
         };
     }
-    let msg = ctx
-        .heap
-        .alloc_str("All promises were rejected", &current!())?;
-    ctx.roots.push(Value::from_string(msg));
-    let obj = ctx.heap.alloc_error(
-        Some(ctx.intrinsics.modern()?.aggregate_error_proto),
-        JsErrorKind::Error,
-        msg,
-        &current!(),
-    )?;
-    ctx.roots.push(Value::from_object(obj));
-    for (name, value) in [
-        ("errors", Value::from_object(errors)),
-        ("message", Value::from_string(msg)),
-    ] {
-        ctx.heap.set_property_attrs(
-            obj,
-            ctx.atoms.intern_str(name),
-            value,
-            PropertyAttrs::NON_ENUM,
+    let scope = ctx.roots.open_scope();
+    ctx.roots.push(Value::from_object(errors));
+    let res = (|| {
+        let msg = ctx
+            .heap
+            .alloc_str("All promises were rejected", &current!())?;
+        ctx.roots.push(Value::from_string(msg));
+        let obj = ctx.heap.alloc_error(
+            Some(ctx.intrinsics.modern()?.aggregate_error_proto),
+            JsErrorKind::Error,
+            msg,
             &current!(),
         )?;
-    }
-    Ok(obj)
+        ctx.roots.push(Value::from_object(obj));
+        for (name, value) in [
+            ("errors", Value::from_object(errors)),
+            ("message", Value::from_string(msg)),
+        ] {
+            ctx.heap.set_property_attrs(
+                obj,
+                ctx.atoms.intern_str(name),
+                value,
+                PropertyAttrs::NON_ENUM,
+                &current!(),
+            )?;
+        }
+        Ok(obj)
+    })();
+    ctx.roots.close_scope(scope);
+    res
 }
 fn push_host_fn(
     ctx: &mut VmContext,
@@ -175,6 +195,7 @@ fn push_host_fn(
             intrinsics: &ctx.intrinsics,
             extra: &ctx.roots,
             jobs: &ctx.jobs,
+            modern: ctx.modern.as_deref(),
             #[cfg(feature = "aot-hooks")]
             aot_roots: ctx.aot_root_tracer.as_deref(),
             runner: runner.copied(),
@@ -207,6 +228,7 @@ fn make_iter_result(
                 intrinsics: &ctx.intrinsics,
                 extra: &ctx.roots,
                 jobs: &ctx.jobs,
+                modern: ctx.modern.as_deref(),
                 #[cfg(feature = "aot-hooks")]
                 aot_roots: ctx.aot_root_tracer.as_deref(),
                 runner: runner.copied(),
@@ -221,6 +243,7 @@ fn make_iter_result(
             intrinsics: &ctx.intrinsics,
             extra: &ctx.roots,
             jobs: &ctx.jobs,
+            modern: ctx.modern.as_deref(),
             #[cfg(feature = "aot-hooks")]
             aot_roots: ctx.aot_root_tracer.as_deref(),
             runner: runner.copied(),
@@ -397,6 +420,7 @@ fn attach_then_in_ctx(
                 intrinsics: &ctx.intrinsics,
                 extra: &ctx.roots,
                 jobs: &ctx.jobs,
+                modern: ctx.modern.as_deref(),
                 #[cfg(feature = "aot-hooks")]
                 aot_roots: ctx.aot_root_tracer.as_deref(),
                 runner: runner.copied(),
@@ -1897,10 +1921,6 @@ impl<const NANO: bool> Runner<'_, NANO> {
 
     #[cfg(feature = "intl")]
     fn intl_canonical_locales(&mut self, arg0: Value, stop_depth: usize) -> Result<Value, VmError> {
-        let arr = self
-            .ctx
-            .heap
-            .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?;
         let mut raw_list = Vec::new();
         if let Some(oh) = arg0.as_object()
             && let Ok(len) = self.ctx.heap.array_len(oh)
@@ -1914,21 +1934,31 @@ impl<const NANO: bool> Runner<'_, NANO> {
         } else if !arg0.is_undefined() {
             raw_list.push(ops::to_string_lossy(&self.ctx.heap, arg0));
         }
-        for raw in raw_list {
-            match negu_builtins::intl::canonicalize_locale(&raw) {
-                Ok(c) => {
-                    let sh = self.ctx.heap.alloc_str(&c, &roots!(self))?;
-                    self.ctx
-                        .heap
-                        .array_push(arr, Value::from_string(sh), &roots!(self))?;
-                }
-                Err(msg) => {
-                    self.throw_new_error(JsErrorKind::RangeError, msg, stop_depth)?;
-                    return Ok(Value::UNDEFINED);
+        let scope = self.ctx.roots.open_scope();
+        let res = (|| {
+            let arr = self
+                .ctx
+                .heap
+                .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?;
+            self.ctx.roots.push(Value::from_object(arr));
+            for raw in raw_list {
+                match negu_builtins::intl::canonicalize_locale(&raw) {
+                    Ok(c) => {
+                        let sh = self.ctx.heap.alloc_str(&c, &roots!(self))?;
+                        self.ctx
+                            .heap
+                            .array_push(arr, Value::from_string(sh), &roots!(self))?;
+                    }
+                    Err(msg) => {
+                        self.throw_new_error(JsErrorKind::RangeError, msg, stop_depth)?;
+                        return Ok(Value::UNDEFINED);
+                    }
                 }
             }
-        }
-        Ok(Value::from_object(arr))
+            Ok(Value::from_object(arr))
+        })();
+        self.ctx.roots.close_scope(scope);
+        res
     }
 
     #[cfg(feature = "intl")]
@@ -1942,27 +1972,33 @@ impl<const NANO: bool> Runner<'_, NANO> {
             }
         };
         let (lang, script, region) = negu_builtins::intl::split_locale(&canon);
-        let obj = self.ctx.heap.alloc_ordinary(
-            Some(self.ctx.intrinsics.modern()?.intl_locale_proto),
-            &roots!(self),
-        )?;
-        let set_s = |s: &mut Self, k: &str, v: &str| -> Result<(), VmError> {
-            let a = s.ctx.atoms.intern_str(k);
-            let h = s.ctx.heap.alloc_str(v, &roots!(s))?;
-            s.ctx
-                .heap
-                .set_property(obj, a, Value::from_string(h), &roots!(s))?;
-            Ok(())
-        };
-        set_s(self, "baseName", &canon)?;
-        set_s(self, "language", &lang)?;
-        if let Some(sc) = script {
-            set_s(self, "script", &sc)?;
-        }
-        if let Some(rg) = region {
-            set_s(self, "region", &rg)?;
-        }
-        Ok(Value::from_object(obj))
+        let scope = self.ctx.roots.open_scope();
+        let res = (|| {
+            let obj = self.ctx.heap.alloc_ordinary(
+                Some(self.ctx.intrinsics.modern()?.intl_locale_proto),
+                &roots!(self),
+            )?;
+            self.ctx.roots.push(Value::from_object(obj));
+            let set_s = |s: &mut Self, k: &str, v: &str| -> Result<(), VmError> {
+                let a = s.ctx.atoms.intern_str(k);
+                let h = s.ctx.heap.alloc_str(v, &roots!(s))?;
+                s.ctx
+                    .heap
+                    .set_property(obj, a, Value::from_string(h), &roots!(s))?;
+                Ok(())
+            };
+            set_s(self, "baseName", &canon)?;
+            set_s(self, "language", &lang)?;
+            if let Some(sc) = script {
+                set_s(self, "script", &sc)?;
+            }
+            if let Some(rg) = region {
+                set_s(self, "region", &rg)?;
+            }
+            Ok(Value::from_object(obj))
+        })();
+        self.ctx.roots.close_scope(scope);
+        res
     }
 
     #[cfg(feature = "intl")]
@@ -2018,41 +2054,53 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 use_grouping = ops::to_boolean(&self.ctx.heap, gv);
             }
         }
-        let obj = self.ctx.heap.alloc_ordinary(
-            Some(self.ctx.intrinsics.modern()?.intl_number_format_proto),
-            &roots!(self),
-        )?;
-        let a_loc = self.ctx.atoms.intern_str("_locale");
-        let a_st = self.ctx.atoms.intern_str("_style");
-        let a_cur = self.ctx.atoms.intern_str("_currency");
-        let a_min = self.ctx.atoms.intern_str("_minFrac");
-        let a_max = self.ctx.atoms.intern_str("_maxFrac");
-        let a_grp = self.ctx.atoms.intern_str("_grouping");
-        let lh = self.ctx.heap.alloc_str(&loc, &roots!(self))?;
-        let sh = self.ctx.heap.alloc_str(&style, &roots!(self))?;
-        let ch = self.ctx.heap.alloc_str(&currency, &roots!(self))?;
-        self.ctx
-            .heap
-            .set_property(obj, a_loc, Value::from_string(lh), &roots!(self))?;
-        self.ctx
-            .heap
-            .set_property(obj, a_st, Value::from_string(sh), &roots!(self))?;
-        self.ctx
-            .heap
-            .set_property(obj, a_cur, Value::from_string(ch), &roots!(self))?;
-        self.ctx
-            .heap
-            .set_property(obj, a_min, Value::from_int32(min_frac), &roots!(self))?;
-        self.ctx.heap.set_property(
-            obj,
-            a_max,
-            Value::from_int32(max_frac.max(min_frac)),
-            &roots!(self),
-        )?;
-        self.ctx
-            .heap
-            .set_property(obj, a_grp, Value::from_bool(use_grouping), &roots!(self))?;
-        Ok(Value::from_object(obj))
+        let scope = self.ctx.roots.open_scope();
+        let res = (|| {
+            let obj = self.ctx.heap.alloc_ordinary(
+                Some(self.ctx.intrinsics.modern()?.intl_number_format_proto),
+                &roots!(self),
+            )?;
+            self.ctx.roots.push(Value::from_object(obj));
+            let a_loc = self.ctx.atoms.intern_str("_locale");
+            let a_st = self.ctx.atoms.intern_str("_style");
+            let a_cur = self.ctx.atoms.intern_str("_currency");
+            let a_min = self.ctx.atoms.intern_str("_minFrac");
+            let a_max = self.ctx.atoms.intern_str("_maxFrac");
+            let a_grp = self.ctx.atoms.intern_str("_grouping");
+            let lh = self.ctx.heap.alloc_str(&loc, &roots!(self))?;
+            self.ctx.roots.push(Value::from_string(lh));
+            let sh = self.ctx.heap.alloc_str(&style, &roots!(self))?;
+            self.ctx.roots.push(Value::from_string(sh));
+            let ch = self.ctx.heap.alloc_str(&currency, &roots!(self))?;
+            self.ctx.roots.push(Value::from_string(ch));
+            self.ctx
+                .heap
+                .set_property(obj, a_loc, Value::from_string(lh), &roots!(self))?;
+            self.ctx
+                .heap
+                .set_property(obj, a_st, Value::from_string(sh), &roots!(self))?;
+            self.ctx
+                .heap
+                .set_property(obj, a_cur, Value::from_string(ch), &roots!(self))?;
+            self.ctx
+                .heap
+                .set_property(obj, a_min, Value::from_int32(min_frac), &roots!(self))?;
+            self.ctx.heap.set_property(
+                obj,
+                a_max,
+                Value::from_int32(max_frac.max(min_frac)),
+                &roots!(self),
+            )?;
+            self.ctx.heap.set_property(
+                obj,
+                a_grp,
+                Value::from_bool(use_grouping),
+                &roots!(self),
+            )?;
+            Ok(Value::from_object(obj))
+        })();
+        self.ctx.roots.close_scope(scope);
+        res
     }
 
     #[cfg(feature = "intl")]
@@ -2116,21 +2164,29 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 sens = ops::to_string_lossy(&self.ctx.heap, v);
             }
         }
-        let obj = self.ctx.heap.alloc_ordinary(
-            Some(self.ctx.intrinsics.modern()?.intl_collator_proto),
-            &roots!(self),
-        )?;
-        let a_loc = self.ctx.atoms.intern_str("_locale");
-        let a_sens = self.ctx.atoms.intern_str("_sensitivity");
-        let lh = self.ctx.heap.alloc_str(&loc, &roots!(self))?;
-        let sh = self.ctx.heap.alloc_str(&sens, &roots!(self))?;
-        self.ctx
-            .heap
-            .set_property(obj, a_loc, Value::from_string(lh), &roots!(self))?;
-        self.ctx
-            .heap
-            .set_property(obj, a_sens, Value::from_string(sh), &roots!(self))?;
-        Ok(Value::from_object(obj))
+        let scope = self.ctx.roots.open_scope();
+        let res = (|| {
+            let obj = self.ctx.heap.alloc_ordinary(
+                Some(self.ctx.intrinsics.modern()?.intl_collator_proto),
+                &roots!(self),
+            )?;
+            self.ctx.roots.push(Value::from_object(obj));
+            let a_loc = self.ctx.atoms.intern_str("_locale");
+            let a_sens = self.ctx.atoms.intern_str("_sensitivity");
+            let lh = self.ctx.heap.alloc_str(&loc, &roots!(self))?;
+            self.ctx.roots.push(Value::from_string(lh));
+            let sh = self.ctx.heap.alloc_str(&sens, &roots!(self))?;
+            self.ctx.roots.push(Value::from_string(sh));
+            self.ctx
+                .heap
+                .set_property(obj, a_loc, Value::from_string(lh), &roots!(self))?;
+            self.ctx
+                .heap
+                .set_property(obj, a_sens, Value::from_string(sh), &roots!(self))?;
+            Ok(Value::from_object(obj))
+        })();
+        self.ctx.roots.close_scope(scope);
+        res
     }
 
     #[cfg(feature = "intl")]
@@ -2173,21 +2229,29 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 ty = ops::to_string_lossy(&self.ctx.heap, v);
             }
         }
-        let obj = self.ctx.heap.alloc_ordinary(
-            Some(self.ctx.intrinsics.modern()?.intl_plural_rules_proto),
-            &roots!(self),
-        )?;
-        let a_loc = self.ctx.atoms.intern_str("_locale");
-        let a_ty = self.ctx.atoms.intern_str("_type");
-        let lh = self.ctx.heap.alloc_str(&loc, &roots!(self))?;
-        let th = self.ctx.heap.alloc_str(&ty, &roots!(self))?;
-        self.ctx
-            .heap
-            .set_property(obj, a_loc, Value::from_string(lh), &roots!(self))?;
-        self.ctx
-            .heap
-            .set_property(obj, a_ty, Value::from_string(th), &roots!(self))?;
-        Ok(Value::from_object(obj))
+        let scope = self.ctx.roots.open_scope();
+        let res = (|| {
+            let obj = self.ctx.heap.alloc_ordinary(
+                Some(self.ctx.intrinsics.modern()?.intl_plural_rules_proto),
+                &roots!(self),
+            )?;
+            self.ctx.roots.push(Value::from_object(obj));
+            let a_loc = self.ctx.atoms.intern_str("_locale");
+            let a_ty = self.ctx.atoms.intern_str("_type");
+            let lh = self.ctx.heap.alloc_str(&loc, &roots!(self))?;
+            self.ctx.roots.push(Value::from_string(lh));
+            let th = self.ctx.heap.alloc_str(&ty, &roots!(self))?;
+            self.ctx.roots.push(Value::from_string(th));
+            self.ctx
+                .heap
+                .set_property(obj, a_loc, Value::from_string(lh), &roots!(self))?;
+            self.ctx
+                .heap
+                .set_property(obj, a_ty, Value::from_string(th), &roots!(self))?;
+            Ok(Value::from_object(obj))
+        })();
+        self.ctx.roots.close_scope(scope);
+        res
     }
 
     #[cfg(feature = "intl")]
@@ -2217,17 +2281,23 @@ impl<const NANO: bool> Runner<'_, NANO> {
 
     #[cfg(feature = "intl")]
     fn intl_resolved_options(&mut self, this_val: Value) -> Result<Value, VmError> {
-        let out = self
-            .ctx
-            .heap
-            .alloc_ordinary(Some(self.ctx.intrinsics.object_proto), &roots!(self))?;
-        if let Some(oh) = this_val.as_object()
-            && let Some(a) = self.ctx.atoms.lookup_str("_locale")
-        {
-            let v = self.ctx.heap.get_property(oh, a)?;
-            let a_loc = self.ctx.atoms.intern_str("locale");
-            self.ctx.heap.set_property(out, a_loc, v, &roots!(self))?;
-        }
-        Ok(Value::from_object(out))
+        let scope = self.ctx.roots.open_scope();
+        let res = (|| {
+            let out = self
+                .ctx
+                .heap
+                .alloc_ordinary(Some(self.ctx.intrinsics.object_proto), &roots!(self))?;
+            self.ctx.roots.push(Value::from_object(out));
+            if let Some(oh) = this_val.as_object()
+                && let Some(a) = self.ctx.atoms.lookup_str("_locale")
+            {
+                let v = self.ctx.heap.get_property(oh, a)?;
+                let a_loc = self.ctx.atoms.intern_str("locale");
+                self.ctx.heap.set_property(out, a_loc, v, &roots!(self))?;
+            }
+            Ok(Value::from_object(out))
+        })();
+        self.ctx.roots.close_scope(scope);
+        res
     }
 }

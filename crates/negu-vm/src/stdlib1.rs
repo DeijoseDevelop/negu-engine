@@ -20,12 +20,15 @@ macro_rules! roots {
             intrinsics: &$s.ctx.intrinsics,
             extra: &$s.ctx.roots,
             jobs: &$s.ctx.jobs,
+            modern: $s.ctx.modern.as_deref(),
             #[cfg(feature = "aot-hooks")]
             aot_roots: $s.ctx.aot_root_tracer.as_deref(),
             regs: &$s.regs,
             frames: &$s.frames,
             acc: $s.acc,
             temp: $s.temp,
+            last_thrown: $s.last_thrown,
+            active_joins: &$s.active_joins,
             iter_stack: &$s.iter_stack,
         }
     };
@@ -505,26 +508,32 @@ impl<const NANO: bool> Runner<'_, NANO> {
             .ctx
             .heap
             .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?;
-        if args.len() == 1
-            && let Some(n) = args[0].as_number()
-        {
-            if n.is_finite() && n >= 0.0 && negu_builtins::math::trunc(n) == n {
-                let len = n as usize;
-                for _ in 0..len.min(1_000_000) {
-                    self.ctx.heap.array_push(arr, Value::HOLE, &roots!(self))?;
+        let scope = self.ctx.roots.open_scope();
+        self.ctx.roots.push(Value::from_object(arr));
+        let res = (|| {
+            if args.len() == 1
+                && let Some(n) = args[0].as_number()
+            {
+                if n.is_finite() && n >= 0.0 && negu_builtins::math::trunc(n) == n {
+                    let len = n as usize;
+                    for _ in 0..len.min(1_000_000) {
+                        self.ctx.heap.array_push(arr, Value::HOLE, &roots!(self))?;
+                    }
+                    return Ok(Value::from_object(arr));
                 }
-                return Ok(Value::from_object(arr));
+                return Err(VmError::UncaughtException {
+                    name: String::from("RangeError"),
+                    message: String::from("longitud de array inválida"),
+                    stack: String::new(),
+                });
             }
-            return Err(VmError::UncaughtException {
-                name: String::from("RangeError"),
-                message: String::from("longitud de array inválida"),
-                stack: String::new(),
-            });
-        }
-        for &a in args {
-            self.ctx.heap.array_push(arr, a, &roots!(self))?;
-        }
-        Ok(Value::from_object(arr))
+            for &a in args {
+                self.ctx.heap.array_push(arr, a, &roots!(self))?;
+            }
+            Ok(Value::from_object(arr))
+        })();
+        self.ctx.roots.close_scope(scope);
+        res
     }
 
     fn ctor_string(
@@ -1043,19 +1052,25 @@ impl<const NANO: bool> Runner<'_, NANO> {
         Ok(target)
     }
     fn obj_descriptors(&mut self, target: Value, depth: usize) -> Result<Value, VmError> {
-        let obj = self.require_object_this(target)?;
-        let out = self
-            .ctx
-            .heap
-            .alloc_ordinary(Some(self.ctx.intrinsics.object_proto), &roots!(self))?;
-        self.ctx.roots.push(Value::from_object(out));
-        for key in self.object_keys_sorted(obj, false)? {
-            let value = self.descriptor_for(obj, key, depth)?;
-            if !value.is_undefined() {
-                self.ctx.heap.set_property(out, key, value, &roots!(self))?
+        let scope = self.ctx.roots.open_scope();
+        let res = (|| {
+            let obj = self.require_object_this(target)?;
+            self.ctx.roots.push(Value::from_object(obj));
+            let out = self
+                .ctx
+                .heap
+                .alloc_ordinary(Some(self.ctx.intrinsics.object_proto), &roots!(self))?;
+            self.ctx.roots.push(Value::from_object(out));
+            for key in self.object_keys_sorted(obj, false)? {
+                let value = self.descriptor_for(obj, key, depth)?;
+                if !value.is_undefined() {
+                    self.ctx.heap.set_property(out, key, value, &roots!(self))?
+                }
             }
-        }
-        Ok(Value::from_object(out))
+            Ok(Value::from_object(out))
+        })();
+        self.ctx.roots.close_scope(scope);
+        res
     }
     fn obj_get_own_prop_desc(
         &mut self,
@@ -1063,9 +1078,15 @@ impl<const NANO: bool> Runner<'_, NANO> {
         key: Value,
         depth: usize,
     ) -> Result<Value, VmError> {
-        let obj = self.require_object_this(target)?;
-        let atom = self.descriptor_key(key, depth)?;
-        self.descriptor_for(obj, atom, depth)
+        let scope = self.ctx.roots.open_scope();
+        let res = (|| {
+            let obj = self.require_object_this(target)?;
+            self.ctx.roots.push(Value::from_object(obj));
+            let atom = self.descriptor_key(key, depth)?;
+            self.descriptor_for(obj, atom, depth)
+        })();
+        self.ctx.roots.close_scope(scope);
+        res
     }
     fn descriptor_for(
         &mut self,
@@ -1073,112 +1094,117 @@ impl<const NANO: bool> Runner<'_, NANO> {
         atom: AtomId,
         depth: usize,
     ) -> Result<Value, VmError> {
-        while self.is_proxy(obj) {
-            self.check_interrupt()?;
-            let Some((target, handler)) = self.proxy_parts(obj, depth)? else {
-                return Ok(Value::UNDEFINED);
-            };
-            let name = self.ctx.atoms.intern_str("getOwnPropertyDescriptor");
-            let trap = self.read_prop_value(Value::from_object(handler), name, depth)?;
-            if !trap.is_undefined() && !trap.is_null() {
-                self.ctx.roots.push(trap);
-                let key = self.key_to_value(atom)?;
-                self.ctx.roots.push(key);
-                let res = self.invoke_callback(
-                    trap,
-                    Value::from_object(handler),
-                    &[Value::from_object(target), key],
-                )?;
-                if !res.is_undefined() && !res.is_object() {
-                    return Err(VmError::TypeError);
-                }
-                return Ok(res);
-            }
-            obj = target;
-        }
-        let index = crate::parse_canonical_index(&self.ctx.atoms, atom);
-        let (val, attrs) =
-            if let Some(pair) = self.ctx.heap.get_own_property_descriptor_info(obj, atom)? {
-                pair
-            } else {
-                match &self.ctx.heap.get_object(obj)?.kind {
-                    ObjectKind::Array(a) if atom == well_known::LENGTH => (
-                        Value::from_f64(a.len() as f64),
-                        PropertyAttrs(PropertyAttrs::WRITABLE),
-                    ),
-                    ObjectKind::Array(a) if index.is_some_and(|i| a.has(i)) => (
-                        a.get(index.unwrap_or_default()),
-                        PropertyAttrs::DATA_DEFAULT,
-                    ),
-                    ObjectKind::PrimitiveWrapper(v) if v.is_string() => {
-                        let string = *v;
-                        let len = self
-                            .ctx
-                            .heap
-                            .string_len(string.as_string().ok_or(VmError::TypeError)?)?;
-                        if atom == well_known::LENGTH {
-                            (Value::from_f64(len as f64), PropertyAttrs(0))
-                        } else if index.is_some_and(|i| i < len) {
-                            (
-                                self.read_prop_value(string, atom, depth)?,
-                                PropertyAttrs::READONLY,
-                            )
-                        } else {
-                            return Ok(Value::UNDEFINED);
-                        }
+        let scope = self.ctx.roots.open_scope();
+        let res = (|| {
+            while self.is_proxy(obj) {
+                self.check_interrupt()?;
+                let Some((target, handler)) = self.proxy_parts(obj, depth)? else {
+                    return Ok(Value::UNDEFINED);
+                };
+                let name = self.ctx.atoms.intern_str("getOwnPropertyDescriptor");
+                let trap = self.read_prop_value(Value::from_object(handler), name, depth)?;
+                if !trap.is_undefined() && !trap.is_null() {
+                    self.ctx.roots.push(trap);
+                    let key = self.key_to_value(atom)?;
+                    self.ctx.roots.push(key);
+                    let res = self.invoke_callback(
+                        trap,
+                        Value::from_object(handler),
+                        &[Value::from_object(target), key],
+                    )?;
+                    if !res.is_undefined() && !res.is_object() {
+                        return Err(VmError::TypeError);
                     }
-                    _ => return Ok(Value::UNDEFINED),
+                    return Ok(res);
                 }
-            };
-        self.ctx.roots.push(val);
-        let desc = self
-            .ctx
-            .heap
-            .alloc_ordinary(Some(self.ctx.intrinsics.object_proto), &roots!(self))?;
-        self.ctx.roots.push(Value::from_object(desc));
-        let a_e = self.ctx.atoms.intern_str("enumerable");
-        let a_c = self.ctx.atoms.intern_str("configurable");
-        if attrs.is_accessor() {
-            let a_get = self.ctx.atoms.intern_str("get");
-            let a_set = self.ctx.atoms.intern_str("set");
-            let (g, s) = if let Some(ah) = val.as_object()
-                && let ObjectKind::Accessor(acc) = &self.ctx.heap.get_object(ah)?.kind
-            {
-                (
-                    acc.getter.unwrap_or(Value::UNDEFINED),
-                    acc.setter.unwrap_or(Value::UNDEFINED),
-                )
-            } else {
-                (Value::UNDEFINED, Value::UNDEFINED)
-            };
-            self.ctx.heap.set_property(desc, a_get, g, &roots!(self))?;
-            self.ctx.heap.set_property(desc, a_set, s, &roots!(self))?;
-        } else {
-            let a_val = self.ctx.atoms.intern_str("value");
-            let a_w = self.ctx.atoms.intern_str("writable");
-            self.ctx
+                obj = target;
+            }
+            let index = crate::parse_canonical_index(&self.ctx.atoms, atom);
+            let (val, attrs) =
+                if let Some(pair) = self.ctx.heap.get_own_property_descriptor_info(obj, atom)? {
+                    pair
+                } else {
+                    match &self.ctx.heap.get_object(obj)?.kind {
+                        ObjectKind::Array(a) if atom == well_known::LENGTH => (
+                            Value::from_f64(a.len() as f64),
+                            PropertyAttrs(PropertyAttrs::WRITABLE),
+                        ),
+                        ObjectKind::Array(a) if index.is_some_and(|i| a.has(i)) => (
+                            a.get(index.unwrap_or_default()),
+                            PropertyAttrs::DATA_DEFAULT,
+                        ),
+                        ObjectKind::PrimitiveWrapper(v) if v.is_string() => {
+                            let string = *v;
+                            let len = self
+                                .ctx
+                                .heap
+                                .string_len(string.as_string().ok_or(VmError::TypeError)?)?;
+                            if atom == well_known::LENGTH {
+                                (Value::from_f64(len as f64), PropertyAttrs(0))
+                            } else if index.is_some_and(|i| i < len) {
+                                (
+                                    self.read_prop_value(string, atom, depth)?,
+                                    PropertyAttrs::READONLY,
+                                )
+                            } else {
+                                return Ok(Value::UNDEFINED);
+                            }
+                        }
+                        _ => return Ok(Value::UNDEFINED),
+                    }
+                };
+            self.ctx.roots.push(val);
+            let desc = self
+                .ctx
                 .heap
-                .set_property(desc, a_val, val, &roots!(self))?;
+                .alloc_ordinary(Some(self.ctx.intrinsics.object_proto), &roots!(self))?;
+            self.ctx.roots.push(Value::from_object(desc));
+            let a_e = self.ctx.atoms.intern_str("enumerable");
+            let a_c = self.ctx.atoms.intern_str("configurable");
+            if attrs.is_accessor() {
+                let a_get = self.ctx.atoms.intern_str("get");
+                let a_set = self.ctx.atoms.intern_str("set");
+                let (g, s) = if let Some(ah) = val.as_object()
+                    && let ObjectKind::Accessor(acc) = &self.ctx.heap.get_object(ah)?.kind
+                {
+                    (
+                        acc.getter.unwrap_or(Value::UNDEFINED),
+                        acc.setter.unwrap_or(Value::UNDEFINED),
+                    )
+                } else {
+                    (Value::UNDEFINED, Value::UNDEFINED)
+                };
+                self.ctx.heap.set_property(desc, a_get, g, &roots!(self))?;
+                self.ctx.heap.set_property(desc, a_set, s, &roots!(self))?;
+            } else {
+                let a_val = self.ctx.atoms.intern_str("value");
+                let a_w = self.ctx.atoms.intern_str("writable");
+                self.ctx
+                    .heap
+                    .set_property(desc, a_val, val, &roots!(self))?;
+                self.ctx.heap.set_property(
+                    desc,
+                    a_w,
+                    Value::from_bool(attrs.is_writable()),
+                    &roots!(self),
+                )?;
+            }
             self.ctx.heap.set_property(
                 desc,
-                a_w,
-                Value::from_bool(attrs.is_writable()),
+                a_e,
+                Value::from_bool(attrs.is_enumerable()),
                 &roots!(self),
             )?;
-        }
-        self.ctx.heap.set_property(
-            desc,
-            a_e,
-            Value::from_bool(attrs.is_enumerable()),
-            &roots!(self),
-        )?;
-        self.ctx.heap.set_property(
-            desc,
-            a_c,
-            Value::from_bool(attrs.is_configurable()),
-            &roots!(self),
-        )?;
-        Ok(Value::from_object(desc))
+            self.ctx.heap.set_property(
+                desc,
+                a_c,
+                Value::from_bool(attrs.is_configurable()),
+                &roots!(self),
+            )?;
+            Ok(Value::from_object(desc))
+        })();
+        self.ctx.roots.close_scope(scope);
+        res
     }
 
     fn obj_get_own_prop_names(&mut self, target: Value) -> Result<Value, VmError> {
@@ -1188,22 +1214,28 @@ impl<const NANO: bool> Runner<'_, NANO> {
             .ctx
             .heap
             .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?;
-        for atom in names {
-            if self.ctx.atoms.is_symbol_atom(atom) || self.ctx.atoms.is_private_atom(atom) {
-                continue;
+        let scope = self.ctx.roots.open_scope();
+        self.ctx.roots.push(Value::from_object(arr));
+        let res = (|| {
+            for atom in names {
+                if self.ctx.atoms.is_symbol_atom(atom) || self.ctx.atoms.is_private_atom(atom) {
+                    continue;
+                }
+                let s = self
+                    .ctx
+                    .atoms
+                    .get(atom)
+                    .cloned()
+                    .unwrap_or_else(|| JsString::from_utf8(""));
+                let sh = self.ctx.heap.alloc_string(s, &roots!(self))?;
+                self.ctx
+                    .heap
+                    .array_push(arr, Value::from_string(sh), &roots!(self))?;
             }
-            let s = self
-                .ctx
-                .atoms
-                .get(atom)
-                .cloned()
-                .unwrap_or_else(|| JsString::from_utf8(""));
-            let sh = self.ctx.heap.alloc_string(s, &roots!(self))?;
-            self.ctx
-                .heap
-                .array_push(arr, Value::from_string(sh), &roots!(self))?;
-        }
-        Ok(Value::from_object(arr))
+            Ok(Value::from_object(arr))
+        })();
+        self.ctx.roots.close_scope(scope);
+        res
     }
 
     pub(crate) fn enumerable_properties(
@@ -1263,19 +1295,25 @@ impl<const NANO: bool> Runner<'_, NANO> {
             .ctx
             .heap
             .alloc_ordinary(Some(self.ctx.intrinsics.object_proto), &roots!(self))?;
-        let len = self.ctx.heap.array_len(arr)?;
-        for i in 0..len {
-            let entry = self.ctx.heap.array_get(arr, i)?;
-            let Some(pair) = entry.as_object() else {
-                continue;
-            };
-            let k = self.ctx.heap.array_get(pair, 0)?;
-            let v = self.ctx.heap.array_get(pair, 1)?;
-            let ks = ops::to_string_lossy(&self.ctx.heap, k);
-            let atom = self.ctx.atoms.intern_str(&ks);
-            self.ctx.heap.set_property(out, atom, v, &roots!(self))?;
-        }
-        Ok(Value::from_object(out))
+        let scope = self.ctx.roots.open_scope();
+        self.ctx.roots.push(Value::from_object(out));
+        let res = (|| {
+            let len = self.ctx.heap.array_len(arr)?;
+            for i in 0..len {
+                let entry = self.ctx.heap.array_get(arr, i)?;
+                let Some(pair) = entry.as_object() else {
+                    continue;
+                };
+                let k = self.ctx.heap.array_get(pair, 0)?;
+                let v = self.ctx.heap.array_get(pair, 1)?;
+                let ks = ops::to_string_lossy(&self.ctx.heap, k);
+                let atom = self.ctx.atoms.intern_str(&ks);
+                self.ctx.heap.set_property(out, atom, v, &roots!(self))?;
+            }
+            Ok(Value::from_object(out))
+        })();
+        self.ctx.roots.close_scope(scope);
+        res
     }
 
     fn obj_freeze(&mut self, target: Value) -> Result<Value, VmError> {
@@ -1372,19 +1410,27 @@ impl<const NANO: bool> Runner<'_, NANO> {
             .ctx
             .heap
             .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?;
-        let mut all = Vec::with_capacity(len);
-        for i in 0..len {
-            all.push(self.ctx.heap.array_get(arr, i)?);
-        }
-        for &v in &all[start..start + del_count] {
-            self.ctx.heap.array_push(removed, v, &roots!(self))?;
-        }
-        all.splice(start..start + del_count, items.iter().copied());
-        self.ctx.heap.array_set_len(arr, 0)?;
-        for v in all {
-            self.ctx.heap.array_push(arr, v, &roots!(self))?;
-        }
-        Ok(Value::from_object(removed))
+        let scope = self.ctx.roots.open_scope();
+        self.ctx.roots.push(Value::from_object(removed));
+        let res = (|| {
+            let mut all = Vec::with_capacity(len);
+            for i in 0..len {
+                let v = self.ctx.heap.array_get(arr, i)?;
+                self.ctx.roots.push(v);
+                all.push(v);
+            }
+            for &v in &all[start..start + del_count] {
+                self.ctx.heap.array_push(removed, v, &roots!(self))?;
+            }
+            all.splice(start..start + del_count, items.iter().copied());
+            self.ctx.heap.array_set_len(arr, 0)?;
+            for v in all {
+                self.ctx.heap.array_push(arr, v, &roots!(self))?;
+            }
+            Ok(Value::from_object(removed))
+        })();
+        self.ctx.roots.close_scope(scope);
+        res
     }
 
     fn arr_concat(&mut self, this_val: Value, args: &[Value]) -> Result<Value, VmError> {
@@ -1392,25 +1438,31 @@ impl<const NANO: bool> Runner<'_, NANO> {
             .ctx
             .heap
             .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?;
-        let push_item = |s: &mut Self, v: Value| -> Result<(), VmError> {
-            if let Some(oh) = v.as_object()
-                && matches!(s.ctx.heap.get_object(oh)?.kind, ObjectKind::Array(_))
-            {
-                let l = s.ctx.heap.array_len(oh)?;
-                for i in 0..l {
-                    let el = s.ctx.heap.array_get(oh, i)?;
-                    s.ctx.heap.array_push(out, el, &roots!(s))?;
+        let scope = self.ctx.roots.open_scope();
+        self.ctx.roots.push(Value::from_object(out));
+        let res = (|| {
+            let push_item = |s: &mut Self, v: Value| -> Result<(), VmError> {
+                if let Some(oh) = v.as_object()
+                    && matches!(s.ctx.heap.get_object(oh)?.kind, ObjectKind::Array(_))
+                {
+                    let l = s.ctx.heap.array_len(oh)?;
+                    for i in 0..l {
+                        let el = s.ctx.heap.array_get(oh, i)?;
+                        s.ctx.heap.array_push(out, el, &roots!(s))?;
+                    }
+                } else {
+                    s.ctx.heap.array_push(out, v, &roots!(s))?;
                 }
-            } else {
-                s.ctx.heap.array_push(out, v, &roots!(s))?;
+                Ok(())
+            };
+            push_item(self, this_val)?;
+            for &a in args {
+                push_item(self, a)?;
             }
-            Ok(())
-        };
-        push_item(self, this_val)?;
-        for &a in args {
-            push_item(self, a)?;
-        }
-        Ok(Value::from_object(out))
+            Ok(Value::from_object(out))
+        })();
+        self.ctx.roots.close_scope(scope);
+        res
     }
 
     fn arr_flat(
@@ -1545,59 +1597,84 @@ impl<const NANO: bool> Runner<'_, NANO> {
             .ctx
             .heap
             .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?;
-        let has_map = map_fn.is_object();
-        if let Some(sh) = src.as_string() {
-            let flat = self.ctx.heap.flatten_string(sh)?;
-            let units: Vec<u16> = (0..flat.len())
-                .filter_map(|i| flat.char_code_at(i))
-                .collect();
-            for (i, u) in units.into_iter().enumerate() {
-                let cs = Value::from_string(
-                    self.ctx
-                        .heap
-                        .alloc_string(JsString::from_utf16(&[u]), &roots!(self))?,
-                );
-                let val = if has_map {
-                    self.invoke_callback(
-                        map_fn,
-                        Value::UNDEFINED,
-                        &[cs, Value::from_f64(i as f64)],
-                    )?
+        let scope = self.ctx.roots.open_scope();
+        self.ctx.roots.push(Value::from_object(out));
+        let res = (|| {
+            let has_map = map_fn.is_object();
+            if let Some(sh) = src.as_string() {
+                let flat = self.ctx.heap.flatten_string(sh)?;
+                let units: Vec<u16> = (0..flat.len())
+                    .filter_map(|i| flat.char_code_at(i))
+                    .collect();
+                for (i, u) in units.into_iter().enumerate() {
+                    let iter_scope = self.ctx.roots.open_scope();
+                    let r = (|| {
+                        let cs = Value::from_string(
+                            self.ctx
+                                .heap
+                                .alloc_string(JsString::from_utf16(&[u]), &roots!(self))?,
+                        );
+                        self.ctx.roots.push(cs);
+                        let val = if has_map {
+                            let mapped = self.invoke_callback(
+                                map_fn,
+                                Value::UNDEFINED,
+                                &[cs, Value::from_f64(i as f64)],
+                            )?;
+                            self.ctx.roots.push(mapped);
+                            mapped
+                        } else {
+                            cs
+                        };
+                        self.ctx.heap.array_push(out, val, &roots!(self))?;
+                        Ok::<_, VmError>(())
+                    })();
+                    self.ctx.roots.close_scope(iter_scope);
+                    r?;
+                }
+            } else if let Some(oh) = src.as_object() {
+                let len = if matches!(self.ctx.heap.get_object(oh)?.kind, ObjectKind::Array(_)) {
+                    self.ctx.heap.array_len(oh)?
                 } else {
-                    cs
+                    ops::to_number(
+                        &self.ctx.heap,
+                        self.ctx.heap.get_property(oh, well_known::LENGTH)?,
+                    )
+                    .max(0.0) as usize
                 };
-                self.ctx.heap.array_push(out, val, &roots!(self))?;
+                for i in 0..len {
+                    let iter_scope = self.ctx.roots.open_scope();
+                    let r = (|| {
+                        let item =
+                            if matches!(self.ctx.heap.get_object(oh)?.kind, ObjectKind::Array(_)) {
+                                self.ctx.heap.array_get(oh, i)?
+                            } else {
+                                let atom = self.ctx.atoms.intern_str(&i.to_string());
+                                self.ctx.heap.get_property(oh, atom)?
+                            };
+                        self.ctx.roots.push(item);
+                        let val = if has_map {
+                            let mapped = self.invoke_callback(
+                                map_fn,
+                                Value::UNDEFINED,
+                                &[item, Value::from_f64(i as f64)],
+                            )?;
+                            self.ctx.roots.push(mapped);
+                            mapped
+                        } else {
+                            item
+                        };
+                        self.ctx.heap.array_push(out, val, &roots!(self))?;
+                        Ok::<_, VmError>(())
+                    })();
+                    self.ctx.roots.close_scope(iter_scope);
+                    r?;
+                }
             }
-        } else if let Some(oh) = src.as_object() {
-            let len = if matches!(self.ctx.heap.get_object(oh)?.kind, ObjectKind::Array(_)) {
-                self.ctx.heap.array_len(oh)?
-            } else {
-                ops::to_number(
-                    &self.ctx.heap,
-                    self.ctx.heap.get_property(oh, well_known::LENGTH)?,
-                )
-                .max(0.0) as usize
-            };
-            for i in 0..len {
-                let item = if matches!(self.ctx.heap.get_object(oh)?.kind, ObjectKind::Array(_)) {
-                    self.ctx.heap.array_get(oh, i)?
-                } else {
-                    let atom = self.ctx.atoms.intern_str(&i.to_string());
-                    self.ctx.heap.get_property(oh, atom)?
-                };
-                let val = if has_map {
-                    self.invoke_callback(
-                        map_fn,
-                        Value::UNDEFINED,
-                        &[item, Value::from_f64(i as f64)],
-                    )?
-                } else {
-                    item
-                };
-                self.ctx.heap.array_push(out, val, &roots!(self))?;
-            }
-        }
-        Ok(Value::from_object(out))
+            Ok(Value::from_object(out))
+        })();
+        self.ctx.roots.close_scope(scope);
+        res
     }
 
     fn arr_of(&mut self, args: &[Value]) -> Result<Value, VmError> {
@@ -1605,10 +1682,16 @@ impl<const NANO: bool> Runner<'_, NANO> {
             .ctx
             .heap
             .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?;
-        for &a in args {
-            self.ctx.heap.array_push(out, a, &roots!(self))?;
-        }
-        Ok(Value::from_object(out))
+        let scope = self.ctx.roots.open_scope();
+        self.ctx.roots.push(Value::from_object(out));
+        let res = (|| {
+            for &a in args {
+                self.ctx.heap.array_push(out, a, &roots!(self))?;
+            }
+            Ok(Value::from_object(out))
+        })();
+        self.ctx.roots.close_scope(scope);
+        res
     }
 
     pub(crate) fn split_literal(
@@ -1858,97 +1941,103 @@ impl<const NANO: bool> Runner<'_, NANO> {
             return self.str_replace_regexp(this_val, re_obj, replacement, all, stop_depth);
         }
         let input_s = ops::to_js_string(&mut self.ctx.heap, this_val, &roots!(self))?;
-        let input_units = self.ctx.heap.flatten_string(input_s)?.to_utf16_vec();
-        let needle_s = ops::to_js_string(&mut self.ctx.heap, search, &roots!(self))?;
-        let needle_units = self.ctx.heap.flatten_string(needle_s)?.to_utf16_vec();
-        let rep_is_fn = replacement
-            .as_object()
-            .and_then(|o| self.ctx.heap.get_object(o).ok())
-            .is_some_and(|o| {
-                matches!(
-                    o.kind,
-                    ObjectKind::Function(_) | ObjectKind::BoundFunction(_)
-                )
-            });
-        let rep_units: Vec<u16> = if rep_is_fn {
-            Vec::new()
-        } else {
-            let rs = ops::to_js_string(&mut self.ctx.heap, replacement, &roots!(self))?;
-            self.ctx.heap.flatten_string(rs)?.to_utf16_vec()
-        };
-        let mut out: Vec<u16> = Vec::new();
-        let mut cursor = 0usize;
-        let find_next = |hay: &[u16], pat: &[u16], from: usize| -> Option<usize> {
-            if pat.is_empty() {
-                return (from <= hay.len()).then_some(from);
-            }
-            if from + pat.len() > hay.len() {
-                return None;
-            }
-            hay[from..]
-                .windows(pat.len())
-                .position(|w| w == pat)
-                .map(|p| from + p)
-        };
-        while let Some(pos) = find_next(&input_units, &needle_units, cursor) {
-            let end = pos + needle_units.len();
-            out.extend_from_slice(&input_units[cursor..pos]);
-            if rep_is_fn {
-                let matched_h = self
-                    .ctx
-                    .heap
-                    .alloc_string(JsString::from_utf16(&input_units[pos..end]), &roots!(self))?;
-                let r = self.invoke_callback(
-                    replacement,
-                    Value::UNDEFINED,
-                    &[
-                        Value::from_string(matched_h),
-                        Value::from_f64(pos as f64),
-                        Value::from_string(input_s),
-                    ],
-                )?;
-                let rs = ops::to_string_lossy(&self.ctx.heap, r);
-                out.extend(rs.encode_utf16());
+        let scope = self.ctx.roots.open_scope();
+        self.ctx.roots.push(Value::from_string(input_s));
+        let res = (|| {
+            let input_units = self.ctx.heap.flatten_string(input_s)?.to_utf16_vec();
+            let needle_s = ops::to_js_string(&mut self.ctx.heap, search, &roots!(self))?;
+            let needle_units = self.ctx.heap.flatten_string(needle_s)?.to_utf16_vec();
+            let rep_is_fn = replacement
+                .as_object()
+                .and_then(|o| self.ctx.heap.get_object(o).ok())
+                .is_some_and(|o| {
+                    matches!(
+                        o.kind,
+                        ObjectKind::Function(_) | ObjectKind::BoundFunction(_)
+                    )
+                });
+            let rep_units: Vec<u16> = if rep_is_fn {
+                Vec::new()
             } else {
-                crate::stdlib2::expand_replacement_utf16(
-                    &rep_units,
-                    &input_units,
-                    pos,
-                    end,
-                    &[],
-                    0,
-                    &[],
-                    &mut out,
-                );
-            }
-            if !all {
-                out.extend_from_slice(&input_units[end..]);
-                return Ok(Value::from_string(
-                    self.ctx
-                        .heap
-                        .alloc_string(JsString::from_utf16(&out), &roots!(self))?,
-                ));
-            }
-            if needle_units.is_empty() {
-                if pos >= input_units.len() {
+                let rs = ops::to_js_string(&mut self.ctx.heap, replacement, &roots!(self))?;
+                self.ctx.heap.flatten_string(rs)?.to_utf16_vec()
+            };
+            let mut out: Vec<u16> = Vec::new();
+            let mut cursor = 0usize;
+            let find_next = |hay: &[u16], pat: &[u16], from: usize| -> Option<usize> {
+                if pat.is_empty() {
+                    return (from <= hay.len()).then_some(from);
+                }
+                if from + pat.len() > hay.len() {
+                    return None;
+                }
+                hay[from..]
+                    .windows(pat.len())
+                    .position(|w| w == pat)
+                    .map(|p| from + p)
+            };
+            while let Some(pos) = find_next(&input_units, &needle_units, cursor) {
+                let end = pos + needle_units.len();
+                out.extend_from_slice(&input_units[cursor..pos]);
+                if rep_is_fn {
+                    let matched_h = self.ctx.heap.alloc_string(
+                        JsString::from_utf16(&input_units[pos..end]),
+                        &roots!(self),
+                    )?;
+                    let r = self.invoke_callback(
+                        replacement,
+                        Value::UNDEFINED,
+                        &[
+                            Value::from_string(matched_h),
+                            Value::from_f64(pos as f64),
+                            Value::from_string(input_s),
+                        ],
+                    )?;
+                    let rs = ops::to_string_lossy(&self.ctx.heap, r);
+                    out.extend(rs.encode_utf16());
+                } else {
+                    crate::stdlib2::expand_replacement_utf16(
+                        &rep_units,
+                        &input_units,
+                        pos,
+                        end,
+                        &[],
+                        0,
+                        &[],
+                        &mut out,
+                    );
+                }
+                if !all {
+                    out.extend_from_slice(&input_units[end..]);
                     return Ok(Value::from_string(
                         self.ctx
                             .heap
                             .alloc_string(JsString::from_utf16(&out), &roots!(self))?,
                     ));
                 }
-                out.push(input_units[pos]);
-                cursor = pos + 1;
-            } else {
-                cursor = end;
+                if needle_units.is_empty() {
+                    if pos >= input_units.len() {
+                        return Ok(Value::from_string(
+                            self.ctx
+                                .heap
+                                .alloc_string(JsString::from_utf16(&out), &roots!(self))?,
+                        ));
+                    }
+                    out.push(input_units[pos]);
+                    cursor = pos + 1;
+                } else {
+                    cursor = end;
+                }
             }
-        }
-        out.extend_from_slice(&input_units[cursor..]);
-        Ok(Value::from_string(
-            self.ctx
-                .heap
-                .alloc_string(JsString::from_utf16(&out), &roots!(self))?,
-        ))
+            out.extend_from_slice(&input_units[cursor..]);
+            Ok(Value::from_string(
+                self.ctx
+                    .heap
+                    .alloc_string(JsString::from_utf16(&out), &roots!(self))?,
+            ))
+        })();
+        self.ctx.roots.close_scope(scope);
+        res
     }
 
     fn str_at(&mut self, this_val: Value, idx_val: Value) -> Result<Value, VmError> {

@@ -16,7 +16,7 @@ use negu_runtime::{
     PropertyAttrs, ShapeId, ShapeTable, StringHandle, Value,
 };
 
-use crate::roots::{TraceRoots, Tracer};
+use crate::roots::{CombinedRoots, TraceRoots, Tracer};
 
 const OBJECT_HEADER_BYTES: usize = core::mem::size_of::<HeapObject>();
 const STRING_HEADER_BYTES: usize = 24;
@@ -763,6 +763,153 @@ pub struct Heap {
     pending_finalizers: Vec<(Value, Value)>,
     last_cycle: Option<GcCycleStats>,
     gc_hook: Option<GcHook>,
+    gc_zeal: u32,
+    gc_zeal_counter: u32,
+}
+
+struct AllocRoots<'a> {
+    outer: &'a dyn TraceRoots,
+    proto: Option<ObjectHandle>,
+    kind: &'a ObjectKind,
+}
+
+impl TraceRoots for AllocRoots<'_> {
+    fn trace(&self, tracer: &mut Tracer<'_>) {
+        self.outer.trace(tracer);
+        if let Some(p) = self.proto {
+            tracer.mark_object(p);
+        }
+        match self.kind {
+            ObjectKind::Ordinary
+            | ObjectKind::ArrayBuffer(_)
+            | ObjectKind::SharedArrayBuffer(_) => {}
+            ObjectKind::WeakRef(target) => {
+                if let Some(t) = *target {
+                    tracer.mark_object(t);
+                }
+            }
+            ObjectKind::FinalizationRegistry(fr) => {
+                tracer.mark_value(fr.callback);
+                for e in &fr.entries {
+                    tracer.mark_value(e.held_value);
+                }
+            }
+            ObjectKind::Array(arr) => match arr.as_ref() {
+                ArrayStorage::UnboxedI32(_) => {}
+                ArrayStorage::Compact64(vals) => {
+                    for &v in vals {
+                        tracer.mark_value(v);
+                    }
+                }
+                ArrayStorage::Sparse { entries, .. } => {
+                    for &v in entries.values() {
+                        tracer.mark_value(v);
+                    }
+                }
+            },
+            ObjectKind::Function(func) => {
+                for &v in &func.upvalues {
+                    tracer.mark_value(v);
+                }
+            }
+            ObjectKind::Error(err) => {
+                tracer.mark_string(err.message);
+                if let Some(h) = err.stack {
+                    tracer.mark_string(h);
+                }
+            }
+            ObjectKind::Upvalue(v) | ObjectKind::PrimitiveWrapper(v) => {
+                tracer.mark_value(*v);
+            }
+            ObjectKind::BoundFunction(b) => {
+                tracer.mark_object(b.target);
+                tracer.mark_value(b.this_arg);
+                for &a in &b.bound_args {
+                    tracer.mark_value(a);
+                }
+            }
+            ObjectKind::Accessor(acc) => {
+                if let Some(g) = acc.getter {
+                    tracer.mark_value(g);
+                }
+                if let Some(s) = acc.setter {
+                    tracer.mark_value(s);
+                }
+            }
+            ObjectKind::Map(entries) => {
+                for &(k, v) in entries.iter() {
+                    tracer.mark_value(k);
+                    tracer.mark_value(v);
+                }
+            }
+            ObjectKind::Set(values) => {
+                for &v in values.iter() {
+                    tracer.mark_value(v);
+                }
+            }
+            ObjectKind::WeakMap(entries) => {
+                for &(k, v) in entries.iter() {
+                    tracer.mark_object(k);
+                    tracer.mark_value(v);
+                }
+            }
+            ObjectKind::WeakSet(keys) => {
+                for &k in keys.iter() {
+                    tracer.mark_object(k);
+                }
+            }
+            ObjectKind::TypedArray(ta) => tracer.mark_object(ta.buffer),
+            ObjectKind::DataView(dv) => tracer.mark_object(dv.buffer),
+            ObjectKind::Proxy {
+                target,
+                handler,
+                revoked,
+            } => {
+                if !*revoked {
+                    tracer.mark_object(*target);
+                    tracer.mark_object(*handler);
+                }
+            }
+            ObjectKind::RegExp(re) => {
+                tracer.mark_string(re.pattern);
+                tracer.mark_string(re.flags);
+            }
+            ObjectKind::Promise(p) => {
+                tracer.mark_value(p.result);
+                for r in &p.reactions {
+                    if let Some(f) = r.on_fulfilled {
+                        tracer.mark_value(f);
+                    }
+                    if let Some(f) = r.on_rejected {
+                        tracer.mark_value(f);
+                    }
+                    tracer.mark_object(r.child);
+                }
+            }
+            ObjectKind::Generator(g) => {
+                if let Some(c) = g.closure {
+                    tracer.mark_object(c);
+                }
+                tracer.mark_value(g.this_val);
+                for &v in &g.regs {
+                    tracer.mark_value(v);
+                }
+                if let Some(args) = &g.args {
+                    for &a in args {
+                        tracer.mark_value(a);
+                    }
+                }
+                for (_, vals, _) in &g.saved_iters {
+                    for &v in vals {
+                        tracer.mark_value(v);
+                    }
+                }
+                if let Some(p) = g.async_promise {
+                    tracer.mark_object(p);
+                }
+            }
+        }
+    }
 }
 
 impl Heap {
@@ -791,7 +938,70 @@ impl Heap {
             pending_finalizers: Vec::new(),
             last_cycle: None,
             gc_hook: None,
+            gc_zeal: 0,
+            gc_zeal_counter: 0,
         }
+    }
+
+    pub fn set_gc_zeal(&mut self, every: u32) {
+        self.gc_zeal = every;
+        self.gc_zeal_counter = 0;
+    }
+
+    #[inline]
+    pub fn gc_zeal(&self) -> u32 {
+        self.gc_zeal
+    }
+
+    #[inline]
+    fn has_fixed_limits(&self) -> bool {
+        #[cfg(feature = "fixed-handles")]
+        {
+            self.fixed_limits.is_some()
+        }
+        #[cfg(not(feature = "fixed-handles"))]
+        {
+            false
+        }
+    }
+
+    #[inline]
+    fn should_zeal_collect(&mut self) -> bool {
+        if self.gc_zeal == 0 {
+            return false;
+        }
+        self.gc_zeal_counter = self.gc_zeal_counter.saturating_add(1);
+        if self.gc_zeal_counter >= self.gc_zeal {
+            self.gc_zeal_counter = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    fn will_collect(&mut self, additional: usize) -> Result<bool, GcError> {
+        let projected = self
+            .allocated_bytes
+            .checked_add(additional)
+            .ok_or(GcError::OutOfMemory)?;
+        let zeal = self.should_zeal_collect();
+        Ok(zeal || projected > self.next_gc_threshold || projected > self.config.heap_limit_bytes)
+    }
+
+    fn charge_bytes_checked(&mut self, additional: usize) -> Result<(), GcError> {
+        let next = self
+            .allocated_bytes
+            .checked_add(additional)
+            .ok_or(GcError::OutOfMemory)?;
+        if next > self.config.heap_limit_bytes {
+            return Err(GcError::OutOfMemory);
+        }
+        self.allocated_bytes = next;
+        if self.allocated_bytes > self.peak_bytes {
+            self.peak_bytes = self.allocated_bytes;
+        }
+        Ok(())
     }
 
     /// Reserva las tablas de Nano. BigInt pertenece a la capa moderna.
@@ -935,25 +1145,10 @@ impl Heap {
     pub fn write_barrier(&mut self, _owner: ObjectHandle, _value: Value) {}
 
     fn charge_bytes(&mut self, additional: usize, roots: &dyn TraceRoots) -> Result<(), GcError> {
-        let projected = self
-            .allocated_bytes
-            .checked_add(additional)
-            .ok_or(GcError::OutOfMemory)?;
-        if projected > self.next_gc_threshold || projected > self.config.heap_limit_bytes {
+        if self.will_collect(additional)? {
             self.collect(roots);
         }
-        let next = self
-            .allocated_bytes
-            .checked_add(additional)
-            .ok_or(GcError::OutOfMemory)?;
-        if next > self.config.heap_limit_bytes {
-            return Err(GcError::OutOfMemory);
-        }
-        self.allocated_bytes = next;
-        if self.allocated_bytes > self.peak_bytes {
-            self.peak_bytes = self.allocated_bytes;
-        }
-        Ok(())
+        self.charge_bytes_checked(additional)
     }
 
     fn apply_byte_delta(&mut self, delta: isize) {
@@ -1002,7 +1197,15 @@ impl Heap {
             return Err(GcError::HandleTableExhausted);
         }
         let size = OBJECT_HEADER_BYTES.saturating_add(object_extra_bytes(&kind));
-        self.charge_bytes(size, roots)?;
+        if self.will_collect(size)? {
+            let alloc_roots = AllocRoots {
+                outer: roots,
+                proto: prototype,
+                kind: &kind,
+            };
+            self.collect(&alloc_roots);
+        }
+        self.charge_bytes_checked(size)?;
         let Some(shape) = self.shapes.try_create_with_proto(prototype) else {
             self.allocated_bytes -= size;
             return Err(GcError::OutOfMemory);
@@ -1630,6 +1833,11 @@ impl Heap {
             return Ok(a);
         }
         let total_len = len_a.checked_add(len_b).ok_or(GcError::OutOfMemory)?;
+        let pinned = [Value::from_string(a), Value::from_string(b)];
+        let combined = CombinedRoots {
+            outer: roots,
+            local: &pinned,
+        };
         if total_len >= CONS_MIN_LEN {
             return self.alloc_string_entry(
                 StringEntry::Cons {
@@ -1638,7 +1846,7 @@ impl Heap {
                     len: total_len,
                     latin1: lat_a && lat_b,
                 },
-                roots,
+                &combined,
             );
         }
         let sa = self.get_string(a)?;
@@ -1646,7 +1854,7 @@ impl Heap {
         let joined = JsString::try_concat(&sa, &sb).ok_or(GcError::OutOfMemory)?;
         drop(sa);
         drop(sb);
-        self.alloc_string(joined, roots)
+        self.alloc_string(joined, &combined)
     }
 
     #[inline]
@@ -1950,7 +2158,14 @@ impl Heap {
                 self.bump_proto_epoch();
             }
             if added > 0 {
-                self.charge_bytes(added, roots)?;
+                let pinned = [Value::from_object(handle), value];
+                self.charge_bytes(
+                    added,
+                    &CombinedRoots {
+                        outer: roots,
+                        local: &pinned,
+                    },
+                )?;
             }
             return Ok(true);
         }
@@ -1971,7 +2186,14 @@ impl Heap {
             self.bump_proto_epoch();
         }
         if added > 0 {
-            self.charge_bytes(added, roots)?;
+            let pinned = [Value::from_object(handle), value];
+            self.charge_bytes(
+                added,
+                &CombinedRoots {
+                    outer: roots,
+                    local: &pinned,
+                },
+            )?;
         }
         Ok(true)
     }
@@ -2018,7 +2240,14 @@ impl Heap {
                 self.bump_proto_epoch();
             }
             if added > 0 {
-                self.charge_bytes(added, roots)?;
+                let pinned = [Value::from_object(handle), value];
+                self.charge_bytes(
+                    added,
+                    &CombinedRoots {
+                        outer: roots,
+                        local: &pinned,
+                    },
+                )?;
             }
             return Ok(true);
         }
@@ -2039,7 +2268,14 @@ impl Heap {
             self.bump_proto_epoch();
         }
         if added > 0 {
-            self.charge_bytes(added, roots)?;
+            let pinned = [Value::from_object(handle), value];
+            self.charge_bytes(
+                added,
+                &CombinedRoots {
+                    outer: roots,
+                    local: &pinned,
+                },
+            )?;
         }
         Ok(true)
     }
@@ -2094,8 +2330,13 @@ impl Heap {
         roots: &dyn TraceRoots,
     ) -> Result<usize, GcError> {
         let est = core::mem::size_of::<Value>();
-        if self.allocated_bytes.saturating_add(est) > self.config.heap_limit_bytes {
-            self.collect(roots);
+        let zeal = self.should_zeal_collect();
+        if zeal || self.allocated_bytes.saturating_add(est) > self.config.heap_limit_bytes {
+            let pinned = [Value::from_object(handle), value];
+            self.collect(&CombinedRoots {
+                outer: roots,
+                local: &pinned,
+            });
         }
         if self.allocated_bytes.saturating_add(est) > self.config.heap_limit_bytes {
             return Err(GcError::OutOfMemory);
@@ -2132,8 +2373,15 @@ impl Heap {
             ObjectKind::Array(arr) => arr.estimate_set_delta(index, value),
             _ => return Err(GcError::InvalidHandle),
         };
-        if est > 0 && self.allocated_bytes.saturating_add(est) > self.config.heap_limit_bytes {
-            self.collect(roots);
+        let zeal = self.should_zeal_collect();
+        if zeal
+            || (est > 0 && self.allocated_bytes.saturating_add(est) > self.config.heap_limit_bytes)
+        {
+            let pinned = [Value::from_object(handle), value];
+            self.collect(&CombinedRoots {
+                outer: roots,
+                local: &pinned,
+            });
         }
         if est > 0 && self.allocated_bytes.saturating_add(est) > self.config.heap_limit_bytes {
             return Err(GcError::OutOfMemory);
@@ -2417,7 +2665,8 @@ impl Heap {
         }
 
         // Fase Sweep: poda entradas débiles con claves muertas, recicla handles
-        // y recalcula bytes vivos.
+        // (o los pone en cuarentena bajo gc_zeal para detectar ABA/UAF) y recalcula bytes vivos.
+        let quarantine = self.gc_zeal > 0 && !self.has_fixed_limits();
         let mut live_bytes = 0usize;
         let mut live_objs = 0usize;
         for (idx, slot) in self.objects.iter_mut().enumerate() {
@@ -2470,6 +2719,8 @@ impl Heap {
                         .saturating_add(OBJECT_HEADER_BYTES)
                         .saturating_add(ov)
                         .saturating_add(extra);
+                } else if quarantine {
+                    *slot = HandleSlot::Free(FREE_END);
                 } else {
                     *slot = HandleSlot::Free(self.free_obj_head);
                     self.free_obj_head = idx as u32;
@@ -2484,6 +2735,8 @@ impl Heap {
                     live_strs += 1;
                     live_bytes = live_bytes
                         .saturating_add(STRING_HEADER_BYTES.saturating_add(s.byte_cost()));
+                } else if quarantine {
+                    *slot = HandleSlot::Free(FREE_END);
                 } else {
                     *slot = HandleSlot::Free(self.free_str_head);
                     self.free_str_head = idx as u32;
@@ -2498,6 +2751,8 @@ impl Heap {
                     live_bigs += 1;
                     live_bytes =
                         live_bytes.saturating_add(BIGINT_HEADER_BYTES.saturating_add(b.byte_len()));
+                } else if quarantine {
+                    *slot = HandleSlot::Free(FREE_END);
                 } else {
                     *slot = HandleSlot::Free(self.free_bigint_head);
                     self.free_bigint_head = idx as u32;
