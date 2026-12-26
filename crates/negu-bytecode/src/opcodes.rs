@@ -107,6 +107,9 @@ pub mod op {
     pub const AWAIT: u8 = 0x6A;
     pub const EXPORT_BINDING: u8 = 0x6B;
     pub const IMPORT_BINDING: u8 = 0x6C;
+    pub const COPY_DATA_PROPS: u8 = 0x6D;
+    pub const CHECK_OBJ_COERCIBLE: u8 = 0x6E;
+    pub const TO_PROP_KEY: u8 = 0x6F;
 
     /// Prefijo que ensancha operandos `r8 -> r16` y `u16 -> u32` en la
     /// instrucción inmediatamente siguiente (estilo V8 Ignition).
@@ -289,6 +292,9 @@ pub const fn spec(opcode: u8) -> Option<OpSpec> {
         op::AWAIT => ("AWAIT", NONE),
         op::EXPORT_BINDING => ("EXPORT_BINDING", ATOM),
         op::IMPORT_BINDING => ("IMPORT_BINDING", ATOM_ATOM),
+        op::COPY_DATA_PROPS => ("COPY_DATA_PROPS", REG_REG),
+        op::CHECK_OBJ_COERCIBLE => ("CHECK_OBJ_COERCIBLE", NONE),
+        op::TO_PROP_KEY => ("TO_PROP_KEY", NONE),
 
         _ => return None,
     };

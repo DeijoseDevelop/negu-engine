@@ -224,6 +224,7 @@ pub fn collect_pattern_names(pat: &Pattern, out: &mut BTreeSet<String>) {
 struct FnFrame {
     locals: BTreeSet<String>,
     lex_scopes: Vec<BTreeSet<String>>,
+    static_var_base: Option<usize>,
     captured: BTreeSet<String>,
     is_nested: bool,
     is_arrow: bool,
@@ -254,6 +255,7 @@ impl Analyzer {
         self.stack.push(FnFrame {
             locals: BTreeSet::new(),
             lex_scopes: Vec::new(),
+            static_var_base: None,
             captured: BTreeSet::new(),
             is_nested,
             is_arrow,
@@ -287,6 +289,12 @@ impl Analyzer {
 
     fn declare(&mut self, name: &str) {
         if let Some(f) = self.stack.last_mut() {
+            if let Some(base) = f.static_var_base
+                && let Some(scope) = f.lex_scopes.get_mut(base)
+            {
+                scope.insert(name.to_string());
+                return;
+            }
             f.locals.insert(name.to_string());
         }
     }
@@ -654,9 +662,20 @@ impl Analyzer {
         }
         for blk in &c.static_blocks {
             self.push_lex();
+            let prev_static_base = self.stack.last_mut().and_then(|f| {
+                let base = f.lex_scopes.len() - 1;
+                f.static_var_base.replace(base)
+            });
+            let (vars, _) = collect_hoisted_vars(blk);
+            for v in vars {
+                self.declare_lex(&v);
+            }
             self.predeclare_lex(blk);
             for s in blk {
                 self.visit_stmt(s);
+            }
+            if let Some(f) = self.stack.last_mut() {
+                f.static_var_base = prev_static_base;
             }
             self.pop_lex();
         }

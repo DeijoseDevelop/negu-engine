@@ -83,14 +83,19 @@ y verificador `.nbc`, incluyendo verificación sin `compiler` y target
 80/80 series y validación cruzada 10/10 en los 4 motores (incl. `richards` y
 `deltablue` standalone de Octane aisladas en `benchmarks/workloads/`), corrida real `tc39/test262`
 (`3bdf15a6e251`, incl. `flags: [async]` y `flags: [module]`):
-`13755 passed / 16456 failed / 1051 skipped / 0 crashed` (`45.5%`) en los 17
-directorios base y `15615 passed / 21533 failed / 1052 skipped / 0 crashed`
-(`42.0%`, incl. `built-ins/Date` `367/614`, `built-ins/Proxy` `99/310`) en la
+`14551 passed / 15660 failed / 1051 skipped / 0 crashed` (`48.2%`) en los 17
+directorios base y `16409 passed / 20739 failed / 1052 skipped / 0 crashed`
+(`44.2%`, incl. `built-ins/Date` `367/614`, `built-ins/Proxy` `99/310`) en la
 suite ampliada de 31 directorios, más corpus diferencial byte a byte de 3 vías
 (`quickjs-ng v0.19.0 == negu run == negu build --target native`,
-`tests/differential/corpus.js`, `54` casos, diff `0 B`), passlist completa de
-regresión Test262 (`conformance/regression_passlist.txt`, `15615/15615`,
-`10.86 s`), shapes diccionario *in-place* (8 000 `var` globales en `0.03 s`),
+`tests/differential/corpus.js`, `57` casos, diff `0 B`), passlist completa de
+regresión Test262 (`conformance/regression_passlist.txt`, `16409/16409`, tras
+retirar 14 falsos positivos previos documentados en `ADR-0053`), shapes
+diccionario *in-place* (8 000 `var` globales en `0.03 s`), alcance correcto de
+`var` en bloques/`for`/`catch` (Annex B.3.5)/`static {}`, predeclaración de
+patrones sin clobbering, opcodes `COPY_DATA_PROPS`/`CHECK_OBJ_COERCIBLE`/
+`TO_PROP_KEY`, `Object.assign`/`slow_get_elem` y Octane sin `NaN`
+(`Richards: 289`, `DeltaBlue: 367`, `SCORE: 325`),
 blindaje iterativo de `join`/`flat`/`.bind()`/AST/`hir`/`codegen` con
 `RangeError` atrapable en VM/Proxy/async*/AOT, `ToPrimitive` completo
 (`Date[Symbol.toPrimitive]`), `parse_js_string_number` (`0x`/`0b`/`0o`),
@@ -104,7 +109,7 @@ opcional aislado `backends/negu-aot/` únicamente en
 `crates/negu-aot-rt/src/abi.rs`), medición de RSS vía `rss-run` (incluyendo
 estudio multi-instancia en `ADR-0018`, comparativa AOT en `ADR-0034` y
 re-medición `20261226T142608Z` en `ADR-0051` y ampliación `20261226T145700Z` en `ADR-0052`), y decisiones
-`ADR-0001`..`ADR-0052`.
+`ADR-0001`..`ADR-0053`.
 
 Consolidación en curso ([perfiles](docs/perfiles.md)). Core es el perfil
 predeterminado. Nano experimental utiliza T0 sin IC y omite las raíces de capa 2.

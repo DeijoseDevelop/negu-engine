@@ -144,7 +144,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 .is_ok_and(|o| matches!(o.kind, ObjectKind::Proxy { .. }))
     }
 
-    fn proxy_parts(
+    pub(crate) fn proxy_parts(
         &mut self,
         proxy: ObjectHandle,
         stop_depth: usize,

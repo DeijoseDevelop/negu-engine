@@ -385,5 +385,79 @@ cycArr.push(cycArr);
 try { cycArr.flat(Infinity); } catch (e) { cycFlat = e.name; }
 emit("safety_range", recCaught + ":" + bFn(42) + ":" + eval(new Array(2000).fill("1").join("+")) + ":" + cycFlat);
 
-// 21. Promesas (microtasks drenadas antes de salir)
+// 21. Alcance de `var` en bloques/bucles/catch/static{} (ADR-0053)
+function varBlockChecks() {
+    if (1) { var vbIf = 1; }
+    for (var vbFor = 0; vbFor < 3 && true; vbFor++) {}
+    for (var vbForOr = 0; vbForOr < 4 || false; vbForOr++) {}
+    for (var vbIn in { p: 1, q: 2 }) {}
+    for (var vbOf of [7, 8]) {}
+    try { var vbTry = 9; } catch (e) {} finally { var vbFin = 10; }
+    try { throw 1; } catch (e) { var e = 2; var vbCE = e; }
+    if (1) { var vbCap = 5; var vbFn = () => vbCap; }
+    vbCap = 12;
+    return [vbIf, vbFor, vbForOr, vbIn, vbOf, vbTry, vbFin, typeof e, vbCE, vbCap, vbFn()].join(",");
+}
+class StaticBlockVar {
+    static {
+        if (1) { var sbX = 3; var sbG = () => sbX; }
+        sbX = 6;
+        this.v = sbX + ":" + sbG();
+    }
+}
+try { throw 1; } catch (topCE) { var topCE = 2; var topCERes = topCE; }
+emit("var_scope", varBlockChecks() + "|" + StaticBlockVar.v + "|" + typeof sbX + "|" + typeof topCE + ":" + topCERes);
+
+// 22. Preservación de registros en `...rest` y desestructuración (ADR-0053)
+function restRegOk(...r) {
+    let a = 1, b = 2, c = 3, d = 4, e = 5, g = 6;
+    return JSON.stringify([r, a, b, c, d, e, g]);
+}
+function catchDestrOk() {
+    try { throw { a: 1, b: 2, c: 3 }; } catch ({ a, ...r }) {
+        let x = 99, y = 88;
+        return JSON.stringify({ a, r, x, y });
+    }
+}
+function paramDestrOk({ a, ...r }, z) {
+    let x = 99, y = 88;
+    return JSON.stringify({ a, r, z, x, y });
+}
+emit("destr_regs", restRegOk(10, 20) + "|" + catchDestrOk() + "|" + paramDestrOk({ a: 1, b: 2 }, 7));
+
+// 23. Object rest, spread, Object.assign y claves computadas (ADR-0053)
+var orObj = { a: 1, b: 2, c: 3 };
+var { a: orA, ...orR1 } = orObj;
+var orK = "a";
+var { [orK]: orX, 0: orY, ...orR2 } = { a: 1, b: 2, 0: 3 };
+var orGC = 0;
+var orG = { get a() { orGC++; return 1; }, b: 2 };
+var { a: orGA, ...orR3 } = orG;
+var orKC = 0;
+var orKey = { toString() { orKC++; return "a"; } };
+var { [orKey]: orKV, ...orR4 } = { a: 10, b: 20 };
+var orS1 = Symbol("s1"), orS2 = Symbol("s2");
+var { [orS1]: orSV, ...orR5 } = { [orS1]: 1, [orS2]: 2, z: 3 };
+var { ...orStr } = "ab";
+var { 0: orArr0, ...orArrR } = [10, 20, 30];
+var orNullErr = "";
+try { var { ...orNull } = null; } catch (e) { orNullErr = e.name; }
+var orOg = { get a() { return 42; }, b: 2 };
+var orSp = { ...orOg };
+var orAsg = Object.assign({}, orOg, "xy");
+emit("obj_rest", [
+    orA + ":" + JSON.stringify(orR1),
+    orX + ":" + orY + ":" + JSON.stringify(orR2),
+    orGC + ":" + orGA + ":" + JSON.stringify(orR3),
+    orKC + ":" + orKV + ":" + JSON.stringify(orR4),
+    orSV + ":" + (orS1 in orR5) + ":" + orR5[orS2] + ":" + orR5.z,
+    JSON.stringify(orStr),
+    orArr0 + ":" + JSON.stringify(orArrR),
+    orNullErr,
+    JSON.stringify(orSp),
+    orAsg.a + "," + orAsg.b + "," + orAsg[0] + "," + orAsg[1],
+    ({ a: 42 })[{ toString() { return "a"; } }],
+].join("|"));
+
+// 24. Promesas (microtasks drenadas antes de salir)
 Promise.resolve(123).then(v => emit("promise_micro", v));

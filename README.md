@@ -46,7 +46,7 @@ Core conserva T0/T1. Nano experimental ejecuta bytecode externo con despacho T0 
 Con `fixed-handles`, Nano permite limitar y preasignar las tablas de objetos y cadenas. El resto del heap sigue siendo dinámico.
 Full incorpora depuración síncrona opcional. Performance sigue en investigación.
 
-**Versión `0.1.0` — Infraestructura de Fases 0 a 6 completa** ([`ADR-0001`](docs/adr/0001-esqueleto-inicial.md)–[`ADR-0051`](docs/adr/0051-blindaje-conformidad-ratchet-completo-y-medicion.md)). La conformidad ECMAScript sigue en desarrollo activo (`45.5%` en los 17 dirs base y `42.0%` en los 31 dirs ampliados de Test262, `0` crashes), con paridad byte a byte verificada en CI contra `quickjs-ng v0.19.0` (y AOT nativo) sobre [`tests/differential/corpus.js`](tests/differential/corpus.js) (`54` casos, diff `0 B`) y ratchet de regresión sobre las **`15 615`** pruebas aprobadas de Test262 (`10.86 s`).
+**Versión `0.1.0` — Infraestructura de Fases 0 a 6 completa** ([`ADR-0001`](docs/adr/0001-esqueleto-inicial.md)–[`ADR-0053`](docs/adr/0053-alcance-var-desestructuracion-rest-y-registros.md)). La conformidad ECMAScript sigue en desarrollo activo (`48.2%` en los 17 dirs base y `44.2%` en los 31 dirs ampliados de Test262, `0` crashes), con paridad byte a byte verificada en CI contra `quickjs-ng v0.19.0` (y AOT nativo) sobre [`tests/differential/corpus.js`](tests/differential/corpus.js) (`57` casos, diff `0 B`) y ratchet de regresión sobre las **`16 409`** pruebas aprobadas de Test262.
 
 **Disponible hoy:**
 
@@ -230,18 +230,23 @@ Los directorios se ejecutan completos sin *cherry-picking*.
 | 30 dirs ampliados tras la corrección | 11 175 | 25 359 | 1 052 | 0 |
 | 17 dirs base — `ADR-0043`–`ADR-0047` ([`ADR-0047`](docs/adr/0047-validacion-diferencial-qjs-ratchet-test262-y-conformidad.md)) | 12 770 (`42.3%`) | 17 441 | 1 051 | 0 |
 | 31 dirs ampliados (incl. `built-ins/Date` `361/614`) — [`ADR-0047`](docs/adr/0047-validacion-diferencial-qjs-ratchet-test262-y-conformidad.md) | 14 578 (`39.2%`) | 22 570 | 1 052 | 0 |
-| 17 dirs base — `ADR-0048`–`ADR-0051` ([`ADR-0051`](docs/adr/0051-blindaje-conformidad-ratchet-completo-y-medicion.md)) | **13 755** (`45.5%`) | 16 456 | 1 051 | **0** |
-| 31 dirs ampliados (incl. `built-ins/Date` `367/614`, `Proxy` `99/310`) — [`ADR-0051`](docs/adr/0051-blindaje-conformidad-ratchet-completo-y-medicion.md) | **15 615** (`42.0%`) | 21 533 | 1 052 | **0** |
+| 17 dirs base — `ADR-0048`–`ADR-0051` ([`ADR-0051`](docs/adr/0051-blindaje-conformidad-ratchet-completo-y-medicion.md)) | 13 755 (`45.5%`) | 16 456 | 1 051 | 0 |
+| 31 dirs ampliados (incl. `built-ins/Date` `367/614`, `Proxy` `99/310`) — [`ADR-0051`](docs/adr/0051-blindaje-conformidad-ratchet-completo-y-medicion.md) | 15 615 (`42.0%`) | 21 533 | 1 052 | 0 |
+| 17 dirs base — `ADR-0053` ([`ADR-0053`](docs/adr/0053-alcance-var-desestructuracion-rest-y-registros.md)) | **14 551** (`48.2%`) | 15 660 | 1 051 | **0** |
+| 31 dirs ampliados (incl. `built-ins/Date` `367/614`, `Proxy` `99/310`) — [`ADR-0053`](docs/adr/0053-alcance-var-desestructuracion-rest-y-registros.md) | **16 409** (`44.2%`) | 20 739 | 1 052 | **0** |
 
-El trabajo de CI `verify-differential-qjs` verifica paridad byte a byte (`54`
+El trabajo de CI `verify-differential-qjs` verifica paridad byte a byte (`57`
 casos, diff `0 B`) entre `quickjs-ng v0.19.0`, `negu run` y
 `negu build --target native` en
 [`tests/differential/corpus.js`](tests/differential/corpus.js), además del
 ratchet [`conformance/regression_passlist.txt`](conformance/regression_passlist.txt)
-(`15 615/15 615` aprobadas, `0` regresiones, `10.86 s`). Brechas aún abiertas
-antes de Fase 7: `TypedArray` (`64/1453`), `RegExp` (`405/1897`), `Error`
-(`30/93`), `Promise` (`193/736`), zonas horarias locales en `Date` (solo
-UTC-0), `Intl` con CLDR completo y casos borde de `Proxy`/modo estricto.
+(`16 409/16 409` aprobadas, `0` regresiones; incluye la retirada de 14 falsos
+positivos previos documentados en `ADR-0053`). Brechas aún abiertas antes de
+Fase 7: `TypedArray` (`62/1453`, falta jerarquía `%TypedArray%`), `RegExp`
+(`405/1897`), `Error` (`30/93`), `Promise` (`193/736`), orden de claves
+`OrdinaryOwnPropertyKeys`, `super` en `eval` directo de campos de clase,
+zonas horarias locales en `Date` (solo UTC-0), `Intl` con CLDR completo y casos
+borde de `Proxy`/modo estricto.
 
 ```sh
 cargo run --release -p negu-test262 -- run --check-passlist conformance/regression_passlist.txt
@@ -301,7 +306,7 @@ cargo build --release -p negu-lab -p negu-cli
 Próximas prioridades para **Fase 7+**:
 
 - Diseñar y evaluar **T2 Baseline JIT**, **GC generacional** y **T3 Optimizing JIT** solo cuando la evidencia empírica justifique su coste frente al intérprete T1 y al backend AOT opcional.
-- Seguir elevando la conformidad ECMAScript en Test262 (`13 755` en 17 dirs base / `15 615` en 31 dirs ampliados; ver brechas en [`ADR-0051`](docs/adr/0051-blindaje-conformidad-ratchet-completo-y-medicion.md)) y evaluar un adaptador externo opcional para `Intl` con CLDR completo.
+- Seguir elevando la conformidad ECMAScript en Test262 (`14 551` en 17 dirs base / `16 409` en 31 dirs ampliados; ver brechas en [`ADR-0053`](docs/adr/0053-alcance-var-desestructuracion-rest-y-registros.md)) y evaluar un adaptador externo opcional para `Intl` con CLDR completo.
 - Reducir la brecha de velocidad de T1 frente a `quickjs-ng` (`~2.2×–14.1×` según carga en `20261226T142608Z`).
 
 ---
@@ -309,7 +314,7 @@ Próximas prioridades para **Fase 7+**:
 ## Documentación y gobernanza
 
 - [`AGENTS.md`](AGENTS.md) — invariantes arquitectónicos, convenciones de código y disciplina obligatoria de ADRs.
-- [`docs/README.md`](docs/README.md) — índice completo de decisiones (`ADR-0001`–`ADR-0052`) y guías técnicas.
+- [`docs/README.md`](docs/README.md) — índice completo de decisiones (`ADR-0001`–`ADR-0053`) y guías técnicas.
 - `Negu Engine — Especificación Técnica de Arquitectura v4.0.pdf` — fuente de verdad normativa del proyecto.
 
 ---

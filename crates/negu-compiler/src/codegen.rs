@@ -75,6 +75,7 @@ struct FnBuilder {
     is_script: bool,
     is_strict: bool,
     is_arrow: bool,
+    var_scope_base: usize,
     captured: BTreeSet<String>,
     scopes: Vec<Scope>,
     upvalues: Vec<UpvalueDesc>,
@@ -110,6 +111,7 @@ impl FnBuilder {
             is_script,
             is_strict,
             is_arrow: (flags & fn_flags::ARROW) != 0,
+            var_scope_base: 0,
             captured,
             scopes: vec![Scope {
                 bindings: BTreeMap::new(),
@@ -829,12 +831,33 @@ impl Compiler {
         name: &str,
         kind: VarKind,
     ) -> Result<Binding, CompileError> {
-        if self.fns[fn_idx].is_script && kind == VarKind::Var {
-            let atom = self.atoms.intern_str(name)?;
-            self.fns[fn_idx].emit_u16_idx_op(op::DECL_GLOBAL, atom);
-            return Ok(Binding::Global(atom));
-        }
-        if let Some(&existing) = self.fns[fn_idx]
+        if kind == VarKind::Var {
+            if self.fns[fn_idx].is_script {
+                // ECMA-262 Annex B.3.5: dentro de `catch (e)`, `var e` reutiliza
+                // el binding del parámetro `catch` en lugar de escribir al global.
+                if let Some(&existing) = self.fns[fn_idx]
+                    .scopes
+                    .get(1..)
+                    .and_then(|rest| rest.iter().rev().find_map(|s| s.bindings.get(name)))
+                {
+                    return Ok(existing);
+                }
+                let atom = self.atoms.intern_str(name)?;
+                self.fns[fn_idx].emit_u16_idx_op(op::DECL_GLOBAL, atom);
+                return Ok(Binding::Global(atom));
+            }
+            let base = self.fns[fn_idx].var_scope_base;
+            // `var` tiene alcance de función (o bloque `static {}`): dentro de
+            // bloques reutiliza el binding existente en `scopes[base..]` (incl.
+            // parámetros `catch (e)` por Annex B.3.5) sin ocultarlo.
+            if let Some(&existing) = self.fns[fn_idx]
+                .scopes
+                .get(base..)
+                .and_then(|rest| rest.iter().rev().find_map(|s| s.bindings.get(name)))
+            {
+                return Ok(existing);
+            }
+        } else if let Some(&existing) = self.fns[fn_idx]
             .scopes
             .last()
             .and_then(|s| s.bindings.get(name))
@@ -860,7 +883,13 @@ impl Compiler {
             self.fns[fn_idx].emit_reg_op(op::STA, r);
             Binding::Local(r)
         };
-        if let Some(scope) = self.fns[fn_idx].scopes.last_mut() {
+        let target_scope = if kind == VarKind::Var {
+            let base = self.fns[fn_idx].var_scope_base;
+            self.fns[fn_idx].scopes.get_mut(base)
+        } else {
+            self.fns[fn_idx].scopes.last_mut()
+        };
+        if let Some(scope) = target_scope {
             scope.bindings.insert(name.to_string(), binding);
             if matches!(kind, VarKind::Let | VarKind::Const) {
                 scope.tdz.insert(name.to_string());
@@ -1151,6 +1180,7 @@ impl Compiler {
                             .insert(name.clone(), Binding::Local(param_reg));
                     }
                 } else if param.is_rest {
+                    self.predeclare_pattern(child_idx, &param.pattern, VarKind::Var)?;
                     let rest_arr = self.fns[child_idx].alloc_reg()?;
                     let args_reg = self.fns[child_idx].alloc_reg()?;
                     let len_reg = self.fns[child_idx].alloc_reg()?;
@@ -1182,8 +1212,9 @@ impl Compiler {
                     let end = self.fns[child_idx].pc();
                     self.fns[child_idx].patch_jump(done, end);
                     self.emit_pattern_bind(child_idx, &param.pattern, rest_arr, VarKind::Var)?;
-                    self.fns[child_idx].free_to(args_reg);
+                    self.fns[child_idx].free_to(rest_arr);
                 } else {
+                    self.predeclare_pattern(child_idx, &param.pattern, VarKind::Var)?;
                     if let Some(default_expr) = &param.default {
                         let tmp_undef = self.fns[child_idx].alloc_reg()?;
                         self.fns[child_idx].emit_op(op::LD_UNDEF);
@@ -1285,6 +1316,83 @@ impl Compiler {
         Ok(child_idx)
     }
 
+    fn predeclare_pattern(
+        &mut self,
+        fn_idx: usize,
+        pat: &Pattern,
+        kind: VarKind,
+    ) -> Result<(), CompileError> {
+        let mut names = BTreeSet::new();
+        hir::collect_pattern_names(pat, &mut names);
+        for name in names {
+            self.check_strict_ident(
+                fn_idx,
+                pat.span,
+                &name,
+                "no se puede declarar 'eval' o 'arguments' en modo estricto",
+            )?;
+            let _ = self.declare_var(fn_idx, &name, kind)?;
+        }
+        Ok(())
+    }
+
+    fn emit_obj_prop_get_into(
+        &mut self,
+        fn_idx: usize,
+        key: &PropKey,
+        src_reg: u16,
+        excl_reg: Option<u16>,
+    ) -> Result<u16, CompileError> {
+        let val_reg = self.fns[fn_idx].alloc_reg()?;
+        match key {
+            PropKey::Ident(n) => {
+                let atom = self.atoms.intern_str(n)?;
+                if let Some(excl) = excl_reg {
+                    let k = self.consts.intern(Constant::String(atom))?;
+                    self.fns[fn_idx].emit_u16_idx_op(op::LDK, k);
+                    self.fns[fn_idx].emit_reg_op(op::ARRAY_PUSH, excl);
+                }
+                self.fns[fn_idx].emit_reg_op(op::LDA, src_reg);
+                self.fns[fn_idx].emit_u16_idx_op(op::GET_PROP, atom);
+            }
+            PropKey::String(s) => {
+                let atom = self.atoms.intern_utf16(&s.0)?;
+                if let Some(excl) = excl_reg {
+                    let k = self.consts.intern(Constant::String(atom))?;
+                    self.fns[fn_idx].emit_u16_idx_op(op::LDK, k);
+                    self.fns[fn_idx].emit_reg_op(op::ARRAY_PUSH, excl);
+                }
+                self.fns[fn_idx].emit_reg_op(op::LDA, src_reg);
+                self.fns[fn_idx].emit_u16_idx_op(op::GET_PROP, atom);
+            }
+            PropKey::Number(n) => {
+                let key_reg = self.fns[fn_idx].alloc_reg()?;
+                self.fns[fn_idx].emit_number(*n, &mut self.consts)?;
+                self.fns[fn_idx].emit_reg_op(op::STA, key_reg);
+                if let Some(excl) = excl_reg {
+                    self.fns[fn_idx].emit_reg_op(op::ARRAY_PUSH, excl);
+                    self.fns[fn_idx].emit_reg_op(op::LDA, key_reg);
+                }
+                self.fns[fn_idx].emit_reg_op(op::GET_ELEM, src_reg);
+                self.fns[fn_idx].free_to(key_reg);
+            }
+            PropKey::Computed(e) => {
+                let key_reg = self.fns[fn_idx].alloc_reg()?;
+                self.emit_expr(fn_idx, e)?;
+                if let Some(excl) = excl_reg {
+                    self.fns[fn_idx].emit_op(op::TO_PROP_KEY);
+                    self.fns[fn_idx].emit_reg_op(op::STA, key_reg);
+                    self.fns[fn_idx].emit_reg_op(op::ARRAY_PUSH, excl);
+                    self.fns[fn_idx].emit_reg_op(op::LDA, key_reg);
+                }
+                self.fns[fn_idx].emit_reg_op(op::GET_ELEM, src_reg);
+                self.fns[fn_idx].free_to(key_reg);
+            }
+        }
+        self.fns[fn_idx].emit_reg_op(op::STA, val_reg);
+        Ok(val_reg)
+    }
+
     fn emit_pattern_bind(
         &mut self,
         fn_idx: usize,
@@ -1334,6 +1442,7 @@ impl Compiler {
                         let end = self.fns[fn_idx].pc();
                         self.fns[fn_idx].patch_jump(done, end);
                         self.emit_pattern_bind(fn_idx, &elem.pattern, rest_arr, kind)?;
+                        self.fns[fn_idx].free_to(rest_arr);
                     } else {
                         self.fns[fn_idx].emit_number(i as f64, &mut self.consts)?;
                         self.fns[fn_idx].emit_reg_op(op::GET_ELEM, src_reg);
@@ -1343,47 +1452,46 @@ impl Compiler {
                             self.emit_default_if_undef(fn_idx, val_reg, def)?;
                         }
                         self.emit_pattern_bind(fn_idx, &elem.pattern, val_reg, kind)?;
+                        self.fns[fn_idx].free_to(val_reg);
                     }
                 }
             }
             PatternKind::Object(props) => {
+                self.fns[fn_idx].emit_reg_op(op::LDA, src_reg);
+                self.fns[fn_idx].emit_op(op::CHECK_OBJ_COERCIBLE);
+                let has_rest = props.iter().any(|p| p.is_rest);
+                let excl_reg = if has_rest {
+                    let r = self.fns[fn_idx].alloc_reg()?;
+                    self.fns[fn_idx].emit_op(op::NEW_ARRAY);
+                    self.fns[fn_idx].emit_reg_op(op::STA, r);
+                    Some(r)
+                } else {
+                    None
+                };
                 for p in props {
                     if p.is_rest {
                         let out_reg = self.fns[fn_idx].alloc_reg()?;
                         self.fns[fn_idx].emit_op(op::NEW_OBJ);
                         self.fns[fn_idx].emit_reg_op(op::STA, out_reg);
                         self.fns[fn_idx].emit_reg_op(op::LDA, src_reg);
-                        self.fns[fn_idx].emit_reg_op(op::OBJ_SPREAD, out_reg);
+                        self.fns[fn_idx].emit_reg_reg(
+                            op::COPY_DATA_PROPS,
+                            out_reg,
+                            excl_reg.unwrap_or(out_reg),
+                        );
                         self.emit_pattern_bind(fn_idx, &p.value, out_reg, kind)?;
                         self.fns[fn_idx].free_to(out_reg);
                         continue;
                     }
-                    let val_reg = self.fns[fn_idx].alloc_reg()?;
-                    match &p.key {
-                        PropKey::Ident(n) => {
-                            let atom = self.atoms.intern_str(n)?;
-                            self.fns[fn_idx].emit_reg_op(op::LDA, src_reg);
-                            self.fns[fn_idx].emit_u16_idx_op(op::GET_PROP, atom);
-                        }
-                        PropKey::String(s) => {
-                            let atom = self.atoms.intern_utf16(&s.0)?;
-                            self.fns[fn_idx].emit_reg_op(op::LDA, src_reg);
-                            self.fns[fn_idx].emit_u16_idx_op(op::GET_PROP, atom);
-                        }
-                        PropKey::Number(n) => {
-                            self.fns[fn_idx].emit_number(*n, &mut self.consts)?;
-                            self.fns[fn_idx].emit_reg_op(op::GET_ELEM, src_reg);
-                        }
-                        PropKey::Computed(e) => {
-                            self.emit_expr(fn_idx, e)?;
-                            self.fns[fn_idx].emit_reg_op(op::GET_ELEM, src_reg);
-                        }
-                    }
-                    self.fns[fn_idx].emit_reg_op(op::STA, val_reg);
+                    let val_reg = self.emit_obj_prop_get_into(fn_idx, &p.key, src_reg, excl_reg)?;
                     if let Some(def) = &p.default {
                         self.emit_default_if_undef(fn_idx, val_reg, def)?;
                     }
                     self.emit_pattern_bind(fn_idx, &p.value, val_reg, kind)?;
+                    self.fns[fn_idx].free_to(val_reg);
+                }
+                if let Some(excl) = excl_reg {
+                    self.fns[fn_idx].free_to(excl);
                 }
             }
         }
@@ -1518,6 +1626,7 @@ impl Compiler {
                             self.init_binding(fn_idx, name, b);
                         }
                     } else if let Some(init) = &d.init {
+                        self.predeclare_pattern(fn_idx, &d.pattern, *kind)?;
                         self.emit_expr(fn_idx, init)?;
                         let tmp = self.fns[fn_idx].alloc_reg()?;
                         self.fns[fn_idx].emit_reg_op(op::STA, tmp);
@@ -1656,6 +1765,7 @@ impl Compiler {
                                         self.init_binding(fn_idx, name, b);
                                     }
                                 } else if let Some(e) = &d.init {
+                                    self.predeclare_pattern(fn_idx, &d.pattern, *kind)?;
                                     self.emit_expr(fn_idx, e)?;
                                     let tmp = self.fns[fn_idx].alloc_reg()?;
                                     self.fns[fn_idx].emit_reg_op(op::STA, tmp);
@@ -1794,16 +1904,12 @@ impl Compiler {
                     self.fns[fn_idx].push_scope();
                     match left {
                         ForEachLeft::Var { kind, pattern } => {
+                            self.predeclare_pattern(fn_idx, pattern, *kind)?;
                             self.emit_pattern_bind(fn_idx, pattern, val_reg, *kind)?;
                         }
-                        ForEachLeft::Expr(Expr {
-                            kind: ExprKind::Ident(name),
-                            ..
-                        }) => {
-                            self.fns[fn_idx].emit_reg_op(op::LDA, val_reg);
-                            self.emit_store_binding(fn_idx, name)?;
+                        ForEachLeft::Expr(e) => {
+                            self.emit_assign_target(fn_idx, e, val_reg)?;
                         }
-                        _ => {}
                     }
                     self.emit_stmt(fn_idx, body, false)?;
                     self.fns[fn_idx].pop_scope();
@@ -1854,16 +1960,12 @@ impl Compiler {
                 self.fns[fn_idx].push_scope();
                 match left {
                     ForEachLeft::Var { kind, pattern } => {
+                        self.predeclare_pattern(fn_idx, pattern, *kind)?;
                         self.emit_pattern_bind(fn_idx, pattern, val_reg, *kind)?;
                     }
-                    ForEachLeft::Expr(Expr {
-                        kind: ExprKind::Ident(name),
-                        ..
-                    }) => {
-                        self.fns[fn_idx].emit_reg_op(op::LDA, val_reg);
-                        self.emit_store_binding(fn_idx, name)?;
+                    ForEachLeft::Expr(e) => {
+                        self.emit_assign_target(fn_idx, e, val_reg)?;
                     }
-                    _ => {}
                 }
                 self.emit_stmt(fn_idx, body, false)?;
                 self.fns[fn_idx].pop_scope();
@@ -1960,14 +2062,7 @@ impl Compiler {
                     let h_pc = self.fns[fn_idx].pc();
                     self.fns[fn_idx].push_scope();
                     if let Some(p) = &c.param {
-                        if let PatternKind::Ident(ref name) = p.kind {
-                            self.check_strict_ident(
-                                fn_idx,
-                                p.span,
-                                name,
-                                "no se puede declarar 'eval' o 'arguments' en catch estricto",
-                            )?;
-                        }
+                        self.predeclare_pattern(fn_idx, p, VarKind::Let)?;
                         self.emit_pattern_bind(fn_idx, p, catch_reg, VarKind::Let)?;
                     }
                     self.predeclare_block_lexicals(fn_idx, &c.body)?;
@@ -2407,10 +2502,13 @@ impl Compiler {
         }
         for blk in &c.static_blocks {
             self.fns[fn_idx].push_scope();
-            self.predeclare_block_lexicals(fn_idx, blk)?;
-            for s in blk {
-                self.emit_stmt(fn_idx, s, false)?;
-            }
+            let prev_is_script = self.fns[fn_idx].is_script;
+            let prev_var_base = self.fns[fn_idx].var_scope_base;
+            self.fns[fn_idx].is_script = false;
+            self.fns[fn_idx].var_scope_base = self.fns[fn_idx].scopes.len() - 1;
+            self.emit_script_or_fn_body(fn_idx, blk, false)?;
+            self.fns[fn_idx].var_scope_base = prev_var_base;
+            self.fns[fn_idx].is_script = prev_is_script;
             self.fns[fn_idx].pop_scope();
         }
         self.fns[fn_idx].free_to(static_this_cell);
@@ -3684,46 +3782,33 @@ impl Compiler {
                 }
             }
             ExprKind::Object(props) => {
-                let mut excluded_atoms: Vec<u32> = Vec::new();
+                self.fns[fn_idx].emit_reg_op(op::LDA, rhs_reg);
+                self.fns[fn_idx].emit_op(op::CHECK_OBJ_COERCIBLE);
+                let has_rest = props.iter().any(|p| p.is_spread);
+                let excl_reg = if has_rest {
+                    let r = self.fns[fn_idx].alloc_reg()?;
+                    self.fns[fn_idx].emit_op(op::NEW_ARRAY);
+                    self.fns[fn_idx].emit_reg_op(op::STA, r);
+                    Some(r)
+                } else {
+                    None
+                };
                 for p in props {
                     if p.is_spread {
                         let out_reg = self.fns[fn_idx].alloc_reg()?;
                         self.fns[fn_idx].emit_op(op::NEW_OBJ);
                         self.fns[fn_idx].emit_reg_op(op::STA, out_reg);
                         self.fns[fn_idx].emit_reg_op(op::LDA, rhs_reg);
-                        self.fns[fn_idx].emit_reg_op(op::OBJ_SPREAD, out_reg);
-                        for &ea in &excluded_atoms {
-                            self.fns[fn_idx].emit_reg_op(op::LDA, out_reg);
-                            self.fns[fn_idx].emit_u16_idx_op(op::DEL_PROP, ea);
-                        }
+                        self.fns[fn_idx].emit_reg_reg(
+                            op::COPY_DATA_PROPS,
+                            out_reg,
+                            excl_reg.unwrap_or(out_reg),
+                        );
                         self.emit_assign_target(fn_idx, &p.value, out_reg)?;
                         self.fns[fn_idx].free_to(out_reg);
                         continue;
                     }
-                    let val_reg = self.fns[fn_idx].alloc_reg()?;
-                    match &p.key {
-                        PropKey::Ident(n) => {
-                            let atom = self.atoms.intern_str(n)?;
-                            excluded_atoms.push(atom);
-                            self.fns[fn_idx].emit_reg_op(op::LDA, rhs_reg);
-                            self.fns[fn_idx].emit_u16_idx_op(op::GET_PROP, atom);
-                        }
-                        PropKey::String(s) => {
-                            let atom = self.atoms.intern_utf16(&s.0)?;
-                            excluded_atoms.push(atom);
-                            self.fns[fn_idx].emit_reg_op(op::LDA, rhs_reg);
-                            self.fns[fn_idx].emit_u16_idx_op(op::GET_PROP, atom);
-                        }
-                        PropKey::Number(n) => {
-                            self.fns[fn_idx].emit_number(*n, &mut self.consts)?;
-                            self.fns[fn_idx].emit_reg_op(op::GET_ELEM, rhs_reg);
-                        }
-                        PropKey::Computed(e) => {
-                            self.emit_expr(fn_idx, e)?;
-                            self.fns[fn_idx].emit_reg_op(op::GET_ELEM, rhs_reg);
-                        }
-                    }
-                    self.fns[fn_idx].emit_reg_op(op::STA, val_reg);
+                    let val_reg = self.emit_obj_prop_get_into(fn_idx, &p.key, rhs_reg, excl_reg)?;
                     if let ExprKind::Assign {
                         op: AssignOp::Assign,
                         left,
@@ -3736,6 +3821,9 @@ impl Compiler {
                         self.emit_assign_target(fn_idx, &p.value, val_reg)?;
                     }
                     self.fns[fn_idx].free_to(val_reg);
+                }
+                if let Some(excl) = excl_reg {
+                    self.fns[fn_idx].free_to(excl);
                 }
             }
             _ => return self.emit_assign_target(fn_idx, lhs, rhs_reg),

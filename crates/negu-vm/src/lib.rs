@@ -1278,18 +1278,70 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 Ok(Value::from_object(arr))
             }
             native::OBJECT_ASSIGN => {
-                let target = arg0.as_object().ok_or(VmError::TypeError)?;
-                for &src_v in args.iter().skip(1) {
-                    if let Some(src) = src_v.as_object() {
-                        negu_builtins::object::assign(
-                            &mut self.ctx.heap,
-                            target,
-                            src,
-                            &vm_roots!(self),
-                        )
-                        .map_err(|_| VmError::TypeError)?;
-                    }
+                let top = self.frames.len().saturating_sub(1);
+                let saved_pc = self.frames.get(top).map(|f| f.pc).unwrap_or(0);
+                if arg0.is_null() || arg0.is_undefined() {
+                    self.throw_new_error(
+                        JsErrorKind::TypeError,
+                        "Cannot convert undefined or null to object",
+                        _stop_depth,
+                    )?;
+                    return Ok(Value::UNDEFINED);
                 }
+                let target = if let Some(oh) = arg0.as_object() {
+                    oh
+                } else if arg0.is_string() {
+                    self.ctx.heap.alloc_primitive_wrapper(
+                        Some(self.ctx.intrinsics.string_proto),
+                        arg0,
+                        &vm_roots!(self),
+                    )?
+                } else if arg0.is_number() {
+                    self.ctx.heap.alloc_primitive_wrapper(
+                        Some(self.ctx.intrinsics.number_proto),
+                        arg0,
+                        &vm_roots!(self),
+                    )?
+                } else if arg0.is_bool() {
+                    self.ctx.heap.alloc_primitive_wrapper(
+                        Some(self.ctx.intrinsics.boolean_proto),
+                        arg0,
+                        &vm_roots!(self),
+                    )?
+                } else if !NANO && arg0.is_symbol() {
+                    let proto = self.ctx.intrinsics.modern()?.symbol_proto;
+                    self.ctx
+                        .heap
+                        .alloc_primitive_wrapper(Some(proto), arg0, &vm_roots!(self))?
+                } else if !NANO && arg0.is_bigint() {
+                    let proto = self.ctx.intrinsics.modern()?.bigint_proto;
+                    self.ctx
+                        .heap
+                        .alloc_primitive_wrapper(Some(proto), arg0, &vm_roots!(self))?
+                } else {
+                    return Err(VmError::TypeError);
+                };
+                let scope = self.ctx.roots.open_scope();
+                self.ctx.roots.push(Value::from_object(target));
+                let res = (|| -> Result<(), VmError> {
+                    for &src_v in args.iter().skip(1) {
+                        let unwound = self.copy_data_properties(
+                            target,
+                            src_v,
+                            &[],
+                            true,
+                            top,
+                            saved_pc,
+                            _stop_depth,
+                        )?;
+                        if unwound {
+                            break;
+                        }
+                    }
+                    Ok(())
+                })();
+                self.ctx.roots.close_scope(scope);
+                res?;
                 Ok(Value::from_object(target))
             }
             native::OBJECT_CREATE => {
@@ -2523,6 +2575,16 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 let len = self.ctx.heap.string_len(sh)?;
                 return Ok(Value::from_f64(len as f64));
             }
+            if let Some(idx) = parse_canonical_index(&self.ctx.atoms, atom) {
+                let unit = self.ctx.heap.flatten_string(sh)?.char_code_at(idx);
+                if let Some(u) = unit {
+                    let cs = self
+                        .ctx
+                        .heap
+                        .alloc_string(JsString::from_utf16(&[u]), &vm_roots!(self))?;
+                    return Ok(Value::from_string(cs));
+                }
+            }
             return Ok(self
                 .ctx
                 .heap
@@ -2589,6 +2651,32 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     }
                 }
                 _ => {}
+            }
+        }
+        if let Some(idx) = parse_canonical_index(&self.ctx.atoms, atom) {
+            let prim_str = match &self.ctx.heap.get_object(oh)?.kind {
+                ObjectKind::Array(_) => {
+                    if !self.ctx.heap.has_own_property(oh, atom)?
+                        && idx < self.ctx.heap.array_len(oh)?
+                    {
+                        let v = self.ctx.heap.array_get(oh, idx)?;
+                        if !v.is_hole() {
+                            return Ok(v);
+                        }
+                    }
+                    None
+                }
+                ObjectKind::PrimitiveWrapper(v) => v.as_string(),
+                _ => None,
+            };
+            if let Some(sh) = prim_str
+                && let Some(u) = self.ctx.heap.flatten_string(sh)?.char_code_at(idx)
+            {
+                let cs = self
+                    .ctx
+                    .heap
+                    .alloc_string(JsString::from_utf16(&[u]), &vm_roots!(self))?;
+                return Ok(Value::from_string(cs));
             }
         }
         let mut cur = Some(oh);
@@ -3687,9 +3775,25 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
     fn slow_get_elem(
         &mut self,
         obj_val: Value,
-        key: Value,
+        mut key: Value,
         stop_depth: usize,
     ) -> Result<(), VmError> {
+        let top = self.frames.len().saturating_sub(1);
+        let saved_pc = self.frames.get(top).map(|f| f.pc).unwrap_or(0);
+        if obj_val.is_null() || obj_val.is_undefined() {
+            self.throw_new_error(
+                JsErrorKind::TypeError,
+                "Cannot read properties of null or undefined",
+                stop_depth,
+            )?;
+            return Ok(());
+        }
+        if !NANO && key.as_object().is_some() {
+            key = self.coerce_primitive(key, stdlib1::PrimitiveHint::String, stop_depth)?;
+            if self.did_unwind(top, saved_pc) {
+                return Ok(());
+            }
+        }
         if let Some(oh) = obj_val.as_object() {
             if self.is_proxy(oh) {
                 let atom = self.key_to_atom(key);
@@ -3718,6 +3822,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
         } else if let Some(sh) = obj_val.as_string()
             && let Some(n) = key.as_number()
             && n >= 0.0
+            && negu_builtins::math::trunc(n) == n
         {
             let unit = self.ctx.heap.flatten_string(sh)?.char_code_at(n as usize);
             self.acc = match unit {
@@ -3729,7 +3834,8 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 None => Value::UNDEFINED,
             };
         } else {
-            self.acc = Value::UNDEFINED;
+            let atom = self.key_to_atom(key);
+            self.acc = self.read_prop_value(obj_val, atom, stop_depth)?;
         }
         Ok(())
     }
@@ -4102,9 +4208,66 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             op::OBJ_SPREAD => {
                 let r_obj = read_reg(self.ctx, pc)?;
                 let dst = self.regs[r_obj].as_object().ok_or(VmError::TypeError)?;
-                if let Some(src) = self.acc.as_object() {
-                    negu_builtins::object::assign(&mut self.ctx.heap, dst, src, &vm_roots!(self))
-                        .map_err(|_| VmError::OutOfMemory)?;
+                let unwound =
+                    self.copy_data_properties(dst, self.acc, &[], false, s.top, *pc, s.stop_depth)?;
+                if unwound {
+                    reload_frame = true;
+                }
+            }
+            op::CHECK_OBJ_COERCIBLE => {
+                if self.acc.is_null() || self.acc.is_undefined() {
+                    self.frames[s.top].pc = *pc;
+                    self.throw_new_error(
+                        JsErrorKind::TypeError,
+                        "Cannot destructure null or undefined",
+                        s.stop_depth,
+                    )?;
+                    reload_frame = true;
+                }
+            }
+            op::TO_PROP_KEY => {
+                let (k, unwound) =
+                    self.coerce_property_key_val(self.acc, s.top, *pc, s.stop_depth)?;
+                if unwound {
+                    reload_frame = true;
+                } else {
+                    self.acc = k;
+                }
+            }
+            op::COPY_DATA_PROPS => {
+                let r_dst = read_reg(self.ctx, pc)?;
+                let r_excl = read_reg(self.ctx, pc)?;
+                let dst = self.regs[r_dst].as_object().ok_or(VmError::TypeError)?;
+                if self.acc.is_null() || self.acc.is_undefined() {
+                    self.frames[s.top].pc = *pc;
+                    self.throw_new_error(
+                        JsErrorKind::TypeError,
+                        "Cannot destructure null or undefined",
+                        s.stop_depth,
+                    )?;
+                    reload_frame = true;
+                } else {
+                    let mut excluded = Vec::new();
+                    if let Some(excl_obj) = self.regs[r_excl].as_object()
+                        && let Ok(len) = self.ctx.heap.array_len(excl_obj)
+                    {
+                        for i in 0..len {
+                            let kv = self.ctx.heap.array_get(excl_obj, i)?;
+                            excluded.push(self.key_to_atom(kv));
+                        }
+                    }
+                    let unwound = self.copy_data_properties(
+                        dst,
+                        self.acc,
+                        &excluded,
+                        false,
+                        s.top,
+                        *pc,
+                        s.stop_depth,
+                    )?;
+                    if unwound {
+                        reload_frame = true;
+                    }
                 }
             }
             op::DEF_METHOD => {
@@ -4543,6 +4706,464 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
         } else {
             ColdOutcome::Continue
         })
+    }
+
+    #[inline]
+    fn did_unwind(&self, top: usize, pc: usize) -> bool {
+        self.frames.len().saturating_sub(1) != top
+            || self.frames.get(top).is_some_and(|f| f.pc != pc)
+    }
+
+    #[inline(never)]
+    fn coerce_property_key_val(
+        &mut self,
+        key: Value,
+        top: usize,
+        pc: usize,
+        stop_depth: usize,
+    ) -> Result<(Value, bool), VmError> {
+        if key.is_symbol() || key.is_string() {
+            return Ok((key, false));
+        }
+        if !NANO && key.as_object().is_some() {
+            if top < self.frames.len() {
+                self.frames[top].pc = pc;
+            }
+            let prim = self.coerce_primitive(key, stdlib1::PrimitiveHint::String, stop_depth)?;
+            if self.did_unwind(top, pc) {
+                return Ok((Value::UNDEFINED, true));
+            }
+            if prim.is_symbol() || prim.is_string() {
+                return Ok((prim, false));
+            }
+            let s = ops::to_string_lossy(&self.ctx.heap, prim);
+            let sh = self
+                .ctx
+                .heap
+                .alloc_string(JsString::from_utf8(&s), &vm_roots!(self))?;
+            return Ok((Value::from_string(sh), false));
+        }
+        let s = ops::to_string_lossy(&self.ctx.heap, key);
+        let sh = self
+            .ctx
+            .heap
+            .alloc_string(JsString::from_utf8(&s), &vm_roots!(self))?;
+        Ok((Value::from_string(sh), false))
+    }
+
+    #[inline(never)]
+    fn write_prop_strict(
+        &mut self,
+        obj: ObjectHandle,
+        atom: AtomId,
+        val: Value,
+        top: usize,
+        pc: usize,
+        stop_depth: usize,
+    ) -> Result<bool, VmError> {
+        self.temp = val;
+        if top < self.frames.len() {
+            self.frames[top].pc = pc;
+        }
+        if self.is_proxy(obj) {
+            let ok = self.proxy_set(obj, atom, val, Value::from_object(obj), stop_depth)?;
+            if self.did_unwind(top, pc) {
+                return Ok(true);
+            }
+            if !ok {
+                self.throw_new_error(
+                    JsErrorKind::TypeError,
+                    "Proxy set trap returned falsish",
+                    stop_depth,
+                )?;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        if let Some(setter_opt) = self.find_accessor_setter(obj, atom)? {
+            if let Some(setter) = setter_opt {
+                let r = self.invoke_callback(setter, Value::from_object(obj), &[val]);
+                let _ = self.handle_callback_err(r, stop_depth)?;
+                return Ok(self.did_unwind(top, pc));
+            }
+            self.throw_new_error(
+                JsErrorKind::TypeError,
+                "Cannot set property with only a getter",
+                stop_depth,
+            )?;
+            return Ok(true);
+        }
+        let is_ro_string_prop = match &self.ctx.heap.get_object(obj)?.kind {
+            ObjectKind::PrimitiveWrapper(v) => {
+                if let Some(sh) = v.as_string() {
+                    let slen = self.ctx.heap.string_len(sh)?;
+                    atom == well_known::LENGTH
+                        || parse_canonical_index(&self.ctx.atoms, atom).is_some_and(|i| i < slen)
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+        if is_ro_string_prop {
+            self.throw_new_error(
+                JsErrorKind::TypeError,
+                "Cannot assign to read only property of string",
+                stop_depth,
+            )?;
+            return Ok(true);
+        }
+        let ok = self.ctx.heap.set_property_attrs_checked(
+            obj,
+            atom,
+            val,
+            negu_runtime::PropertyAttrs::DATA_DEFAULT,
+            &vm_roots!(self),
+        )?;
+        if !ok {
+            self.throw_new_error(
+                JsErrorKind::TypeError,
+                "Cannot assign to read only property or non-extensible object",
+                stop_depth,
+            )?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn copy_data_prop_entry(
+        &mut self,
+        dst: ObjectHandle,
+        atom: AtomId,
+        val: Value,
+        use_set_strict: bool,
+        top: usize,
+        pc: usize,
+        stop_depth: usize,
+    ) -> Result<bool, VmError> {
+        self.temp = val;
+        if use_set_strict {
+            self.write_prop_strict(dst, atom, val, top, pc, stop_depth)
+        } else {
+            self.ctx.heap.define_property(
+                dst,
+                atom,
+                val,
+                negu_runtime::PropertyAttrs::DATA_DEFAULT,
+                &vm_roots!(self),
+            )?;
+            Ok(false)
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn copy_string_indices(
+        &mut self,
+        dst: ObjectHandle,
+        sh: negu_runtime::StringHandle,
+        excluded: &[AtomId],
+        use_set_strict: bool,
+        top: usize,
+        pc: usize,
+        stop_depth: usize,
+    ) -> Result<bool, VmError> {
+        let len = self.ctx.heap.flatten_string(sh)?.len();
+        for i in 0..len {
+            let atom = self.ctx.atoms.intern_str(&i.to_string());
+            if excluded.contains(&atom) {
+                continue;
+            }
+            let Some(u) = self.ctx.heap.get_string(sh)?.char_code_at(i) else {
+                continue;
+            };
+            let cs = self
+                .ctx
+                .heap
+                .alloc_string(JsString::from_utf16(&[u]), &vm_roots!(self))?;
+            if self.copy_data_prop_entry(
+                dst,
+                atom,
+                Value::from_string(cs),
+                use_set_strict,
+                top,
+                pc,
+                stop_depth,
+            )? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn copy_data_properties(
+        &mut self,
+        dst: ObjectHandle,
+        src_val: Value,
+        excluded: &[AtomId],
+        use_set_strict: bool,
+        top: usize,
+        pc: usize,
+        stop_depth: usize,
+    ) -> Result<bool, VmError> {
+        if src_val.is_null() || src_val.is_undefined() {
+            return Ok(false);
+        }
+        let scope = self.ctx.roots.open_scope();
+        self.ctx.roots.push(Value::from_object(dst));
+        self.ctx.roots.push(src_val);
+        let res = (|| -> Result<bool, VmError> {
+            if let Some(sh) = src_val.as_string() {
+                return self.copy_string_indices(
+                    dst,
+                    sh,
+                    excluded,
+                    use_set_strict,
+                    top,
+                    pc,
+                    stop_depth,
+                );
+            }
+            let Some(src) = src_val.as_object() else {
+                return Ok(false);
+            };
+            if !NANO && self.is_proxy(src) {
+                if top < self.frames.len() {
+                    self.frames[top].pc = pc;
+                }
+                let keys_val = self.proxy_own_keys(src, stop_depth)?;
+                if self.did_unwind(top, pc) {
+                    return Ok(true);
+                }
+                let Some((target, handler)) = self.proxy_parts(src, stop_depth)? else {
+                    return Ok(true);
+                };
+                let mut key_atoms = Vec::new();
+                if let Some(ko) = keys_val.as_object()
+                    && let Ok(len) = self.ctx.heap.array_len(ko)
+                {
+                    for i in 0..len {
+                        let kv = self.ctx.heap.array_get(ko, i)?;
+                        key_atoms.push(self.key_to_atom(kv));
+                    }
+                }
+                let a_gopd = self.ctx.atoms.intern_str("getOwnPropertyDescriptor");
+                let a_enum = self.ctx.atoms.intern_str("enumerable");
+                for atom in key_atoms {
+                    if self.ctx.atoms.is_private_atom(atom) || excluded.contains(&atom) {
+                        continue;
+                    }
+                    let trap = self.ctx.heap.get_property(handler, a_gopd)?;
+                    let enumerable = if !trap.is_undefined() && !trap.is_null() {
+                        if top < self.frames.len() {
+                            self.frames[top].pc = pc;
+                        }
+                        let key_v = self.key_to_value(atom)?;
+                        let r = self.invoke_callback(
+                            trap,
+                            Value::from_object(handler),
+                            &[Value::from_object(target), key_v],
+                        );
+                        let desc_val = self.handle_callback_err(r, stop_depth)?;
+                        if self.did_unwind(top, pc) {
+                            return Ok(true);
+                        }
+                        if desc_val.is_undefined() {
+                            false
+                        } else if let Some(dh) = desc_val.as_object() {
+                            let ev =
+                                self.read_prop_value(Value::from_object(dh), a_enum, stop_depth)?;
+                            if self.did_unwind(top, pc) {
+                                return Ok(true);
+                            }
+                            ops::to_boolean(&self.ctx.heap, ev)
+                        } else {
+                            false
+                        }
+                    } else if let Some((_, attrs)) = self
+                        .ctx
+                        .heap
+                        .get_own_property_descriptor_info(target, atom)?
+                    {
+                        attrs.is_enumerable()
+                    } else if let Some(idx) = parse_canonical_index(&self.ctx.atoms, atom) {
+                        match &self.ctx.heap.get_object(target)?.kind {
+                            ObjectKind::Array(_) => {
+                                idx < self.ctx.heap.array_len(target)?
+                                    && !self.ctx.heap.array_get(target, idx)?.is_hole()
+                            }
+                            ObjectKind::PrimitiveWrapper(v) => {
+                                if let Some(sh) = v.as_string() {
+                                    idx < self.ctx.heap.string_len(sh)?
+                                } else {
+                                    false
+                                }
+                            }
+                            ObjectKind::TypedArray(ta) => idx < ta.length,
+                            _ => false,
+                        }
+                    } else {
+                        false
+                    };
+                    if !enumerable {
+                        continue;
+                    }
+                    if top < self.frames.len() {
+                        self.frames[top].pc = pc;
+                    }
+                    let val = self.read_prop_value(src_val, atom, stop_depth)?;
+                    if self.did_unwind(top, pc) {
+                        return Ok(true);
+                    }
+                    if self.copy_data_prop_entry(
+                        dst,
+                        atom,
+                        val,
+                        use_set_strict,
+                        top,
+                        pc,
+                        stop_depth,
+                    )? {
+                        return Ok(true);
+                    }
+                }
+                return Ok(false);
+            }
+            let (wrap_str, is_arr, ta_len) = match &self.ctx.heap.get_object(src)?.kind {
+                ObjectKind::PrimitiveWrapper(v) => (v.as_string(), false, 0),
+                ObjectKind::Array(_) => (None, true, 0),
+                ObjectKind::TypedArray(ta) if !NANO => (None, false, ta.length),
+                _ => (None, false, 0),
+            };
+            if let Some(sh) = wrap_str
+                && self.copy_string_indices(
+                    dst,
+                    sh,
+                    excluded,
+                    use_set_strict,
+                    top,
+                    pc,
+                    stop_depth,
+                )?
+            {
+                return Ok(true);
+            }
+            if is_arr {
+                let len = self.ctx.heap.array_len(src)?;
+                for i in 0..len {
+                    let atom = self.ctx.atoms.intern_str(&i.to_string());
+                    if excluded.contains(&atom) || self.ctx.heap.has_own_property(src, atom)? {
+                        continue;
+                    }
+                    let v = self.ctx.heap.array_get(src, i)?;
+                    if v.is_hole() {
+                        continue;
+                    }
+                    if self.copy_data_prop_entry(
+                        dst,
+                        atom,
+                        v,
+                        use_set_strict,
+                        top,
+                        pc,
+                        stop_depth,
+                    )? {
+                        return Ok(true);
+                    }
+                }
+            } else if !NANO && ta_len > 0 {
+                for i in 0..ta_len {
+                    let atom = self.ctx.atoms.intern_str(&i.to_string());
+                    if excluded.contains(&atom) {
+                        continue;
+                    }
+                    let v = self.typed_array_get(src, i)?;
+                    if self.copy_data_prop_entry(
+                        dst,
+                        atom,
+                        v,
+                        use_set_strict,
+                        top,
+                        pc,
+                        stop_depth,
+                    )? {
+                        return Ok(true);
+                    }
+                }
+            }
+            let keys = self.ctx.heap.own_enumerable_keys(src)?;
+            for atom in keys {
+                if self.ctx.atoms.is_private_atom(atom) || excluded.contains(&atom) {
+                    continue;
+                }
+                let Some((raw_val, attrs)) =
+                    self.ctx.heap.get_own_property_descriptor_info(src, atom)?
+                else {
+                    continue;
+                };
+                if !attrs.is_enumerable() {
+                    continue;
+                }
+                let val = if attrs.is_accessor() {
+                    if top < self.frames.len() {
+                        self.frames[top].pc = pc;
+                    }
+                    let v = self.read_prop_value(src_val, atom, stop_depth)?;
+                    if self.did_unwind(top, pc) {
+                        return Ok(true);
+                    }
+                    v
+                } else {
+                    raw_val
+                };
+                if self.copy_data_prop_entry(dst, atom, val, use_set_strict, top, pc, stop_depth)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })();
+        self.temp = Value::UNDEFINED;
+        self.ctx.roots.close_scope(scope);
+        res
+    }
+}
+
+fn parse_canonical_index(atoms: &negu_runtime::AtomTable, atom: AtomId) -> Option<usize> {
+    let s = atoms.get(atom)?;
+    let len = s.len();
+    if len == 0 {
+        return None;
+    }
+    if len == 1 {
+        let u = s.char_code_at(0)?;
+        return if (b'0' as u16..=b'9' as u16).contains(&u) {
+            Some((u - b'0' as u16) as usize)
+        } else {
+            None
+        };
+    }
+    let first = s.char_code_at(0)?;
+    if !(b'1' as u16..=b'9' as u16).contains(&first) {
+        return None;
+    }
+    let mut val: usize = (first - b'0' as u16) as usize;
+    for i in 1..len {
+        let u = s.char_code_at(i)?;
+        if !(b'0' as u16..=b'9' as u16).contains(&u) {
+            return None;
+        }
+        val = val
+            .checked_mul(10)?
+            .checked_add((u - b'0' as u16) as usize)?;
+    }
+    if val >= u32::MAX as usize {
+        None
+    } else {
+        Some(val)
     }
 }
 

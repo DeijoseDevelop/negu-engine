@@ -774,3 +774,218 @@ fn strict_mode_enforces_runtime_and_compile_time_rules() {
     );
     assert_eq!(p_err, "RangeError");
 }
+
+#[test]
+fn var_in_blocks_hoists_to_function_and_static_block_and_catch_annex_b() {
+    let src = r#"
+        function inIf() { if (1) { var y = 1; } return y; }
+        function inForSimple() { for (var i = 0; i < 3; i++) {} return i; }
+        function inForAnd() { for (var i = 0; i < 3 && true; i++) {} return i; }
+        function inForOr() { for (var i = 0; i < 3 || false; i++) {} return i; }
+        function inForMeasure() {
+            var doDeterministic = false;
+            var elapsed = 0;
+            for (var i = 0; (doDeterministic ? i < 10 : elapsed < 2); i++) {
+                elapsed += 1;
+            }
+            var data = { runs: 0 };
+            data.runs += i;
+            return data.runs;
+        }
+        function inForIn() { for (var k in { a: 1, b: 2 }) {} return k; }
+        function inForOf() { for (var x of [10, 20]) {} return x; }
+        function inTry() { try { var t = 7; } catch (e) { var c = 8; } finally { var f = 9; } return t + ":" + c + ":" + f; }
+        function inSwitch(v) { switch (v) { case 1: var s = 11; break; } return s; }
+        function inBlock() { { var b = 42; } return b; }
+        function closureInBlock() {
+            if (1) {
+                var y = 10;
+                var g = () => y;
+            }
+            y = 20;
+            return y + ":" + g();
+        }
+        function catchVarInit() {
+            try { throw 1; } catch (e) { var e = 2; var x = e; }
+            return typeof e + ":" + e + ":" + x;
+        }
+        function catchVarNoInit() {
+            try { throw 1; } catch (e) { var e; var x = e; }
+            return typeof e + ":" + e + ":" + x;
+        }
+        function forVarVsLetClosures() {
+            var fv = [];
+            for (var i = 0; i < 3; i++) fv.push(() => i);
+            var fl = [];
+            for (let j = 0; j < 3; j++) fl.push(() => j);
+            return fv.map(f => f()).join(",") + "/" + fl.map(f => f()).join(",");
+        }
+        class C {
+            static {
+                if (1) {
+                    var sx = 1;
+                    var sg = () => sx;
+                }
+                sx = 5;
+                this.v = sx + ":" + sg();
+            }
+        }
+        [
+            inIf(),
+            inForSimple(),
+            inForAnd(),
+            inForOr(),
+            inForMeasure(),
+            inForIn(),
+            inForOf(),
+            inTry(),
+            inSwitch(1),
+            inBlock(),
+            closureInBlock(),
+            catchVarInit(),
+            catchVarNoInit(),
+            forVarVsLetClosures(),
+            C.v,
+            typeof sx,
+        ].join("|");
+    "#;
+    assert_eq!(
+        eval_str(src),
+        "1|3|3|3|2|b|20|7:undefined:9|11|42|20:20|undefined:undefined:2|undefined:undefined:1|3,3,3/0,1,2|5:5|undefined"
+    );
+
+    // Script-level catch (e) { var e = 2; } (ECMA-262 Annex B.3.5)
+    let top_catch = eval_str(
+        r#"
+        try { throw 1; } catch (e) { var e = 2; var x = e; }
+        typeof e + ":" + e + ":" + x;
+        "#,
+    );
+    assert_eq!(top_catch, "undefined:undefined:2");
+}
+
+#[test]
+fn destructuring_and_rest_params_do_not_clobber_registers() {
+    let src = r#"
+        function restParam(...r) {
+            let a = 1, b = 2, c = 3, d = 4, e = 5, g = 6;
+            return JSON.stringify([r, a, b, c, d, e, g]);
+        }
+        function catchDestr() {
+            try { throw { a: 1, b: 2, c: 3 }; } catch ({ a, ...r }) {
+                let x = 99, y = 88;
+                return JSON.stringify({ a, r, x, y });
+            }
+        }
+        function forOfDestr() {
+            var out = [];
+            for (let { a, ...r } of [{ a: 1, b: 2 }, { a: 3, c: 4 }]) {
+                let x = 99;
+                out.push(a + ":" + JSON.stringify(r) + ":" + x);
+            }
+            return out.join("|");
+        }
+        function paramDestr({ a, ...r }, z) {
+            let x = 99, y = 88;
+            return JSON.stringify({ a, r, z, x, y });
+        }
+        function arrDefaults() {
+            let [a = 1, b = a] = [];
+            return a + ":" + b;
+        }
+        [
+            restParam(10, 20),
+            catchDestr(),
+            forOfDestr(),
+            paramDestr({ a: 1, b: 2 }, 7),
+            arrDefaults(),
+        ].join("||");
+    "#;
+    assert_eq!(
+        eval_str(src),
+        "[[10,20],1,2,3,4,5,6]||{\"a\":1,\"r\":{\"b\":2,\"c\":3},\"x\":99,\"y\":88}||1:{\"b\":2}:99|3:{\"c\":4}:99||{\"a\":1,\"r\":{\"b\":2},\"z\":7,\"x\":99,\"y\":88}||1:1"
+    );
+    assert_eq!(eval_err_name("let [a = b, b = 1] = [];"), "ReferenceError");
+}
+
+#[test]
+fn object_rest_spread_assign_and_computed_keys() {
+    let src = r#"
+        var obj1 = { a: 1, b: 2, c: 3 };
+        var { a, ...r1 } = obj1;
+
+        var a2, r2;
+        ({ a: a2, ...r2 } = obj1);
+
+        var k = "a";
+        var obj2 = { a: 1, b: 2, 0: 3 };
+        var { [k]: x1, 0: y1, ...r3 } = obj2;
+
+        var x2, y2, r4;
+        ({ [k]: x2, 0: y2, ...r4 } = obj2);
+
+        var s = Symbol("s");
+        var s2 = Symbol("s2");
+        var obj3 = { [s]: 1, [s2]: 2, a: 3 };
+        var { [s]: sv, ...r5 } = obj3;
+
+        var gc = 0;
+        var oGetter = { get a() { gc++; return 1; }, b: 2 };
+        var { a: ga, ...r6 } = oGetter;
+
+        var kc = 0;
+        var keyObj = { toString() { kc++; return "a"; } };
+        var { [keyObj]: kv, ...r7 } = { a: 10, b: 20 };
+
+        var pLog = [];
+        var proxy = new Proxy({ a: 1, b: 2 }, {
+            ownKeys(t) { pLog.push("keys"); return Reflect.ownKeys(t); },
+            get(t, p) { pLog.push("get:" + String(p)); return t[p]; },
+        });
+        var { a: pa, ...r8 } = proxy;
+
+        var { ...rs1 } = "ab";
+        var { "0": ch0, ...rs2 } = "ab";
+        var { 0: el0, ...ra } = [10, 20, 30];
+
+        var og = { get a() { return 42; }, b: 2 };
+        var sp = { ...og };
+        var asg = Object.assign({}, og, "xy");
+        var computedRead = ({ a: 42 })[{ toString() { return "a"; } }];
+
+        [
+            JSON.stringify({ a, r1 }),
+            JSON.stringify({ a2, r2 }),
+            JSON.stringify({ x1, y1, r3 }),
+            JSON.stringify({ x2, y2, r4 }),
+            sv + ":" + (s in r5) + ":" + (s2 in r5) + ":" + r5[s2] + ":" + r5.a,
+            gc + ":" + ga + ":" + JSON.stringify(r6),
+            kc + ":" + kv + ":" + JSON.stringify(r7),
+            pa + ":" + JSON.stringify(r8) + ":" + pLog.join(","),
+            JSON.stringify(rs1),
+            ch0 + ":" + JSON.stringify(rs2),
+            el0 + ":" + JSON.stringify(ra),
+            JSON.stringify(sp),
+            JSON.stringify(asg),
+            computedRead,
+        ].join("|");
+    "#;
+    assert_eq!(
+        eval_str(src),
+        "{\"a\":1,\"r1\":{\"b\":2,\"c\":3}}|{\"a2\":1,\"r2\":{\"b\":2,\"c\":3}}|{\"x1\":1,\"y1\":3,\"r3\":{\"b\":2}}|{\"x2\":1,\"y2\":3,\"r4\":{\"b\":2}}|1:false:true:2:3|1:1:{\"b\":2}|1:10:{\"b\":20}|1:{\"b\":2}:get:a,keys,get:b|{\"0\":\"a\",\"1\":\"b\"}|a:{\"1\":\"b\"}|10:{\"1\":20,\"2\":30}|{\"a\":42,\"b\":2}|{\"a\":42,\"b\":2,\"0\":\"x\",\"1\":\"y\"}|42"
+    );
+
+    for bad in [
+        "var {} = null;",
+        "var { ...r } = null;",
+        "var { ...r } = undefined;",
+        "var { 0: x } = null;",
+        "Object.assign(null, {});",
+    ] {
+        assert_eq!(
+            eval_err_name(bad),
+            "TypeError",
+            "esperaba TypeError para: {bad}"
+        );
+    }
+}
