@@ -225,6 +225,20 @@ Los directorios se ejecutan completos sin *cherry-picking*.
 | 17 dirs base — Fases 1–5 cerradas ([`ADR-0031`](docs/adr/0031-cierre-deudas-fases-1-5.md)) | **10 366** | 19 845 | 1 051 | **0** |
 | 30 dirs ampliados — `ADR-0025` | 7 480 | 20 025 | 10 081 | 0 |
 | 30 dirs ampliados — Fases 1–5 cerradas ([`ADR-0031`](docs/adr/0031-cierre-deudas-fases-1-5.md)) | **11 151** | 25 383 | 1 052 | **0** |
+| 17 dirs base tras corregir `String.prototype.split` | **10 390** | 19 821 | 1 051 | **0** |
+| 30 dirs ampliados tras la corrección | **11 175** | 25 359 | 1 052 | **0** |
+
+La mejora se concentra en `built-ins/String/prototype/split`, que pasa de 52 a
+76 aprobadas sobre 120. La separación literal usa unidades UTF-16, distingue
+el separador ausente y aplica el límite. Quedan 44 fallos en ese directorio.
+La corrección añade 976 bytes al ejemplo Nano en `release-size` respecto a
+`e7af83e` (622 072 a 623 048 bytes en el entorno indicado).
+
+```sh
+cargo run --release -p negu-test262 -- run --dirs-key dirs_split
+cargo run --release -p negu-test262 -- run
+cargo run --release -p negu-test262 -- run --expanded
+```
 
 ### Comparativa interna T0 vs. T1 (`.nbc`, mismo binario, 9 corridas, 2 warmup)
 
@@ -277,7 +291,7 @@ cargo build --release -p negu-lab -p negu-cli
 Próximas prioridades para **Fase 7+**:
 
 - Diseñar y evaluar **T2 Baseline JIT**, **GC generacional** y **T3 Optimizing JIT** solo cuando la evidencia empírica justifique su coste frente al intérprete T1 y al backend AOT opcional.
-- Seguir elevando la conformidad ECMAScript en Test262 (`11 151` aprobadas en la suite ampliada de 30 directorios) y evaluar un adaptador externo opcional para `Intl` con CLDR completo.
+- Seguir elevando la conformidad ECMAScript en Test262 (`11 175` aprobadas en la suite ampliada de 30 directorios) y evaluar un adaptador externo opcional para `Intl` con CLDR completo.
 
 ---
 

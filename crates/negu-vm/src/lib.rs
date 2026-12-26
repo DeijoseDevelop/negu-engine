@@ -1470,19 +1470,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 {
                     return self.str_split_regexp(this_val, re_obj, _stop_depth);
                 }
-                let text = ops::to_string_lossy(&self.ctx.heap, this_val);
-                let sep = ops::to_string_lossy(&self.ctx.heap, arg0);
-                let out = self
-                    .ctx
-                    .heap
-                    .alloc_array(Some(self.ctx.intrinsics.array_proto), &vm_roots!(self))?;
-                for part in text.split(sep.as_str()) {
-                    let s = self.ctx.heap.alloc_str(part, &vm_roots!(self))?;
-                    self.ctx
-                        .heap
-                        .array_push(out, Value::from_string(s), &vm_roots!(self))?;
-                }
-                Ok(Value::from_object(out))
+                self.split_literal(this_val, arg0, arg1)
             }
             native::STRING_FROM_CHAR_CODE => {
                 let units: Vec<u16> = args

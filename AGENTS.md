@@ -78,8 +78,8 @@ y verificador `.nbc`, incluyendo verificación sin `compiler` y target
 (`ADR-0002`..`ADR-0004`, `ADR-0026`, `ADR-0027`, `ADR-0031`) con 64/64 series
 y validación cruzada 8/8 en los 4 motores, corrida real `tc39/test262`
 (`3bdf15a6e251`, incl. `flags: [async]` y `flags: [module]`):
-`10366 passed / 19845 failed / 1051 skipped / 0 crashed` en los 17 directorios
-base y `11151 passed / 25383 failed / 1052 skipped / 0 crashed` en la suite
+`10390 passed / 19821 failed / 1051 skipped / 0 crashed` en los 17 directorios
+base y `11175 passed / 25359 failed / 1052 skipped / 0 crashed` en la suite
 ampliada de 30 directorios, cero dependencias externas en el workspace raíz,
 `unsafe` aislado exclusivamente en `crates/negu-ffi/src/abi.rs` (y en el
 workspace opcional aislado `backends/negu-aot/` únicamente en
@@ -98,8 +98,8 @@ Nano, los mapas de fuentes externos y la validación final de perfiles.
 **No existe todavía** (no fingir que existe):
 
 - T2 Baseline JIT, GC generacional, T3 Optimizing JIT, `Intl` con CLDR
-  completo ni conformidad ECMAScript completa (ver desglose Test262 actual en
-  `ADR-0031`).
+  completo ni conformidad ECMAScript completa (ver línea base en `ADR-0031` y
+  evolución en README).
 
 ## 3. Invariantes arquitectónicos (no negociables)
 

@@ -69,3 +69,8 @@ unsupported_features = [
     "import-attributes",
     "top-level-await",
 ]
+
+# Directorio completo para verificar String.prototype.split sin cambiar la base.
+dirs_split = [
+    "built-ins/String/prototype/split",
+]

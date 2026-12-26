@@ -174,3 +174,17 @@ fn test262_core_conformance_fixes() {
         other => panic!("esperaba UncaughtException Test262Error, recibí {other:?}"),
     }
 }
+
+#[test]
+fn split_uses_utf16_units_limits_and_absent_separator() {
+    check_both_tiers("'abc'.split('').join('-');", "a-b-c");
+    check_both_tiers("''.split('').length;", "0");
+    check_both_tiers(
+        "var p='😀'.split(''); p.length+':'+p[0].charCodeAt(0)+':'+p[1].charCodeAt(0);",
+        "2:55357:56832",
+    );
+    check_both_tiers("'xundefinedy'.split(undefined).length;", "1");
+    check_both_tiers("'xx'.split('x',0).length;", "0");
+    check_both_tiers("'a--b--c'.split('--',2).join('/');", "a/b");
+    check_both_tiers("'aa'.split('a').length;", "3");
+}

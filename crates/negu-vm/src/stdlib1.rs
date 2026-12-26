@@ -1268,6 +1268,84 @@ impl<const NANO: bool> Runner<'_, NANO> {
         Ok(Value::from_object(out))
     }
 
+    pub(crate) fn split_literal(
+        &mut self,
+        receiver: Value,
+        separator: Value,
+        limit: Value,
+    ) -> Result<Value, VmError> {
+        if receiver.is_null()
+            || receiver.is_undefined()
+            || receiver.is_symbol()
+            || separator.is_symbol()
+        {
+            return Err(VmError::TypeError);
+        }
+        let limit = if limit.is_undefined() {
+            u32::MAX
+        } else {
+            negu_runtime::to_uint32_bits(ops::to_number(&self.ctx.heap, limit))
+        } as usize;
+        let string = |value: Value| -> Result<JsString, VmError> {
+            match value.as_string() {
+                Some(handle) => Ok(self.ctx.heap.get_string(handle)?.into_owned()),
+                None => Ok(JsString::from_utf8(&ops::to_string_lossy(
+                    &self.ctx.heap,
+                    value,
+                ))),
+            }
+        };
+        let text = string(receiver)?;
+        let sep = if separator.is_undefined() {
+            None
+        } else {
+            Some(string(separator)?)
+        };
+        let out = self
+            .ctx
+            .heap
+            .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?;
+        // El array aún no está en el acumulador durante las asignaciones de cada parte.
+        let scope = self.ctx.roots.open_scope();
+        self.ctx.roots.push(Value::from_object(out));
+        let result = (|| {
+            let mut start = 0;
+            for _ in 0..limit {
+                self.check_interrupt()?;
+                let (end, next) = match &sep {
+                    Some(s) if s.is_empty() => {
+                        if start == text.len() {
+                            break;
+                        }
+                        (start + 1, Some(start + 1))
+                    }
+                    Some(s) => match text.index_of(s, start) {
+                        Some(i) => (i, Some(i + s.len())),
+                        None => (text.len(), None),
+                    },
+                    None => (text.len(), None),
+                };
+                let part = self
+                    .ctx
+                    .heap
+                    .alloc_string(text.slice_utf16(start, end), &roots!(self))?;
+                let value = Value::from_string(part);
+                let part_scope = self.ctx.roots.open_scope();
+                self.ctx.roots.push(value);
+                let pushed = self.ctx.heap.array_push(out, value, &roots!(self));
+                self.ctx.roots.close_scope(part_scope);
+                pushed?;
+                let Some(index) = next else {
+                    break;
+                };
+                start = index;
+            }
+            Ok(Value::from_object(out))
+        })();
+        self.ctx.roots.close_scope(scope);
+        result
+    }
+
     fn str_search_bool(
         &self,
         this_val: Value,

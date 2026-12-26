@@ -103,7 +103,7 @@ fn nano_keeps_essential_dispatch_without_modern_tables() {
     let compiler = Engine::new(10000);
     let mut nano = Nano::new(10000, Default::default()).unwrap();
     for (source, expected) in [
-        ("'a,b,c'.replace('b', 'B').split(',').join('-');", "a-B-c"),
+        ("'abc'.replace('b', 'B').split('').join('-');", "a-B-c"),
         ("var count=0; for (var n of [2,3,4]) count+=n; count;", "9"),
         (
             "var caught=false; try { new Function('return 1'); } catch(e){caught=e instanceof TypeError;} caught;",
