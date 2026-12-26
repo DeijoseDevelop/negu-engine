@@ -33,7 +33,7 @@ pub fn keys(
     obj: ObjectHandle,
     roots: &dyn TraceRoots,
 ) -> Result<ObjectHandle, BuiltinError> {
-    let key_atoms = heap.own_enumerable_keys(obj)?;
+    let key_atoms = heap.own_enumerable_keys(obj, atoms)?;
     let arr = heap.alloc_array(Some(intrinsics.array_proto), roots)?;
     for atom in key_atoms {
         if atoms.is_symbol_atom(atom) || atoms.is_private_atom(atom) {
@@ -56,7 +56,7 @@ pub fn values(
     obj: ObjectHandle,
     roots: &dyn TraceRoots,
 ) -> Result<ObjectHandle, BuiltinError> {
-    let key_atoms = heap.own_enumerable_keys(obj)?;
+    let key_atoms = heap.own_enumerable_keys(obj, atoms)?;
     let arr = heap.alloc_array(Some(intrinsics.array_proto), roots)?;
     for atom in key_atoms {
         if atoms.is_symbol_atom(atom) || atoms.is_private_atom(atom) {
@@ -71,13 +71,14 @@ pub fn values(
 }
 
 pub fn assign(
+    atoms: &AtomTable,
     heap: &mut Heap,
     target: ObjectHandle,
     source: ObjectHandle,
     roots: &dyn TraceRoots,
 ) -> Result<ObjectHandle, BuiltinError> {
     let pairs: Vec<(AtomId, Value)> = heap
-        .own_enumerable_keys(source)?
+        .own_enumerable_keys(source, atoms)?
         .into_iter()
         .filter_map(|atom| {
             heap.get_own_property(source, atom)

@@ -8,7 +8,9 @@ use alloc::vec::Vec;
 
 use negu_builtins::native;
 use negu_gc::{NativeFnId, ObjectKind};
-use negu_runtime::{JsErrorKind, JsString, PropertyAttrs, Value, atom::well_known};
+use negu_runtime::{
+    AtomId, JsErrorKind, JsString, ObjectHandle, PropertyAttrs, Value, atom::well_known,
+};
 
 use crate::{Runner, VmError, ops};
 
@@ -36,6 +38,15 @@ pub(crate) enum PrimitiveHint {
     String,
 }
 
+#[derive(Default)]
+struct Descriptor {
+    enumerable: Option<bool>,
+    configurable: Option<bool>,
+    value: Option<Value>,
+    writable: Option<bool>,
+    get: Option<Value>,
+    set: Option<Value>,
+}
 impl<const NANO: bool> Runner<'_, NANO> {
     pub(crate) fn call_native_ext(
         &mut self,
@@ -213,9 +224,9 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 self.obj_define_property(arg0, arg1, arg2, stop_depth)
             }
             native::OBJECT_DEFINE_PROPERTIES => self.obj_define_properties(arg0, arg1, stop_depth),
-            native::OBJECT_GET_OWN_PROP_DESC => self.obj_get_own_prop_desc(arg0, arg1),
+            native::OBJECT_GET_OWN_PROP_DESC => self.obj_get_own_prop_desc(arg0, arg1, stop_depth),
+            native::OBJECT_GET_OWN_PROP_DESCS => self.obj_descriptors(arg0, stop_depth),
             native::OBJECT_GET_OWN_PROP_NAMES => self.obj_get_own_prop_names(arg0),
-            native::OBJECT_ENTRIES => self.obj_entries(arg0),
             native::OBJECT_FROM_ENTRIES => self.obj_from_entries(arg0),
             native::OBJECT_FREEZE => self.obj_freeze(arg0),
             native::OBJECT_IS_FROZEN => Ok(Value::from_bool(
@@ -248,15 +259,9 @@ impl<const NANO: bool> Runner<'_, NANO> {
             native::ARRAY_UNSHIFT => self.arr_unshift(this_val, args),
             native::ARRAY_SPLICE => self.arr_splice(this_val, args),
             native::ARRAY_CONCAT => self.arr_concat(this_val, args),
-            native::ARRAY_SOME => self.arr_some_every(this_val, arg0, false),
-            native::ARRAY_EVERY => self.arr_some_every(this_val, arg0, true),
-            native::ARRAY_FIND => self.arr_find(this_val, arg0, false),
-            native::ARRAY_FIND_INDEX => self.arr_find(this_val, arg0, true),
             native::ARRAY_FLAT => self.arr_flat(this_val, arg0, stop_depth),
             native::ARRAY_FILL => self.arr_fill(this_val, args),
             native::ARRAY_AT => self.arr_at(this_val, arg0),
-            native::ARRAY_REDUCE_RIGHT => self.arr_reduce_right(this_val, args),
-            native::ARRAY_LAST_INDEX_OF => self.arr_last_index_of(this_val, args),
             native::ARRAY_TO_STRING => self.arr_to_string(this_val),
             native::ARRAY_FROM => self.arr_from(arg0, arg1),
             native::ARRAY_OF => self.arr_of(args),
@@ -461,8 +466,11 @@ impl<const NANO: bool> Runner<'_, NANO> {
         Ok(Value::UNDEFINED)
     }
 
-    fn coerce_number(&mut self, val: Value, stop_depth: usize) -> Result<f64, VmError> {
+    pub(crate) fn coerce_number(&mut self, val: Value, stop_depth: usize) -> Result<f64, VmError> {
         let p = self.coerce_primitive(val, PrimitiveHint::Number, stop_depth)?;
+        if p.is_symbol() || p.is_bigint() {
+            return Err(VmError::TypeError);
+        }
         Ok(ops::to_number(&self.ctx.heap, p))
     }
 
@@ -653,132 +661,241 @@ impl<const NANO: bool> Runner<'_, NANO> {
         Err(VmError::TypeError)
     }
 
+    pub(crate) fn descriptor_key(&mut self, key: Value, depth: usize) -> Result<AtomId, VmError> {
+        let key = self.coerce_primitive(key, PrimitiveHint::String, depth)?;
+        Ok(self.key_to_atom(key))
+    }
+    fn parse_descriptor(&mut self, desc: Value, depth: usize) -> Result<Descriptor, VmError> {
+        let obj = desc.as_object().ok_or(VmError::TypeError)?;
+        self.ctx.roots.push(desc);
+        let mut d = Descriptor::default();
+        for field in [
+            "enumerable",
+            "configurable",
+            "value",
+            "writable",
+            "get",
+            "set",
+        ] {
+            let k = self.ctx.atoms.intern_str(field);
+            let has = if self.is_proxy(obj) {
+                self.proxy_has(obj, k, depth)?
+            } else {
+                self.ctx.heap.has_property(obj, k)?
+            };
+            if !has {
+                continue;
+            }
+            let v = self.read_prop_value(desc, k, depth)?;
+            self.ctx.roots.push(v);
+            match field {
+                "enumerable" => d.enumerable = Some(ops::to_boolean(&self.ctx.heap, v)),
+                "configurable" => d.configurable = Some(ops::to_boolean(&self.ctx.heap, v)),
+                "value" => d.value = Some(v),
+                "writable" => d.writable = Some(ops::to_boolean(&self.ctx.heap, v)),
+                _ => {
+                    if !v.is_undefined() && !crate::async_mod::is_callable(self.ctx, v) {
+                        return Err(VmError::TypeError);
+                    }
+                    if field == "get" {
+                        d.get = Some(v)
+                    } else {
+                        d.set = Some(v)
+                    }
+                }
+            }
+        }
+        if (d.value.is_some() || d.writable.is_some()) && (d.get.is_some() || d.set.is_some()) {
+            return Err(VmError::TypeError);
+        }
+        Ok(d)
+    }
+    fn apply_descriptor(
+        &mut self,
+        obj: ObjectHandle,
+        key: AtomId,
+        d: Descriptor,
+        depth: usize,
+    ) -> Result<(), VmError> {
+        let existing = self.ctx.heap.get_own_property_descriptor_info(obj, key)?;
+        if key == well_known::LENGTH
+            && matches!(self.ctx.heap.get_object(obj)?.kind, ObjectKind::Array(_))
+        {
+            let requested = if let Some(v) = d.value {
+                let number = self.coerce_number(v, depth)?;
+                if number != number as u32 as f64 {
+                    return Err(VmError::UncaughtException {
+                        name: String::from("RangeError"),
+                        message: String::from("longitud de array inválida"),
+                        stack: String::new(),
+                    });
+                }
+                Some(number as usize)
+            } else {
+                None
+            };
+            let len = self.ctx.heap.array_len(obj)?;
+            let new_len = requested.unwrap_or(len);
+            let writable = existing.is_none_or(|(_, attrs)| attrs.is_writable())
+                && !self.ctx.heap.is_frozen(obj)?;
+            if d.get.is_some()
+                || d.set.is_some()
+                || d.configurable == Some(true)
+                || d.enumerable == Some(true)
+                || !writable && (d.writable == Some(true) || new_len != len)
+            {
+                return Err(VmError::TypeError);
+            }
+            if new_len < len {
+                if self.ctx.heap.is_sealed(obj)? {
+                    return Err(VmError::TypeError);
+                }
+                // Los índices con descriptor se almacenan en la shape, fuera del vector.
+                for atom in self
+                    .ctx
+                    .heap
+                    .own_property_names(obj, &self.ctx.atoms)?
+                    .into_iter()
+                    .rev()
+                {
+                    if let Some(i) = crate::parse_canonical_index(&self.ctx.atoms, atom)
+                        && i >= new_len
+                        && !self.ctx.heap.delete_property(obj, atom)?
+                    {
+                        self.ctx.heap.array_set_len(obj, i + 1)?;
+                        return Err(VmError::TypeError);
+                    }
+                }
+                self.ctx.heap.array_set_len(obj, new_len)?;
+            } else if new_len > len {
+                self.ctx
+                    .heap
+                    .array_set(obj, new_len - 1, Value::HOLE, &roots!(self))?;
+            }
+            if writable
+                && d.writable == Some(false)
+                && !self.ctx.heap.define_property(
+                    obj,
+                    key,
+                    Value::from_f64(new_len as f64),
+                    PropertyAttrs(0),
+                    &roots!(self),
+                )?
+            {
+                return Err(VmError::TypeError);
+            }
+            return Ok(());
+        }
+        let (old, prev) = existing.unwrap_or((Value::UNDEFINED, PropertyAttrs(0)));
+        let accessor = d.get.is_some()
+            || d.set.is_some()
+            || (prev.is_accessor() && d.value.is_none() && d.writable.is_none());
+        let mut attrs = PropertyAttrs(0);
+        if d.enumerable.unwrap_or(prev.is_enumerable()) {
+            attrs.0 |= PropertyAttrs::ENUMERABLE
+        }
+        if d.configurable.unwrap_or(prev.is_configurable()) {
+            attrs.0 |= PropertyAttrs::CONFIGURABLE
+        }
+        let locked = existing.is_some() && !prev.is_configurable();
+        if locked
+            && (attrs.is_configurable()
+                || attrs.is_enumerable() != prev.is_enumerable()
+                || accessor != prev.is_accessor())
+        {
+            return Err(VmError::TypeError);
+        }
+        let value = if accessor {
+            attrs.0 |= PropertyAttrs::ACCESSOR;
+            let (g, s) = if prev.is_accessor()
+                && let Some(h) = old.as_object()
+                && let ObjectKind::Accessor(a) = &self.ctx.heap.get_object(h)?.kind
+            {
+                (
+                    a.getter.unwrap_or(Value::UNDEFINED),
+                    a.setter.unwrap_or(Value::UNDEFINED),
+                )
+            } else {
+                (Value::UNDEFINED, Value::UNDEFINED)
+            };
+            let get = d.get.unwrap_or(g);
+            let set = d.set.unwrap_or(s);
+            if locked {
+                return if get.same_value(g) && set.same_value(s) {
+                    Ok(())
+                } else {
+                    Err(VmError::TypeError)
+                };
+            }
+            Value::from_object(self.ctx.heap.alloc_accessor(
+                (!get.is_undefined()).then_some(get),
+                (!set.is_undefined()).then_some(set),
+                &roots!(self),
+            )?)
+        } else {
+            if d.writable.unwrap_or(prev.is_writable()) {
+                attrs.0 |= PropertyAttrs::WRITABLE
+            }
+            let v = d.value.unwrap_or(if prev.is_accessor() {
+                Value::UNDEFINED
+            } else {
+                old
+            });
+            if locked {
+                if !prev.is_writable() {
+                    return if !attrs.is_writable()
+                        && (v.same_value(old)
+                            || v.is_string() && ops::strict_eq(&self.ctx.heap, v, old)?)
+                    {
+                        Ok(())
+                    } else {
+                        Err(VmError::TypeError)
+                    };
+                }
+                if attrs.is_writable() {
+                    self.ctx.heap.set_property(obj, key, v, &roots!(self))?;
+                    return Ok(());
+                }
+            }
+            v
+        };
+        self.ctx.roots.push(value);
+        if !self
+            .ctx
+            .heap
+            .define_property(obj, key, value, attrs, &roots!(self))?
+        {
+            return Err(VmError::TypeError);
+        }
+        if let Some(i) = crate::parse_canonical_index(&self.ctx.atoms, key)
+            && let Ok(len) = self.ctx.heap.array_len(obj)
+            && i >= len
+        {
+            self.ctx
+                .heap
+                .array_set(obj, i, Value::HOLE, &roots!(self))?;
+        }
+        Ok(())
+    }
     fn obj_define_property(
         &mut self,
         target: Value,
         key: Value,
         desc: Value,
-        _stop_depth: usize,
+        depth: usize,
     ) -> Result<Value, VmError> {
         let obj = target.as_object().ok_or(VmError::TypeError)?;
-        let desc_obj = desc.as_object().ok_or(VmError::TypeError)?;
-        let key_s = ops::to_string_lossy(&self.ctx.heap, key);
-        let atom = self.ctx.atoms.intern_str(&key_s);
-
-        let a_get = self.ctx.atoms.intern_str("get");
-        let a_set = self.ctx.atoms.intern_str("set");
-        let a_val = self.ctx.atoms.intern_str("value");
-        let a_w = self.ctx.atoms.intern_str("writable");
-        let a_e = self.ctx.atoms.intern_str("enumerable");
-        let a_c = self.ctx.atoms.intern_str("configurable");
-
-        let has_get = self.ctx.heap.has_property(desc_obj, a_get)?;
-        let has_set = self.ctx.heap.has_property(desc_obj, a_set)?;
-        let has_val = self.ctx.heap.has_property(desc_obj, a_val)?;
-        let has_w = self.ctx.heap.has_property(desc_obj, a_w)?;
-        let has_e = self.ctx.heap.has_property(desc_obj, a_e)?;
-        let has_c = self.ctx.heap.has_property(desc_obj, a_c)?;
-        let is_accessor = has_get || has_set;
-
-        let existing = self.ctx.heap.get_own_property_descriptor_info(obj, atom)?;
-        let mut flags = existing.map_or(0u8, |(_, a)| a.0);
-        if has_e {
-            if ops::to_boolean(&self.ctx.heap, self.ctx.heap.get_property(desc_obj, a_e)?) {
-                flags |= PropertyAttrs::ENUMERABLE;
-            } else {
-                flags &= !PropertyAttrs::ENUMERABLE;
-            }
+        let saved = (self.frames.len(), self.frames.last().map(|f| f.pc));
+        let key = self.descriptor_key(key, depth)?;
+        if saved != (self.frames.len(), self.frames.last().map(|f| f.pc)) {
+            return Ok(Value::UNDEFINED);
         }
-        if has_c {
-            if ops::to_boolean(&self.ctx.heap, self.ctx.heap.get_property(desc_obj, a_c)?) {
-                flags |= PropertyAttrs::CONFIGURABLE;
-            } else {
-                flags &= !PropertyAttrs::CONFIGURABLE;
-            }
+        let d = self.parse_descriptor(desc, depth)?;
+        if saved == (self.frames.len(), self.frames.last().map(|f| f.pc)) {
+            self.apply_descriptor(obj, key, d, depth)?
         }
-        let slot_val = if is_accessor {
-            flags |= PropertyAttrs::ACCESSOR;
-            flags &= !PropertyAttrs::WRITABLE;
-            let (mut getter, mut setter) = if let Some((prev_v, prev_a)) = existing
-                && prev_a.is_accessor()
-                && let Some(ah) = prev_v.as_object()
-                && let ObjectKind::Accessor(acc) = &self.ctx.heap.get_object(ah)?.kind
-            {
-                (acc.getter, acc.setter)
-            } else {
-                (None, None)
-            };
-            if has_get {
-                let gv = self.ctx.heap.get_property(desc_obj, a_get)?;
-                getter = if gv.is_object() { Some(gv) } else { None };
-            }
-            if has_set {
-                let sv = self.ctx.heap.get_property(desc_obj, a_set)?;
-                setter = if sv.is_object() { Some(sv) } else { None };
-            }
-            Value::from_object(
-                self.ctx
-                    .heap
-                    .alloc_accessor(getter, setter, &roots!(self))?,
-            )
-        } else {
-            if has_w {
-                if ops::to_boolean(&self.ctx.heap, self.ctx.heap.get_property(desc_obj, a_w)?) {
-                    flags |= PropertyAttrs::WRITABLE;
-                } else {
-                    flags &= !PropertyAttrs::WRITABLE;
-                }
-            }
-            if has_val {
-                flags &= !PropertyAttrs::ACCESSOR;
-                self.ctx.heap.get_property(desc_obj, a_val)?
-            } else if let Some((prev_v, prev_a)) = existing
-                && !prev_a.is_accessor()
-            {
-                prev_v
-            } else {
-                flags &= !PropertyAttrs::ACCESSOR;
-                Value::UNDEFINED
-            }
-        };
-        if let Some((prev_v, prev_a)) = existing
-            && !prev_a.is_configurable()
-        {
-            let changed_e =
-                (flags & PropertyAttrs::ENUMERABLE) != (prev_a.0 & PropertyAttrs::ENUMERABLE);
-            let changed_c = (flags & PropertyAttrs::CONFIGURABLE) != 0;
-            let changed_kind =
-                (flags & PropertyAttrs::ACCESSOR) != (prev_a.0 & PropertyAttrs::ACCESSOR);
-            let illegal_w = !prev_a.is_writable() && (flags & PropertyAttrs::WRITABLE) != 0;
-            let illegal_val = !prev_a.is_accessor()
-                && !prev_a.is_writable()
-                && has_val
-                && !prev_v.same_value(slot_val);
-            if changed_e || changed_c || changed_kind || illegal_w || illegal_val {
-                self.throw_new_error(
-                    JsErrorKind::TypeError,
-                    "no se puede redefinir propiedad no configurable",
-                    _stop_depth,
-                )?;
-                return Ok(Value::UNDEFINED);
-            }
-            if !prev_a.is_accessor() && has_val && prev_a.is_writable() {
-                self.ctx
-                    .heap
-                    .set_property(obj, atom, slot_val, &roots!(self))?;
-            }
-            return Ok(target);
-        }
-        let _ = self.ctx.heap.define_property(
-            obj,
-            atom,
-            slot_val,
-            PropertyAttrs(flags),
-            &roots!(self),
-        )?;
         Ok(target)
     }
-
     fn num_format_method(
         &mut self,
         this_val: Value,
@@ -844,47 +961,181 @@ impl<const NANO: bool> Runner<'_, NANO> {
         ))
     }
 
-    fn obj_define_properties(
+    pub(crate) fn require_object_this(&mut self, v: Value) -> Result<ObjectHandle, VmError> {
+        if v.is_null() || v.is_undefined() {
+            return Err(VmError::TypeError);
+        }
+        let value = self.ctor_object(v)?;
+        self.ctx.roots.push(value);
+        value.as_object().ok_or(VmError::TypeError)
+    }
+    pub(crate) fn object_keys_sorted(
+        &mut self,
+        obj: ObjectHandle,
+        enumerable: bool,
+    ) -> Result<Vec<AtomId>, VmError> {
+        let mut keys = if enumerable {
+            self.ctx.heap.own_enumerable_keys(obj, &self.ctx.atoms)?
+        } else {
+            self.ctx.heap.own_property_names(obj, &self.ctx.atoms)?
+        };
+        let mut indices = Vec::new();
+        let length = match &self.ctx.heap.get_object(obj)?.kind {
+            ObjectKind::Array(a) => {
+                match a.as_ref() {
+                    negu_gc::ArrayStorage::Sparse { entries, .. } => indices.extend(
+                        entries
+                            .iter()
+                            .filter(|(_, v)| !v.is_hole())
+                            .map(|(&i, _)| i as usize),
+                    ),
+                    _ => indices.extend((0..a.len()).filter(|&i| !a.get(i).is_hole())),
+                }
+                true
+            }
+            ObjectKind::PrimitiveWrapper(v) if v.is_string() => {
+                indices.extend(
+                    0..self
+                        .ctx
+                        .heap
+                        .string_len(v.as_string().ok_or(VmError::TypeError)?)?,
+                );
+                true
+            }
+            _ => return Ok(keys),
+        };
+        if length && !enumerable {
+            keys.retain(|k| *k != well_known::LENGTH);
+            keys.insert(0, well_known::LENGTH)
+        }
+        for i in indices {
+            let k = self.ctx.atoms.intern_str(&i.to_string());
+            if !self.ctx.heap.has_own_property(obj, k)? {
+                keys.push(k)
+            }
+        }
+        negu_gc::heap::sort_ordinary_own_keys(&self.ctx.atoms, &mut keys);
+        Ok(keys)
+    }
+    pub(crate) fn obj_define_properties(
         &mut self,
         target: Value,
         props: Value,
-        stop_depth: usize,
+        depth: usize,
     ) -> Result<Value, VmError> {
-        let props_obj = props.as_object().ok_or(VmError::TypeError)?;
-        let keys = self.ctx.heap.own_enumerable_keys(props_obj)?;
-        for atom in keys {
-            let desc = self
-                .ctx
-                .heap
-                .get_own_property(props_obj, atom)?
-                .unwrap_or(Value::UNDEFINED);
-            let k_str = self
-                .ctx
-                .atoms
-                .get(atom)
-                .cloned()
-                .unwrap_or_else(|| JsString::from_utf8(""));
-            let kh = self.ctx.heap.alloc_string(k_str, &roots!(self))?;
-            let _ = self.obj_define_property(target, Value::from_string(kh), desc, stop_depth)?;
+        let obj = target.as_object().ok_or(VmError::TypeError)?;
+        let source = self.require_object_this(props)?;
+        let mut pairs = Vec::new();
+        let saved = (self.frames.len(), self.frames.last().map(|f| f.pc));
+        for key in self.object_keys_sorted(source, true)? {
+            let desc = self.read_prop_value(Value::from_object(source), key, depth)?;
+            if saved != (self.frames.len(), self.frames.last().map(|f| f.pc)) {
+                return Ok(Value::UNDEFINED);
+            }
+            pairs.push((key, self.parse_descriptor(desc, depth)?));
+            if saved != (self.frames.len(), self.frames.last().map(|f| f.pc)) {
+                return Ok(Value::UNDEFINED);
+            }
+        }
+        for (key, d) in pairs {
+            self.apply_descriptor(obj, key, d, depth)?
         }
         Ok(target)
     }
-
-    fn obj_get_own_prop_desc(&mut self, target: Value, key: Value) -> Result<Value, VmError> {
-        let Some(obj) = target.as_object() else {
-            return Ok(Value::UNDEFINED);
-        };
-        let key_s = ops::to_string_lossy(&self.ctx.heap, key);
-        let Some(atom) = self.ctx.atoms.lookup_str(&key_s) else {
-            return Ok(Value::UNDEFINED);
-        };
-        let Some((val, attrs)) = self.ctx.heap.get_own_property_descriptor_info(obj, atom)? else {
-            return Ok(Value::UNDEFINED);
-        };
+    fn obj_descriptors(&mut self, target: Value, depth: usize) -> Result<Value, VmError> {
+        let obj = self.require_object_this(target)?;
+        let out = self
+            .ctx
+            .heap
+            .alloc_ordinary(Some(self.ctx.intrinsics.object_proto), &roots!(self))?;
+        self.ctx.roots.push(Value::from_object(out));
+        for key in self.object_keys_sorted(obj, false)? {
+            let value = self.descriptor_for(obj, key, depth)?;
+            if !value.is_undefined() {
+                self.ctx.heap.set_property(out, key, value, &roots!(self))?
+            }
+        }
+        Ok(Value::from_object(out))
+    }
+    fn obj_get_own_prop_desc(
+        &mut self,
+        target: Value,
+        key: Value,
+        depth: usize,
+    ) -> Result<Value, VmError> {
+        let obj = self.require_object_this(target)?;
+        let atom = self.descriptor_key(key, depth)?;
+        self.descriptor_for(obj, atom, depth)
+    }
+    fn descriptor_for(
+        &mut self,
+        mut obj: ObjectHandle,
+        atom: AtomId,
+        depth: usize,
+    ) -> Result<Value, VmError> {
+        while self.is_proxy(obj) {
+            self.check_interrupt()?;
+            let Some((target, handler)) = self.proxy_parts(obj, depth)? else {
+                return Ok(Value::UNDEFINED);
+            };
+            let name = self.ctx.atoms.intern_str("getOwnPropertyDescriptor");
+            let trap = self.read_prop_value(Value::from_object(handler), name, depth)?;
+            if !trap.is_undefined() && !trap.is_null() {
+                self.ctx.roots.push(trap);
+                let key = self.key_to_value(atom)?;
+                self.ctx.roots.push(key);
+                let res = self.invoke_callback(
+                    trap,
+                    Value::from_object(handler),
+                    &[Value::from_object(target), key],
+                )?;
+                if !res.is_undefined() && !res.is_object() {
+                    return Err(VmError::TypeError);
+                }
+                return Ok(res);
+            }
+            obj = target;
+        }
+        let index = crate::parse_canonical_index(&self.ctx.atoms, atom);
+        let (val, attrs) =
+            if let Some(pair) = self.ctx.heap.get_own_property_descriptor_info(obj, atom)? {
+                pair
+            } else {
+                match &self.ctx.heap.get_object(obj)?.kind {
+                    ObjectKind::Array(a) if atom == well_known::LENGTH => (
+                        Value::from_f64(a.len() as f64),
+                        PropertyAttrs(PropertyAttrs::WRITABLE),
+                    ),
+                    ObjectKind::Array(a) if index.is_some_and(|i| a.has(i)) => (
+                        a.get(index.unwrap_or_default()),
+                        PropertyAttrs::DATA_DEFAULT,
+                    ),
+                    ObjectKind::PrimitiveWrapper(v) if v.is_string() => {
+                        let string = *v;
+                        let len = self
+                            .ctx
+                            .heap
+                            .string_len(string.as_string().ok_or(VmError::TypeError)?)?;
+                        if atom == well_known::LENGTH {
+                            (Value::from_f64(len as f64), PropertyAttrs(0))
+                        } else if index.is_some_and(|i| i < len) {
+                            (
+                                self.read_prop_value(string, atom, depth)?,
+                                PropertyAttrs::READONLY,
+                            )
+                        } else {
+                            return Ok(Value::UNDEFINED);
+                        }
+                    }
+                    _ => return Ok(Value::UNDEFINED),
+                }
+            };
+        self.ctx.roots.push(val);
         let desc = self
             .ctx
             .heap
             .alloc_ordinary(Some(self.ctx.intrinsics.object_proto), &roots!(self))?;
+        self.ctx.roots.push(Value::from_object(desc));
         let a_e = self.ctx.atoms.intern_str("enumerable");
         let a_c = self.ctx.atoms.intern_str("configurable");
         if attrs.is_accessor() {
@@ -931,8 +1182,8 @@ impl<const NANO: bool> Runner<'_, NANO> {
     }
 
     fn obj_get_own_prop_names(&mut self, target: Value) -> Result<Value, VmError> {
-        let obj = target.as_object().ok_or(VmError::TypeError)?;
-        let names = self.ctx.heap.own_property_names(obj)?;
+        let obj = self.require_object_this(target)?;
+        let names = self.object_keys_sorted(obj, false)?;
         let arr = self
             .ctx
             .heap
@@ -955,36 +1206,53 @@ impl<const NANO: bool> Runner<'_, NANO> {
         Ok(Value::from_object(arr))
     }
 
-    fn obj_entries(&mut self, target: Value) -> Result<Value, VmError> {
-        let obj = target.as_object().ok_or(VmError::TypeError)?;
-        let keys = self.ctx.heap.own_enumerable_keys(obj)?;
-        let out = self
-            .ctx
-            .heap
-            .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?;
-        for atom in keys {
+    pub(crate) fn enumerable_properties(
+        &mut self,
+        id: NativeFnId,
+        target: Value,
+        depth: usize,
+    ) -> Result<Value, VmError> {
+        let obj = self.require_object_this(target)?;
+        if id == native::OBJECT_KEYS && self.is_proxy(obj) {
+            return self.proxy_own_keys(obj, depth);
+        }
+        let out = self.sequence_array()?;
+        let saved = (self.frames.len(), self.frames.last().map(|f| f.pc));
+        for atom in self.object_keys_sorted(obj, true)? {
             if self.ctx.atoms.is_symbol_atom(atom) || self.ctx.atoms.is_private_atom(atom) {
                 continue;
             }
-            let val = self.ctx.heap.get_property(obj, atom)?;
-            let pair = self
-                .ctx
-                .heap
-                .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?;
-            let ks = self
-                .ctx
-                .atoms
-                .get(atom)
-                .cloned()
-                .unwrap_or_else(|| JsString::from_utf8(""));
-            let kh = self.ctx.heap.alloc_string(ks, &roots!(self))?;
-            self.ctx
-                .heap
-                .array_push(pair, Value::from_string(kh), &roots!(self))?;
-            self.ctx.heap.array_push(pair, val, &roots!(self))?;
-            self.ctx
-                .heap
-                .array_push(out, Value::from_object(pair), &roots!(self))?;
+            let scope = self.ctx.roots.open_scope();
+            let dest = if id == native::OBJECT_ENTRIES {
+                self.sequence_array()?
+            } else {
+                out
+            };
+            if id != native::OBJECT_VALUES {
+                let key = self
+                    .ctx
+                    .atoms
+                    .get(atom)
+                    .cloned()
+                    .ok_or(VmError::TypeError)?;
+                let name = self.ctx.heap.alloc_string(key, &roots!(self))?;
+                self.sequence_append(dest, Value::from_string(name))?;
+            }
+            if id != native::OBJECT_KEYS {
+                let value = if let Some(i) = crate::parse_canonical_index(&self.ctx.atoms, atom) {
+                    self.sequence_get(obj, i, depth)?
+                } else {
+                    self.read_prop_value(Value::from_object(obj), atom, depth)?
+                };
+                if saved != (self.frames.len(), self.frames.last().map(|f| f.pc)) {
+                    return Ok(Value::UNDEFINED);
+                }
+                self.sequence_append(dest, value)?;
+            }
+            if dest != out {
+                self.sequence_append(out, Value::from_object(dest))?;
+            }
+            self.ctx.roots.close_scope(scope);
         }
         Ok(Value::from_object(out))
     }
@@ -1145,63 +1413,6 @@ impl<const NANO: bool> Runner<'_, NANO> {
         Ok(Value::from_object(out))
     }
 
-    fn arr_some_every(
-        &mut self,
-        this_val: Value,
-        cb: Value,
-        is_every: bool,
-    ) -> Result<Value, VmError> {
-        let arr = this_val.as_object().ok_or(VmError::TypeError)?;
-        let len = self.ctx.heap.array_len(arr)?;
-        for i in 0..len {
-            self.check_interrupt()?;
-            let v = self.ctx.heap.array_get(arr, i)?;
-            if v.is_hole() {
-                continue;
-            }
-            let r = self.invoke_callback(
-                cb,
-                Value::UNDEFINED,
-                &[v, Value::from_f64(i as f64), this_val],
-            )?;
-            let ok = ops::to_boolean(&self.ctx.heap, r);
-            if is_every && !ok {
-                return Ok(Value::FALSE);
-            }
-            if !is_every && ok {
-                return Ok(Value::TRUE);
-            }
-        }
-        Ok(Value::from_bool(is_every))
-    }
-
-    fn arr_find(&mut self, this_val: Value, cb: Value, want_index: bool) -> Result<Value, VmError> {
-        let arr = this_val.as_object().ok_or(VmError::TypeError)?;
-        let len = self.ctx.heap.array_len(arr)?;
-        for i in 0..len {
-            self.check_interrupt()?;
-            let v = self.ctx.heap.array_get(arr, i)?;
-            let eff = if v.is_hole() { Value::UNDEFINED } else { v };
-            let r = self.invoke_callback(
-                cb,
-                Value::UNDEFINED,
-                &[eff, Value::from_f64(i as f64), this_val],
-            )?;
-            if ops::to_boolean(&self.ctx.heap, r) {
-                return Ok(if want_index {
-                    Value::from_f64(i as f64)
-                } else {
-                    eff
-                });
-            }
-        }
-        Ok(if want_index {
-            Value::from_int32(-1)
-        } else {
-            Value::UNDEFINED
-        })
-    }
-
     fn arr_flat(
         &mut self,
         this_val: Value,
@@ -1314,61 +1525,6 @@ impl<const NANO: bool> Runner<'_, NANO> {
         }
         let v = self.ctx.heap.array_get(arr, idx as usize)?;
         Ok(if v.is_hole() { Value::UNDEFINED } else { v })
-    }
-
-    fn arr_reduce_right(&mut self, this_val: Value, args: &[Value]) -> Result<Value, VmError> {
-        let arr = this_val.as_object().ok_or(VmError::TypeError)?;
-        let cb = args.first().copied().unwrap_or(Value::UNDEFINED);
-        let len = self.ctx.heap.array_len(arr)?;
-        let (mut acc, start) = if args.len() >= 2 {
-            (args[1], len)
-        } else {
-            if len == 0 {
-                return Err(VmError::TypeError);
-            }
-            (self.ctx.heap.array_get(arr, len - 1)?, len - 1)
-        };
-        for i in (0..start).rev() {
-            self.check_interrupt()?;
-            let v = self.ctx.heap.array_get(arr, i)?;
-            if v.is_hole() {
-                continue;
-            }
-            acc = self.invoke_callback(
-                cb,
-                Value::UNDEFINED,
-                &[acc, v, Value::from_f64(i as f64), this_val],
-            )?;
-        }
-        Ok(acc)
-    }
-
-    fn arr_last_index_of(&self, this_val: Value, args: &[Value]) -> Result<Value, VmError> {
-        let arr = this_val.as_object().ok_or(VmError::TypeError)?;
-        let len = self.ctx.heap.array_len(arr)?;
-        if len == 0 {
-            return Ok(Value::from_int32(-1));
-        }
-        let needle = args.first().copied().unwrap_or(Value::UNDEFINED);
-        let from = if args.len() >= 2 {
-            let f = ops::to_number(&self.ctx.heap, args[1]) as i64;
-            if f < 0 {
-                (len as i64 + f).max(-1)
-            } else {
-                f.min(len as i64 - 1)
-            }
-        } else {
-            len as i64 - 1
-        };
-        if from < 0 {
-            return Ok(Value::from_int32(-1));
-        }
-        for i in (0..=from as usize).rev() {
-            if self.ctx.heap.array_get(arr, i)?.strict_eq(needle) {
-                return Ok(Value::from_f64(i as f64));
-            }
-        }
-        Ok(Value::from_int32(-1))
     }
 
     fn arr_to_string(&mut self, this_val: Value) -> Result<Value, VmError> {

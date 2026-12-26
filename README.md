@@ -46,7 +46,9 @@ Core conserva T0/T1. Nano ejecuta bytecode externo con despacho T0 especializado
 Con `fixed-handles`, Nano permite limitar y preasignar las tablas de objetos, cadenas y shapes y los vectores de marcado. El resto del heap sigue siendo dinámico.
 Full incorpora depuración síncrona, Source Map v3 y locales por nombre. `negu --profiles` muestra los contratos, incluido Performance reservado sin JIT.
 
-**Versión `0.1.0` — Infraestructura de Fases 0 a 6 completa** ([`ADR-0001`](docs/adr/0001-esqueleto-inicial.md)–[`ADR-0053`](docs/adr/0053-alcance-var-desestructuracion-rest-y-registros.md)). La conformidad ECMAScript sigue en desarrollo activo (`48.2%` en los 17 dirs base y `44.2%` en los 31 dirs ampliados de Test262, `0` crashes), con paridad byte a byte verificada en CI contra `quickjs-ng v0.19.0` (y AOT nativo) sobre [`tests/differential/corpus.js`](tests/differential/corpus.js) (`57` casos, diff `0 B`) y ratchet de regresión sobre las **`16 409`** pruebas aprobadas de Test262.
+**Versión `0.1.0` — Infraestructura de Fases 0 a 6 completa** hasta [`ADR-0056`](docs/adr/0056-conformidad-fase5-object-error-typedarray-y-cobertura-por-perfil.md). La conformidad ECMAScript sigue en desarrollo. Core aprueba el 56.6% de las pruebas ejecutadas en la base y el 52.3% en la ampliada. Core y Full comparten una lista de 19 434 aprobadas en la suite ampliada. El [corpus diferencial](tests/differential/corpus.js) de 66 casos produjo salidas idénticas en QuickJS-ng, Negu y AOT.
+
+[ADR-0054](docs/adr/0054-consolidacion-y-formalizacion-de-perfiles.md) documenta `negu --profiles` y la depuración de Full. [ADR-0055](docs/adr/0055-optimizacion-bucle-caliente-t1-e-ics-inline.md) compara T1 en diez cargas. La biblioteca incorpora orden de claves por índice, descriptores, `Error.cause` y métodos genéricos de Array. Core y Full añaden `AggregateError`, la jerarquía de TypedArray y `String.prototype.matchAll`.
 
 **Disponible hoy:**
 
@@ -234,17 +236,16 @@ Los directorios se ejecutan completos sin *cherry-picking*.
 | 31 dirs ampliados (incl. `built-ins/Date` `367/614`, `Proxy` `99/310`) — [`ADR-0051`](docs/adr/0051-blindaje-conformidad-ratchet-completo-y-medicion.md) | 15 615 (`42.0%`) | 21 533 | 1 052 | 0 |
 | 17 dirs base — `ADR-0053` ([`ADR-0053`](docs/adr/0053-alcance-var-desestructuracion-rest-y-registros.md)) | **14 551** (`48.2%`) | 15 660 | 1 051 | **0** |
 | 31 dirs ampliados (incl. `built-ins/Date` `367/614`, `Proxy` `99/310`) — [`ADR-0053`](docs/adr/0053-alcance-var-desestructuracion-rest-y-registros.md) | **16 409** (`44.2%`) | 20 739 | 1 052 | **0** |
+| Nano, 17 directorios | 11 208 (`69.1%`) | 5 003 | 15 051 | **0** |
+| Core, 17 directorios | 17 104 (`56.6%`) | 13 107 | 1 051 | **0** |
+| Core y Full, 31 directorios | 19 434 (`52.3%`) | 17 714 | 1 052 | **0** |
 
-El trabajo de CI `verify-differential-qjs` verifica paridad byte a byte (`57`
-casos, diff `0 B`) entre `quickjs-ng v0.19.0`, `negu run` y
-`negu build --target native` en
-[`tests/differential/corpus.js`](tests/differential/corpus.js), además del
-ratchet [`conformance/regression_passlist.txt`](conformance/regression_passlist.txt)
-(`16 409/16 409` aprobadas, `0` regresiones; incluye la retirada de 14 falsos
-positivos previos documentados en `ADR-0053`). Brechas aún abiertas antes de
-Fase 7: `TypedArray` (`62/1453`, falta jerarquía `%TypedArray%`), `RegExp`
-(`405/1897`), `Error` (`30/93`), `Promise` (`193/736`), orden de claves
-`OrdinaryOwnPropertyKeys`, `super` en `eval` directo de campos de clase,
+Las tres últimas filas corresponden a [`ADR-0056`](docs/adr/0056-conformidad-fase5-object-error-typedarray-y-cobertura-por-perfil.md). Las tasas excluyen las omisiones.
+Nano tiene un alcance diferente. El trabajo de CI `verify-differential-qjs` compara
+la salida de QuickJS-ng, Negu y AOT y comprueba la [lista de regresión](conformance/regression_passlist.txt).
+Se verificaron 19 434/19 434 casos. Tres falsos positivos anteriores de
+`copyWithin` siguen como fallos en la suite por falta de desconexión de buffers.
+Quedan brechas en TypedArray, RegExp, `super` en `eval` directo,
 zonas horarias locales en `Date` (solo UTC-0), `Intl` con CLDR completo y casos
 borde de `Proxy`/modo estricto.
 
@@ -306,7 +307,7 @@ cargo build --release -p negu-lab -p negu-cli
 Próximas prioridades para **Fase 7+**:
 
 - Diseñar y evaluar **T2 Baseline JIT**, **GC generacional** y **T3 Optimizing JIT** solo cuando la evidencia empírica justifique su coste frente al intérprete T1 y al backend AOT opcional.
-- Seguir elevando la conformidad ECMAScript en Test262 (`14 551` en 17 dirs base / `16 409` en 31 dirs ampliados; ver brechas en [`ADR-0053`](docs/adr/0053-alcance-var-desestructuracion-rest-y-registros.md)) y evaluar un adaptador externo opcional para `Intl` con CLDR completo.
+- Seguir elevando la conformidad ECMAScript en Test262 (ver [`ADR-0056`](docs/adr/0056-conformidad-fase5-object-error-typedarray-y-cobertura-por-perfil.md)) y evaluar un adaptador externo opcional para `Intl` con CLDR completo.
 - Reducir la brecha de velocidad de T1 frente a `quickjs-ng` (`~2.2×–14.1×` según carga en `20261226T142608Z`).
 
 ---
@@ -314,7 +315,7 @@ Próximas prioridades para **Fase 7+**:
 ## Documentación y gobernanza
 
 - [`AGENTS.md`](AGENTS.md) — invariantes arquitectónicos, convenciones de código y disciplina obligatoria de ADRs.
-- [`docs/README.md`](docs/README.md) — índice completo de decisiones (`ADR-0001`–`ADR-0053`) y guías técnicas.
+- [`docs/README.md`](docs/README.md) — índice completo de decisiones (`ADR-0001`–`ADR-0056`) y guías técnicas.
 - `Negu Engine — Especificación Técnica de Arquitectura v4.0.pdf` — fuente de verdad normativa del proyecto.
 
 ---

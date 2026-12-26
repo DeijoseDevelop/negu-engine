@@ -439,7 +439,7 @@ fn stringify_value(
             | ObjectKind::Promise(_)
             | ObjectKind::Generator(_) => {
                 out.push('{');
-                let keys = heap.own_enumerable_keys(oh)?;
+                let keys = heap.own_enumerable_keys(oh, atoms)?;
                 let mut first = true;
                 for atom in keys {
                     if atoms.is_symbol_atom(atom) || atoms.is_private_atom(atom) {

@@ -75,3 +75,8 @@ unsupported_features = [
 dirs_split = [
     "built-ins/String/prototype/split",
 ]
+
+# Medición adicional sin alterar los 31 directorios de la serie histórica.
+dirs_aggregate = [
+    "built-ins/AggregateError",
+]

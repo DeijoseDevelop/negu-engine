@@ -972,7 +972,7 @@ fn object_rest_spread_assign_and_computed_keys() {
     "#;
     assert_eq!(
         eval_str(src),
-        "{\"a\":1,\"r1\":{\"b\":2,\"c\":3}}|{\"a2\":1,\"r2\":{\"b\":2,\"c\":3}}|{\"x1\":1,\"y1\":3,\"r3\":{\"b\":2}}|{\"x2\":1,\"y2\":3,\"r4\":{\"b\":2}}|1:false:true:2:3|1:1:{\"b\":2}|1:10:{\"b\":20}|1:{\"b\":2}:get:a,keys,get:b|{\"0\":\"a\",\"1\":\"b\"}|a:{\"1\":\"b\"}|10:{\"1\":20,\"2\":30}|{\"a\":42,\"b\":2}|{\"a\":42,\"b\":2,\"0\":\"x\",\"1\":\"y\"}|42"
+        "{\"a\":1,\"r1\":{\"b\":2,\"c\":3}}|{\"a2\":1,\"r2\":{\"b\":2,\"c\":3}}|{\"x1\":1,\"y1\":3,\"r3\":{\"b\":2}}|{\"x2\":1,\"y2\":3,\"r4\":{\"b\":2}}|1:false:true:2:3|1:1:{\"b\":2}|1:10:{\"b\":20}|1:{\"b\":2}:get:a,keys,get:b|{\"0\":\"a\",\"1\":\"b\"}|a:{\"1\":\"b\"}|10:{\"1\":20,\"2\":30}|{\"a\":42,\"b\":2}|{\"0\":\"x\",\"1\":\"y\",\"a\":42,\"b\":2}|42"
     );
 
     for bad in [
@@ -988,4 +988,149 @@ fn object_rest_spread_assign_and_computed_keys() {
             "esperaba TypeError para: {bad}"
         );
     }
+}
+
+#[test]
+fn profile_object_descriptors() {
+    for (src, want) in [
+        (
+            "Object.keys({a:1,12:1,2:1,'01':1,4294967294:1,4294967295:1}).join(',')",
+            "2,12,4294967294,a,01,4294967295",
+        ),
+        (
+            "var s=Symbol();var o=Object.create(null,{[s]:{value:8},x:{get value(){return 3}}});Object.getOwnPropertyDescriptors(o)[s].value+o.x",
+            "11",
+        ),
+        (
+            "var o={};try{Object.defineProperties(o,{a:{value:2},b:{get:2}})}catch(e){} 'a' in o",
+            "false",
+        ),
+        (
+            "var o={};Object.defineProperty(o,{toString(){return 'x'}},{value:2,writable:true});Object.defineProperty(o,'x',{writable:false});o.x=4;o.x",
+            "2",
+        ),
+        (
+            "Object.getOwnPropertyDescriptor('abc',1).value+Object.getOwnPropertyDescriptor([1],'length').value",
+            "b1",
+        ),
+        (
+            "Object.getOwnPropertyDescriptor(new Proxy({},{getOwnPropertyDescriptor(){return {value:7,configurable:true}}}),'foo').value",
+            "7",
+        ),
+    ] {
+        assert_eq!(eval_str(src), want, "{src}")
+    }
+}
+#[test]
+fn profile_errors() {
+    assert_eq!(
+        eval_str(
+            "var e=new TypeError('x',{get cause(){return 42}});e.cause+':'+Object.keys(e).length"
+        ),
+        "42:0"
+    );
+    assert_eq!(
+        eval_str(
+            "Error.prototype.toString.call({get name(){return ''},get message(){return 'ok'}})"
+        ),
+        "ok"
+    );
+    assert_eq!(
+        eval_str(
+            "var e=new AggregateError(new Set([1,2]),'x',{cause:3});[e instanceof Error,e.errors.join('-'),e.cause,e.name].join(',')"
+        ),
+        "true,1-2,3,AggregateError"
+    );
+    let e = Engine::new(100000);
+    let mut ctx = e.create_context().unwrap();
+    e.eval_in(&mut ctx,"var result='';Promise.any([Promise.reject(1),Promise.reject(2)]).catch(e=>result=(e instanceof AggregateError)+':'+e.errors.join(','))").unwrap();
+    e.poll_jobs(&mut ctx, 100).unwrap();
+    let v = e.eval_in(&mut ctx, "result").unwrap();
+    assert_eq!(ctx.format_value(v), "true:1,2");
+}
+#[test]
+fn profile_typed_arrays() {
+    for (src, want) in [
+        (
+            "var T=Object.getPrototypeOf(Int8Array);[T.name,T.prototype===Object.getPrototypeOf(Int8Array.prototype),T.prototype[Symbol.toStringTag],Int8Array.of(1)[Symbol.toStringTag]].join(',')",
+            "TypedArray,true,,Int8Array",
+        ),
+        (
+            "Uint8Array.from([1,2,3],x=>x+1).filter(x=>x>2).map(x=>x*2).toReversed().join(',')",
+            "8,6",
+        ),
+        (
+            "var a=new Float64Array([NaN,3,-0,0,-1]).sort();[a.join(','),1/a[1],a.findLastIndex(x=>x===0),a.includes(NaN)].join('|')",
+            "-1,0,0,3,NaN|-Infinity|2|true",
+        ),
+        (
+            "var a=Int16Array.of(3,1,2);[a.toSorted((a,b)=>b-a),a.with(0,4),a.copyWithin(1,0,2),[...a.keys()],[...a.values()]].join('|')",
+            "3,2,1|4,1,2|3,3,1|0,1,2|3,3,1",
+        ),
+    ] {
+        assert_eq!(eval_str(src), want, "{src}")
+    }
+}
+#[test]
+fn profile_array_like_and_strings() {
+    for (src, want) in [
+        (
+            "var a={0:'a',2:'c',length:3};var m=Array.prototype.map.call(a,x=>x+x);[m.join('-'),1 in m,Array.prototype.reduceRight.call(a,(x,y)=>x+y)].join('|')",
+            "aa--cc|false|ca",
+        ),
+        (
+            "var a=[1,2,3];[a.toReversed(),a.toSorted(),a.with(-1,5),a.toSpliced(1,1,8),a.findLast(x=>x<3),a.copyWithin(1,0,2)].join('|')",
+            "3,2,1|1,2,3|1,2,5|1,8,3|2|1,1,2",
+        ),
+        (
+            "var p=String.prototype;[p.trimLeft===p.trimStart,p.trimRight===p.trimEnd,'b'.localeCompare('a'),[...'aba'.matchAll(/a/g)].length].join(',')",
+            "true,true,1,2",
+        ),
+        (
+            "var caught=false;try{String.prototype.trim.call(null)}catch(e){caught=e instanceof TypeError}caught",
+            "true",
+        ),
+    ] {
+        assert_eq!(eval_str(src), want, "{src}")
+    }
+}
+
+#[test]
+fn sparse_undefined_is_present() {
+    assert_eq!(
+        eval_str(
+            "var a=[];a[3]=undefined;a[4000]=undefined;[1 in a,3 in a,4000 in a,a.indexOf(undefined),a.lastIndexOf(undefined)].join(',')"
+        ),
+        "false,true,true,3,4000"
+    );
+}
+
+#[test]
+fn enumerable_indices_and_getters() {
+    assert_eq!(
+        eval_str(
+            "var a=[];a[2]='x';a.b='b';[Object.keys(a),Object.values(a),Object.entries({get a(){return 2}})[0],Object.keys('ab')].join('|')"
+        ),
+        "2,b|x,b|a,2|0,1"
+    );
+}
+
+#[test]
+fn array_indices_and_descriptor_deletion() {
+    assert_eq!(
+        eval_str(
+            "var a=[1,2]; Object.defineProperty(a,'1',{configurable:true,get(){return 3}}); Object.defineProperty(a,'0',{get(){delete a[1];return 0}}); [a.hasOwnProperty('length'),a[1],a.indexOf(3),a.hasOwnProperty(1),[undefined].hasOwnProperty(0)].join(',')"
+        ),
+        "true,3,-1,false,true"
+    );
+}
+
+#[test]
+fn descriptor_shrinks_array_storage() {
+    assert_eq!(
+        eval_str(
+            "var a=[0,1];Object.defineProperties(a,{length:{value:1}});[a.length,a.hasOwnProperty(1),a.join()].join('|')"
+        ),
+        "1|false|0"
+    );
 }

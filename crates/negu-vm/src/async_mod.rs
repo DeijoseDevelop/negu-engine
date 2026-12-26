@@ -113,6 +113,48 @@ impl negu_gc::TraceRoots for CombinedRoots<'_> {
     }
 }
 
+fn aggregate_rejection(
+    ctx: &mut VmContext,
+    errors: ObjectHandle,
+    runner: Option<&RunnerSnapshot<'_>>,
+) -> Result<ObjectHandle, VmError> {
+    macro_rules! current {
+        () => {
+            CombinedRoots {
+                intrinsics: &ctx.intrinsics,
+                extra: &ctx.roots,
+                jobs: &ctx.jobs,
+                #[cfg(feature = "aot-hooks")]
+                aot_roots: ctx.aot_root_tracer.as_deref(),
+                runner: runner.copied(),
+            }
+        };
+    }
+    let msg = ctx
+        .heap
+        .alloc_str("All promises were rejected", &current!())?;
+    ctx.roots.push(Value::from_string(msg));
+    let obj = ctx.heap.alloc_error(
+        Some(ctx.intrinsics.modern()?.aggregate_error_proto),
+        JsErrorKind::Error,
+        msg,
+        &current!(),
+    )?;
+    ctx.roots.push(Value::from_object(obj));
+    for (name, value) in [
+        ("errors", Value::from_object(errors)),
+        ("message", Value::from_string(msg)),
+    ] {
+        ctx.heap.set_property_attrs(
+            obj,
+            ctx.atoms.intern_str(name),
+            value,
+            PropertyAttrs::NON_ENUM,
+            &current!(),
+        )?;
+    }
+    Ok(obj)
+}
 fn push_host_fn(
     ctx: &mut VmContext,
     name: &str,
@@ -388,7 +430,7 @@ fn attach_then_in_ctx(
     res
 }
 
-fn is_callable(ctx: &VmContext, v: Value) -> bool {
+pub(crate) fn is_callable(ctx: &VmContext, v: Value) -> bool {
     v.as_object()
         .and_then(|o| ctx.heap.get_object(o).ok())
         .is_some_and(|o| {
@@ -1029,7 +1071,8 @@ impl<const NANO: bool> Runner<'_, NANO> {
             return Ok(None);
         };
         let a_iter = self.ctx.atoms.intern_symbol(sym::ITERATOR);
-        let iter_method = self.ctx.heap.get_property(oh, a_iter)?;
+        let iter_method =
+            self.read_prop_value(Value::from_object(oh), a_iter, self.frames.len())?;
         if iter_method.is_undefined() || iter_method.is_null() {
             return Ok(None);
         }
@@ -1149,7 +1192,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 let keys: Vec<AtomId> = self
                     .ctx
                     .heap
-                    .own_property_names(oh)
+                    .own_property_names(oh, &self.ctx.atoms)
                     .unwrap_or_default()
                     .into_iter()
                     .filter(|&k| k != default_atom)
@@ -1639,16 +1682,13 @@ impl<const NANO: bool> Runner<'_, NANO> {
                         Some(&s),
                     )?;
                 } else if mode == 3 {
-                    let eo = negu_builtins::error::create(
-                        &mut self.ctx.heap,
-                        &self.ctx.atoms,
-                        &self.ctx.intrinsics,
-                        JsErrorKind::Error,
-                        "All promises were rejected",
-                        &roots!(self),
-                    )
-                    .map_err(|_| VmError::OutOfMemory)?;
-                    self.ctx.roots.push(Value::from_object(eo));
+                    let list = self
+                        .ctx
+                        .heap
+                        .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?;
+                    self.ctx.roots.push(Value::from_object(list));
+                    let s = snap!(self);
+                    let eo = aggregate_rejection(self.ctx, list, Some(&s))?;
                     let s = snap!(self);
                     settle_promise_in_ctx(
                         self.ctx,
@@ -1827,11 +1867,12 @@ impl<const NANO: bool> Runner<'_, NANO> {
                                     let left = rem_err.get() - 1;
                                     rem_err.set(left);
                                     if left == 0 {
+                                        let error = aggregate_rejection(ctx, results, None)?;
                                         settle_promise_in_ctx(
                                             ctx,
                                             out,
                                             PromiseState::Rejected,
-                                            Value::from_object(results),
+                                            Value::from_object(error),
                                             None,
                                         )?;
                                     }

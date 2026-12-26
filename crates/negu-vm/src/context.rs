@@ -158,6 +158,7 @@ impl ModernContextState {
             Some(String::from("Symbol.toPrimitive")),
             Some(String::from("Symbol.hasInstance")),
             Some(String::from("Symbol.asyncIterator")),
+            Some(String::from("Symbol.species")),
         ];
         Self {
             symbol_descs,

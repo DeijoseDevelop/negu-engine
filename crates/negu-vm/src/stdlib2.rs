@@ -1212,7 +1212,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
             )?;
             return Ok(Value::UNDEFINED);
         };
-        let names = self.ctx.heap.own_property_names(oh)?;
+        let names = self.object_keys_sorted(oh, false)?;
         let arr = self
             .ctx
             .heap
@@ -1255,6 +1255,24 @@ impl<const NANO: bool> Runner<'_, NANO> {
         let arg1 = args.get(1).copied().unwrap_or(Value::UNDEFINED);
         let arg2 = args.get(2).copied().unwrap_or(Value::UNDEFINED);
 
+        if let Some((_, method, _)) =
+            id.0.checked_sub(native::TA_METHOD_BASE)
+                .and_then(|i| negu_builtins::layer2::TA_METHODS.get(i as usize))
+        {
+            if !this_val
+                .as_object()
+                .and_then(|h| self.ctx.heap.get_object(h).ok())
+                .is_some_and(|o| matches!(o.kind, ObjectKind::TypedArray(_)))
+            {
+                return Some(Err(VmError::TypeError));
+            }
+            return Some(match *method {
+                native::ARRAY_KEYS => self.alloc_array_iter(this_val, 1),
+                native::ARRAY_VALUES => self.alloc_array_iter(this_val, 0),
+                native::ARRAY_ENTRIES => self.alloc_array_iter(this_val, 2),
+                _ => self.sequence_method(*method, this_val, args, true, stop_depth),
+            });
+        }
         if (native::TYPED_ARRAY_CTOR_BASE..native::TYPED_ARRAY_CTOR_BASE + 9).contains(&id.0) {
             let idx = (id.0 - native::TYPED_ARRAY_CTOR_BASE) as usize;
             return Some(self.typed_array_ctor(idx, arg0, arg1, arg2, stop_depth));
@@ -1267,6 +1285,31 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 };
                 self.obj_get_own_prop_symbols(oh)
             }
+            native::TYPED_ARRAY_BASE_CTOR => self
+                .throw_new_error(
+                    JsErrorKind::TypeError,
+                    "Abstract class TypedArray not directly constructable",
+                    stop_depth,
+                )
+                .map(|_| Value::UNDEFINED),
+            native::TA_TAG => {
+                if let Some(ObjectKind::TypedArray(ta)) = this_val
+                    .as_object()
+                    .and_then(|h| self.ctx.heap.get_object(h).ok())
+                    .map(|o| &o.kind)
+                {
+                    let name = ta.kind.name();
+                    self.ctx
+                        .heap
+                        .alloc_str(name, &roots!(self))
+                        .map(Value::from_string)
+                        .map_err(VmError::from)
+                } else {
+                    Ok(Value::UNDEFINED)
+                }
+            }
+            native::TA_FROM | native::TA_OF => self.typed_static(id, this_val, args, stop_depth),
+            native::STRING_MATCH_ALL => self.match_all(this_val, arg0, stop_depth),
             native::STRING_MATCH => self.str_match(this_val, arg0, stop_depth),
             native::STRING_SEARCH => self.str_search(this_val, arg0, stop_depth),
 
@@ -1960,7 +2003,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
     }
 
     fn obj_get_own_prop_symbols(&mut self, oh: ObjectHandle) -> Result<Value, VmError> {
-        let names = self.ctx.heap.own_property_names(oh)?;
+        let names = self.ctx.heap.own_property_names(oh, &self.ctx.atoms)?;
         let arr = self
             .ctx
             .heap
@@ -2606,7 +2649,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 2 => Value::from_object(dv.buffer),
                 _ => Value::UNDEFINED,
             },
-            _ => Value::UNDEFINED,
+            _ => return Err(VmError::TypeError),
         })
     }
 
@@ -2710,7 +2753,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
         Ok(Value::UNDEFINED)
     }
 
-    fn typed_array_ctor(
+    pub(crate) fn typed_array_ctor(
         &mut self,
         kind_idx: usize,
         arg0: Value,
@@ -2767,12 +2810,37 @@ impl<const NANO: bool> Runner<'_, NANO> {
                     &roots!(self),
                 )?));
             }
+            let oh = if self.ctx.heap.array_len(oh).is_ok() {
+                oh
+            } else {
+                let iter = self
+                    .ctx
+                    .atoms
+                    .intern_symbol(negu_builtins::layer2::sym::ITERATOR);
+                if self.ctx.heap.has_property(oh, iter)? {
+                    self.iterable_array(arg0, stop_depth)?
+                } else {
+                    let len = self.sequence_length(oh, stop_depth)?;
+                    let array = self
+                        .ctx
+                        .heap
+                        .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?;
+                    self.ctx.roots.push(Value::from_object(array));
+                    for i in 0..len {
+                        self.sequence_tick()?;
+                        let v = self.sequence_get(oh, i, stop_depth)?;
+                        self.sequence_append(array, v)?;
+                    }
+                    array
+                }
+            };
             if let Ok(len) = self.ctx.heap.array_len(oh) {
                 let buf = self.ctx.heap.alloc_array_buffer(
                     Some(self.ctx.intrinsics.modern()?.array_buffer_proto),
                     len.saturating_mul(w),
                     &roots!(self),
                 )?;
+                self.ctx.roots.push(Value::from_object(buf));
                 let ta = self.ctx.heap.alloc_typed_array(
                     Some(proto),
                     buf,
@@ -2798,6 +2866,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
             len.saturating_mul(w),
             &roots!(self),
         )?;
+        self.ctx.roots.push(Value::from_object(buf));
         Ok(Value::from_object(self.ctx.heap.alloc_typed_array(
             Some(proto),
             buf,
@@ -3137,6 +3206,40 @@ impl<const NANO: bool> Runner<'_, NANO> {
         }
     }
 
+    fn match_all(&mut self, recv: Value, pattern: Value, depth: usize) -> Result<Value, VmError> {
+        let last = self.ctx.atoms.intern_str("lastIndex");
+        let (source, flags, offset) = if let Some(h) = pattern.as_object()
+            && let ObjectKind::RegExp(re) = &self.ctx.heap.get_object(h)?.kind
+        {
+            let flags = self.ctx.heap.get_string(re.flags)?.to_utf8_lossy();
+            if !flags.contains('g') {
+                return Err(VmError::TypeError);
+            }
+            (
+                self.ctx.heap.get_string(re.pattern)?.to_utf16_vec(),
+                flags,
+                self.ctx.heap.get_property(h, last)?,
+            )
+        } else {
+            let text = if pattern.is_undefined() {
+                String::new()
+            } else {
+                self.string_argument(pattern, depth)?
+            };
+            (
+                text.encode_utf16().collect(),
+                String::from("g"),
+                Value::from_int32(0),
+            )
+        };
+        let copy = self.new_regexp_val(&source, &flags, depth)?;
+        self.ctx.roots.push(copy);
+        let h = copy.as_object().ok_or(VmError::TypeError)?;
+        self.ctx.heap.set_property(h, last, offset, &roots!(self))?;
+        let input = self.ctx.atoms.intern_str("\0input");
+        self.ctx.heap.set_property(h, input, recv, &roots!(self))?;
+        self.alloc_array_iter(copy, 3)
+    }
     fn str_match(
         &mut self,
         this_val: Value,
@@ -4061,7 +4164,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             } else {
                 self.ctx
                     .heap
-                    .own_enumerable_keys(oh)?
+                    .own_enumerable_keys(oh, &self.ctx.atoms)?
                     .into_iter()
                     .filter(|&a| {
                         !self.ctx.atoms.is_symbol_atom(a) && !self.ctx.atoms.is_private_atom(a)
@@ -4460,22 +4563,6 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
         let target = self.ctx.heap.get_property(ih, a_arr)?;
         let idx = ops::to_number(&self.ctx.heap, self.ctx.heap.get_property(ih, a_idx)?) as usize;
         let kind = ops::to_number(&self.ctx.heap, self.ctx.heap.get_property(ih, a_kind)?) as i32;
-        let len = if let Some(toh) = target.as_object() {
-            if let Ok(n) = self.ctx.heap.array_len(toh) {
-                n
-            } else {
-                let lv = self.read_prop_value(
-                    target,
-                    negu_runtime::atom::well_known::LENGTH,
-                    stop_depth,
-                )?;
-                (ops::to_number(&self.ctx.heap, lv) as i64).max(0) as usize
-            }
-        } else if let Some(sh) = target.as_string() {
-            self.ctx.heap.string_len(sh).unwrap_or(0)
-        } else {
-            0
-        };
         let make_res = |s: &mut Self, value: Value, done: bool| -> Result<Value, VmError> {
             let scope = s.ctx.roots.open_scope();
             s.ctx.roots.push(value);
@@ -4495,6 +4582,64 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             })();
             s.ctx.roots.close_scope(scope);
             r
+        };
+        if kind == 3 {
+            let Some(h) = target.as_object() else {
+                return make_res(self, Value::UNDEFINED, true);
+            };
+            let input = self.ctx.atoms.intern_str("\0input");
+            let sh = self
+                .ctx
+                .heap
+                .get_property(h, input)?
+                .as_string()
+                .ok_or(VmError::TypeError)?;
+            let units = self.ctx.heap.flatten_string(sh)?.to_utf16_vec();
+            let Some(m) = self.exec_regexp_obj(h, &units, true, stop_depth)? else {
+                self.ctx
+                    .heap
+                    .set_property(ih, a_arr, Value::UNDEFINED, &roots!(self))?;
+                return make_res(self, Value::UNDEFINED, true);
+            };
+            if m.start == m.end {
+                let unicode = if let ObjectKind::RegExp(re) = &self.ctx.heap.get_object(h)?.kind {
+                    self.ctx
+                        .heap
+                        .get_string(re.flags)?
+                        .to_utf8_lossy()
+                        .contains(['u', 'v'])
+                } else {
+                    false
+                };
+                let pair = unicode
+                    && matches!(
+                        units.get(m.end..),
+                        Some([0xd800..=0xdbff, 0xdc00..=0xdfff, ..])
+                    );
+                let next = m.end + if pair { 2 } else { 1 };
+                let last = self.ctx.atoms.intern_str("lastIndex");
+                self.ctx
+                    .heap
+                    .set_property(h, last, Value::from_f64(next as f64), &roots!(self))?;
+            }
+            let value = self.make_match_array(&units, &m, 0)?;
+            return make_res(self, value, false);
+        }
+        let len = if let Some(toh) = target.as_object() {
+            if let Ok(n) = self.ctx.heap.array_len(toh) {
+                n
+            } else {
+                let lv = self.read_prop_value(
+                    target,
+                    negu_runtime::atom::well_known::LENGTH,
+                    stop_depth,
+                )?;
+                (ops::to_number(&self.ctx.heap, lv) as i64).max(0) as usize
+            }
+        } else if let Some(sh) = target.as_string() {
+            self.ctx.heap.string_len(sh).unwrap_or(0)
+        } else {
+            0
         };
         if idx >= len {
             return make_res(self, Value::UNDEFINED, true);
@@ -4782,7 +4927,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     let keys: Vec<String> = self
                         .ctx
                         .heap
-                        .own_enumerable_keys(oh)?
+                        .own_enumerable_keys(oh, &self.ctx.atoms)?
                         .into_iter()
                         .filter(|&a| {
                             !self.ctx.atoms.is_symbol_atom(a) && !self.ctx.atoms.is_private_atom(a)

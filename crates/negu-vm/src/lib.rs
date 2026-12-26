@@ -337,6 +337,7 @@ macro_rules! vm_roots {
     };
 }
 
+mod sequence;
 fn map_builtin_err(err: BuiltinError) -> VmError {
     match err {
         BuiltinError::Gc(g) => VmError::from(g),
@@ -418,7 +419,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
         }
         self.active_joins.push(arr);
         let res = (|| {
-            let len = self.ctx.heap.array_len(arr)?;
+            let len = self.sequence_length(arr, self.frames.len())?;
             let limit = self.ctx.heap.config().heap_limit_bytes;
             let mut out = String::new();
             for i in 0..len {
@@ -452,11 +453,13 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     }
                     out.push_str(sep);
                 }
-                let v = self.ctx.heap.array_get(arr, i)?;
+                let v = self.sequence_get(arr, i, self.frames.len())?;
                 if !v.is_undefined() && !v.is_null() && !v.is_hole() {
                     let part = if let Some(sub) = v.as_object()
-                        && matches!(self.ctx.heap.get_object(sub)?.kind, ObjectKind::Array(_))
-                    {
+                        && matches!(
+                            self.ctx.heap.get_object(sub)?.kind,
+                            ObjectKind::Array(_) | ObjectKind::TypedArray(_)
+                        ) {
                         self.join_array(sub, ",")?
                     } else {
                         ops::to_string_lossy(&self.ctx.heap, v)
@@ -754,11 +757,20 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
         this_val: Value,
         args: &[Value],
     ) -> Result<Value, VmError> {
+        self.invoke_function(callee, this_val, args, false)
+    }
+    fn invoke_function(
+        &mut self,
+        callee: Value,
+        this_val: Value,
+        args: &[Value],
+        construct: bool,
+    ) -> Result<Value, VmError> {
         self.with_native_depth(|s| {
             let stop_depth = s.frames.len();
             let saved_regs_len = s.regs.len();
             let res = (|| {
-                s.push_call(callee, this_val, args, false, stop_depth)?;
+                s.push_call(callee, this_val, args, construct, stop_depth)?;
                 if s.frames.len() > stop_depth {
                     s.run_until_depth(stop_depth)
                 } else {
@@ -1332,7 +1344,13 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 }
             }
             FunctionTarget::Native(native_id) => {
+                let scope = self.ctx.roots.open_scope();
+                self.ctx.roots.push(this_val);
+                for v in args {
+                    self.ctx.roots.push(*v);
+                }
                 let res = self.call_native(native_id, oh, this_val, args, is_construct, stop_depth);
+                self.ctx.roots.close_scope(scope);
                 match res {
                     Ok(v) => {
                         self.acc = v;
@@ -1347,15 +1365,218 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
         }
     }
 
+    fn string_argument(&mut self, v: Value, depth: usize) -> Result<String, VmError> {
+        let p = self.coerce_primitive(v, stdlib1::PrimitiveHint::String, depth)?;
+        if p.is_symbol() {
+            return Err(VmError::TypeError);
+        }
+        Ok(ops::to_string_lossy(&self.ctx.heap, p))
+    }
+    fn error_to_string(&mut self, recv: Value, depth: usize) -> Result<Value, VmError> {
+        if !recv.is_object() {
+            return Err(VmError::TypeError);
+        }
+        let name = self.read_prop_value(recv, well_known::NAME, depth)?;
+        let name = if name.is_undefined() {
+            String::from("Error")
+        } else {
+            self.string_argument(name, depth)?
+        };
+        let msg = self.read_prop_value(recv, well_known::MESSAGE, depth)?;
+        let msg = if msg.is_undefined() {
+            String::new()
+        } else {
+            self.string_argument(msg, depth)?
+        };
+        let text = if name.is_empty() {
+            msg
+        } else if msg.is_empty() {
+            name
+        } else {
+            alloc::format!("{name}: {msg}")
+        };
+        Ok(Value::from_string(
+            self.ctx.heap.alloc_str(&text, &vm_roots!(self))?,
+        ))
+    }
+    fn construct_error(
+        &mut self,
+        kind: JsErrorKind,
+        aggregate: bool,
+        recv: Value,
+        args: &[Value],
+        depth: usize,
+    ) -> Result<Value, VmError> {
+        let idx = usize::from(aggregate);
+        let message = args.get(idx).copied().unwrap_or(Value::UNDEFINED);
+        let saved = (self.frames.len(), self.frames.last().map(|f| f.pc));
+        let msg = if message.is_undefined() {
+            String::new()
+        } else {
+            self.string_argument(message, depth)?
+        };
+        if saved != (self.frames.len(), self.frames.last().map(|f| f.pc)) {
+            return Ok(Value::UNDEFINED);
+        }
+        let mh = self.ctx.heap.alloc_str(&msg, &vm_roots!(self))?;
+        self.ctx.roots.push(Value::from_string(mh));
+        let obj = if let Some(th) = recv.as_object()
+            && th != self.ctx.intrinsics.global_obj
+            && self
+                .ctx
+                .heap
+                .instance_of(th, self.ctx.intrinsics.error_proto)?
+        {
+            th
+        } else {
+            let intr = &self.ctx.intrinsics;
+            let proto = if aggregate {
+                intr.modern()?.aggregate_error_proto
+            } else {
+                match kind {
+                    JsErrorKind::TypeError => intr.type_error_proto,
+                    JsErrorKind::RangeError => intr.range_error_proto,
+                    JsErrorKind::SyntaxError => intr.syntax_error_proto,
+                    JsErrorKind::ReferenceError => intr.reference_error_proto,
+                    JsErrorKind::EvalError => intr.modern()?.eval_error_proto,
+                    JsErrorKind::URIError => intr.modern()?.uri_error_proto,
+                    JsErrorKind::Error => intr.error_proto,
+                }
+            };
+            self.ctx
+                .heap
+                .alloc_error(Some(proto), kind, mh, &vm_roots!(self))?
+        };
+        let value = Value::from_object(obj);
+        self.ctx.roots.push(value);
+        if !message.is_undefined() {
+            self.ctx.heap.set_property_attrs(
+                obj,
+                well_known::MESSAGE,
+                Value::from_string(mh),
+                negu_runtime::PropertyAttrs::NON_ENUM,
+                &vm_roots!(self),
+            )?
+        }
+        if let Some(options) = args.get(idx + 1).copied()
+            && let Some(h) = options.as_object()
+        {
+            let cause = self.ctx.atoms.intern_str("cause");
+            let has = if self.is_proxy(h) {
+                self.proxy_has(h, cause, depth)?
+            } else {
+                self.ctx.heap.has_property(h, cause)?
+            };
+            if has {
+                let v = self.read_prop_value(options, cause, depth)?;
+                if saved != (self.frames.len(), self.frames.last().map(|f| f.pc)) {
+                    return Ok(Value::UNDEFINED);
+                }
+                self.ctx.roots.push(v);
+                self.ctx.heap.set_property_attrs(
+                    obj,
+                    cause,
+                    v,
+                    negu_runtime::PropertyAttrs::NON_ENUM,
+                    &vm_roots!(self),
+                )?
+            }
+        }
+        if !NANO && aggregate {
+            let src = args.first().copied().unwrap_or(Value::UNDEFINED);
+            let list = self.iterable_array(src, depth)?;
+            self.ctx.heap.set_property_attrs(
+                obj,
+                self.ctx.atoms.intern_str("errors"),
+                Value::from_object(list),
+                negu_runtime::PropertyAttrs::NON_ENUM,
+                &vm_roots!(self),
+            )?
+        }
+        let text = self.format_error_stack(
+            if aggregate {
+                "AggregateError"
+            } else {
+                kind.as_str()
+            },
+            &msg,
+        );
+        let stack = self.ctx.heap.alloc_str(&text, &vm_roots!(self))?;
+        if let ObjectKind::Error(e) = &mut self.ctx.heap.get_object_mut(obj)?.kind {
+            e.stack = Some(stack);
+            return Ok(value);
+        }
+        self.ctx.roots.push(Value::from_string(stack));
+        self.ctx.heap.set_property_attrs(
+            obj,
+            self.ctx.atoms.intern_str("stack"),
+            Value::from_string(stack),
+            negu_runtime::PropertyAttrs::NON_ENUM,
+            &vm_roots!(self),
+        )?;
+        Ok(value)
+    }
+    fn iterable_array(&mut self, src: Value, depth: usize) -> Result<ObjectHandle, VmError> {
+        let out = self
+            .ctx
+            .heap
+            .alloc_array(Some(self.ctx.intrinsics.array_proto), &vm_roots!(self))?;
+        self.ctx.roots.push(Value::from_object(out));
+        if let Some(sh) = src.as_string() {
+            let text = self.ctx.heap.flatten_string(sh)?.to_utf8_lossy();
+            for ch in text.chars() {
+                let v =
+                    Value::from_string(self.ctx.heap.alloc_str(&ch.to_string(), &vm_roots!(self))?);
+                self.ctx.heap.array_push(out, v, &vm_roots!(self))?;
+            }
+        } else {
+            self.spread_iterable_into(out, src, depth)?
+        }
+        Ok(out)
+    }
     fn call_native(
         &mut self,
         id: NativeFnId,
         _fn_obj: ObjectHandle,
-        this_val: Value,
+        mut this_val: Value,
         args: &[Value],
         _is_construct: bool,
         _stop_depth: usize,
     ) -> Result<Value, VmError> {
+        if matches!(id.0,40..=48|51..=59|140..=145)
+            || matches!(
+                id,
+                native::STRING_MATCH
+                    | native::STRING_SEARCH
+                    | native::STRING_LOCALE_COMPARE
+                    | native::STRING_MATCH_ALL
+            )
+        {
+            if this_val.is_null() || this_val.is_undefined() {
+                return Err(VmError::TypeError);
+            }
+            if !NANO
+                && matches!(id, native::STRING_REPLACE_ALL | native::STRING_MATCH_ALL)
+                && let Some(&pattern) = args.first()
+                && let Some(h) = pattern.as_object()
+                && matches!(self.ctx.heap.get_object(h)?.kind, ObjectKind::RegExp(_))
+            {
+                let flags = self.ctx.atoms.intern_str("flags");
+                let f = self.read_prop_value(pattern, flags, _stop_depth)?;
+                if f.is_null()
+                    || f.is_undefined()
+                    || !self.string_argument(f, _stop_depth)?.contains('g')
+                {
+                    return Err(VmError::TypeError);
+                }
+            }
+            if !this_val.is_string() && id != native::STRING_VALUE_OF {
+                let text = self.string_argument(this_val, _stop_depth)?;
+                let v = Value::from_string(self.ctx.heap.alloc_str(&text, &vm_roots!(self))?);
+                self.ctx.roots.push(v);
+                this_val = v;
+            }
+        }
         if !NANO && id.0 >= 200 {
             if let Some(res) =
                 self.call_native_layer2(id, this_val, args, _is_construct, _stop_depth)
@@ -1382,32 +1603,8 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
         let arg1 = args.get(1).copied().unwrap_or(Value::UNDEFINED);
         match id {
             native::OBJECT_IS => Ok(Value::from_bool(negu_builtins::object::is(arg0, arg1))),
-            native::OBJECT_KEYS => {
-                let obj = arg0.as_object().ok_or(VmError::TypeError)?;
-                if self.is_proxy(obj) {
-                    return self.proxy_own_keys(obj, _stop_depth);
-                }
-                let arr = negu_builtins::object::keys(
-                    &mut self.ctx.heap,
-                    &self.ctx.atoms,
-                    &self.ctx.intrinsics,
-                    obj,
-                    &vm_roots!(self),
-                )
-                .map_err(|_| VmError::TypeError)?;
-                Ok(Value::from_object(arr))
-            }
-            native::OBJECT_VALUES => {
-                let obj = arg0.as_object().ok_or(VmError::TypeError)?;
-                let arr = negu_builtins::object::values(
-                    &mut self.ctx.heap,
-                    &self.ctx.atoms,
-                    &self.ctx.intrinsics,
-                    obj,
-                    &vm_roots!(self),
-                )
-                .map_err(|_| VmError::TypeError)?;
-                Ok(Value::from_object(arr))
+            native::OBJECT_KEYS | native::OBJECT_VALUES | native::OBJECT_ENTRIES => {
+                self.enumerable_properties(id, arg0, _stop_depth)
             }
             native::OBJECT_ASSIGN => {
                 let top = self.frames.len().saturating_sub(1);
@@ -1496,7 +1693,13 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     &vm_roots!(self),
                 )
                 .map_err(|_| VmError::OutOfMemory)?;
-                Ok(Value::from_object(h))
+                let target = Value::from_object(h);
+                if arg1.is_undefined() {
+                    Ok(target)
+                } else {
+                    self.ctx.roots.push(target);
+                    self.obj_define_properties(target, arg1, _stop_depth)
+                }
             }
             native::OBJECT_GET_PROTO => {
                 let obj = arg0.as_object().ok_or(VmError::TypeError)?;
@@ -1520,9 +1723,23 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 Ok(arg0)
             }
             native::OBJECT_HAS_OWN => {
-                let obj = this_val.as_object().ok_or(VmError::TypeError)?;
-                let atom = self.key_to_atom(arg0);
-                Ok(Value::from_bool(self.ctx.heap.has_own_property(obj, atom)?))
+                let obj = self.require_object_this(this_val)?;
+                let atom = self.descriptor_key(arg0, _stop_depth)?;
+                let index = parse_canonical_index(&self.ctx.atoms, atom);
+                let present = match &self.ctx.heap.get_object(obj)?.kind {
+                    ObjectKind::Array(a) => {
+                        atom == well_known::LENGTH || index.is_some_and(|i| a.has(i))
+                    }
+                    ObjectKind::TypedArray(t) if !NANO => index.is_some_and(|i| i < t.length),
+                    ObjectKind::PrimitiveWrapper(v) if let Some(sh) = v.as_string() => {
+                        let len = self.ctx.heap.string_len(sh)?;
+                        atom == well_known::LENGTH || index.is_some_and(|i| i < len)
+                    }
+                    _ => false,
+                };
+                Ok(Value::from_bool(
+                    present || self.ctx.heap.has_own_property(obj, atom)?,
+                ))
             }
             native::OBJECT_TO_STRING => {
                 let tag: String = if this_val.is_undefined() {
@@ -1604,213 +1821,40 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 let arr = this_val.as_object().ok_or(VmError::TypeError)?;
                 Ok(self.ctx.heap.array_pop(arr)?)
             }
-            native::ARRAY_SLICE => {
-                let arr = this_val.as_object().ok_or(VmError::TypeError)?;
-                let len = self.ctx.heap.array_len(arr)? as i64;
-                let start = if arg0.is_undefined() {
-                    0
+            native::ARRAY_SLICE
+            | native::ARRAY_INDEX_OF
+            | native::ARRAY_LAST_INDEX_OF
+            | native::ARRAY_INCLUDES
+            | native::ARRAY_JOIN
+            | native::ARRAY_REVERSE
+            | native::ARRAY_SORT
+            | native::ARRAY_MAP
+            | native::ARRAY_FILTER
+            | native::ARRAY_FOR_EACH
+            | native::ARRAY_REDUCE
+            | native::ARRAY_REDUCE_RIGHT
+            | native::ARRAY_SOME
+            | native::ARRAY_EVERY
+            | native::ARRAY_FIND
+            | native::ARRAY_FIND_INDEX
+            | native::ARRAY_COPY_WITHIN
+            | native::ARRAY_FIND_LAST
+            | native::ARRAY_FIND_LAST_INDEX
+            | native::ARRAY_TO_REVERSED
+            | native::ARRAY_TO_SORTED
+            | native::ARRAY_TO_SPLICED
+            | native::ARRAY_WITH => self.sequence_method(id, this_val, args, false, _stop_depth),
+            native::STRING_LOCALE_COMPARE => {
+                let rhs = if let Some(h) = arg0.as_string() {
+                    self.ctx.heap.flatten_string(h)?.clone()
                 } else {
-                    ops::to_number(&self.ctx.heap, arg0) as i64
+                    JsString::from_utf8(&self.string_argument(arg0, _stop_depth)?)
                 };
-                let end = if arg1.is_undefined() {
-                    len
-                } else {
-                    ops::to_number(&self.ctx.heap, arg1) as i64
-                };
-                let s = if start < 0 {
-                    (len + start).max(0) as usize
-                } else {
-                    start.min(len) as usize
-                };
-                let e = if end < 0 {
-                    (len + end).max(0) as usize
-                } else {
-                    end.min(len) as usize
-                };
-                let out = negu_builtins::array::slice(
-                    &mut self.ctx.heap,
-                    &self.ctx.intrinsics,
-                    arr,
-                    s,
-                    e,
-                    &vm_roots!(self),
-                )
-                .map_err(|_| VmError::OutOfMemory)?;
-                Ok(Value::from_object(out))
-            }
-            native::ARRAY_INDEX_OF => {
-                let arr = this_val.as_object().ok_or(VmError::TypeError)?;
-                let from = if arg1.is_undefined() {
-                    0
-                } else {
-                    (ops::to_number(&self.ctx.heap, arg1) as i64).max(0) as usize
-                };
-                let idx = negu_builtins::array::index_of(&self.ctx.heap, arr, arg0, from)
-                    .map_err(|_| VmError::TypeError)?;
-                Ok(Value::from_int32(idx as i32))
-            }
-            native::ARRAY_INCLUDES => {
-                let arr = this_val.as_object().ok_or(VmError::TypeError)?;
-                let from = if arg1.is_undefined() {
-                    0
-                } else {
-                    (ops::to_number(&self.ctx.heap, arg1) as i64).max(0) as usize
-                };
-                let idx = negu_builtins::array::index_of(&self.ctx.heap, arr, arg0, from)
-                    .map_err(|_| VmError::TypeError)?;
-                Ok(Value::from_bool(idx >= 0))
-            }
-            native::ARRAY_JOIN => {
-                let arr = this_val.as_object().ok_or(VmError::TypeError)?;
-                let sep = if arg0.is_undefined() {
-                    String::from(",")
-                } else {
-                    ops::to_string_lossy(&self.ctx.heap, arg0)
-                };
-                let out = self.join_array(arr, &sep)?;
-                Ok(Value::from_string(
-                    self.ctx.heap.alloc_str(&out, &vm_roots!(self))?,
-                ))
-            }
-            native::ARRAY_REVERSE => {
-                let arr = this_val.as_object().ok_or(VmError::TypeError)?;
-                let len = self.ctx.heap.array_len(arr)?;
-                let mut i = 0;
-                let mut j = len;
-                while i + 1 < j {
-                    j -= 1;
-                    let a = self.ctx.heap.array_get(arr, i)?;
-                    let b = self.ctx.heap.array_get(arr, j)?;
-                    self.ctx.heap.array_set(arr, i, b, &vm_roots!(self))?;
-                    self.ctx.heap.array_set(arr, j, a, &vm_roots!(self))?;
-                    i += 1;
-                }
-                Ok(this_val)
-            }
-            native::ARRAY_SORT => {
-                self.check_interrupt()?;
-                let arr = this_val.as_object().ok_or(VmError::TypeError)?;
-                let len = self.ctx.heap.array_len(arr)?;
-                let mut items = Vec::with_capacity(len);
-                for i in 0..len {
-                    if (i & 0xFF) == 0 {
-                        self.check_interrupt()?;
-                    }
-                    items.push(self.ctx.heap.array_get(arr, i)?);
-                }
-                // Mergesort iterativo/estable respetando presupuesto e interrupciones.
-                if arg0.is_object() {
-                    let mut err_out: Option<VmError> = None;
-                    self.merge_sort(&mut items, arg0, &mut err_out);
-                    if let Some(e) = err_out {
-                        return Err(e);
-                    }
-                } else {
-                    self.check_interrupt()?;
-                    items.sort_by(|&a, &b| {
-                        let sa = ops::to_string_lossy(&self.ctx.heap, a);
-                        let sb = ops::to_string_lossy(&self.ctx.heap, b);
-                        sa.cmp(&sb)
-                    });
-                }
-                for (i, v) in items.into_iter().enumerate() {
-                    if (i & 0xFF) == 0 {
-                        self.check_interrupt()?;
-                    }
-                    self.ctx.heap.array_set(arr, i, v, &vm_roots!(self))?;
-                }
-                Ok(this_val)
-            }
-            native::ARRAY_MAP => {
-                let arr = this_val.as_object().ok_or(VmError::TypeError)?;
-                let len = self.ctx.heap.array_len(arr)?;
-                let out = self
+                let lhs = self
                     .ctx
                     .heap
-                    .alloc_array(Some(self.ctx.intrinsics.array_proto), &vm_roots!(self))?;
-                for i in 0..len {
-                    self.check_interrupt()?;
-                    let v = self.ctx.heap.array_get(arr, i)?;
-                    if v.is_hole() {
-                        self.ctx
-                            .heap
-                            .array_push(out, Value::HOLE, &vm_roots!(self))?;
-                        continue;
-                    }
-                    let mapped = self.invoke_callback(
-                        arg0,
-                        Value::UNDEFINED,
-                        &[v, Value::from_f64(i as f64), this_val],
-                    )?;
-                    self.ctx.heap.array_push(out, mapped, &vm_roots!(self))?;
-                }
-                Ok(Value::from_object(out))
-            }
-            native::ARRAY_FILTER => {
-                let arr = this_val.as_object().ok_or(VmError::TypeError)?;
-                let len = self.ctx.heap.array_len(arr)?;
-                let out = self
-                    .ctx
-                    .heap
-                    .alloc_array(Some(self.ctx.intrinsics.array_proto), &vm_roots!(self))?;
-                for i in 0..len {
-                    self.check_interrupt()?;
-                    let v = self.ctx.heap.array_get(arr, i)?;
-                    if v.is_hole() {
-                        continue;
-                    }
-                    let keep = self.invoke_callback(
-                        arg0,
-                        Value::UNDEFINED,
-                        &[v, Value::from_f64(i as f64), this_val],
-                    )?;
-                    if ops::to_boolean(&self.ctx.heap, keep) {
-                        self.ctx.heap.array_push(out, v, &vm_roots!(self))?;
-                    }
-                }
-                Ok(Value::from_object(out))
-            }
-            native::ARRAY_FOR_EACH => {
-                let arr = this_val.as_object().ok_or(VmError::TypeError)?;
-                let len = self.ctx.heap.array_len(arr)?;
-                for i in 0..len {
-                    self.check_interrupt()?;
-                    let v = self.ctx.heap.array_get(arr, i)?;
-                    if v.is_hole() {
-                        continue;
-                    }
-                    let _ = self.invoke_callback(
-                        arg0,
-                        Value::UNDEFINED,
-                        &[v, Value::from_f64(i as f64), this_val],
-                    )?;
-                }
-                Ok(Value::UNDEFINED)
-            }
-            native::ARRAY_REDUCE => {
-                let arr = this_val.as_object().ok_or(VmError::TypeError)?;
-                let len = self.ctx.heap.array_len(arr)?;
-                let (mut acc, start) = if args.len() >= 2 {
-                    (arg1, 0)
-                } else {
-                    if len == 0 {
-                        return Err(VmError::TypeError);
-                    }
-                    (self.ctx.heap.array_get(arr, 0)?, 1)
-                };
-                for i in start..len {
-                    self.check_interrupt()?;
-                    let v = self.ctx.heap.array_get(arr, i)?;
-                    if v.is_hole() {
-                        continue;
-                    }
-                    acc = self.invoke_callback(
-                        arg0,
-                        Value::UNDEFINED,
-                        &[acc, v, Value::from_f64(i as f64), this_val],
-                    )?;
-                }
-                Ok(acc)
+                    .flatten_string(this_val.as_string().ok_or(VmError::TypeError)?)?;
+                Ok(Value::from_int32(lhs.cmp_utf16(&rhs) as i32))
             }
             native::STRING_CHAR_CODE_AT => {
                 let sh = this_val.as_string().ok_or(VmError::TypeError)?;
@@ -2147,6 +2191,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             | native::SYNTAX_ERROR_CTOR
             | native::REF_ERROR_CTOR
             | native::EVAL_ERROR_CTOR
+            | native::AGGREGATE_ERROR_CTOR
             | native::URI_ERROR_CTOR => {
                 let kind = match id {
                     native::TYPE_ERROR_CTOR => JsErrorKind::TypeError,
@@ -2157,113 +2202,35 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     native::URI_ERROR_CTOR => JsErrorKind::URIError,
                     _ => JsErrorKind::Error,
                 };
-                let msg = if arg0.is_undefined() {
-                    String::new()
-                } else {
-                    ops::to_string_lossy(&self.ctx.heap, arg0)
-                };
-                let a_name = self.ctx.atoms.intern_str("name");
-                let a_msg = self.ctx.atoms.intern_str("message");
-                let a_stack = self.ctx.atoms.intern_str("stack");
-                if let Some(th) = this_val.as_object()
-                    && th != self.ctx.intrinsics.global_obj
-                    && self
-                        .ctx
-                        .heap
-                        .instance_of(th, self.ctx.intrinsics.error_proto)
-                        .unwrap_or(false)
-                {
-                    if !arg0.is_undefined() {
-                        let msg_h = self.ctx.heap.alloc_str(&msg, &vm_roots!(self))?;
-                        self.ctx.heap.set_property_attrs(
-                            th,
-                            a_msg,
-                            Value::from_string(msg_h),
-                            negu_runtime::PropertyAttrs::NON_ENUM,
-                            &vm_roots!(self),
-                        )?;
-                    }
-                    let existing_name = self
-                        .ctx
-                        .heap
-                        .get_property(th, a_name)
-                        .ok()
-                        .filter(|v| !v.is_undefined())
-                        .map(|v| ops::to_string_lossy(&self.ctx.heap, v))
-                        .unwrap_or_else(|| String::from(kind.as_str()));
-                    let stack_text = self.format_error_stack(&existing_name, &msg);
-                    let stack_h = self.ctx.heap.alloc_str(&stack_text, &vm_roots!(self))?;
-                    self.ctx.heap.set_property_attrs(
-                        th,
-                        a_stack,
-                        Value::from_string(stack_h),
-                        negu_runtime::PropertyAttrs::NON_ENUM,
-                        &vm_roots!(self),
-                    )?;
-                    return Ok(Value::from_object(th));
-                }
-                let obj = negu_builtins::error::create(
-                    &mut self.ctx.heap,
-                    &self.ctx.atoms,
-                    &self.ctx.intrinsics,
+                self.construct_error(
                     kind,
-                    &msg,
-                    &vm_roots!(self),
+                    id == native::AGGREGATE_ERROR_CTOR,
+                    this_val,
+                    args,
+                    _stop_depth,
                 )
-                .map_err(|_| VmError::OutOfMemory)?;
-                let stack_text = self.format_error_stack(kind.as_str(), &msg);
-                let stack_h = self.ctx.heap.alloc_str(&stack_text, &vm_roots!(self))?;
-                self.ctx.heap.set_property_attrs(
-                    obj,
-                    a_stack,
-                    Value::from_string(stack_h),
+            }
+            native::ERROR_STACK_GET => {
+                let h = this_val.as_object().ok_or(VmError::TypeError)?;
+                if let ObjectKind::Error(e) = self.ctx.heap.get_object(h)?.kind {
+                    return Ok(e.stack.map(Value::from_string).unwrap_or(Value::UNDEFINED));
+                }
+                Ok(Value::UNDEFINED)
+            }
+            native::ERROR_STACK_SET => {
+                let h = this_val.as_object().ok_or(VmError::TypeError)?;
+                if !self.ctx.heap.define_property(
+                    h,
+                    self.ctx.atoms.intern_str("stack"),
+                    arg0,
                     negu_runtime::PropertyAttrs::NON_ENUM,
                     &vm_roots!(self),
-                )?;
-                Ok(Value::from_object(obj))
+                )? {
+                    return Err(VmError::TypeError);
+                }
+                Ok(Value::UNDEFINED)
             }
-            native::ERROR_TO_STRING => {
-                let Some(oh) = this_val.as_object() else {
-                    self.throw_new_error(
-                        JsErrorKind::TypeError,
-                        "Error.prototype.toString requires an object receiver",
-                        _stop_depth,
-                    )?;
-                    return Ok(Value::UNDEFINED);
-                };
-                let a_name = self.ctx.atoms.intern_str("name");
-                let a_msg = self.ctx.atoms.intern_str("message");
-                let nv = self
-                    .ctx
-                    .heap
-                    .get_property(oh, a_name)
-                    .unwrap_or(Value::UNDEFINED);
-                let mv = self
-                    .ctx
-                    .heap
-                    .get_property(oh, a_msg)
-                    .unwrap_or(Value::UNDEFINED);
-                let name = if nv.is_undefined() {
-                    String::from("Error")
-                } else {
-                    ops::to_string_lossy(&self.ctx.heap, nv)
-                };
-                let msg = if mv.is_undefined() {
-                    String::new()
-                } else {
-                    ops::to_string_lossy(&self.ctx.heap, mv)
-                };
-                let s = if name.is_empty() {
-                    msg
-                } else if msg.is_empty() {
-                    name
-                } else {
-                    alloc::format!("{name}: {msg}")
-                };
-                Ok(Value::from_string(
-                    self.ctx.heap.alloc_str(&s, &vm_roots!(self))?,
-                ))
-            }
+            native::ERROR_TO_STRING => self.error_to_string(this_val, _stop_depth),
             native::FN_CALL => {
                 let recv = arg0;
                 let call_args = if args.len() > 1 { &args[1..] } else { &[] };
@@ -2321,44 +2288,6 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 }
             }
         }
-    }
-
-    fn merge_sort(&mut self, items: &mut [Value], cmp: Value, err_out: &mut Option<VmError>) {
-        if items.len() <= 1 || err_out.is_some() {
-            return;
-        }
-        let mid = items.len() / 2;
-        self.merge_sort(&mut items[..mid], cmp, err_out);
-        self.merge_sort(&mut items[mid..], cmp, err_out);
-        if err_out.is_some() {
-            return;
-        }
-        let mut merged = Vec::with_capacity(items.len());
-        let (mut i, mut j) = (0, mid);
-        while i < mid && j < items.len() {
-            if let Err(e) = self.check_interrupt() {
-                *err_out = Some(e);
-                return;
-            }
-            let res = self.invoke_callback(cmp, Value::UNDEFINED, &[items[i], items[j]]);
-            let diff = match res {
-                Ok(v) => ops::to_number(&self.ctx.heap, v),
-                Err(e) => {
-                    *err_out = Some(e);
-                    return;
-                }
-            };
-            if diff <= 0.0 || diff.is_nan() {
-                merged.push(items[i]);
-                i += 1;
-            } else {
-                merged.push(items[j]);
-                j += 1;
-            }
-        }
-        merged.extend_from_slice(&items[i..mid]);
-        merged.extend_from_slice(&items[j..]);
-        items.copy_from_slice(&merged);
     }
 
     fn private_brand_atom(&mut self, atom: AtomId) -> Option<AtomId> {
@@ -2802,6 +2731,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
         }
         if let Some(idx) = parse_canonical_index(&self.ctx.atoms, atom) {
             let prim_str = match &self.ctx.heap.get_object(oh)?.kind {
+                ObjectKind::TypedArray(_) if !NANO => return self.typed_array_get(oh, idx),
                 ObjectKind::Array(_) => {
                     if !self.ctx.heap.has_own_property(oh, atom)?
                         && idx < self.ctx.heap.array_len(oh)?
@@ -3592,20 +3522,12 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                         && let Some(oh) = obj_val.as_object()
                         && let Some(idx) = key.as_int32()
                         && idx >= 0
+                        && self.ctx.heap.get_object(oh)?.shape
+                            == self.ctx.intrinsics.array_base_shape
                         && let ObjectKind::Array(arr) = &self.ctx.heap.get_object(oh)?.kind
+                        && arr.has(idx as usize)
                     {
-                        let i = idx as usize;
-                        let v = match arr.as_ref() {
-                            ArrayStorage::UnboxedI32(vec) => vec
-                                .get(i)
-                                .map(|&n| Value::from_int32(n))
-                                .unwrap_or(Value::UNDEFINED),
-                            ArrayStorage::Compact64(vec) => {
-                                vec.get(i).copied().unwrap_or(Value::UNDEFINED)
-                            }
-                            ArrayStorage::Sparse { .. } => self.ctx.heap.array_get(oh, i)?,
-                        };
-                        self.acc = if v.is_hole() { Value::UNDEFINED } else { v };
+                        self.acc = arr.get(idx as usize);
                     } else {
                         self.frames[top].pc = pc;
                         self.slow_get_elem(obj_val, key, stop_depth)?;
@@ -4012,8 +3934,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 && n >= 0.0
                 && negu_builtins::math::trunc(n) == n
             {
-                let v = self.ctx.heap.array_get(oh, n as usize)?;
-                self.acc = if v.is_hole() { Value::UNDEFINED } else { v };
+                self.acc = self.sequence_get(oh, n as usize, stop_depth)?;
             } else if !NANO
                 && matches!(
                     self.ctx.heap.get_object(oh)?.kind,
@@ -4110,6 +4031,19 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             let _ = self.typed_array_set(obj, n as usize, val)?;
         } else {
             let atom = self.key_to_atom(key);
+            if let Some(setter) = self.find_accessor_setter(obj, atom)? {
+                if let Some(f) = setter {
+                    let r = self.invoke_callback(f, obj_val, &[val]);
+                    self.handle_callback_err(r, stop_depth)?;
+                } else if is_strict {
+                    self.throw_new_error(
+                        JsErrorKind::TypeError,
+                        "propiedad sin setter",
+                        stop_depth,
+                    )?;
+                }
+                return Ok(());
+            }
             let ok = self.ctx.heap.set_property_attrs_checked(
                 obj,
                 atom,
@@ -4326,6 +4260,8 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     self.ctx.heap.has_own_property(obj, atom)?
                         || (self.ctx.heap.has_own_property(obj, brand)?
                             && self.ctx.heap.has_property(obj, atom)?)
+                } else if let Some(i) = parse_canonical_index(&self.ctx.atoms, atom) {
+                    self.has_elem(obj, i, s.stop_depth)?
                 } else {
                     self.ctx.heap.has_property(obj, atom)?
                 };
@@ -4611,31 +4547,21 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     } else {
                         self.acc = Value::from_bool(deleted);
                     }
-                } else if matches!(self.ctx.heap.get_object(obj)?.kind, ObjectKind::Array(_))
-                    && let Some(n) = key.as_number()
-                    && n >= 0.0
-                {
-                    if self.ctx.heap.is_sealed(obj)? {
-                        if is_strict {
-                            self.frames[s.top].pc = *pc;
-                            self.throw_new_error(
-                                JsErrorKind::TypeError,
-                                "Cannot delete non-configurable property",
-                                s.stop_depth,
-                            )?;
-                            reload_frame = true;
-                        } else {
-                            self.acc = Value::FALSE;
-                        }
-                    } else {
-                        self.ctx
-                            .heap
-                            .array_set(obj, n as usize, Value::HOLE, &vm_roots!(self))?;
-                        self.acc = Value::TRUE;
-                    }
                 } else {
                     let atom = self.key_to_atom(key);
-                    let deleted = self.ctx.heap.delete_property(obj, atom)?;
+                    let mut deleted = self.ctx.heap.delete_property(obj, atom)?;
+                    if deleted
+                        && let Some(i) = parse_canonical_index(&self.ctx.atoms, atom)
+                        && let ObjectKind::Array(arr) = &self.ctx.heap.get_object(obj)?.kind
+                        && arr.has(i)
+                    {
+                        deleted = !self.ctx.heap.is_sealed(obj)?;
+                        if deleted {
+                            self.ctx
+                                .heap
+                                .array_set(obj, i, Value::HOLE, &vm_roots!(self))?;
+                        }
+                    }
                     if !deleted && is_strict {
                         self.frames[s.top].pc = *pc;
                         self.throw_new_error(
@@ -4658,7 +4584,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 let r_iter = read_reg(self.ctx, pc)?;
                 let mut keys = Vec::new();
                 if let Some(oh) = self.acc.as_object() {
-                    for atom in self.ctx.heap.own_enumerable_keys(oh)? {
+                    for atom in self.ctx.heap.own_enumerable_keys(oh, &self.ctx.atoms)? {
                         if self.ctx.atoms.is_symbol_atom(atom)
                             || self.ctx.atoms.is_private_atom(atom)
                         {
@@ -5304,7 +5230,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     }
                 }
             }
-            let keys = self.ctx.heap.own_enumerable_keys(src)?;
+            let keys = self.ctx.heap.own_enumerable_keys(src, &self.ctx.atoms)?;
             for atom in keys {
                 if self.ctx.atoms.is_private_atom(atom) || excluded.contains(&atom) {
                     continue;
@@ -5341,40 +5267,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
     }
 }
 
-fn parse_canonical_index(atoms: &negu_runtime::AtomTable, atom: AtomId) -> Option<usize> {
-    let s = atoms.get(atom)?;
-    let len = s.len();
-    if len == 0 {
-        return None;
-    }
-    if len == 1 {
-        let u = s.char_code_at(0)?;
-        return if (b'0' as u16..=b'9' as u16).contains(&u) {
-            Some((u - b'0' as u16) as usize)
-        } else {
-            None
-        };
-    }
-    let first = s.char_code_at(0)?;
-    if !(b'1' as u16..=b'9' as u16).contains(&first) {
-        return None;
-    }
-    let mut val: usize = (first - b'0' as u16) as usize;
-    for i in 1..len {
-        let u = s.char_code_at(i)?;
-        if !(b'0' as u16..=b'9' as u16).contains(&u) {
-            return None;
-        }
-        val = val
-            .checked_mul(10)?
-            .checked_add((u - b'0' as u16) as usize)?;
-    }
-    if val >= u32::MAX as usize {
-        None
-    } else {
-        Some(val)
-    }
-}
+use negu_gc::heap::parse_canonical_index;
 
 #[derive(Clone, Copy)]
 enum ColdOutcome {

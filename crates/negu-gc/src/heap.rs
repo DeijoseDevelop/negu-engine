@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::AtomicU8;
 
 use negu_runtime::{
-    AtomId, BigIntHandle, INLINE_SLOTS, JsBigInt, JsErrorKind, JsString, ObjectHandle,
+    AtomId, AtomTable, BigIntHandle, INLINE_SLOTS, JsBigInt, JsErrorKind, JsString, ObjectHandle,
     PropertyAttrs, ShapeId, ShapeTable, StringHandle, Value,
 };
 
@@ -198,6 +198,15 @@ impl ArrayStorage {
         self.len() == 0
     }
 
+    pub fn has(&self, index: usize) -> bool {
+        match self {
+            Self::Sparse { entries, .. } => u32::try_from(index)
+                .ok()
+                .and_then(|k| entries.get(&k))
+                .is_some_and(|v| !v.is_hole()),
+            _ => index < self.len() && !self.get(index).is_hole(),
+        }
+    }
     pub fn get(&self, index: usize) -> Value {
         match self {
             Self::UnboxedI32(v) => v
@@ -239,7 +248,7 @@ impl ArrayStorage {
         }
         let non_empty = match self {
             Self::UnboxedI32(v) => v.len(),
-            Self::Compact64(v) => v.iter().filter(|v| !v.is_undefined()).count(),
+            Self::Compact64(v) => v.iter().filter(|v| !v.is_hole()).count(),
             Self::Sparse { .. } => return,
         };
         if non_empty.saturating_mul(4) < target_len {
@@ -252,7 +261,7 @@ impl ArrayStorage {
                 }
                 Self::Compact64(v) => {
                     for (i, &val) in v.iter().enumerate() {
-                        if !val.is_undefined() {
+                        if !val.is_hole() {
                             entries.insert(i as u32, val);
                         }
                     }
@@ -285,7 +294,7 @@ impl ArrayStorage {
             Self::Sparse { len, entries } => {
                 let idx = *len;
                 *len = len.checked_add(1).ok_or(GcError::OutOfMemory)?;
-                if !value.is_undefined() {
+                if !value.is_hole() {
                     entries.insert(idx, value);
                 }
             }
@@ -318,7 +327,7 @@ impl ArrayStorage {
             }
             if let Self::Sparse { entries, .. } = self {
                 let k = index as u32;
-                if !entries.contains_key(&k) && !value.is_undefined() {
+                if !entries.contains_key(&k) && !value.is_hole() {
                     return SPARSE_ARRAY_ENTRY_BYTES;
                 }
             }
@@ -328,14 +337,14 @@ impl ArrayStorage {
         if target_len > SPARSE_ARRAY_MIN_LEN {
             return match self {
                 Self::Sparse { .. } => {
-                    if value.is_undefined() {
+                    if value.is_hole() {
                         0
                     } else {
                         SPARSE_ARRAY_ENTRY_BYTES
                     }
                 }
                 _ => {
-                    if value.is_undefined() {
+                    if value.is_hole() {
                         0
                     } else {
                         SPARSE_ARRAY_ENTRY_BYTES
@@ -384,7 +393,7 @@ impl ArrayStorage {
                 if index >= v.len() {
                     let grow = (index + 1) - v.len();
                     v.try_reserve(grow).map_err(|_| GcError::OutOfMemory)?;
-                    v.resize(index + 1, Value::UNDEFINED);
+                    v.resize(index + 1, Value::HOLE);
                 }
                 v[index] = value;
             }
@@ -393,7 +402,7 @@ impl ArrayStorage {
                 if idx >= *len {
                     *len = idx.checked_add(1).ok_or(GcError::OutOfMemory)?;
                 }
-                if value.is_undefined() {
+                if value.is_hole() {
                     entries.remove(&idx);
                 } else {
                     entries.insert(idx, value);
@@ -436,13 +445,14 @@ pub struct FunctionData {
     pub name: AtomId,
     pub arity: u8,
     pub target: FunctionTarget,
-    pub upvalues: Vec<Value>,
+    pub upvalues: Box<[Value]>,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct ErrorData {
     pub kind: JsErrorKind,
     pub message: StringHandle,
+    pub stack: Option<StringHandle>,
 }
 
 #[derive(Clone, Debug)]
@@ -1293,7 +1303,7 @@ impl Heap {
                 name,
                 arity,
                 target,
-                upvalues,
+                upvalues: upvalues.into_boxed_slice(),
             })),
             roots,
         )
@@ -1308,7 +1318,11 @@ impl Heap {
     ) -> Result<ObjectHandle, GcError> {
         self.alloc_object(
             prototype,
-            ObjectKind::Error(ErrorData { kind, message }),
+            ObjectKind::Error(ErrorData {
+                kind,
+                message,
+                stack: None,
+            }),
             roots,
         )
     }
@@ -1472,6 +1486,22 @@ impl Heap {
         self.alloc_string_entry(StringEntry::Flat(text), roots)
     }
 
+    /// Sólo durante el arranque. Comparte nombres inmutables entre prototipos
+    /// sin retener una tabla adicional de raíces después de instalar la biblioteca.
+    pub fn builtin_name(
+        &mut self,
+        text: &str,
+        roots: &dyn TraceRoots,
+    ) -> Result<StringHandle, GcError> {
+        if let Some(i) = self
+            .strings
+            .iter()
+            .position(|s| matches!(s,HandleSlot::Occupied(StringEntry::Flat(v)) if v.eq_str(text)))
+        {
+            return Ok(StringHandle(i as u32));
+        }
+        self.alloc_str(text, roots)
+    }
     pub fn alloc_str(
         &mut self,
         text: &str,
@@ -1764,12 +1794,30 @@ impl Heap {
             .map(|d| (obj.get_slot(d.slot as usize), d.attrs)))
     }
 
-    pub fn own_property_names(&self, handle: ObjectHandle) -> Result<Vec<AtomId>, GcError> {
+    pub fn own_property_names(
+        &self,
+        handle: ObjectHandle,
+        atoms: &AtomTable,
+    ) -> Result<Vec<AtomId>, GcError> {
+        self.own_keys(handle, atoms, false)
+    }
+    fn own_keys(
+        &self,
+        handle: ObjectHandle,
+        atoms: &AtomTable,
+        enumerable: bool,
+    ) -> Result<Vec<AtomId>, GcError> {
         let obj = self.get_object(handle)?;
         let shape = self.shapes.get(obj.shape).ok_or(GcError::InvalidHandle)?;
-        Ok(shape.properties.iter().map(|p| p.name).collect())
+        let mut keys: Vec<_> = shape
+            .properties
+            .iter()
+            .filter(|p| (!enumerable || p.attrs.is_enumerable()) && !atoms.is_private_atom(p.name))
+            .map(|p| p.name)
+            .collect();
+        sort_ordinary_own_keys(atoms, &mut keys);
+        Ok(keys)
     }
-
     pub fn is_extensible(&self, handle: ObjectHandle) -> Result<bool, GcError> {
         Ok(self.get_object(handle)?.extensible)
     }
@@ -1871,7 +1919,10 @@ impl Heap {
             .ok_or(GcError::InvalidHandle)?
             .clone();
         if let Some(existing) = old_shape.lookup(name) {
-            if !existing.attrs.is_configurable() {
+            if !existing.attrs.is_configurable()
+                && !(existing.attrs.is_writable()
+                    && attrs.0 == existing.attrs.0 & !PropertyAttrs::WRITABLE)
+            {
                 return Ok(false);
             }
             let is_dictionary = old_shape.is_dictionary;
@@ -2003,17 +2054,13 @@ impl Heap {
         self.set_property_attrs(handle, name, value, PropertyAttrs::DATA_DEFAULT, roots)
     }
 
-    pub fn own_enumerable_keys(&self, handle: ObjectHandle) -> Result<Vec<AtomId>, GcError> {
-        let obj = self.get_object(handle)?;
-        let shape = self.shapes.get(obj.shape).ok_or(GcError::InvalidHandle)?;
-        Ok(shape
-            .properties
-            .iter()
-            .filter(|p| p.attrs.is_enumerable())
-            .map(|p| p.name)
-            .collect())
+    pub fn own_enumerable_keys(
+        &self,
+        handle: ObjectHandle,
+        atoms: &AtomTable,
+    ) -> Result<Vec<AtomId>, GcError> {
+        self.own_keys(handle, atoms, true)
     }
-
     pub fn get_prototype(&self, handle: ObjectHandle) -> Result<Option<ObjectHandle>, GcError> {
         let obj = self.get_object(handle)?;
         Ok(self.shapes.get(obj.shape).and_then(|s| s.prototype))
@@ -2220,6 +2267,9 @@ impl Heap {
                         }
                         ObjectKind::Error(err) => {
                             tracer.mark_string(err.message);
+                            if let Some(h) = err.stack {
+                                tracer.mark_string(h)
+                            }
                         }
                         ObjectKind::Upvalue(v) | ObjectKind::PrimitiveWrapper(v) => {
                             tracer.mark_value(*v);
@@ -2493,4 +2543,51 @@ impl Heap {
 
         reclaimed
     }
+}
+
+pub fn parse_canonical_index(atoms: &negu_runtime::AtomTable, atom: AtomId) -> Option<usize> {
+    let s = atoms.get(atom)?;
+    let len = s.len();
+    if len == 0 {
+        return None;
+    }
+    if len == 1 {
+        let u = s.char_code_at(0)?;
+        return if (b'0' as u16..=b'9' as u16).contains(&u) {
+            Some((u - b'0' as u16) as usize)
+        } else {
+            None
+        };
+    }
+    let first = s.char_code_at(0)?;
+    if !(b'1' as u16..=b'9' as u16).contains(&first) {
+        return None;
+    }
+    let mut val: usize = (first - b'0' as u16) as usize;
+    for i in 1..len {
+        let u = s.char_code_at(i)?;
+        if !(b'0' as u16..=b'9' as u16).contains(&u) {
+            return None;
+        }
+        val = val
+            .checked_mul(10)?
+            .checked_add((u - b'0' as u16) as usize)?;
+    }
+    if val >= u32::MAX as usize {
+        None
+    } else {
+        Some(val)
+    }
+}
+/// ECMA-262 §10.1.11.1. El orden estable conserva la inserción de cadenas y símbolos.
+pub fn sort_ordinary_own_keys(atoms: &AtomTable, keys: &mut [AtomId]) {
+    keys.sort_by_key(|&key| {
+        if atoms.is_symbol_atom(key) {
+            (2, 0)
+        } else if let Some(i) = parse_canonical_index(atoms, key) {
+            (0, i)
+        } else {
+            (1, 0)
+        }
+    })
 }

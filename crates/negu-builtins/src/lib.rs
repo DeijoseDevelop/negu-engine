@@ -45,6 +45,7 @@ pub mod native {
     pub const OBJECT_KEYS: NativeFnId = NativeFnId(2);
     pub const OBJECT_VALUES: NativeFnId = NativeFnId(3);
     pub const OBJECT_ASSIGN: NativeFnId = NativeFnId(4);
+    pub const OBJECT_GET_OWN_PROP_DESCS: NativeFnId = NativeFnId(478);
     pub const OBJECT_CREATE: NativeFnId = NativeFnId(5);
     pub const OBJECT_GET_PROTO: NativeFnId = NativeFnId(6);
     pub const OBJECT_SET_PROTO: NativeFnId = NativeFnId(7);
@@ -400,6 +401,23 @@ pub mod native {
     pub const ARRAY_FLAT_MAP: NativeFnId = NativeFnId(474);
     pub const EVAL_ERROR_CTOR: NativeFnId = NativeFnId(475);
     pub const URI_ERROR_CTOR: NativeFnId = NativeFnId(476);
+    pub const AGGREGATE_ERROR_CTOR: NativeFnId = NativeFnId(479);
+    pub const ARRAY_COPY_WITHIN: NativeFnId = NativeFnId(480);
+    pub const ARRAY_FIND_LAST: NativeFnId = NativeFnId(481);
+    pub const ARRAY_FIND_LAST_INDEX: NativeFnId = NativeFnId(482);
+    pub const ARRAY_TO_REVERSED: NativeFnId = NativeFnId(483);
+    pub const ARRAY_TO_SORTED: NativeFnId = NativeFnId(484);
+    pub const ARRAY_TO_SPLICED: NativeFnId = NativeFnId(485);
+    pub const ARRAY_WITH: NativeFnId = NativeFnId(486);
+    pub const STRING_LOCALE_COMPARE: NativeFnId = NativeFnId(487);
+    pub const STRING_MATCH_ALL: NativeFnId = NativeFnId(488);
+    pub const TYPED_ARRAY_BASE_CTOR: NativeFnId = NativeFnId(489);
+    pub const TA_FROM: NativeFnId = NativeFnId(490);
+    pub const TA_OF: NativeFnId = NativeFnId(491);
+    pub const TA_TAG: NativeFnId = NativeFnId(492);
+    pub const ERROR_STACK_GET: NativeFnId = NativeFnId(493);
+    pub const ERROR_STACK_SET: NativeFnId = NativeFnId(494);
+    pub const TA_METHOD_BASE: u16 = 500;
     pub const FUNCTION_TO_STRING: NativeFnId = NativeFnId(477);
 }
 
@@ -450,6 +468,7 @@ pub struct ModernIntrinsics {
     pub array_buffer_proto: ObjectHandle,
     pub shared_array_buffer_proto: ObjectHandle,
     pub data_view_proto: ObjectHandle,
+    pub typed_array_ctor: ObjectHandle,
     pub typed_array_base_proto: ObjectHandle,
     pub typed_array_protos: [ObjectHandle; 9],
     pub regexp_proto: ObjectHandle,
@@ -459,6 +478,7 @@ pub struct ModernIntrinsics {
     pub array_values_fn: ObjectHandle,
     pub eval_error_proto: ObjectHandle,
     pub uri_error_proto: ObjectHandle,
+    pub aggregate_error_proto: ObjectHandle,
     #[cfg(feature = "intl")]
     pub intl_locale_proto: ObjectHandle,
     #[cfg(feature = "intl")]
@@ -505,6 +525,7 @@ impl TraceRoots for ModernIntrinsics {
         tracer.mark_object(self.shared_array_buffer_proto);
         tracer.mark_object(self.data_view_proto);
         tracer.mark_object(self.typed_array_base_proto);
+        tracer.mark_object(self.typed_array_ctor);
         for &p in &self.typed_array_protos {
             tracer.mark_object(p);
         }
@@ -515,6 +536,7 @@ impl TraceRoots for ModernIntrinsics {
         tracer.mark_object(self.array_values_fn);
         tracer.mark_object(self.eval_error_proto);
         tracer.mark_object(self.uri_error_proto);
+        tracer.mark_object(self.aggregate_error_proto);
         #[cfg(feature = "intl")]
         {
             tracer.mark_object(self.intl_locale_proto);
@@ -565,7 +587,7 @@ pub(crate) fn alloc_native_fn_with_atom(
         func,
         name_sh: None,
     };
-    let name_sh = heap.alloc_str(display_name, &roots_fn)?;
+    let name_sh = heap.builtin_name(display_name, &roots_fn)?;
     let roots = DefNativeRoots {
         intrinsics,
         func,
@@ -702,6 +724,7 @@ pub fn bootstrap_with_library<const MODERN: bool>(
             shared_array_buffer_proto,
             data_view_proto,
             typed_array_base_proto,
+            typed_array_ctor: object_proto,
             typed_array_protos,
             regexp_proto,
             promise_proto,
@@ -710,6 +733,7 @@ pub fn bootstrap_with_library<const MODERN: bool>(
             array_values_fn: object_proto,
             eval_error_proto,
             uri_error_proto,
+            aggregate_error_proto: heap.alloc_ordinary(Some(error_proto), &empty_roots)?,
             #[cfg(feature = "intl")]
             intl_locale_proto,
             #[cfg(feature = "intl")]
@@ -883,7 +907,12 @@ pub fn bootstrap_with_library<const MODERN: bool>(
         ("entries", native::OBJECT_ENTRIES, 1),
         ("fromEntries", native::OBJECT_FROM_ENTRIES, 1),
         ("assign", native::OBJECT_ASSIGN, 2),
-        ("create", native::OBJECT_CREATE, 1),
+        ("create", native::OBJECT_CREATE, 2),
+        (
+            "getOwnPropertyDescriptors",
+            native::OBJECT_GET_OWN_PROP_DESCS,
+            1,
+        ),
         ("getPrototypeOf", native::OBJECT_GET_PROTO, 1),
         ("setPrototypeOf", native::OBJECT_SET_PROTO, 2),
         ("defineProperty", native::OBJECT_DEFINE_PROPERTY, 3),
@@ -1065,6 +1094,13 @@ pub fn bootstrap_with_library<const MODERN: bool>(
         ("reduceRight", native::ARRAY_REDUCE_RIGHT, 1),
         ("some", native::ARRAY_SOME, 1),
         ("every", native::ARRAY_EVERY, 1),
+        ("copyWithin", native::ARRAY_COPY_WITHIN, 2),
+        ("findLast", native::ARRAY_FIND_LAST, 1),
+        ("findLastIndex", native::ARRAY_FIND_LAST_INDEX, 1),
+        ("toReversed", native::ARRAY_TO_REVERSED, 0),
+        ("toSorted", native::ARRAY_TO_SORTED, 1),
+        ("toSpliced", native::ARRAY_TO_SPLICED, 2),
+        ("with", native::ARRAY_WITH, 2),
         ("find", native::ARRAY_FIND, 1),
         ("findIndex", native::ARRAY_FIND_INDEX, 1),
         ("flat", native::ARRAY_FLAT, 0),
@@ -1128,6 +1164,7 @@ pub fn bootstrap_with_library<const MODERN: bool>(
         ("repeat", native::STRING_REPEAT, 1),
         ("padStart", native::STRING_PAD_START, 1),
         ("padEnd", native::STRING_PAD_END, 1),
+        ("localeCompare", native::STRING_LOCALE_COMPARE, 1),
         ("trim", native::STRING_TRIM, 0),
         ("trimStart", native::STRING_TRIM_START, 0),
         ("trimEnd", native::STRING_TRIM_END, 0),
@@ -1141,6 +1178,16 @@ pub fn bootstrap_with_library<const MODERN: bool>(
         ("toString", native::STRING_VALUE_OF, 0),
     ] {
         def_native(heap, atoms, &intrinsics, string_proto, name, id, arity)?;
+    }
+    for (alias, name) in [("trimLeft", "trimStart"), ("trimRight", "trimEnd")] {
+        let f = heap.get_property(string_proto, atoms.intern_str(name))?;
+        heap.set_property_attrs(
+            string_proto,
+            atoms.intern_str(alias),
+            f,
+            PropertyAttrs::NON_ENUM,
+            &intrinsics,
+        )?;
     }
     heap.set_property(
         global_obj,
@@ -1369,7 +1416,7 @@ pub fn bootstrap_with_library<const MODERN: bool>(
         } else {
             base_error_ctor = Some(ctor);
         }
-        let name_str = heap.alloc_str(name, &intrinsics)?;
+        let name_str = heap.builtin_name(name, &intrinsics)?;
         heap.set_property_attrs(
             proto,
             a_name,
@@ -1394,6 +1441,34 @@ pub fn bootstrap_with_library<const MODERN: bool>(
         heap.set_property(ctor, a_proto, Value::from_object(proto), &intrinsics)?;
         heap.set_property(global_obj, atom, Value::from_object(ctor), &intrinsics)?;
     }
+    let get = alloc_native_fn(
+        heap,
+        atoms,
+        &intrinsics,
+        "get stack",
+        native::ERROR_STACK_GET,
+        0,
+    )?;
+    let set = alloc_native_fn(
+        heap,
+        atoms,
+        &intrinsics,
+        "set stack",
+        native::ERROR_STACK_SET,
+        1,
+    )?;
+    let acc = heap.alloc_accessor(
+        Some(Value::from_object(get)),
+        Some(Value::from_object(set)),
+        &intrinsics,
+    )?;
+    heap.define_property(
+        error_proto,
+        atoms.intern_str("stack"),
+        Value::from_object(acc),
+        PropertyAttrs(PropertyAttrs::ACCESSOR | PropertyAttrs::CONFIGURABLE),
+        &intrinsics,
+    )?;
     def_native(
         heap,
         atoms,

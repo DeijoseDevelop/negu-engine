@@ -18,7 +18,8 @@ pub mod sym {
     pub const TO_PRIMITIVE: SymbolId = SymbolId(2);
     pub const HAS_INSTANCE: SymbolId = SymbolId(3);
     pub const ASYNC_ITERATOR: SymbolId = SymbolId(4);
-    pub const FIRST_USER: u32 = 5;
+    pub const SPECIES: SymbolId = SymbolId(5);
+    pub const FIRST_USER: u32 = 6;
 }
 
 pub const TYPED_ARRAY_KINDS: [TypedArrayKind; 9] = [
@@ -33,6 +34,33 @@ pub const TYPED_ARRAY_KINDS: [TypedArrayKind; 9] = [
     TypedArrayKind::Float64,
 ];
 
+pub const TA_METHODS: &[(&str, NativeFnId, u8)] = &[
+    ("forEach", native::ARRAY_FOR_EACH, 1),
+    ("map", native::ARRAY_MAP, 1),
+    ("filter", native::ARRAY_FILTER, 1),
+    ("reduce", native::ARRAY_REDUCE, 1),
+    ("reduceRight", native::ARRAY_REDUCE_RIGHT, 1),
+    ("every", native::ARRAY_EVERY, 1),
+    ("some", native::ARRAY_SOME, 1),
+    ("find", native::ARRAY_FIND, 1),
+    ("findIndex", native::ARRAY_FIND_INDEX, 1),
+    ("findLast", native::ARRAY_FIND_LAST, 1),
+    ("findLastIndex", native::ARRAY_FIND_LAST_INDEX, 1),
+    ("indexOf", native::ARRAY_INDEX_OF, 1),
+    ("lastIndexOf", native::ARRAY_LAST_INDEX_OF, 1),
+    ("includes", native::ARRAY_INCLUDES, 1),
+    ("join", native::ARRAY_JOIN, 1),
+    ("toString", native::ARRAY_TO_STRING, 0),
+    ("reverse", native::ARRAY_REVERSE, 0),
+    ("sort", native::ARRAY_SORT, 1),
+    ("copyWithin", native::ARRAY_COPY_WITHIN, 2),
+    ("toReversed", native::ARRAY_TO_REVERSED, 0),
+    ("toSorted", native::ARRAY_TO_SORTED, 1),
+    ("with", native::ARRAY_WITH, 2),
+    ("keys", native::ARRAY_KEYS, 0),
+    ("values", native::ARRAY_VALUES, 0),
+    ("entries", native::ARRAY_ENTRIES, 0),
+];
 fn def_getter(
     heap: &mut Heap,
     atoms: &mut AtomTable,
@@ -145,6 +173,7 @@ pub fn bootstrap_layer2(
         ("toPrimitive", sym::TO_PRIMITIVE),
         ("hasInstance", sym::HAS_INSTANCE),
         ("asyncIterator", sym::ASYNC_ITERATOR),
+        ("species", sym::SPECIES),
     ] {
         let atom = atoms.intern_str(name);
         heap.set_property_attrs(
@@ -496,6 +525,82 @@ pub fn bootstrap_layer2(
 
     // Vistas `TypedArray` (9 tipos).
     let ta_base = modern.typed_array_base_proto;
+    let ta_ctor = alloc_native_fn(
+        heap,
+        atoms,
+        intrinsics,
+        "TypedArray",
+        native::TYPED_ARRAY_BASE_CTOR,
+        0,
+    )?;
+    intrinsics.modern_mut()?.typed_array_ctor = ta_ctor;
+    heap.set_property_attrs(
+        ta_ctor,
+        a_proto,
+        Value::from_object(ta_base),
+        PropertyAttrs(0),
+        intrinsics,
+    )?;
+    heap.set_property_attrs(
+        ta_base,
+        a_ctor,
+        Value::from_object(ta_ctor),
+        PropertyAttrs::NON_ENUM,
+        intrinsics,
+    )?;
+    def_native(heap, atoms, intrinsics, ta_ctor, "from", native::TA_FROM, 1)?;
+    def_native(heap, atoms, intrinsics, ta_ctor, "of", native::TA_OF, 0)?;
+    def_native(
+        heap,
+        atoms,
+        intrinsics,
+        intrinsics.string_proto,
+        "matchAll",
+        native::STRING_MATCH_ALL,
+        1,
+    )?;
+    let tag = atoms.intern_symbol(sym::TO_STRING_TAG);
+    let getter = alloc_native_fn(
+        heap,
+        atoms,
+        intrinsics,
+        "get [Symbol.toStringTag]",
+        native::TA_TAG,
+        0,
+    )?;
+    let roots = crate::DefNativeRoots {
+        intrinsics,
+        func: getter,
+        name_sh: None,
+    };
+    let accessor = heap.alloc_accessor(Some(Value::from_object(getter)), None, &roots)?;
+    heap.define_property(
+        ta_base,
+        tag,
+        Value::from_object(accessor),
+        PropertyAttrs(PropertyAttrs::CONFIGURABLE | PropertyAttrs::ACCESSOR),
+        intrinsics,
+    )?;
+    for (i, &(name, _, arity)) in TA_METHODS.iter().enumerate() {
+        def_native(
+            heap,
+            atoms,
+            intrinsics,
+            ta_base,
+            name,
+            NativeFnId(native::TA_METHOD_BASE + i as u16),
+            arity,
+        )?;
+    }
+    let values = heap.get_property(ta_base, atoms.intern_str("values"))?;
+    heap.set_property_attrs(
+        ta_base,
+        atoms.intern_symbol(sym::ITERATOR),
+        values,
+        PropertyAttrs::NON_ENUM,
+        intrinsics,
+    )?;
+
     def_getter(
         heap,
         atoms,
@@ -551,6 +656,7 @@ pub fn bootstrap_layer2(
         )?;
         heap.set_property(ctor, a_proto, Value::from_object(proto), intrinsics)?;
         heap.set_property(proto, a_ctor, Value::from_object(ctor), intrinsics)?;
+        heap.set_prototype(ctor, Some(ta_ctor))?;
         let bpe = Value::from_int32(kind.byte_width() as i32);
         heap.set_property_attrs(ctor, a_bpe, bpe, PropertyAttrs::READONLY, intrinsics)?;
         heap.set_property_attrs(proto, a_bpe, bpe, PropertyAttrs::READONLY, intrinsics)?;
@@ -1024,13 +1130,29 @@ pub fn bootstrap_layer2(
             modern.eval_error_proto,
         ),
         ("URIError", native::URI_ERROR_CTOR, modern.uri_error_proto),
+        (
+            "AggregateError",
+            native::AGGREGATE_ERROR_CTOR,
+            modern.aggregate_error_proto,
+        ),
     ] {
         let atom = atoms.intern_str(name);
-        let ctor = alloc_native_fn(heap, atoms, intrinsics, name, id, 1)?;
+        let ctor = alloc_native_fn(
+            heap,
+            atoms,
+            intrinsics,
+            name,
+            id,
+            if id == native::AGGREGATE_ERROR_CTOR {
+                2
+            } else {
+                1
+            },
+        )?;
         if let Some(ec) = err_ctor {
             heap.set_prototype(ctor, Some(ec))?;
         }
-        let name_str = heap.alloc_str(name, intrinsics)?;
+        let name_str = heap.builtin_name(name, intrinsics)?;
         heap.set_property_attrs(
             proto,
             a_name,

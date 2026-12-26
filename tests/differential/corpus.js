@@ -461,3 +461,28 @@ emit("obj_rest", [
 
 // 24. Promesas (microtasks drenadas antes de salir)
 Promise.resolve(123).then(v => emit("promise_micro", v));
+
+// 25. Orden de claves, descriptores y errores
+emit("ordered_keys", JSON.stringify(orAsg));
+var descSym = Symbol("key");
+var descObj = Object.create(null, {
+    [descSym]: {value: 8},
+    x: {get value() { return 3; }, enumerable: true}
+});
+emit("descriptors", [Object.keys(descObj), descObj.x,
+    Object.getOwnPropertyDescriptors(descObj)[descSym].value].join("|"));
+var aggregate = new AggregateError(new Set([1, 2]), "fail", {cause: 3});
+emit("aggregate", [aggregate instanceof Error, aggregate.toString(),
+    aggregate.errors.join("-"), aggregate.cause, Object.keys(aggregate).length].join("|"));
+Promise.any([Promise.reject(1), Promise.reject(2)]).catch(e =>
+    emit("any_errors", (e instanceof AggregateError) + ":" + e.errors.join(",")));
+
+// 26. Secuencias, huecos, iteradores y comparación de cadenas
+var sparseMap = Array.prototype.map.call({0: "a", 2: "c", length: 3}, x => x + x);
+emit("array_like", [sparseMap.join("-"), 1 in sparseMap, Object.keys(sparseMap)].join("|"));
+emit("array_copy", [1, 2, 3].toSpliced(1, 1, 8).with(-1, 5).toReversed().join(","));
+var numeric = Float64Array.of(NaN, 3, -0, 0, -1).sort();
+emit("typed_sort", [numeric.join(","), 1 / numeric[1], numeric.includes(NaN)].join("|"));
+var typed = Uint8Array.from([1, 2, 3], x => x + 1).filter(x => x > 2).map(x => x * 2);
+emit("typed_iter", [typed[Symbol.toStringTag], [...typed.keys()], [...typed.values()]].join("|"));
+emit("string_methods", [" x ".trimLeft(), "b".localeCompare("a"), [..."aba".matchAll(/a/g)].length].join("|"));

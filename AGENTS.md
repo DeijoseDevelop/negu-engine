@@ -83,15 +83,14 @@ y verificador `.nbc`, incluyendo verificación sin `compiler` y target
 80/80 series y validación cruzada 10/10 en los 4 motores (incl. `richards` y
 `deltablue` standalone de Octane aisladas en `benchmarks/workloads/`), corrida real `tc39/test262`
 (`3bdf15a6e251`, incl. `flags: [async]` y `flags: [module]`):
-`14551 passed / 15660 failed / 1051 skipped / 0 crashed` (`48.2%`) en los 17
-directorios base y `16409 passed / 20739 failed / 1052 skipped / 0 crashed`
-(`44.2%`, incl. `built-ins/Date` `367/614`, `built-ins/Proxy` `99/310`) en la
-suite ampliada de 31 directorios, más corpus diferencial byte a byte de 3 vías
-(`quickjs-ng v0.19.0 == negu run == negu build --target native`,
-`tests/differential/corpus.js`, `57` casos, diff `0 B`), passlist completa de
-regresión Test262 (`conformance/regression_passlist.txt`, `16409/16409`, tras
-retirar 14 falsos positivos previos documentados en `ADR-0053`), shapes
-diccionario *in-place* (8 000 `var` globales en `0.03 s`), alcance correcto de
+Nano 11208 aprobadas de 16211 ejecutadas en los 17 directorios base.
+Core 17104 aprobadas y 13107 fallidas en la base. Core y Full 19434 aprobadas,
+17714 fallidas y 1052 omitidas en los 31 directorios ampliados. Cero crashes.
+La lista de regresión Test262 (`conformance/regression_passlist.txt`) verifica
+19434/19434 tras retirar tres falsos positivos de `copyWithin` (ADR-0056).
+Corpus diferencial de tres vías (`quickjs-ng v0.19.0`, `negu run` y
+`negu build --target native`, `tests/differential/corpus.js`, 66 casos, diff 0 B),
+shapes diccionario *in-place* (8 000 `var` globales en `0.03 s`), alcance correcto de
 `var` en bloques/`for`/`catch` (Annex B.3.5)/`static {}`, predeclaración de
 patrones sin clobbering, opcodes `COPY_DATA_PROPS`/`CHECK_OBJ_COERCIBLE`/
 `TO_PROP_KEY`, `Object.assign`/`slow_get_elem` y Octane sin `NaN`
@@ -109,14 +108,15 @@ opcional aislado `backends/negu-aot/` únicamente en
 `crates/negu-aot-rt/src/abi.rs`), medición de RSS vía `rss-run` (incluyendo
 estudio multi-instancia en `ADR-0018`, comparativa AOT en `ADR-0034` y
 re-medición `20261226T142608Z` en `ADR-0051` y ampliación `20261226T145700Z` en `ADR-0052`), y decisiones
-`ADR-0001`..`ADR-0055`.
+`ADR-0001`..`ADR-0056`.
 
 [Perfiles](docs/perfiles.md) formalizados en ADR-0054. Core predeterminado,
 Nano T0 con estado moderno ausente y presupuesto opcional para handles, shapes
 y marcado, Full con mapas v3 externos y locales por función. Performance
 reservado para Fase 7. El heap aún utiliza memoria dinámica indirecta.
-T1 valida escrituras por época (ADR-0055).
-El runtime nativo activa `aot-hooks` de forma explícita. El laboratorio admite
+T1 valida escrituras por época (ADR-0055). La capa esencial amplía Object, Error,
+Array y String. Core y Full incluyen AggregateError, Promise.any y la jerarquía
+TypedArray (ADR-0056). El runtime nativo activa `aot-hooks` de forma explícita. El laboratorio admite
 `negu-nano`, `negu` y `negu-full`.
 
 **No existe todavía** (no fingir que existe):

@@ -154,3 +154,18 @@ fn contracts() {
             .is_none()
     );
 }
+
+#[test]
+fn profile_bootstrap_sizes() {
+    let e = Engine::new(10000);
+    let ctx = e.create_context().unwrap();
+    let d = ctx.heap_diagnostics();
+    let n = Nano::new(10000, Default::default())
+        .unwrap()
+        .heap_diagnostics();
+    eprintln!(
+        "bootstrap Core/Full {} B, Nano {} B",
+        d.allocated_bytes, n.allocated_bytes
+    );
+    assert!(d.allocated_bytes > n.allocated_bytes);
+}
