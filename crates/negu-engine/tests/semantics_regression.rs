@@ -323,3 +323,132 @@ fn delete_updates_shape_without_slot_collision_and_object_create_null() {
     "#;
     assert_eq!(eval_str(src), "true|false|b,c|2:3|false|true|null|7");
 }
+
+#[test]
+fn number_to_string_radix_and_errors() {
+    let src = r#"
+        [
+            (255).toString(16),
+            (10).toString(2),
+            (35).toString(36),
+            (-255).toString(16),
+            (0).toString(16),
+            (-0).toString(16),
+            (2.5).toString(2),
+            (new Number(255)).toString(16),
+            (255).toString(),
+            (NaN).toString(16),
+            (Infinity).toString(16),
+        ].join("|");
+    "#;
+    assert_eq!(eval_str(src), "ff|1010|z|-ff|0|0|10.1|ff|255|NaN|Infinity");
+    assert_eq!(eval_err_name("(10).toString(1);"), "RangeError");
+    assert_eq!(eval_err_name("(10).toString(37);"), "RangeError");
+}
+
+#[test]
+fn string_replace_patterns_and_split_captures() {
+    let src = r#"
+        const r1 = "hello world".replace(/(\w+)\s+(\w+)/, "$2 $1");
+        const r2 = "abc".replace("b", "$$-$&-$`-$'");
+        const r3 = "a1b2".replaceAll(/(\d)/g, "[$1]");
+        const r4 = "a1b2".replace(/(?<n>\d)/g, "<$<n>>");
+        const r5 = "a1b2".replace("1", (m, off) => m + "@" + off);
+        const s1 = "a1b2c".split(/(\d)/).join(",");
+        const s2 = "a1b2c".split(/(\d)/, 3).join(",");
+        const s3 = "abc".split(/a(b)?/, 5).map(v => v === undefined ? "U" : v).join(",");
+        const s4 = "abc".split(/b/, 0).length;
+        [r1, r2, r3, r4, r5, s1, s2, s3, s4].join("|");
+    "#;
+    assert_eq!(
+        eval_str(src),
+        "world hello|a$-b-a-cc|a[1]b[2]|a<1>b<2>|a1@1b2|a,1,b,2,c|a,1,b|,b,c|0"
+    );
+    assert_eq!(eval_err_name(r#""abc".replaceAll(/a/, "x");"#), "TypeError");
+}
+
+#[test]
+fn json_stringify_to_json_replacer_and_space() {
+    let src = r#"
+        const obj = {
+            a: 1,
+            b: undefined,
+            f: () => 2,
+            c: { toJSON(k) { return "J:" + k; } },
+            arr: [1, undefined, () => 0, 2],
+        };
+        const j1 = JSON.stringify(obj);
+        const j2 = JSON.stringify({ a: 1, b: 2, c: 3 }, ["c", "a"]);
+        const j3 = JSON.stringify({ a: 1, b: 2 }, (k, v) => typeof v === "number" ? v * 10 : v);
+        const j4 = JSON.stringify({ a: 1 }, null, 2);
+        const j5 = JSON.stringify(() => {});
+        const j6 = JSON.stringify({ a: 1 }, null, ">>");
+        [j1, j2, j3, j4, String(j5), j6].join("|");
+    "#;
+    assert_eq!(
+        eval_str(src),
+        "{\"a\":1,\"c\":\"J:c\",\"arr\":[1,null,null,2]}|{\"c\":3,\"a\":1}|{\"a\":10,\"b\":20}|{\n  \"a\": 1\n}|undefined|{\n>>\"a\": 1\n}"
+    );
+}
+
+#[test]
+fn super_static_inheritance_error_subclass_and_stack() {
+    let src = r#"
+        class Animal {
+            constructor(name) { this.name = name; }
+            speak() { return this.name + "!"; }
+            static kind() { return "animal"; }
+        }
+        class Dog extends Animal {
+            constructor(name, breed) {
+                super(name);
+                this.breed = breed;
+            }
+            speak() { return super.speak() + ":" + this.breed; }
+            static kind() { return super.kind() + ":dog"; }
+        }
+        class QuietDog extends Animal {}
+        const d = new Dog("Rex", "lab");
+        const q = new QuietDog("Bo");
+
+        class CustomError extends Error {
+            constructor(msg) {
+                super(msg);
+                this.name = "CustomError";
+            }
+        }
+        const ce = new CustomError("fallo");
+
+        class DefaultErr extends Error {}
+        const de = new DefaultErr("boom");
+
+        function boom() {
+            throw new TypeError("oops");
+        }
+        let caughtStack = "";
+        try {
+            boom();
+        } catch (e) {
+            caughtStack = String(e.stack);
+        }
+
+        [
+            d.speak(),
+            Dog.kind(),
+            q.speak(),
+            ce instanceof CustomError,
+            ce instanceof Error,
+            ce.name,
+            ce.message,
+            ce.toString(),
+            de.name,
+            de.message,
+            ce.stack.includes("CustomError"),
+            caughtStack.includes("boom"),
+        ].join("|");
+    "#;
+    assert_eq!(
+        eval_str(src),
+        "Rex!:lab|animal:dog|Bo!|true|true|CustomError|fallo|CustomError: fallo|Error|boom|true|true"
+    );
+}

@@ -597,6 +597,11 @@ impl Analyzer {
                 self.visit_expr(init);
             }
         }
+        if c.super_class.is_some() {
+            self.push_lex();
+            self.declare_lex("\0super");
+            self.declare_lex("\0super_proto");
+        }
         if let Some(ctor) = c.methods.iter().find(|m| m.is_constructor) {
             self.visit_function(&ctor.func);
         }
@@ -617,6 +622,9 @@ impl Analyzer {
             }
             self.pop_lex();
         }
+        if c.super_class.is_some() {
+            self.pop_lex();
+        }
     }
 
     fn visit_expr(&mut self, expr: &Expr) {
@@ -629,6 +637,22 @@ impl Analyzer {
             | ExprKind::String(_)
             | ExprKind::RegExp { .. } => {}
             ExprKind::This => self.reference_this(),
+            ExprKind::SuperCall { args } => {
+                self.reference("\0super");
+                self.reference_this();
+                for a in args {
+                    self.visit_expr(&a.expr);
+                }
+            }
+            ExprKind::SuperMember { .. } => {
+                self.reference("\0super");
+                self.reference("\0super_proto");
+            }
+            ExprKind::SuperIndex { index } => {
+                self.reference("\0super");
+                self.reference("\0super_proto");
+                self.visit_expr(index);
+            }
             ExprKind::Ident(n) => self.reference(n),
             ExprKind::Array(elems) => {
                 for el in elems {

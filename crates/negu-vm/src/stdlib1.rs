@@ -1519,16 +1519,97 @@ impl<const NANO: bool> Runner<'_, NANO> {
         {
             return self.str_replace_regexp(this_val, re_obj, replacement, all, stop_depth);
         }
-        let hay = ops::to_string_lossy(&self.ctx.heap, this_val);
-        let needle = ops::to_string_lossy(&self.ctx.heap, search);
-        let rep = ops::to_string_lossy(&self.ctx.heap, replacement);
-        let out = if all {
-            hay.replace(&needle, &rep)
+        let input_s = ops::to_js_string(&mut self.ctx.heap, this_val, &roots!(self))?;
+        let input_units = self.ctx.heap.flatten_string(input_s)?.to_utf16_vec();
+        let needle_s = ops::to_js_string(&mut self.ctx.heap, search, &roots!(self))?;
+        let needle_units = self.ctx.heap.flatten_string(needle_s)?.to_utf16_vec();
+        let rep_is_fn = replacement
+            .as_object()
+            .and_then(|o| self.ctx.heap.get_object(o).ok())
+            .is_some_and(|o| {
+                matches!(
+                    o.kind,
+                    ObjectKind::Function(_) | ObjectKind::BoundFunction(_)
+                )
+            });
+        let rep_units: Vec<u16> = if rep_is_fn {
+            Vec::new()
         } else {
-            hay.replacen(&needle, &rep, 1)
+            let rs = ops::to_js_string(&mut self.ctx.heap, replacement, &roots!(self))?;
+            self.ctx.heap.flatten_string(rs)?.to_utf16_vec()
         };
+        let mut out: Vec<u16> = Vec::new();
+        let mut cursor = 0usize;
+        let find_next = |hay: &[u16], pat: &[u16], from: usize| -> Option<usize> {
+            if pat.is_empty() {
+                return (from <= hay.len()).then_some(from);
+            }
+            if from + pat.len() > hay.len() {
+                return None;
+            }
+            hay[from..]
+                .windows(pat.len())
+                .position(|w| w == pat)
+                .map(|p| from + p)
+        };
+        while let Some(pos) = find_next(&input_units, &needle_units, cursor) {
+            let end = pos + needle_units.len();
+            out.extend_from_slice(&input_units[cursor..pos]);
+            if rep_is_fn {
+                let matched_h = self
+                    .ctx
+                    .heap
+                    .alloc_string(JsString::from_utf16(&input_units[pos..end]), &roots!(self))?;
+                let r = self.invoke_callback(
+                    replacement,
+                    Value::UNDEFINED,
+                    &[
+                        Value::from_string(matched_h),
+                        Value::from_f64(pos as f64),
+                        Value::from_string(input_s),
+                    ],
+                )?;
+                let rs = ops::to_string_lossy(&self.ctx.heap, r);
+                out.extend(rs.encode_utf16());
+            } else {
+                crate::stdlib2::expand_replacement_utf16(
+                    &rep_units,
+                    &input_units,
+                    pos,
+                    end,
+                    &[],
+                    0,
+                    &[],
+                    &mut out,
+                );
+            }
+            if !all {
+                out.extend_from_slice(&input_units[end..]);
+                return Ok(Value::from_string(
+                    self.ctx
+                        .heap
+                        .alloc_string(JsString::from_utf16(&out), &roots!(self))?,
+                ));
+            }
+            if needle_units.is_empty() {
+                if pos >= input_units.len() {
+                    return Ok(Value::from_string(
+                        self.ctx
+                            .heap
+                            .alloc_string(JsString::from_utf16(&out), &roots!(self))?,
+                    ));
+                }
+                out.push(input_units[pos]);
+                cursor = pos + 1;
+            } else {
+                cursor = end;
+            }
+        }
+        out.extend_from_slice(&input_units[cursor..]);
         Ok(Value::from_string(
-            self.ctx.heap.alloc_str(&out, &roots!(self))?,
+            self.ctx
+                .heap
+                .alloc_string(JsString::from_utf16(&out), &roots!(self))?,
         ))
     }
 

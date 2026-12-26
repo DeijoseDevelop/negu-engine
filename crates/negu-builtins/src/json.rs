@@ -346,7 +346,7 @@ pub fn parse(
     Ok(val)
 }
 
-fn push_escaped_str(out: &mut String, text: &str) {
+pub fn push_escaped_str(out: &mut String, text: &str) {
     out.push('"');
     for ch in text.chars() {
         match ch {
@@ -447,6 +447,15 @@ fn stringify_value(
                     }
                     let prop_val = heap.get_own_property(oh, atom)?.unwrap_or(Value::UNDEFINED);
                     if prop_val.is_undefined() || prop_val.is_symbol() {
+                        continue;
+                    }
+                    if let Some(poh) = prop_val.as_object()
+                        && let Ok(po) = heap.get_object(poh)
+                        && matches!(
+                            po.kind,
+                            ObjectKind::Function(_) | ObjectKind::BoundFunction(_)
+                        )
+                    {
                         continue;
                     }
                     if !first {

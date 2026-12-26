@@ -384,22 +384,48 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
         };
         let a_msg = self.ctx.atoms.intern_str("message");
         let a_name = self.ctx.atoms.intern_str("name");
+        let a_stack = self.ctx.atoms.intern_str("stack");
         let name_h = { self.ctx.heap.alloc_str(kind.as_str(), &vm_roots!(self))? };
+        let stack_text = self.format_error_stack(kind.as_str(), message);
+        let stack_h = { self.ctx.heap.alloc_str(&stack_text, &vm_roots!(self))? };
         {
-            self.ctx.heap.set_property(
+            self.ctx.heap.set_property_attrs(
                 err_h,
                 a_msg,
                 Value::from_string(msg_h),
+                negu_runtime::PropertyAttrs::NON_ENUM,
                 &vm_roots!(self),
             )?;
-            self.ctx.heap.set_property(
+            self.ctx.heap.set_property_attrs(
                 err_h,
                 a_name,
                 Value::from_string(name_h),
+                negu_runtime::PropertyAttrs::NON_ENUM,
+                &vm_roots!(self),
+            )?;
+            self.ctx.heap.set_property_attrs(
+                err_h,
+                a_stack,
+                Value::from_string(stack_h),
+                negu_runtime::PropertyAttrs::NON_ENUM,
                 &vm_roots!(self),
             )?;
         }
         self.unwind(Value::from_object(err_h), stop_depth)
+    }
+
+    fn format_error_stack(&self, name: &str, message: &str) -> String {
+        let header = if message.is_empty() {
+            String::from(name)
+        } else {
+            alloc::format!("{name}: {message}")
+        };
+        let trace = self.build_stack_trace();
+        if trace.is_empty() {
+            header
+        } else {
+            alloc::format!("{header}\n{trace}")
+        }
     }
 
     fn build_stack_trace(&self) -> String {
@@ -1520,7 +1546,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                         ObjectKind::RegExp(_)
                     )
                 {
-                    return self.str_split_regexp(this_val, re_obj, _stop_depth);
+                    return self.str_split_regexp(this_val, re_obj, arg1, _stop_depth);
                 }
                 self.split_literal(this_val, arg0, arg1)
             }
@@ -1545,10 +1571,54 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 negu_builtins::number::is_safe_integer(arg0),
             )),
             native::NUMBER_TO_STRING => {
-                let s = negu_builtins::number::to_string(this_val).unwrap_or_default();
-                Ok(Value::from_string(
-                    self.ctx.heap.alloc_str(&s, &vm_roots!(self))?,
-                ))
+                let prim = if let Some(oh) = this_val.as_object() {
+                    if let ObjectKind::PrimitiveWrapper(inner) = self.ctx.heap.get_object(oh)?.kind
+                        && inner.is_number()
+                    {
+                        inner
+                    } else {
+                        self.throw_new_error(
+                            JsErrorKind::TypeError,
+                            "Number.prototype.toString requires that 'this' be a Number",
+                            _stop_depth,
+                        )?;
+                        return Ok(Value::UNDEFINED);
+                    }
+                } else if this_val.is_number() {
+                    this_val
+                } else {
+                    self.throw_new_error(
+                        JsErrorKind::TypeError,
+                        "Number.prototype.toString requires that 'this' be a Number",
+                        _stop_depth,
+                    )?;
+                    return Ok(Value::UNDEFINED);
+                };
+                let n = prim.as_number().unwrap_or(f64::NAN);
+                let radix = if arg0.is_undefined() {
+                    10u32
+                } else {
+                    let r = ops::to_number(&self.ctx.heap, arg0);
+                    if r.is_nan() || !r.is_finite() {
+                        0u32
+                    } else {
+                        negu_runtime::to_int32_bits(r).max(0) as u32
+                    }
+                };
+                match negu_builtins::number::to_string_radix(n, radix) {
+                    Ok(s) => Ok(Value::from_string(
+                        self.ctx.heap.alloc_str(&s, &vm_roots!(self))?,
+                    )),
+                    Err(e) => {
+                        let _ = map_builtin_err(e);
+                        self.throw_new_error(
+                            JsErrorKind::RangeError,
+                            "toString() radix argument must be between 2 and 36",
+                            _stop_depth,
+                        )?;
+                        Ok(Value::UNDEFINED)
+                    }
+                }
             }
             native::MATH_ABS => Ok(Value::from_f64(negu_builtins::math::abs(ops::to_number(
                 &self.ctx.heap,
@@ -1637,19 +1707,26 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             }
             native::JSON_STRINGIFY => {
                 self.check_interrupt()?;
-                let mut budget = self.budget;
-                let res = negu_builtins::json::stringify(
-                    &self.ctx.heap,
-                    &self.ctx.atoms,
-                    arg0,
-                    &mut budget,
-                )
-                .map_err(map_builtin_err)?;
-                self.budget = budget;
-                self.check_interrupt()?;
-                Ok(Value::from_string(
-                    self.ctx.heap.alloc_str(&res, &vm_roots!(self))?,
-                ))
+                if NANO {
+                    let mut budget = self.budget;
+                    let res = negu_builtins::json::stringify(
+                        &self.ctx.heap,
+                        &self.ctx.atoms,
+                        arg0,
+                        &mut budget,
+                    )
+                    .map_err(map_builtin_err)?;
+                    self.budget = budget;
+                    self.check_interrupt()?;
+                    Ok(Value::from_string(
+                        self.ctx.heap.alloc_str(&res, &vm_roots!(self))?,
+                    ))
+                } else {
+                    let arg2 = args.get(2).copied().unwrap_or(Value::UNDEFINED);
+                    let res = self.json_stringify_full(arg0, arg1, arg2, _stop_depth)?;
+                    self.check_interrupt()?;
+                    Ok(res)
+                }
             }
             native::ERROR_CTOR
             | native::TYPE_ERROR_CTOR
@@ -1668,6 +1745,46 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 } else {
                     ops::to_string_lossy(&self.ctx.heap, arg0)
                 };
+                let a_name = self.ctx.atoms.intern_str("name");
+                let a_msg = self.ctx.atoms.intern_str("message");
+                let a_stack = self.ctx.atoms.intern_str("stack");
+                if let Some(th) = this_val.as_object()
+                    && th != self.ctx.intrinsics.global_obj
+                    && self
+                        .ctx
+                        .heap
+                        .instance_of(th, self.ctx.intrinsics.error_proto)
+                        .unwrap_or(false)
+                {
+                    if !arg0.is_undefined() {
+                        let msg_h = self.ctx.heap.alloc_str(&msg, &vm_roots!(self))?;
+                        self.ctx.heap.set_property_attrs(
+                            th,
+                            a_msg,
+                            Value::from_string(msg_h),
+                            negu_runtime::PropertyAttrs::NON_ENUM,
+                            &vm_roots!(self),
+                        )?;
+                    }
+                    let existing_name = self
+                        .ctx
+                        .heap
+                        .get_property(th, a_name)
+                        .ok()
+                        .filter(|v| !v.is_undefined())
+                        .map(|v| ops::to_string_lossy(&self.ctx.heap, v))
+                        .unwrap_or_else(|| String::from(kind.as_str()));
+                    let stack_text = self.format_error_stack(&existing_name, &msg);
+                    let stack_h = self.ctx.heap.alloc_str(&stack_text, &vm_roots!(self))?;
+                    self.ctx.heap.set_property_attrs(
+                        th,
+                        a_stack,
+                        Value::from_string(stack_h),
+                        negu_runtime::PropertyAttrs::NON_ENUM,
+                        &vm_roots!(self),
+                    )?;
+                    return Ok(Value::from_object(th));
+                }
                 let obj = negu_builtins::error::create(
                     &mut self.ctx.heap,
                     &self.ctx.atoms,
@@ -1677,10 +1794,55 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     &vm_roots!(self),
                 )
                 .map_err(|_| VmError::OutOfMemory)?;
+                let stack_text = self.format_error_stack(kind.as_str(), &msg);
+                let stack_h = self.ctx.heap.alloc_str(&stack_text, &vm_roots!(self))?;
+                self.ctx.heap.set_property_attrs(
+                    obj,
+                    a_stack,
+                    Value::from_string(stack_h),
+                    negu_runtime::PropertyAttrs::NON_ENUM,
+                    &vm_roots!(self),
+                )?;
                 Ok(Value::from_object(obj))
             }
             native::ERROR_TO_STRING => {
-                let s = ops::to_string_lossy(&self.ctx.heap, this_val);
+                let Some(oh) = this_val.as_object() else {
+                    self.throw_new_error(
+                        JsErrorKind::TypeError,
+                        "Error.prototype.toString requires an object receiver",
+                        _stop_depth,
+                    )?;
+                    return Ok(Value::UNDEFINED);
+                };
+                let a_name = self.ctx.atoms.intern_str("name");
+                let a_msg = self.ctx.atoms.intern_str("message");
+                let nv = self
+                    .ctx
+                    .heap
+                    .get_property(oh, a_name)
+                    .unwrap_or(Value::UNDEFINED);
+                let mv = self
+                    .ctx
+                    .heap
+                    .get_property(oh, a_msg)
+                    .unwrap_or(Value::UNDEFINED);
+                let name = if nv.is_undefined() {
+                    String::from("Error")
+                } else {
+                    ops::to_string_lossy(&self.ctx.heap, nv)
+                };
+                let msg = if mv.is_undefined() {
+                    String::new()
+                } else {
+                    ops::to_string_lossy(&self.ctx.heap, mv)
+                };
+                let s = if name.is_empty() {
+                    msg
+                } else if msg.is_empty() {
+                    name
+                } else {
+                    alloc::format!("{name}: {msg}")
+                };
                 Ok(Value::from_string(
                     self.ctx.heap.alloc_str(&s, &vm_roots!(self))?,
                 ))

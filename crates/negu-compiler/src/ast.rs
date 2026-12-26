@@ -347,6 +347,15 @@ pub enum ExprKind {
         flags: String,
     },
     This,
+    SuperCall {
+        args: Vec<CallArg>,
+    },
+    SuperMember {
+        property: String,
+    },
+    SuperIndex {
+        index: Box<Expr>,
+    },
     Ident(String),
     Array(Vec<ArrayElem>),
     Object(Vec<ObjectProp>),

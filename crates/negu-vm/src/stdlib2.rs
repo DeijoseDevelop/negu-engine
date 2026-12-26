@@ -826,6 +826,21 @@ impl<const NANO: bool> Runner<'_, NANO> {
         } else {
             false
         };
+        if force_all && !global {
+            self.throw_new_error(
+                JsErrorKind::TypeError,
+                "String.prototype.replaceAll called with a non-global RegExp argument",
+                stop_depth,
+            )?;
+            return Ok(Value::UNDEFINED);
+        }
+        if global {
+            let a_li = self.ctx.atoms.intern_str("lastIndex");
+            let _ = self
+                .ctx
+                .heap
+                .set_property(re_obj, a_li, Value::from_int32(0), &roots!(self));
+        }
         let replace_all = force_all || global;
         let mut out: Vec<u16> = Vec::new();
         let mut cursor = 0usize;
@@ -860,7 +875,16 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 let rs = ops::to_string_lossy(&self.ctx.heap, r);
                 out.extend(rs.encode_utf16());
             } else {
-                out.extend_from_slice(&rep_units);
+                expand_replacement_utf16(
+                    &rep_units,
+                    &input_units,
+                    abs_start,
+                    abs_end,
+                    &m.captures,
+                    cursor,
+                    &m.groups,
+                    &mut out,
+                );
             }
             if !replace_all {
                 out.extend_from_slice(&input_units[abs_end..]);
@@ -887,47 +911,84 @@ impl<const NANO: bool> Runner<'_, NANO> {
         &mut self,
         this_val: Value,
         re_obj: ObjectHandle,
+        limit_val: Value,
         stop_depth: usize,
     ) -> Result<Value, VmError> {
+        let limit = if limit_val.is_undefined() {
+            u32::MAX as usize
+        } else {
+            negu_runtime::to_uint32_bits(ops::to_number(&self.ctx.heap, limit_val)) as usize
+        };
         let input_s = ops::to_js_string(&mut self.ctx.heap, this_val, &roots!(self))?;
         let input_units = self.ctx.heap.flatten_string(input_s)?.to_utf16_vec();
         let arr = self
             .ctx
             .heap
             .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?;
-        let mut cursor = 0usize;
-        loop {
-            let Some(m) =
-                self.exec_regexp_obj(re_obj, &input_units[cursor..], false, stop_depth)?
-            else {
-                let sh = self
-                    .ctx
-                    .heap
-                    .alloc_string(JsString::from_utf16(&input_units[cursor..]), &roots!(self))?;
+        if limit == 0 {
+            return Ok(Value::from_object(arr));
+        }
+        let scope = self.ctx.roots.open_scope();
+        self.ctx.roots.push(Value::from_object(arr));
+        let mut count = 0usize;
+        let res = (|| -> Result<Value, VmError> {
+            let mut cursor = 0usize;
+            loop {
+                let Some(m) =
+                    self.exec_regexp_obj(re_obj, &input_units[cursor..], false, stop_depth)?
+                else {
+                    let sh = self.ctx.heap.alloc_string(
+                        JsString::from_utf16(&input_units[cursor..]),
+                        &roots!(self),
+                    )?;
+                    self.ctx
+                        .heap
+                        .array_push(arr, Value::from_string(sh), &roots!(self))?;
+                    break;
+                };
+                let abs_start = cursor + m.start;
+                let abs_end = cursor + m.end;
+                let part = self.ctx.heap.alloc_string(
+                    JsString::from_utf16(&input_units[cursor..abs_start]),
+                    &roots!(self),
+                )?;
                 self.ctx
                     .heap
-                    .array_push(arr, Value::from_string(sh), &roots!(self))?;
-                break;
-            };
-            let abs_start = cursor + m.start;
-            let abs_end = cursor + m.end;
-            let part = self.ctx.heap.alloc_string(
-                JsString::from_utf16(&input_units[cursor..abs_start]),
-                &roots!(self),
-            )?;
-            self.ctx
-                .heap
-                .array_push(arr, Value::from_string(part), &roots!(self))?;
-            if abs_end == abs_start {
-                cursor = abs_end + 1;
-                if cursor > input_units.len() {
-                    break;
+                    .array_push(arr, Value::from_string(part), &roots!(self))?;
+                count += 1;
+                if count >= limit {
+                    return Ok(Value::from_object(arr));
                 }
-            } else {
-                cursor = abs_end;
+                for cap in m.captures.iter().skip(1) {
+                    let v = match cap {
+                        Some((s, e)) => {
+                            let sh = self.ctx.heap.alloc_string(
+                                JsString::from_utf16(&input_units[cursor + *s..cursor + *e]),
+                                &roots!(self),
+                            )?;
+                            Value::from_string(sh)
+                        }
+                        None => Value::UNDEFINED,
+                    };
+                    self.ctx.heap.array_push(arr, v, &roots!(self))?;
+                    count += 1;
+                    if count >= limit {
+                        return Ok(Value::from_object(arr));
+                    }
+                }
+                if abs_end == abs_start {
+                    cursor = abs_end + 1;
+                    if cursor > input_units.len() {
+                        break;
+                    }
+                } else {
+                    cursor = abs_end;
+                }
             }
-        }
-        Ok(Value::from_object(arr))
+            Ok(Value::from_object(arr))
+        })();
+        self.ctx.roots.close_scope(scope);
+        res
     }
 
     fn make_match_array(
@@ -3386,4 +3447,363 @@ impl<const NANO: bool> Runner<'_, NANO> {
 
 fn arg1_bool(v: Value) -> bool {
     v.to_bool_primitive().unwrap_or(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn expand_replacement_utf16(
+    rep: &[u16],
+    input: &[u16],
+    abs_start: usize,
+    abs_end: usize,
+    captures: &[Option<(usize, usize)>],
+    capture_offset: usize,
+    groups: &[(String, Option<(usize, usize)>)],
+    out: &mut Vec<u16>,
+) {
+    let n_caps = captures.len().saturating_sub(1);
+    let mut i = 0;
+    while i < rep.len() {
+        if rep[i] != b'$' as u16 || i + 1 >= rep.len() {
+            out.push(rep[i]);
+            i += 1;
+            continue;
+        }
+        let next = rep[i + 1];
+        if next == b'$' as u16 {
+            out.push(b'$' as u16);
+            i += 2;
+        } else if next == b'&' as u16 {
+            out.extend_from_slice(&input[abs_start..abs_end]);
+            i += 2;
+        } else if next == b'`' as u16 {
+            out.extend_from_slice(&input[..abs_start]);
+            i += 2;
+        } else if next == b'\'' as u16 {
+            out.extend_from_slice(&input[abs_end..]);
+            i += 2;
+        } else if next >= b'0' as u16 && next <= b'9' as u16 {
+            let d1 = (next - b'0' as u16) as usize;
+            let two = if i + 2 < rep.len() && rep[i + 2] >= b'0' as u16 && rep[i + 2] <= b'9' as u16
+            {
+                Some(d1 * 10 + (rep[i + 2] - b'0' as u16) as usize)
+            } else {
+                None
+            };
+            if let Some(nn) = two
+                && nn >= 1
+                && nn <= n_caps
+            {
+                if let Some((s, e)) = captures[nn] {
+                    out.extend_from_slice(&input[capture_offset + s..capture_offset + e]);
+                }
+                i += 3;
+            } else if d1 >= 1 && d1 <= n_caps {
+                if let Some((s, e)) = captures[d1] {
+                    out.extend_from_slice(&input[capture_offset + s..capture_offset + e]);
+                }
+                i += 2;
+            } else {
+                out.push(b'$' as u16);
+                i += 1;
+            }
+        } else if next == b'<' as u16 && !groups.is_empty() {
+            if let Some(rel_end) = rep[i + 2..].iter().position(|&c| c == b'>' as u16) {
+                let name = String::from_utf16_lossy(&rep[i + 2..i + 2 + rel_end]);
+                if let Some((_, span)) = groups.iter().find(|(k, _)| k == &name) {
+                    if let Some((s, e)) = span {
+                        out.extend_from_slice(&input[capture_offset + *s..capture_offset + *e]);
+                    }
+                    i += 3 + rel_end;
+                    continue;
+                }
+            }
+            out.push(b'$' as u16);
+            i += 1;
+        } else {
+            out.push(b'$' as u16);
+            i += 1;
+        }
+    }
+}
+
+struct JsonStringifyState {
+    replacer_fn: Option<Value>,
+    prop_list: Option<Vec<String>>,
+    gap: String,
+    indent: String,
+    stack: Vec<ObjectHandle>,
+}
+
+impl<'a, const NANO: bool> Runner<'a, NANO> {
+    pub(crate) fn json_stringify_full(
+        &mut self,
+        value: Value,
+        replacer: Value,
+        space: Value,
+        stop_depth: usize,
+    ) -> Result<Value, VmError> {
+        let mut replacer_fn = None;
+        let mut prop_list = None;
+        if let Some(roh) = replacer.as_object() {
+            let kind_is_fn = matches!(
+                self.ctx.heap.get_object(roh)?.kind,
+                ObjectKind::Function(_) | ObjectKind::BoundFunction(_)
+            );
+            if kind_is_fn {
+                replacer_fn = Some(replacer);
+            } else if let Ok(len) = self.ctx.heap.array_len(roh) {
+                let mut list = Vec::new();
+                for i in 0..len {
+                    let item = self.ctx.heap.array_get(roh, i)?;
+                    if item.is_string() || item.is_number() {
+                        let k = ops::to_string_lossy(&self.ctx.heap, item);
+                        if !list.contains(&k) {
+                            list.push(k);
+                        }
+                    } else if let Some(io) = item.as_object()
+                        && matches!(
+                            self.ctx.heap.get_object(io)?.kind,
+                            ObjectKind::PrimitiveWrapper(_)
+                        )
+                    {
+                        let k = ops::to_string_lossy(&self.ctx.heap, item);
+                        if !list.contains(&k) {
+                            list.push(k);
+                        }
+                    }
+                }
+                prop_list = Some(list);
+            }
+        }
+        let sp_prim = if let Some(so) = space.as_object() {
+            if let ObjectKind::PrimitiveWrapper(inner) = self.ctx.heap.get_object(so)?.kind {
+                inner
+            } else {
+                space
+            }
+        } else {
+            space
+        };
+        let gap = if sp_prim.is_number() {
+            let n = ops::to_number(&self.ctx.heap, sp_prim);
+            let count = if n.is_nan() || n <= 0.0 {
+                0
+            } else {
+                (n as usize).min(10)
+            };
+            " ".repeat(count)
+        } else if sp_prim.is_string() {
+            let s = ops::to_string_lossy(&self.ctx.heap, sp_prim);
+            let u: Vec<u16> = s.encode_utf16().take(10).collect();
+            String::from_utf16_lossy(&u)
+        } else {
+            String::new()
+        };
+        let holder = self
+            .ctx
+            .heap
+            .alloc_ordinary(Some(self.ctx.intrinsics.object_proto), &roots!(self))?;
+        let scope = self.ctx.roots.open_scope();
+        self.ctx.roots.push(Value::from_object(holder));
+        self.ctx.heap.set_property(
+            holder,
+            negu_runtime::atom::well_known::EMPTY,
+            value,
+            &roots!(self),
+        )?;
+        let mut state = JsonStringifyState {
+            replacer_fn,
+            prop_list,
+            gap,
+            indent: String::new(),
+            stack: Vec::new(),
+        };
+        let res = self.json_serialize_val(&mut state, holder, "", value, stop_depth);
+        self.ctx.roots.close_scope(scope);
+        match res? {
+            Some(s) => Ok(Value::from_string(
+                self.ctx.heap.alloc_str(&s, &roots!(self))?,
+            )),
+            None => Ok(Value::UNDEFINED),
+        }
+    }
+
+    fn json_serialize_val(
+        &mut self,
+        state: &mut JsonStringifyState,
+        holder: ObjectHandle,
+        key: &str,
+        mut val: Value,
+        stop_depth: usize,
+    ) -> Result<Option<String>, VmError> {
+        if self.budget == 0 {
+            return Err(VmError::BudgetExceeded);
+        }
+        self.budget -= 1;
+        if let Some(oh) = val.as_object() {
+            let a_to_json = self.ctx.atoms.intern_str("toJSON");
+            let tj = self
+                .ctx
+                .heap
+                .get_property(oh, a_to_json)
+                .unwrap_or(Value::UNDEFINED);
+            if let Some(tjo) = tj.as_object()
+                && matches!(
+                    self.ctx.heap.get_object(tjo)?.kind,
+                    ObjectKind::Function(_) | ObjectKind::BoundFunction(_)
+                )
+            {
+                let key_s = self.ctx.heap.alloc_str(key, &roots!(self))?;
+                val = self.invoke_callback(tj, val, &[Value::from_string(key_s)])?;
+            }
+        }
+        if let Some(rep_fn) = state.replacer_fn {
+            let key_s = self.ctx.heap.alloc_str(key, &roots!(self))?;
+            val = self.invoke_callback(
+                rep_fn,
+                Value::from_object(holder),
+                &[Value::from_string(key_s), val],
+            )?;
+        }
+        if let Some(oh) = val.as_object()
+            && let ObjectKind::PrimitiveWrapper(inner) = self.ctx.heap.get_object(oh)?.kind
+        {
+            if inner.is_number() {
+                val = Value::from_f64(ops::to_number(&self.ctx.heap, val));
+            } else if inner.is_string() {
+                val =
+                    Value::from_string(ops::to_js_string(&mut self.ctx.heap, val, &roots!(self))?);
+            } else {
+                val = inner;
+            }
+        }
+        if val.is_null() {
+            return Ok(Some(String::from("null")));
+        }
+        if let Some(b) = val.as_bool() {
+            return Ok(Some(String::from(if b { "true" } else { "false" })));
+        }
+        if let Some(n) = val.as_number() {
+            return Ok(Some(if n.is_finite() {
+                negu_runtime::format_number_js(n)
+            } else {
+                String::from("null")
+            }));
+        }
+        if val.is_bigint() {
+            self.throw_new_error(
+                JsErrorKind::TypeError,
+                "Do not know how to serialize a BigInt",
+                stop_depth,
+            )?;
+            return Ok(Some(String::new()));
+        }
+        if let Some(sh) = val.as_string() {
+            let s = self.ctx.heap.get_string(sh)?;
+            let mut out = String::new();
+            negu_builtins::json::push_escaped_str(&mut out, &s.to_utf8_lossy());
+            return Ok(Some(out));
+        }
+        let Some(oh) = val.as_object() else {
+            return Ok(None);
+        };
+        let is_callable = matches!(
+            self.ctx.heap.get_object(oh)?.kind,
+            ObjectKind::Function(_) | ObjectKind::BoundFunction(_)
+        );
+        if is_callable {
+            return Ok(None);
+        }
+        if state.stack.contains(&oh) {
+            self.throw_new_error(
+                JsErrorKind::TypeError,
+                "Converting circular structure to JSON",
+                stop_depth,
+            )?;
+            return Ok(Some(String::new()));
+        }
+        if state.stack.len() >= 256 {
+            self.throw_new_error(
+                JsErrorKind::RangeError,
+                "JSON stringify depth exceeded",
+                stop_depth,
+            )?;
+            return Ok(Some(String::new()));
+        }
+        let is_array = self.ctx.heap.array_len(oh).is_ok();
+        let is_proxy_revoked = matches!(
+            self.ctx.heap.get_object(oh)?.kind,
+            ObjectKind::Proxy { revoked: true, .. }
+        );
+        if is_proxy_revoked {
+            self.throw_new_error(JsErrorKind::TypeError, "Proxy revocado", stop_depth)?;
+            return Ok(Some(String::new()));
+        }
+        state.stack.push(oh);
+        let stepback = state.indent.clone();
+        state.indent.push_str(&state.gap);
+        let out = if is_array {
+            let len = self.ctx.heap.array_len(oh)?;
+            let mut parts = Vec::with_capacity(len);
+            for i in 0..len {
+                let idx_s = alloc::format!("{i}");
+                let elem = self.ctx.heap.array_get(oh, i).unwrap_or(Value::UNDEFINED);
+                let serialized = self.json_serialize_val(state, oh, &idx_s, elem, stop_depth)?;
+                parts.push(serialized.unwrap_or_else(|| String::from("null")));
+            }
+            if parts.is_empty() {
+                String::from("[]")
+            } else if state.gap.is_empty() {
+                alloc::format!("[{}]", parts.join(","))
+            } else {
+                let sep = alloc::format!(",\n{}", state.indent);
+                alloc::format!("[\n{}{}\n{}]", state.indent, parts.join(&sep), stepback)
+            }
+        } else {
+            let keys: Vec<String> = if let Some(list) = &state.prop_list {
+                list.clone()
+            } else {
+                self.ctx
+                    .heap
+                    .own_enumerable_keys(oh)?
+                    .into_iter()
+                    .filter(|&a| {
+                        !self.ctx.atoms.is_symbol_atom(a) && !self.ctx.atoms.is_private_atom(a)
+                    })
+                    .filter_map(|a| self.ctx.atoms.get_utf8_lossy(a))
+                    .collect()
+            };
+            let mut parts = Vec::new();
+            for k in keys {
+                let k_atom = self.ctx.atoms.intern_str(&k);
+                let prop_v = self
+                    .ctx
+                    .heap
+                    .get_property(oh, k_atom)
+                    .unwrap_or(Value::UNDEFINED);
+                if let Some(v_str) = self.json_serialize_val(state, oh, &k, prop_v, stop_depth)? {
+                    let mut entry = String::new();
+                    negu_builtins::json::push_escaped_str(&mut entry, &k);
+                    if state.gap.is_empty() {
+                        entry.push(':');
+                    } else {
+                        entry.push_str(": ");
+                    }
+                    entry.push_str(&v_str);
+                    parts.push(entry);
+                }
+            }
+            if parts.is_empty() {
+                String::from("{}")
+            } else if state.gap.is_empty() {
+                alloc::format!("{{{}}}", parts.join(","))
+            } else {
+                let sep = alloc::format!(",\n{}", state.indent);
+                alloc::format!("{{\n{}{}\n{}}}", state.indent, parts.join(&sep), stepback)
+            }
+        };
+        state.indent = stepback;
+        state.stack.pop();
+        Ok(Some(out))
+    }
 }

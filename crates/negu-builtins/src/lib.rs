@@ -1250,6 +1250,10 @@ pub fn bootstrap_with_library<const MODERN: bool>(
     )?;
 
     // Constructores de `Error`.
+    let a_name = atoms.intern_str("name");
+    let a_message = atoms.intern_str("message");
+    let a_ctor = atoms.intern_str("constructor");
+    let empty_msg = heap.alloc_str("", &intrinsics)?;
     for (name, id, proto) in [
         ("Error", native::ERROR_CTOR, error_proto),
         ("TypeError", native::TYPE_ERROR_CTOR, type_error_proto),
@@ -1268,6 +1272,28 @@ pub fn bootstrap_with_library<const MODERN: bool>(
             1,
             FunctionTarget::Native(id),
             Vec::new(),
+            &intrinsics,
+        )?;
+        let name_str = heap.alloc_str(name, &intrinsics)?;
+        heap.set_property_attrs(
+            proto,
+            a_name,
+            Value::from_string(name_str),
+            PropertyAttrs::NON_ENUM,
+            &intrinsics,
+        )?;
+        heap.set_property_attrs(
+            proto,
+            a_message,
+            Value::from_string(empty_msg),
+            PropertyAttrs::NON_ENUM,
+            &intrinsics,
+        )?;
+        heap.set_property_attrs(
+            proto,
+            a_ctor,
+            Value::from_object(ctor),
+            PropertyAttrs::NON_ENUM,
             &intrinsics,
         )?;
         heap.set_property(ctor, a_proto, Value::from_object(proto), &intrinsics)?;

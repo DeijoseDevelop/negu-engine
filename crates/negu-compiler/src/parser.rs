@@ -147,6 +147,7 @@ impl<'a> Parser<'a> {
             TokenKind::Class => Ok("class".into()),
             TokenKind::Extends => Ok("extends".into()),
             TokenKind::Static => Ok("static".into()),
+            TokenKind::Super => Ok("super".into()),
             TokenKind::Debugger => Ok("debugger".into()),
             other => Err(CompileError::syntax(
                 tok.span,
@@ -1628,6 +1629,34 @@ impl<'a> Parser<'a> {
             TokenKind::This => {
                 self.bump()?;
                 ExprKind::This
+            }
+            TokenKind::Super => {
+                self.bump()?;
+                match self.cur.kind {
+                    TokenKind::LParen => {
+                        let args = self.parse_call_args()?;
+                        ExprKind::SuperCall { args }
+                    }
+                    TokenKind::Dot => {
+                        self.bump()?;
+                        let property = self.parse_prop_name()?;
+                        ExprKind::SuperMember { property }
+                    }
+                    TokenKind::LBracket => {
+                        self.bump()?;
+                        let index = self.parse_expr(true)?;
+                        self.expect(&TokenKind::RBracket)?;
+                        ExprKind::SuperIndex {
+                            index: Box::new(index),
+                        }
+                    }
+                    _ => {
+                        return Err(CompileError::syntax(
+                            start,
+                            "'super' requiere '(', '.' o '['",
+                        ));
+                    }
+                }
             }
             TokenKind::Number(_) => {
                 if let TokenKind::Number(n) = self.bump()?.kind {

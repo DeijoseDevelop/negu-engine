@@ -1,7 +1,7 @@
 //! Constructores base de `Error` (`ADR-0010`).
 
 use negu_gc::{Heap, TraceRoots};
-use negu_runtime::{AtomTable, JsErrorKind, ObjectHandle, Value, atom::well_known};
+use negu_runtime::{AtomTable, JsErrorKind, ObjectHandle, PropertyAttrs, Value, atom::well_known};
 
 use crate::{BuiltinError, Intrinsics};
 
@@ -17,21 +17,24 @@ pub fn create(
         JsErrorKind::TypeError => intrinsics.type_error_proto,
         JsErrorKind::RangeError => intrinsics.range_error_proto,
         JsErrorKind::SyntaxError => intrinsics.syntax_error_proto,
+        JsErrorKind::ReferenceError => intrinsics.reference_error_proto,
         _ => intrinsics.error_proto,
     };
     let msg_handle = heap.alloc_str(message, roots)?;
     let obj = heap.alloc_error(Some(proto), kind, msg_handle, roots)?;
     let name_handle = heap.alloc_str(kind.as_str(), roots)?;
-    heap.set_property(
+    heap.set_property_attrs(
         obj,
         well_known::NAME,
         Value::from_string(name_handle),
+        PropertyAttrs::NON_ENUM,
         roots,
     )?;
-    heap.set_property(
+    heap.set_property_attrs(
         obj,
         well_known::MESSAGE,
         Value::from_string(msg_handle),
+        PropertyAttrs::NON_ENUM,
         roots,
     )?;
     let _ = atoms;

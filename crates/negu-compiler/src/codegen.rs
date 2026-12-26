@@ -531,6 +531,7 @@ fn compile_inner(
         next_class_id: 1,
         private_scopes: Vec::new(),
         static_this_reg: None,
+        super_binding: "\0super_proto",
     };
 
     compiler.fns.push(FnBuilder::new(
@@ -648,6 +649,7 @@ struct Compiler {
     next_class_id: u32,
     private_scopes: Vec<(u32, BTreeMap<String, String>)>,
     static_this_reg: Option<u16>,
+    super_binding: &'static str,
 }
 
 impl Compiler {
@@ -2106,22 +2108,88 @@ impl Compiler {
         }
         self.private_scopes.push((class_id, pmap));
 
+        let has_super = c.super_class.is_some();
+        let mut super_cell_opt = None;
+        let mut super_proto_cell_opt = None;
+        if let Some(sup) = &c.super_class {
+            let proto_atom = self.atoms.intern_str("prototype")?;
+            self.fns[fn_idx].push_scope();
+            let super_cell = self.fns[fn_idx].alloc_reg()?;
+            let super_proto_cell = self.fns[fn_idx].alloc_reg()?;
+            self.emit_expr(fn_idx, sup)?;
+            self.fns[fn_idx].emit_reg_op(op::MAKE_CELL, super_cell);
+            self.fns[fn_idx].emit_reg_op(op::LOAD_CELL, super_cell);
+            self.fns[fn_idx].emit_u16_idx_op(op::GET_PROP, proto_atom);
+            self.fns[fn_idx].emit_reg_op(op::MAKE_CELL, super_proto_cell);
+            if let Some(scope) = self.fns[fn_idx].scopes.last_mut() {
+                scope
+                    .bindings
+                    .insert(String::from("\0super"), Binding::Cell(super_cell));
+                scope.bindings.insert(
+                    String::from("\0super_proto"),
+                    Binding::Cell(super_proto_cell),
+                );
+            }
+            super_cell_opt = Some(super_cell);
+            super_proto_cell_opt = Some(super_proto_cell);
+        }
+
         let instance_fields: Vec<ClassField> =
             c.fields.iter().filter(|f| !f.is_static).cloned().collect();
         let ctor_reg = self.fns[fn_idx].alloc_reg()?;
         let ctor_fn = c.methods.iter().find(|m| m.is_constructor);
+        let prev_super_binding = self.super_binding;
+        self.super_binding = "\0super_proto";
         let ctor_idx = if let Some(m) = ctor_fn {
-            self.compile_function_with_fields(
+            let idx = self.compile_function_with_fields(
                 fn_idx,
                 &m.func,
                 fn_flags::CONSTRUCTOR,
                 Some((class_id, &instance_fields)),
-            )?
+            )?;
+            if self.fns[idx].name_atom == NO_ATOM
+                && let Some(cname) = &c.name
+            {
+                self.fns[idx].name_atom = self.atoms.intern_str(cname)?;
+            }
+            idx
         } else {
+            let default_body = if has_super {
+                vec![Stmt {
+                    span: c.span,
+                    kind: StmtKind::Expr(Expr {
+                        span: c.span,
+                        kind: ExprKind::SuperCall {
+                            args: vec![CallArg {
+                                is_spread: true,
+                                expr: Expr {
+                                    span: c.span,
+                                    kind: ExprKind::Ident(String::from("__negu_super_args")),
+                                },
+                            }],
+                        },
+                    }),
+                }]
+            } else {
+                Vec::new()
+            };
+            let default_params = if has_super {
+                vec![Param {
+                    pattern: Pattern {
+                        span: c.span,
+                        kind: PatternKind::Ident(String::from("__negu_super_args")),
+                    },
+                    default: None,
+                    is_rest: true,
+                    span: c.span,
+                }]
+            } else {
+                Vec::new()
+            };
             let empty = Function {
                 name: c.name.clone(),
-                params: Vec::new(),
-                body: Vec::new(),
+                params: default_params,
+                body: default_body,
                 is_arrow: false,
                 is_expr_body: false,
                 is_generator: false,
@@ -2145,14 +2213,11 @@ impl Compiler {
         self.fns[fn_idx].emit_u16_idx_op(op::GET_PROP, proto_atom);
         self.fns[fn_idx].emit_reg_op(op::STA, proto_reg);
 
-        if let Some(sup) = &c.super_class {
-            let sup_reg = self.fns[fn_idx].alloc_reg()?;
-            self.emit_expr(fn_idx, sup)?;
-            self.fns[fn_idx].emit_reg_op(op::STA, sup_reg);
-            self.fns[fn_idx].emit_reg_op(op::LDA, sup_reg);
-            self.fns[fn_idx].emit_u16_idx_op(op::GET_PROP, proto_atom);
+        if let (Some(super_cell), Some(super_proto_cell)) = (super_cell_opt, super_proto_cell_opt) {
+            self.fns[fn_idx].emit_reg_op(op::LOAD_CELL, super_proto_cell);
             self.fns[fn_idx].emit_reg_op(op::SET_PROTO, proto_reg);
-            self.fns[fn_idx].free_to(sup_reg);
+            self.fns[fn_idx].emit_reg_op(op::LOAD_CELL, super_cell);
+            self.fns[fn_idx].emit_reg_op(op::SET_PROTO, ctor_reg);
         }
 
         // Brand estático para métodos/campos privados estáticos.
@@ -2165,6 +2230,11 @@ impl Compiler {
                 continue;
             }
             let target = if m.is_static { ctor_reg } else { proto_reg };
+            self.super_binding = if m.is_static {
+                "\0super"
+            } else {
+                "\0super_proto"
+            };
             let midx = self.compile_function(fn_idx, &m.func, fn_flags::METHOD)?;
             self.fns[fn_idx].emit_u16_idx_op(op::MAKE_CLOSURE, midx as u32);
             if m.is_private {
@@ -2225,6 +2295,7 @@ impl Compiler {
         self.fns[fn_idx].free_to(proto_reg);
 
         let prev_static_this = self.static_this_reg.replace(ctor_reg);
+        self.super_binding = "\0super";
         self.fns[fn_idx].push_scope();
         let static_this_cell = self.fns[fn_idx].alloc_reg()?;
         self.fns[fn_idx].emit_reg_op(op::LDA, ctor_reg);
@@ -2289,6 +2360,10 @@ impl Compiler {
         self.fns[fn_idx].free_to(static_this_cell);
         self.fns[fn_idx].pop_scope();
         self.static_this_reg = prev_static_this;
+        self.super_binding = prev_super_binding;
+        if has_super {
+            self.fns[fn_idx].pop_scope();
+        }
         self.private_scopes.pop();
         Ok(ctor_reg)
     }
@@ -2307,6 +2382,50 @@ impl Compiler {
                 } else {
                     self.fns[fn_idx].emit_op(op::LD_THIS);
                 }
+            }
+            ExprKind::SuperCall { args } => {
+                let recv_reg = self.fns[fn_idx].alloc_reg()?;
+                if let Some(r) = self.static_this_reg {
+                    self.fns[fn_idx].emit_reg_op(op::LDA, r);
+                } else if self.fns[fn_idx].is_arrow {
+                    self.emit_load_binding(fn_idx, "\0this")?;
+                } else {
+                    self.fns[fn_idx].emit_op(op::LD_THIS);
+                }
+                self.fns[fn_idx].emit_reg_op(op::STA, recv_reg);
+                let callee_reg = self.fns[fn_idx].alloc_reg()?;
+                self.emit_load_binding(fn_idx, "\0super")?;
+                self.fns[fn_idx].emit_reg_op(op::STA, callee_reg);
+                if args.iter().any(|a| a.is_spread) {
+                    let arr_reg = self.emit_args_array(fn_idx, args)?;
+                    self.fns[fn_idx].emit_reg_op(op::LDA, recv_reg);
+                    self.fns[fn_idx].emit_reg_reg(op::CALL_SPREAD, callee_reg, arr_reg);
+                } else {
+                    let argc = u16::try_from(args.len())
+                        .map_err(|_| CompileError::resource(expr.span, "demasiados argumentos"))?;
+                    let base = self.fns[fn_idx].alloc_contiguous(argc)?;
+                    for (i, a) in args.iter().enumerate() {
+                        self.emit_expr(fn_idx, &a.expr)?;
+                        self.fns[fn_idx].emit_reg_op(op::STA, base + i as u16);
+                    }
+                    self.fns[fn_idx].emit_reg_reg_cnt(op::CALL_METHOD, callee_reg, recv_reg, argc);
+                }
+                self.fns[fn_idx].free_to(recv_reg);
+            }
+            ExprKind::SuperMember { property } => {
+                let target_name = self.super_binding;
+                self.emit_load_binding(fn_idx, target_name)?;
+                let atom = self.atoms.intern_str(property)?;
+                self.fns[fn_idx].emit_u16_idx_op(op::GET_PROP, atom);
+            }
+            ExprKind::SuperIndex { index } => {
+                let target_name = self.super_binding;
+                let obj_reg = self.fns[fn_idx].alloc_reg()?;
+                self.emit_load_binding(fn_idx, target_name)?;
+                self.fns[fn_idx].emit_reg_op(op::STA, obj_reg);
+                self.emit_expr(fn_idx, index)?;
+                self.fns[fn_idx].emit_reg_op(op::GET_ELEM, obj_reg);
+                self.fns[fn_idx].free_to(obj_reg);
             }
             ExprKind::Number(n) => self.fns[fn_idx].emit_number(*n, &mut self.consts)?,
             ExprKind::BigInt(raw) => {
@@ -2581,6 +2700,82 @@ impl Compiler {
                     let callee_reg = self.fns[fn_idx].alloc_reg()?;
                     self.emit_expr(fn_idx, index)?;
                     self.fns[fn_idx].emit_reg_op(op::GET_ELEM, recv_reg);
+                    self.fns[fn_idx].emit_reg_op(op::STA, callee_reg);
+                    if has_spread {
+                        let arr_reg = self.emit_args_array(fn_idx, args)?;
+                        self.fns[fn_idx].emit_reg_op(op::LDA, recv_reg);
+                        self.fns[fn_idx].emit_reg_reg(op::CALL_SPREAD, callee_reg, arr_reg);
+                    } else {
+                        let argc = u16::try_from(args.len()).map_err(|_| {
+                            CompileError::resource(expr.span, "demasiados argumentos")
+                        })?;
+                        let base = self.fns[fn_idx].alloc_contiguous(argc)?;
+                        for (i, a) in args.iter().enumerate() {
+                            self.emit_expr(fn_idx, &a.expr)?;
+                            self.fns[fn_idx].emit_reg_op(op::STA, base + i as u16);
+                        }
+                        self.fns[fn_idx].emit_reg_reg_cnt(
+                            op::CALL_METHOD,
+                            callee_reg,
+                            recv_reg,
+                            argc,
+                        );
+                    }
+                    self.fns[fn_idx].free_to(recv_reg);
+                } else if let ExprKind::SuperMember { property } = &callee.kind {
+                    let recv_reg = self.fns[fn_idx].alloc_reg()?;
+                    if let Some(r) = self.static_this_reg {
+                        self.fns[fn_idx].emit_reg_op(op::LDA, r);
+                    } else if self.fns[fn_idx].is_arrow {
+                        self.emit_load_binding(fn_idx, "\0this")?;
+                    } else {
+                        self.fns[fn_idx].emit_op(op::LD_THIS);
+                    }
+                    self.fns[fn_idx].emit_reg_op(op::STA, recv_reg);
+                    let target_name = self.super_binding;
+                    let callee_reg = self.fns[fn_idx].alloc_reg()?;
+                    self.emit_load_binding(fn_idx, target_name)?;
+                    let atom = self.atoms.intern_str(property)?;
+                    self.fns[fn_idx].emit_u16_idx_op(op::GET_PROP, atom);
+                    self.fns[fn_idx].emit_reg_op(op::STA, callee_reg);
+                    if has_spread {
+                        let arr_reg = self.emit_args_array(fn_idx, args)?;
+                        self.fns[fn_idx].emit_reg_op(op::LDA, recv_reg);
+                        self.fns[fn_idx].emit_reg_reg(op::CALL_SPREAD, callee_reg, arr_reg);
+                    } else {
+                        let argc = u16::try_from(args.len()).map_err(|_| {
+                            CompileError::resource(expr.span, "demasiados argumentos")
+                        })?;
+                        let base = self.fns[fn_idx].alloc_contiguous(argc)?;
+                        for (i, a) in args.iter().enumerate() {
+                            self.emit_expr(fn_idx, &a.expr)?;
+                            self.fns[fn_idx].emit_reg_op(op::STA, base + i as u16);
+                        }
+                        self.fns[fn_idx].emit_reg_reg_cnt(
+                            op::CALL_METHOD,
+                            callee_reg,
+                            recv_reg,
+                            argc,
+                        );
+                    }
+                    self.fns[fn_idx].free_to(recv_reg);
+                } else if let ExprKind::SuperIndex { index } = &callee.kind {
+                    let recv_reg = self.fns[fn_idx].alloc_reg()?;
+                    if let Some(r) = self.static_this_reg {
+                        self.fns[fn_idx].emit_reg_op(op::LDA, r);
+                    } else if self.fns[fn_idx].is_arrow {
+                        self.emit_load_binding(fn_idx, "\0this")?;
+                    } else {
+                        self.fns[fn_idx].emit_op(op::LD_THIS);
+                    }
+                    self.fns[fn_idx].emit_reg_op(op::STA, recv_reg);
+                    let target_name = self.super_binding;
+                    let base_reg = self.fns[fn_idx].alloc_reg()?;
+                    self.emit_load_binding(fn_idx, target_name)?;
+                    self.fns[fn_idx].emit_reg_op(op::STA, base_reg);
+                    let callee_reg = self.fns[fn_idx].alloc_reg()?;
+                    self.emit_expr(fn_idx, index)?;
+                    self.fns[fn_idx].emit_reg_op(op::GET_ELEM, base_reg);
                     self.fns[fn_idx].emit_reg_op(op::STA, callee_reg);
                     if has_spread {
                         let arr_reg = self.emit_args_array(fn_idx, args)?;

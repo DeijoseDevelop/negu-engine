@@ -214,3 +214,75 @@ pub fn is_safe_integer(v: Value) -> bool {
 pub fn to_string(v: Value) -> Option<String> {
     v.as_number().map(format_number_js)
 }
+
+/// Implementación `Number.prototype.toString(radix)` acorde a ECMA-262 `#![no_std]`.
+pub fn to_string_radix(val: f64, radix: u32) -> Result<String, crate::BuiltinError> {
+    if !(2..=36).contains(&radix) {
+        return Err(crate::BuiltinError::Throw(
+            negu_runtime::JsErrorKind::RangeError,
+            "toString() radix argument must be between 2 and 36",
+        ));
+    }
+    if val.is_nan() {
+        return Ok(String::from("NaN"));
+    }
+    if val == 0.0 {
+        return Ok(String::from("0"));
+    }
+    if val.is_infinite() {
+        return Ok(String::from(if val.is_sign_negative() {
+            "-Infinity"
+        } else {
+            "Infinity"
+        }));
+    }
+    if radix == 10 {
+        return Ok(format_number_js(val));
+    }
+    const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut out = String::new();
+    let neg = val.is_sign_negative();
+    if neg {
+        out.push('-');
+    }
+    let abs = val.abs();
+    let r = radix as f64;
+    let int_part = crate::math::floor(abs);
+    let mut frac = abs - int_part;
+
+    // Parte entera: dividir repetidamente por la base con delta IEEE-754.
+    let mut int_digits = alloc::vec::Vec::new();
+    let mut n = int_part;
+    if n == 0.0 {
+        int_digits.push(b'0');
+    } else {
+        while n > 0.0 {
+            let rem = n % r;
+            let idx = (rem as usize).min(radix as usize - 1);
+            int_digits.push(DIGITS[idx]);
+            n = crate::math::floor(n / r);
+        }
+        int_digits.reverse();
+    }
+    for d in int_digits {
+        out.push(d as char);
+    }
+
+    if frac != 0.0 {
+        out.push('.');
+        // Cota de precisión: como máximo 64 dígitos fraccionarios (IEEE-754 f64 tiene 53 bits).
+        let mut delta = 0.5 * f64::EPSILON * abs.max(1.0);
+        for _ in 0..64 {
+            frac *= r;
+            delta *= r;
+            let digit = crate::math::floor(frac);
+            let idx = (digit as usize).min(radix as usize - 1);
+            out.push(DIGITS[idx] as char);
+            frac -= digit;
+            if frac <= delta || frac == 0.0 {
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
