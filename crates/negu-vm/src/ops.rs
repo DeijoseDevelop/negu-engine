@@ -22,6 +22,99 @@ pub fn to_boolean(heap: &Heap, v: Value) -> bool {
     v.to_bool_primitive().unwrap_or(false)
 }
 
+fn is_js_ws(c: char) -> bool {
+    matches!(
+        c,
+        '\t' | '\n' | '\r' | ' ' | '\u{000B}' | '\u{000C}' | '\u{00A0}' | '\u{1680}' | '\u{2000}'
+            ..='\u{200A}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202F}'
+                | '\u{205F}'
+                | '\u{3000}'
+                | '\u{FEFF}'
+    )
+}
+
+/// Convierte un string a número según ECMA-262 `StringToNumber` (`#![no_std]`).
+pub fn parse_js_string_number(raw: &str) -> f64 {
+    let trimmed = raw.trim_matches(is_js_ws);
+    if trimmed.is_empty() {
+        return 0.0;
+    }
+    match trimmed {
+        "Infinity" | "+Infinity" => return f64::INFINITY,
+        "-Infinity" => return f64::NEG_INFINITY,
+        _ => {}
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0] == b'0' {
+        let radix = match bytes[1] {
+            b'x' | b'X' => Some(16u32),
+            b'b' | b'B' => Some(2u32),
+            b'o' | b'O' => Some(8u32),
+            _ => None,
+        };
+        if let Some(r) = radix {
+            let digits = &bytes[2..];
+            if digits.is_empty() {
+                return f64::NAN;
+            }
+            let mut acc = 0.0f64;
+            let rf = r as f64;
+            for &b in digits {
+                let d = match b {
+                    b'0'..=b'9' => (b - b'0') as u32,
+                    b'a'..=b'f' => (b - b'a' + 10) as u32,
+                    b'A'..=b'F' => (b - b'A' + 10) as u32,
+                    _ => return f64::NAN,
+                };
+                if d >= r {
+                    return f64::NAN;
+                }
+                acc = acc * rf + d as f64;
+            }
+            return acc;
+        }
+    }
+    let mut i = 0usize;
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        i += 1;
+    }
+    let mut has_digits = false;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        has_digits = true;
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            has_digits = true;
+            i += 1;
+        }
+    }
+    if !has_digits {
+        return f64::NAN;
+    }
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        i += 1;
+        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+            i += 1;
+        }
+        let exp_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exp_start {
+            return f64::NAN;
+        }
+    }
+    if i != bytes.len() {
+        return f64::NAN;
+    }
+    trimmed.parse::<f64>().unwrap_or(f64::NAN)
+}
+
 pub fn to_number(heap: &Heap, v: Value) -> f64 {
     if let Some(n) = v.as_number() {
         return n;
@@ -38,16 +131,7 @@ pub fn to_number(heap: &Heap, v: Value) -> f64 {
     if let Some(sh) = v.as_string()
         && let Ok(s) = heap.get_string(sh)
     {
-        let text = s.to_utf8_lossy();
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            return 0.0;
-        }
-        return match trimmed {
-            "Infinity" | "+Infinity" => f64::INFINITY,
-            "-Infinity" => f64::NEG_INFINITY,
-            _ => trimmed.parse::<f64>().unwrap_or(f64::NAN),
-        };
+        return parse_js_string_number(&s.to_utf8_lossy());
     }
     f64::NAN
 }

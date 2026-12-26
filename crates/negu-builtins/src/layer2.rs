@@ -1032,12 +1032,71 @@ pub fn bootstrap_layer2(
     ] {
         def_native(heap, atoms, intrinsics, modern.date_proto, name, id, arity)?;
     }
+    let a_tp = atoms.intern_symbol(sym::TO_PRIMITIVE);
+    let date_tp_fn = heap.alloc_function(
+        Some(function_proto),
+        a_tp,
+        1,
+        FunctionTarget::Native(native::DATE_TO_PRIMITIVE),
+        Vec::new(),
+        intrinsics,
+    )?;
+    let _ = heap.define_property(
+        modern.date_proto,
+        a_tp,
+        Value::from_object(date_tp_fn),
+        PropertyAttrs(PropertyAttrs::CONFIGURABLE),
+        intrinsics,
+    )?;
     heap.set_property(
         global_obj,
         a_date,
         Value::from_object(date_ctor),
         intrinsics,
     )?;
+
+    // Iteradores de `Array`/`arguments` y `flatMap` (`ADR-0049`).
+    let a_values = atoms.intern_str("values");
+    let array_values_fn = heap.alloc_function(
+        Some(function_proto),
+        a_values,
+        0,
+        FunctionTarget::Native(native::ARRAY_VALUES),
+        Vec::new(),
+        intrinsics,
+    )?;
+    let _ = heap.define_property(
+        intrinsics.array_proto,
+        a_values,
+        Value::from_object(array_values_fn),
+        PropertyAttrs::NON_ENUM,
+        intrinsics,
+    )?;
+    let _ = heap.define_property(
+        intrinsics.array_proto,
+        a_iter,
+        Value::from_object(array_values_fn),
+        PropertyAttrs::NON_ENUM,
+        intrinsics,
+    )?;
+    if let Ok(m) = intrinsics.modern_mut() {
+        m.array_values_fn = array_values_fn;
+    }
+    for (name, id, arity) in [
+        ("keys", native::ARRAY_KEYS, 0),
+        ("entries", native::ARRAY_ENTRIES, 0),
+        ("flatMap", native::ARRAY_FLAT_MAP, 1),
+    ] {
+        def_native(
+            heap,
+            atoms,
+            intrinsics,
+            intrinsics.array_proto,
+            name,
+            id,
+            arity,
+        )?;
+    }
 
     // Silencia warning de import si `SymbolId` no se menciona directamente.
     let _: SymbolId = sym::ITERATOR;

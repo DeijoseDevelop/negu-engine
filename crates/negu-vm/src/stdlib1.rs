@@ -29,6 +29,13 @@ macro_rules! roots {
     };
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PrimitiveHint {
+    Default,
+    Number,
+    String,
+}
+
 impl<const NANO: bool> Runner<'_, NANO> {
     pub(crate) fn call_native_ext(
         &mut self,
@@ -45,8 +52,8 @@ impl<const NANO: bool> Runner<'_, NANO> {
             // --- Constructores Capa 1 ---
             native::OBJECT_CTOR => self.ctor_object(arg0),
             native::ARRAY_CTOR => self.ctor_array(args),
-            native::STRING_CTOR => self.ctor_string(args, is_construct),
-            native::NUMBER_CTOR => self.ctor_number(arg0, is_construct),
+            native::STRING_CTOR => self.ctor_string(args, is_construct, stop_depth),
+            native::NUMBER_CTOR => self.ctor_number(args, is_construct, stop_depth),
             native::BOOLEAN_CTOR => self.ctor_boolean(arg0, is_construct),
             native::BOOLEAN_TO_STRING => self.prim_bool_to_string(this_val),
             native::BOOLEAN_VALUE_OF => self.prim_value_of(this_val, true),
@@ -354,44 +361,104 @@ impl<const NANO: bool> Runner<'_, NANO> {
     pub(crate) fn coerce_primitive(
         &mut self,
         val: Value,
-        hint_string: bool,
+        hint: PrimitiveHint,
+        stop_depth: usize,
     ) -> Result<Value, VmError> {
         let Some(oh) = val.as_object() else {
             return Ok(val);
         };
-        if let Ok(ObjectKind::PrimitiveWrapper(prim)) =
-            self.ctx.heap.get_object(oh).map(|o| &o.kind)
-        {
-            return Ok(*prim);
+        let saved = (self.frames.len(), self.frames.last().map(|f| f.pc));
+        if !NANO {
+            let a_tp = self
+                .ctx
+                .atoms
+                .intern_symbol(negu_builtins::layer2::sym::TO_PRIMITIVE);
+            let exotic = self.read_prop_value(val, a_tp, stop_depth)?;
+            if (self.frames.len(), self.frames.last().map(|f| f.pc)) != saved {
+                return Ok(Value::UNDEFINED);
+            }
+            if !exotic.is_undefined() && !exotic.is_null() {
+                let callable = exotic.as_object().is_some_and(|fh| {
+                    self.is_proxy(fh)
+                        || matches!(
+                            self.ctx.heap.get_object(fh).map(|o| &o.kind),
+                            Ok(ObjectKind::Function(_) | ObjectKind::BoundFunction(_))
+                        )
+                });
+                if !callable {
+                    self.throw_new_error(
+                        JsErrorKind::TypeError,
+                        "Symbol.toPrimitive is not a function",
+                        stop_depth,
+                    )?;
+                    return Ok(Value::UNDEFINED);
+                }
+                let hint_str = match hint {
+                    PrimitiveHint::Default => "default",
+                    PrimitiveHint::Number => "number",
+                    PrimitiveHint::String => "string",
+                };
+                let hs = self.ctx.heap.alloc_str(hint_str, &roots!(self))?;
+                let r = self.invoke_callback(exotic, val, &[Value::from_string(hs)]);
+                let out = self.handle_callback_err(r, stop_depth)?;
+                if (self.frames.len(), self.frames.last().map(|f| f.pc)) != saved {
+                    return Ok(Value::UNDEFINED);
+                }
+                if !out.is_object() {
+                    return Ok(out);
+                }
+                self.throw_new_error(
+                    JsErrorKind::TypeError,
+                    "Cannot convert object to primitive value",
+                    stop_depth,
+                )?;
+                return Ok(Value::UNDEFINED);
+            }
         }
-        let methods = if hint_string {
+        let methods = if hint == PrimitiveHint::String {
             ["toString", "valueOf"]
         } else {
             ["valueOf", "toString"]
         };
         for m in methods {
             let atom = self.ctx.atoms.intern_str(m);
-            let func = self.ctx.heap.get_property(oh, atom)?;
+            let func = self.read_prop_value(Value::from_object(oh), atom, stop_depth)?;
+            if (self.frames.len(), self.frames.last().map(|f| f.pc)) != saved {
+                return Ok(Value::UNDEFINED);
+            }
             if let Some(fh) = func.as_object()
-                && matches!(
-                    self.ctx.heap.get_object(fh)?.kind,
-                    ObjectKind::Function(_) | ObjectKind::BoundFunction(_)
-                )
+                && (self.is_proxy(fh)
+                    || matches!(
+                        self.ctx.heap.get_object(fh)?.kind,
+                        ObjectKind::Function(_) | ObjectKind::BoundFunction(_)
+                    ))
             {
-                let out = self.invoke_callback(func, val, &[])?;
+                let r = self.invoke_callback(func, val, &[]);
+                let out = self.handle_callback_err(r, stop_depth)?;
+                if (self.frames.len(), self.frames.last().map(|f| f.pc)) != saved {
+                    return Ok(Value::UNDEFINED);
+                }
                 if !out.is_object() {
                     return Ok(out);
                 }
             }
         }
-        Ok(Value::from_string(self.ctx.heap.alloc_str(
-            &ops::to_string_lossy(&self.ctx.heap, val),
-            &roots!(self),
-        )?))
+        if NANO
+            && let Ok(ObjectKind::PrimitiveWrapper(prim)) =
+                self.ctx.heap.get_object(oh).map(|o| &o.kind)
+        {
+            return Ok(*prim);
+        }
+        self.throw_new_error(
+            JsErrorKind::TypeError,
+            "Cannot convert object to primitive value",
+            stop_depth,
+        )?;
+        Ok(Value::UNDEFINED)
     }
 
-    fn coerce_number(&mut self, val: Value, _stop_depth: usize) -> Result<f64, VmError> {
-        let p = self.coerce_primitive(val, false)?;
+    fn coerce_number(&mut self, val: Value, stop_depth: usize) -> Result<f64, VmError> {
+        let p = self.coerce_primitive(val, PrimitiveHint::Number, stop_depth)?;
         Ok(ops::to_number(&self.ctx.heap, p))
     }
 
@@ -448,7 +515,13 @@ impl<const NANO: bool> Runner<'_, NANO> {
         Ok(Value::from_object(arr))
     }
 
-    fn ctor_string(&mut self, args: &[Value], is_construct: bool) -> Result<Value, VmError> {
+    fn ctor_string(
+        &mut self,
+        args: &[Value],
+        is_construct: bool,
+        stop_depth: usize,
+    ) -> Result<Value, VmError> {
+        let saved = (self.frames.len(), self.frames.last().map(|f| f.pc));
         let s_val = if args.is_empty() {
             Value::from_string(self.ctx.heap.alloc_str("", &roots!(self))?)
         } else {
@@ -456,7 +529,10 @@ impl<const NANO: bool> Runner<'_, NANO> {
             if !is_construct && arg0.is_undefined() {
                 Value::from_string(self.ctx.heap.alloc_str("undefined", &roots!(self))?)
             } else {
-                let p = self.coerce_primitive(arg0, true)?;
+                let p = self.coerce_primitive(arg0, PrimitiveHint::String, stop_depth)?;
+                if (self.frames.len(), self.frames.last().map(|f| f.pc)) != saved {
+                    return Ok(Value::UNDEFINED);
+                }
                 Value::from_string(ops::to_js_string(&mut self.ctx.heap, p, &roots!(self))?)
             }
         };
@@ -471,12 +547,39 @@ impl<const NANO: bool> Runner<'_, NANO> {
         }
     }
 
-    fn ctor_number(&mut self, arg0: Value, is_construct: bool) -> Result<Value, VmError> {
-        let n = if arg0.is_undefined() {
+    fn ctor_number(
+        &mut self,
+        args: &[Value],
+        is_construct: bool,
+        stop_depth: usize,
+    ) -> Result<Value, VmError> {
+        let saved = (self.frames.len(), self.frames.last().map(|f| f.pc));
+        let n = if args.is_empty() {
             0.0
         } else {
-            let p = self.coerce_primitive(arg0, false)?;
-            ops::to_number(&self.ctx.heap, p)
+            let arg0 = args[0];
+            let p = self.coerce_primitive(arg0, PrimitiveHint::Number, stop_depth)?;
+            if (self.frames.len(), self.frames.last().map(|f| f.pc)) != saved {
+                return Ok(Value::UNDEFINED);
+            }
+            if p.is_symbol() {
+                self.throw_new_error(
+                    JsErrorKind::TypeError,
+                    "Cannot convert a Symbol value to a number",
+                    stop_depth,
+                )?;
+                return Ok(Value::UNDEFINED);
+            }
+            if let Some(bh) = p.as_bigint() {
+                self.ctx
+                    .heap
+                    .get_bigint(bh)?
+                    .to_string_radix(10)
+                    .parse::<f64>()
+                    .unwrap_or(f64::NAN)
+            } else {
+                ops::to_number(&self.ctx.heap, p)
+            }
         };
         let v = Value::from_f64(n);
         if is_construct {

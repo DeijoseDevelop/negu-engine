@@ -391,6 +391,13 @@ pub mod native {
     pub const DATE_TO_TIME_STRING: NativeFnId = NativeFnId(466);
     pub const DATE_TO_JSON: NativeFnId = NativeFnId(467);
     pub const DATE_VALUE_OF: NativeFnId = NativeFnId(468);
+    pub const DATE_TO_PRIMITIVE: NativeFnId = NativeFnId(469);
+
+    pub const ARRAY_VALUES: NativeFnId = NativeFnId(470);
+    pub const ARRAY_KEYS: NativeFnId = NativeFnId(471);
+    pub const ARRAY_ENTRIES: NativeFnId = NativeFnId(472);
+    pub const ARRAY_ITER_NEXT: NativeFnId = NativeFnId(473);
+    pub const ARRAY_FLAT_MAP: NativeFnId = NativeFnId(474);
 }
 
 /// Handles raíz de todos los prototipos, constructores y el objeto global base
@@ -418,6 +425,10 @@ impl Intrinsics {
     pub fn modern(&self) -> Result<&ModernIntrinsics, GcError> {
         self.modern.as_ref().ok_or(GcError::InvalidHandle)
     }
+
+    pub(crate) fn modern_mut(&mut self) -> Result<&mut ModernIntrinsics, GcError> {
+        self.modern.as_mut().ok_or(GcError::InvalidHandle)
+    }
 }
 
 /// Prototipos creados y trazados juntos sólo cuando se instala la capa 2.
@@ -441,6 +452,7 @@ pub struct ModernIntrinsics {
     pub promise_proto: ObjectHandle,
     pub generator_proto: ObjectHandle,
     pub date_proto: ObjectHandle,
+    pub array_values_fn: ObjectHandle,
     #[cfg(feature = "intl")]
     pub intl_locale_proto: ObjectHandle,
     #[cfg(feature = "intl")]
@@ -494,6 +506,7 @@ impl TraceRoots for ModernIntrinsics {
         tracer.mark_object(self.promise_proto);
         tracer.mark_object(self.generator_proto);
         tracer.mark_object(self.date_proto);
+        tracer.mark_object(self.array_values_fn);
         #[cfg(feature = "intl")]
         {
             tracer.mark_object(self.intl_locale_proto);
@@ -654,6 +667,7 @@ pub fn bootstrap_with_library<const MODERN: bool>(
             promise_proto,
             generator_proto,
             date_proto,
+            array_values_fn: object_proto,
             #[cfg(feature = "intl")]
             intl_locale_proto,
             #[cfg(feature = "intl")]

@@ -339,11 +339,24 @@ pub fn cmp(
         closure,
         this_val,
         budget,
-        |r| r.slow_cmp(opcode, lhs, rhs),
+        |r| r.slow_cmp(opcode, lhs, rhs, 0),
     )
 }
 
-pub fn eq(ctx: &VmContext, lhs: Value, rhs: Value, strict: bool, negate: bool) -> AotCallOutcome {
+pub fn eq(
+    ctx: &mut VmContext,
+    lhs: Value,
+    rhs: Value,
+    strict: bool,
+    negate: bool,
+) -> AotCallOutcome {
+    if !strict && lhs.is_object() != rhs.is_object() {
+        let mut budget = ctx.last_budget_left.max(1);
+        return with_runner_val(ctx, 0, 0, 0, None, Value::UNDEFINED, &mut budget, |r| {
+            let b = r.abstract_eq_eval(lhs, rhs, 0)?;
+            Ok(Value::from_bool(if negate { !b } else { b }))
+        });
+    }
     let res = if strict {
         ops::strict_eq(&ctx.heap, lhs, rhs)
     } else {
@@ -369,6 +382,27 @@ pub fn unary(
 ) -> AotCallOutcome {
     match opcode {
         op::NEG => {
+            if val.is_object() {
+                return with_runner_val(
+                    ctx,
+                    mod_id,
+                    fn_idx,
+                    site_pc,
+                    closure,
+                    this_val,
+                    budget,
+                    |r| {
+                        let p =
+                            r.coerce_primitive(val, crate::stdlib1::PrimitiveHint::Number, 0)?;
+                        if let Some(bh) = p.as_bigint() {
+                            let neg = r.ctx.heap.get_bigint(bh)?.neg();
+                            let roots = ctx_roots!(r.ctx);
+                            return Ok(Value::from_bigint(r.ctx.heap.alloc_bigint(neg, &roots)?));
+                        }
+                        Ok(Value::from_f64(-ops::to_number(&r.ctx.heap, p)))
+                    },
+                );
+            }
             if let Some(bh) = val.as_bigint() {
                 let neg = match ctx.heap.get_bigint(bh) {
                     Ok(b) => b.neg(),
@@ -386,6 +420,38 @@ pub fn unary(
             }
         }
         op::POS => {
+            if val.is_object() {
+                return with_runner_val(
+                    ctx,
+                    mod_id,
+                    fn_idx,
+                    site_pc,
+                    closure,
+                    this_val,
+                    budget,
+                    |r| {
+                        let p =
+                            r.coerce_primitive(val, crate::stdlib1::PrimitiveHint::Number, 0)?;
+                        if p.is_bigint() {
+                            r.throw_new_error(
+                                JsErrorKind::TypeError,
+                                "no se puede aplicar + unario a BigInt",
+                                0,
+                            )?;
+                            return Ok(Value::UNDEFINED);
+                        }
+                        if p.is_symbol() {
+                            r.throw_new_error(
+                                JsErrorKind::TypeError,
+                                "Cannot convert a Symbol value to a number",
+                                0,
+                            )?;
+                            return Ok(Value::UNDEFINED);
+                        }
+                        Ok(Value::from_f64(ops::to_number(&r.ctx.heap, p)))
+                    },
+                );
+            }
             if val.is_bigint() {
                 return with_runner_val(
                     ctx,
@@ -408,6 +474,28 @@ pub fn unary(
             AotCallOutcome::Ok(Value::from_f64(ops::to_number(&ctx.heap, val)))
         }
         op::BIT_NOT => {
+            if val.is_object() {
+                return with_runner_val(
+                    ctx,
+                    mod_id,
+                    fn_idx,
+                    site_pc,
+                    closure,
+                    this_val,
+                    budget,
+                    |r| {
+                        let p =
+                            r.coerce_primitive(val, crate::stdlib1::PrimitiveHint::Number, 0)?;
+                        if let Some(bh) = p.as_bigint() {
+                            let inv = r.ctx.heap.get_bigint(bh)?.bit_not();
+                            let roots = ctx_roots!(r.ctx);
+                            return Ok(Value::from_bigint(r.ctx.heap.alloc_bigint(inv, &roots)?));
+                        }
+                        let n = negu_runtime::to_int32_bits(ops::to_number(&r.ctx.heap, p));
+                        Ok(Value::from_int32(!n))
+                    },
+                );
+            }
             if let Some(bh) = val.as_bigint() {
                 let inv = match ctx.heap.get_bigint(bh) {
                     Ok(b) => b.bit_not(),

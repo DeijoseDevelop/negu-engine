@@ -553,3 +553,119 @@ fn date_nostd_clock_injection_and_object_kind_size() {
     );
     assert!(core::mem::size_of::<negu_gc::ObjectKind>() <= 16);
 }
+
+#[test]
+fn top_primitive_value_of_and_number_parsing_match_ecmascript() {
+    let src = r#"
+        const dDiff = new Date(1000) - new Date(0);
+        const dAdd = typeof (new Date(0) + "");
+        const custom = { valueOf() { return 10; }, toString() { return "99"; } };
+        const strOnly = { toString() { return "7"; } };
+        const exotic = {
+            [Symbol.toPrimitive](hint) {
+                if (hint === "number") return 21;
+                if (hint === "string") return "S";
+                return 5;
+            }
+        };
+        const primNum = new Number(3);
+        primNum.valueOf = () => 40;
+        let badErr = "";
+        try { ({ valueOf() { return {}; }, toString() { return {}; } }) + 1; } catch (e) { badErr = e.name; }
+        let symErr = "";
+        try { Number(Symbol("x")); } catch (e) { symErr = e.name; }
+        [
+            dDiff,
+            dAdd,
+            custom - 3,
+            custom * 2,
+            custom / 2,
+            custom < 20,
+            custom == 10,
+            +custom,
+            ~custom,
+            Number(custom),
+            strOnly - 2,
+            exotic + 1,
+            exotic * 2,
+            String(exotic),
+            primNum + 2,
+            badErr,
+            symErr,
+            Number("0x1F"),
+            Number("0b101"),
+            Number("0o77"),
+            +" 0x10 ",
+            Number(""),
+            Number("   "),
+            isNaN(Number("0x")),
+            isNaN(Number("inf")),
+            isNaN(Number("1_0")),
+            Number("Infinity"),
+            Number("-Infinity"),
+        ].join("|");
+    "#;
+    assert_eq!(
+        eval_str(src),
+        "1000|string|7|20|5|true|true|10|-11|10|5|6|42|S|42|TypeError|TypeError|31|5|63|16|0|0|true|true|true|Infinity|-Infinity"
+    );
+}
+
+#[test]
+fn arguments_iterables_json_getters_reviver_and_class_field_arrows() {
+    let src = r#"
+        function sumArgs() {
+            let s = 0;
+            for (const x of arguments) s += x;
+            return s + ":" + [...arguments].join(",");
+        }
+        const vals = [...[10, 20].values()].join(",");
+        const keys = [...[10, 20].keys()].join(",");
+        const ents = [...[10, 20].entries()].map(p => p[0] + "=" + p[1]).join(",");
+        const fm = [1, 2, 3].flatMap(x => [x, x * 10]).join(",");
+        const setSpread = [...new Set([4, 5, 4])].join(",");
+
+        const getterObj = { get a() { return 42; }, b: 7 };
+        const jsonOut = JSON.stringify(getterObj);
+        let getterErr = "";
+        try { JSON.stringify({ get boom() { throw new RangeError("boom"); } }); } catch (e) { getterErr = e.name; }
+        const proxyJson = JSON.stringify(new Proxy({ x: 1 }, { get(t, k) { return k === "x" ? 9 : t[k]; } }));
+        const revived = JSON.parse('{"a":1,"b":2,"drop":3}', (k, v) => k === "drop" ? undefined : (typeof v === "number" ? v * 2 : v));
+
+        class NoCtor {
+            x = 42;
+            h = () => this.x;
+        }
+        class WithCtor {
+            y = 10;
+            g = () => this.y;
+            constructor(v) { this.y = v; }
+        }
+        class Base {
+            constructor(v) { this.b = v; }
+        }
+        class Sub extends Base {
+            s = () => this.b * 2;
+        }
+
+        [
+            sumArgs(1, 2, 3),
+            vals,
+            keys,
+            ents,
+            fm,
+            setSpread,
+            jsonOut,
+            getterErr,
+            proxyJson,
+            revived.a + ":" + revived.b + ":" + ("drop" in revived),
+            new NoCtor().h(),
+            new WithCtor(9).g(),
+            new Sub(7).s(),
+        ].join("|");
+    "#;
+    assert_eq!(
+        eval_str(src),
+        "6:1,2,3|10,20|0,1|0=10,1=20|1,10,2,20,3,30|4,5|{\"a\":42,\"b\":7}|RangeError|{\"x\":9}|2:4:false|42|9|14"
+    );
+}

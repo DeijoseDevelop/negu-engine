@@ -1849,6 +1849,16 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 .map_err(map_builtin_err)?;
                 self.budget = budget;
                 self.check_interrupt()?;
+                if !NANO && let Some(roh) = arg1.as_object() {
+                    let is_fn = self.is_proxy(roh)
+                        || matches!(
+                            self.ctx.heap.get_object(roh)?.kind,
+                            ObjectKind::Function(_) | ObjectKind::BoundFunction(_)
+                        );
+                    if is_fn {
+                        return self.json_parse_revive(res, arg1, _stop_depth);
+                    }
+                }
                 Ok(res)
             }
             native::JSON_STRINGIFY => {
@@ -2599,23 +2609,43 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                         .ctx
                         .heap
                         .alloc_ordinary(Some(self.ctx.intrinsics.object_proto), &vm_roots!(self))?;
-                    for (i, &arg) in args_copy.iter().enumerate() {
-                        let atom = self.ctx.atoms.intern_str(&alloc::format!("{i}"));
+                    let scope = self.ctx.roots.open_scope();
+                    self.ctx.roots.push(Value::from_object(obj));
+                    let res = (|| -> Result<(), VmError> {
+                        for (i, &arg) in args_copy.iter().enumerate() {
+                            let atom = self.ctx.atoms.intern_str(&alloc::format!("{i}"));
+                            self.ctx.heap.set_property_attrs(
+                                obj,
+                                atom,
+                                arg,
+                                negu_runtime::PropertyAttrs::DATA_DEFAULT,
+                                &vm_roots!(self),
+                            )?;
+                        }
                         self.ctx.heap.set_property_attrs(
                             obj,
-                            atom,
-                            arg,
-                            negu_runtime::PropertyAttrs::DATA_DEFAULT,
+                            well_known::LENGTH,
+                            Value::from_int32(args_copy.len() as i32),
+                            negu_runtime::PropertyAttrs::NON_ENUM,
                             &vm_roots!(self),
                         )?;
-                    }
-                    self.ctx.heap.set_property_attrs(
-                        obj,
-                        well_known::LENGTH,
-                        Value::from_int32(args_copy.len() as i32),
-                        negu_runtime::PropertyAttrs::NON_ENUM,
-                        &vm_roots!(self),
-                    )?;
+                        if !NANO && let Ok(m) = self.ctx.intrinsics.modern() {
+                            let a_iter = self
+                                .ctx
+                                .atoms
+                                .intern_symbol(negu_builtins::layer2::sym::ITERATOR);
+                            self.ctx.heap.set_property_attrs(
+                                obj,
+                                a_iter,
+                                Value::from_object(m.array_values_fn),
+                                negu_runtime::PropertyAttrs::NON_ENUM,
+                                &vm_roots!(self),
+                            )?;
+                        }
+                        Ok(())
+                    })();
+                    self.ctx.roots.close_scope(scope);
+                    res?;
                     self.acc = Value::from_object(obj);
                 }
                 op::LDI8 => {
@@ -2846,6 +2876,24 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                         && a != i32::MIN
                     {
                         self.acc = Value::from_int32(-a);
+                    } else if self.acc.is_object() {
+                        self.frames[top].pc = pc;
+                        let saved = (self.frames.len(), self.frames.last().map(|f| f.pc));
+                        let p = self.coerce_primitive(
+                            self.acc,
+                            stdlib1::PrimitiveHint::Number,
+                            stop_depth,
+                        )?;
+                        if (self.frames.len(), self.frames.last().map(|f| f.pc)) != saved {
+                            reload_frame = true;
+                        } else if !NANO && let Some(bh) = p.as_bigint() {
+                            let neg = self.ctx.heap.get_bigint(bh)?.neg();
+                            self.acc = Value::from_bigint(
+                                self.ctx.heap.alloc_bigint(neg, &vm_roots!(self))?,
+                            );
+                        } else {
+                            self.acc = Value::from_f64(-ops::to_number(&self.ctx.heap, p));
+                        }
                     } else if !NANO && let Some(bh) = self.acc.as_bigint() {
                         let neg = self.ctx.heap.get_bigint(bh)?.neg();
                         self.acc =
@@ -2928,7 +2976,11 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     if tier1_on && let (Some(a), Some(b)) = (lhs.as_int32(), self.acc.as_int32()) {
                         self.acc = Value::from_bool(a < b);
                     } else {
-                        self.slow_cmp(op::LT, lhs, self.acc)?;
+                        self.frames[top].pc = pc;
+                        self.slow_cmp(op::LT, lhs, self.acc, stop_depth)?;
+                        if self.frames.len() - 1 != top || self.frames[top].pc != pc {
+                            reload_frame = true;
+                        }
                     }
                 }
                 op::LE => {
@@ -2937,7 +2989,11 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     if tier1_on && let (Some(a), Some(b)) = (lhs.as_int32(), self.acc.as_int32()) {
                         self.acc = Value::from_bool(a <= b);
                     } else {
-                        self.slow_cmp(op::LE, lhs, self.acc)?;
+                        self.frames[top].pc = pc;
+                        self.slow_cmp(op::LE, lhs, self.acc, stop_depth)?;
+                        if self.frames.len() - 1 != top || self.frames[top].pc != pc {
+                            reload_frame = true;
+                        }
                     }
                 }
                 op::GT => {
@@ -2946,7 +3002,11 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     if tier1_on && let (Some(a), Some(b)) = (lhs.as_int32(), self.acc.as_int32()) {
                         self.acc = Value::from_bool(a > b);
                     } else {
-                        self.slow_cmp(op::GT, lhs, self.acc)?;
+                        self.frames[top].pc = pc;
+                        self.slow_cmp(op::GT, lhs, self.acc, stop_depth)?;
+                        if self.frames.len() - 1 != top || self.frames[top].pc != pc {
+                            reload_frame = true;
+                        }
                     }
                 }
                 op::GE => {
@@ -2955,18 +3015,46 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     if tier1_on && let (Some(a), Some(b)) = (lhs.as_int32(), self.acc.as_int32()) {
                         self.acc = Value::from_bool(a >= b);
                     } else {
-                        self.slow_cmp(op::GE, lhs, self.acc)?;
+                        self.frames[top].pc = pc;
+                        self.slow_cmp(op::GE, lhs, self.acc, stop_depth)?;
+                        if self.frames.len() - 1 != top || self.frames[top].pc != pc {
+                            reload_frame = true;
+                        }
                     }
                 }
                 op::EQ => {
                     let r = read_reg(self.ctx, &mut pc)?;
-                    let eq = ops::abstract_eq(&self.ctx.heap, self.regs[r], self.acc)?;
-                    self.acc = Value::from_bool(eq);
+                    let lhs = self.regs[r];
+                    if lhs.is_object() != self.acc.is_object() {
+                        self.frames[top].pc = pc;
+                        let saved = (self.frames.len(), self.frames.last().map(|f| f.pc));
+                        let eq = self.abstract_eq_eval(lhs, self.acc, stop_depth)?;
+                        if (self.frames.len(), self.frames.last().map(|f| f.pc)) != saved {
+                            reload_frame = true;
+                        } else {
+                            self.acc = Value::from_bool(eq);
+                        }
+                    } else {
+                        let eq = ops::abstract_eq(&self.ctx.heap, lhs, self.acc)?;
+                        self.acc = Value::from_bool(eq);
+                    }
                 }
                 op::NE => {
                     let r = read_reg(self.ctx, &mut pc)?;
-                    let eq = ops::abstract_eq(&self.ctx.heap, self.regs[r], self.acc)?;
-                    self.acc = Value::from_bool(!eq);
+                    let lhs = self.regs[r];
+                    if lhs.is_object() != self.acc.is_object() {
+                        self.frames[top].pc = pc;
+                        let saved = (self.frames.len(), self.frames.last().map(|f| f.pc));
+                        let eq = self.abstract_eq_eval(lhs, self.acc, stop_depth)?;
+                        if (self.frames.len(), self.frames.last().map(|f| f.pc)) != saved {
+                            reload_frame = true;
+                        } else {
+                            self.acc = Value::from_bool(!eq);
+                        }
+                    } else {
+                        let eq = ops::abstract_eq(&self.ctx.heap, lhs, self.acc)?;
+                        self.acc = Value::from_bool(!eq);
+                    }
                 }
                 op::STRICT_EQ => {
                     let r = read_reg(self.ctx, &mut pc)?;
@@ -3230,6 +3318,56 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
         }
     }
 
+    fn abstract_eq_eval(
+        &mut self,
+        mut lhs: Value,
+        mut rhs: Value,
+        stop_depth: usize,
+    ) -> Result<bool, VmError> {
+        let saved = (self.frames.len(), self.frames.last().map(|f| f.pc));
+        for _ in 0..4 {
+            if lhs.is_null() || lhs.is_undefined() || rhs.is_null() || rhs.is_undefined() {
+                break;
+            }
+            if lhs.is_bool() {
+                lhs = Value::from_f64(if lhs.as_bool() == Some(true) {
+                    1.0
+                } else {
+                    0.0
+                });
+                continue;
+            }
+            if rhs.is_bool() {
+                rhs = Value::from_f64(if rhs.as_bool() == Some(true) {
+                    1.0
+                } else {
+                    0.0
+                });
+                continue;
+            }
+            if lhs.is_object() && !rhs.is_object() {
+                self.temp = rhs;
+                lhs = self.coerce_primitive(lhs, stdlib1::PrimitiveHint::Default, stop_depth)?;
+                self.temp = Value::UNDEFINED;
+                if (self.frames.len(), self.frames.last().map(|f| f.pc)) != saved {
+                    return Ok(false);
+                }
+                continue;
+            }
+            if rhs.is_object() && !lhs.is_object() {
+                self.temp = lhs;
+                rhs = self.coerce_primitive(rhs, stdlib1::PrimitiveHint::Default, stop_depth)?;
+                self.temp = Value::UNDEFINED;
+                if (self.frames.len(), self.frames.last().map(|f| f.pc)) != saved {
+                    return Ok(false);
+                }
+                continue;
+            }
+            break;
+        }
+        ops::abstract_eq(&self.ctx.heap, lhs, rhs)
+    }
+
     #[inline(never)]
     fn slow_add(
         &mut self,
@@ -3237,13 +3375,22 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
         mut rhs: Value,
         stop_depth: usize,
     ) -> Result<(), VmError> {
+        let saved = (self.frames.len(), self.frames.last().map(|f| f.pc));
         if lhs.is_object() {
-            lhs = self.coerce_primitive(lhs, false)?;
+            self.temp = rhs;
+            lhs = self.coerce_primitive(lhs, stdlib1::PrimitiveHint::Default, stop_depth)?;
+            self.temp = Value::UNDEFINED;
+            if (self.frames.len(), self.frames.last().map(|f| f.pc)) != saved {
+                return Ok(());
+            }
         }
         if rhs.is_object() {
             self.temp = lhs;
-            rhs = self.coerce_primitive(rhs, false)?;
+            rhs = self.coerce_primitive(rhs, stdlib1::PrimitiveHint::Default, stop_depth)?;
             self.temp = Value::UNDEFINED;
+            if (self.frames.len(), self.frames.last().map(|f| f.pc)) != saved {
+                return Ok(());
+            }
         }
         if lhs.is_string() || rhs.is_string() {
             let sa = ops::to_js_string(&mut self.ctx.heap, lhs, &vm_roots!(self))?;
@@ -3273,10 +3420,27 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
     fn slow_num_binop(
         &mut self,
         opcode: u8,
-        lhs: Value,
-        rhs: Value,
+        mut lhs: Value,
+        mut rhs: Value,
         stop_depth: usize,
     ) -> Result<(), VmError> {
+        let saved = (self.frames.len(), self.frames.last().map(|f| f.pc));
+        if lhs.is_object() {
+            self.temp = rhs;
+            lhs = self.coerce_primitive(lhs, stdlib1::PrimitiveHint::Number, stop_depth)?;
+            self.temp = Value::UNDEFINED;
+            if (self.frames.len(), self.frames.last().map(|f| f.pc)) != saved {
+                return Ok(());
+            }
+        }
+        if rhs.is_object() {
+            self.temp = lhs;
+            rhs = self.coerce_primitive(rhs, stdlib1::PrimitiveHint::Number, stop_depth)?;
+            self.temp = Value::UNDEFINED;
+            if (self.frames.len(), self.frames.last().map(|f| f.pc)) != saved {
+                return Ok(());
+            }
+        }
         if lhs.is_bigint() || rhs.is_bigint() {
             if NANO {
                 return Err(VmError::TypeError);
@@ -3318,7 +3482,30 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
     }
 
     #[inline(never)]
-    fn slow_cmp(&mut self, opcode: u8, lhs: Value, rhs: Value) -> Result<(), VmError> {
+    fn slow_cmp(
+        &mut self,
+        opcode: u8,
+        mut lhs: Value,
+        mut rhs: Value,
+        stop_depth: usize,
+    ) -> Result<(), VmError> {
+        let saved = (self.frames.len(), self.frames.last().map(|f| f.pc));
+        if lhs.is_object() {
+            self.temp = rhs;
+            lhs = self.coerce_primitive(lhs, stdlib1::PrimitiveHint::Number, stop_depth)?;
+            self.temp = Value::UNDEFINED;
+            if (self.frames.len(), self.frames.last().map(|f| f.pc)) != saved {
+                return Ok(());
+            }
+        }
+        if rhs.is_object() {
+            self.temp = lhs;
+            rhs = self.coerce_primitive(rhs, stdlib1::PrimitiveHint::Number, stop_depth)?;
+            self.temp = Value::UNDEFINED;
+            if (self.frames.len(), self.frames.last().map(|f| f.pc)) != saved {
+                return Ok(());
+            }
+        }
         let ord = if !NANO && let Some(o) = self.bigint_cmp(lhs, rhs)? {
             Some(o)
         } else if lhs.is_bigint() || rhs.is_bigint() {
@@ -3455,10 +3642,27 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
     fn slow_bitop(
         &mut self,
         opcode: u8,
-        lhs: Value,
-        rhs: Value,
+        mut lhs: Value,
+        mut rhs: Value,
         stop_depth: usize,
     ) -> Result<(), VmError> {
+        let saved = (self.frames.len(), self.frames.last().map(|f| f.pc));
+        if lhs.is_object() {
+            self.temp = rhs;
+            lhs = self.coerce_primitive(lhs, stdlib1::PrimitiveHint::Number, stop_depth)?;
+            self.temp = Value::UNDEFINED;
+            if (self.frames.len(), self.frames.last().map(|f| f.pc)) != saved {
+                return Ok(());
+            }
+        }
+        if rhs.is_object() {
+            self.temp = lhs;
+            rhs = self.coerce_primitive(rhs, stdlib1::PrimitiveHint::Number, stop_depth)?;
+            self.temp = Value::UNDEFINED;
+            if (self.frames.len(), self.frames.last().map(|f| f.pc)) != saved {
+                return Ok(());
+            }
+        }
         if lhs.is_bigint() || rhs.is_bigint() {
             if NANO {
                 return Err(VmError::TypeError);
@@ -3567,26 +3771,52 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 reload_frame = true;
             }
             op::POS => {
-                if self.acc.is_bigint() {
-                    self.frames[s.top].pc = *pc;
+                self.frames[s.top].pc = *pc;
+                let mut val = self.acc;
+                if val.is_object() {
+                    let saved = (self.frames.len(), self.frames.last().map(|f| f.pc));
+                    val =
+                        self.coerce_primitive(val, stdlib1::PrimitiveHint::Number, s.stop_depth)?;
+                    if (self.frames.len(), self.frames.last().map(|f| f.pc)) != saved {
+                        return Ok(ColdOutcome::Reload);
+                    }
+                }
+                if val.is_bigint() {
                     self.throw_new_error(
                         JsErrorKind::TypeError,
                         "no se puede aplicar + unario a BigInt",
                         s.stop_depth,
                     )?;
                     reload_frame = true;
+                } else if val.is_symbol() {
+                    self.throw_new_error(
+                        JsErrorKind::TypeError,
+                        "Cannot convert a Symbol value to a number",
+                        s.stop_depth,
+                    )?;
+                    reload_frame = true;
                 } else {
-                    let n = ops::to_number(&self.ctx.heap, self.acc);
+                    let n = ops::to_number(&self.ctx.heap, val);
                     self.acc = Value::from_f64(n);
                 }
             }
             op::BIT_NOT => {
-                if !NANO && let Some(bh) = self.acc.as_bigint() {
+                self.frames[s.top].pc = *pc;
+                let mut val = self.acc;
+                if val.is_object() {
+                    let saved = (self.frames.len(), self.frames.last().map(|f| f.pc));
+                    val =
+                        self.coerce_primitive(val, stdlib1::PrimitiveHint::Number, s.stop_depth)?;
+                    if (self.frames.len(), self.frames.last().map(|f| f.pc)) != saved {
+                        return Ok(ColdOutcome::Reload);
+                    }
+                }
+                if !NANO && let Some(bh) = val.as_bigint() {
                     let inv = self.ctx.heap.get_bigint(bh)?.bit_not();
                     self.acc =
                         Value::from_bigint(self.ctx.heap.alloc_bigint(inv, &vm_roots!(self))?);
                 } else {
-                    let n = negu_runtime::to_int32_bits(ops::to_number(&self.ctx.heap, self.acc));
+                    let n = negu_runtime::to_int32_bits(ops::to_number(&self.ctx.heap, val));
                     self.acc = Value::from_int32(!n);
                 }
             }
@@ -3685,6 +3915,12 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                                 &vm_roots!(self),
                             )?;
                         }
+                    }
+                } else if !NANO {
+                    self.frames[s.top].pc = *pc;
+                    self.spread_iterable_into(dst, self.acc, s.stop_depth)?;
+                    if self.frames.len() - 1 != s.top || self.frames[s.top].pc != *pc {
+                        reload_frame = true;
                     }
                 }
             }

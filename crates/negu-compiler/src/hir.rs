@@ -560,6 +560,15 @@ impl Analyzer {
     }
 
     fn visit_function(&mut self, f: &Function) {
+        self.visit_function_with_fields(f, &[], false);
+    }
+
+    fn visit_function_with_fields(
+        &mut self,
+        f: &Function,
+        instance_fields: &[&ClassField],
+        has_super: bool,
+    ) {
         self.push_fn(true, f.is_arrow);
         if let Some(n) = &f.name {
             self.declare(n);
@@ -577,6 +586,17 @@ impl Analyzer {
         self.collect_hoisted(&f.body);
         self.push_lex();
         self.predeclare_lex(&f.body);
+        if !instance_fields.is_empty() {
+            if has_super {
+                self.reference("\0super");
+                self.reference_this();
+            }
+            for field in instance_fields {
+                if let Some(init) = &field.init {
+                    self.visit_expr(init);
+                }
+            }
+        }
         for s in &f.body {
             self.visit_stmt(s);
         }
@@ -593,17 +613,35 @@ impl Analyzer {
             if let PropKey::Computed(e) = &f.key {
                 self.visit_expr(e);
             }
-            if let Some(init) = &f.init {
+            if f.is_static
+                && let Some(init) = &f.init
+            {
                 self.visit_expr(init);
             }
         }
+        let instance_fields: Vec<&ClassField> = c.fields.iter().filter(|f| !f.is_static).collect();
         if c.super_class.is_some() {
             self.push_lex();
             self.declare_lex("\0super");
             self.declare_lex("\0super_proto");
         }
         if let Some(ctor) = c.methods.iter().find(|m| m.is_constructor) {
-            self.visit_function(&ctor.func);
+            self.visit_function_with_fields(&ctor.func, &instance_fields, c.super_class.is_some());
+        } else if !instance_fields.is_empty() || c.super_class.is_some() {
+            // Analiza el constructor sintético bajo `(c.span.start, c.span.end)`
+            // para que `this` en campos de clase capture correctamente en arrows.
+            self.push_fn(true, false);
+            if c.super_class.is_some() {
+                self.reference("\0super");
+                self.reference_this();
+            }
+            for f in &instance_fields {
+                if let Some(init) = &f.init {
+                    self.visit_expr(init);
+                }
+            }
+            let analysis = self.pop_fn();
+            self.by_span.insert((c.span.start, c.span.end), analysis);
         }
         for m in &c.methods {
             if m.is_constructor {
