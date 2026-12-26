@@ -27,6 +27,10 @@ todos los motores reciban exactamente la misma entrada (ADR-0003, opción 4).
 arranque dominado por parseo — donde la dimensión bytecode importa.
 `array-ops` usa comparador numérico (`function (x, y) { return x - y; }`) y
 `object-shapes` acumula un checksum no nulo (ADR-0004).
+`richards.js` (BSD-3-Clause) y `deltablue.js` (GPL-2.0-or-later) provienen de
+`chromium/octane` (`570ad1ccfe86e3eecba0636c8f932ac08edec517`) con un arnés
+standalone de 100 iteraciones y salida determinista; viven exclusivamente en
+`benchmarks/workloads/` y no forman parte del motor ni se enlazan con `libnegu`.
 
 ## Reproducir la línea base
 

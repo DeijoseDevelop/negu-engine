@@ -79,8 +79,9 @@ sobre las 8 cargas coincidiendo con QuickJS-ng, Static Hermes y MicroQuickJS),
 estrés GC/OOM/ephemerons/promesas, fuzzing aislado (`fuzz/` + `fuzz_smoke.rs`
 y verificador `.nbc`, incluyendo verificación sin `compiler` y target
 `wasm32-unknown-unknown` con y sin `intl`), laboratorio comparativo `negu-lab`
-(`ADR-0002`..`ADR-0004`, `ADR-0026`, `ADR-0027`, `ADR-0031`) con 64/64 series
-y validación cruzada 8/8 en los 4 motores, corrida real `tc39/test262`
+(`ADR-0002`..`ADR-0004`, `ADR-0026`, `ADR-0027`, `ADR-0031`, `ADR-0052`) con
+80/80 series y validación cruzada 10/10 en los 4 motores (incl. `richards` y
+`deltablue` standalone de Octane aisladas en `benchmarks/workloads/`), corrida real `tc39/test262`
 (`3bdf15a6e251`, incl. `flags: [async]` y `flags: [module]`):
 `13755 passed / 16456 failed / 1051 skipped / 0 crashed` (`45.5%`) en los 17
 directorios base y `15615 passed / 21533 failed / 1052 skipped / 0 crashed`
@@ -102,8 +103,8 @@ aislado exclusivamente en `crates/negu-ffi/src/abi.rs` (y en el workspace
 opcional aislado `backends/negu-aot/` únicamente en
 `crates/negu-aot-rt/src/abi.rs`), medición de RSS vía `rss-run` (incluyendo
 estudio multi-instancia en `ADR-0018`, comparativa AOT en `ADR-0034` y
-re-medición `20261226T142608Z` en `ADR-0051`), y decisiones
-`ADR-0001`..`ADR-0051`.
+re-medición `20261226T142608Z` en `ADR-0051` y ampliación `20261226T145700Z` en `ADR-0052`), y decisiones
+`ADR-0001`..`ADR-0052`.
 
 Consolidación en curso ([perfiles](docs/perfiles.md)). Core es el perfil
 predeterminado. Nano experimental utiliza T0 sin IC y omite las raíces de capa 2.

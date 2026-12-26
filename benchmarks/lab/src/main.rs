@@ -24,7 +24,7 @@ use measure::Stats;
 use report::{EngineMeta, OmittedRow, RowSummary, SectionSizes, fmt_ns, json_escape};
 use setup::{build_engine, find_executables, git_head, log};
 
-const WORKLOADS: [&str; 8] = [
+const WORKLOADS: [&str; 10] = [
     "startup",
     "fibonacci",
     "arithmetic-loop",
@@ -33,6 +33,8 @@ const WORKLOADS: [&str; 8] = [
     "object-shapes",
     "closures",
     "app-bundle",
+    "richards",
+    "deltablue",
 ];
 const COLD_START_RUNS: usize = 30;
 const WORKLOAD_RUNS: usize = 10;

@@ -286,7 +286,7 @@ Medido con `benchmarks/experiments/aot-compare.sh` usando `rss-run` (`n=30` en `
 
 ### Laboratorio comparativo (`negu-lab`)
 
-[`benchmarks/`](benchmarks/README.md) compara Negu frente a QuickJS-ng `v0.19.0`, Static Hermes (`2d30846`, rama `static_h`) y MicroQuickJS (`7dbcb77`) en modo fuente y bytecode precompilado (64/64 series, validación cruzada idéntica 8/8; en Negu destacan el menor pico RSS en `object-shapes` con `21.26 MiB` y `array-ops` con `17.15 MiB`, y la compilación más rápida de `app-bundle` con `6.18 ms`):
+[`benchmarks/`](benchmarks/README.md) compara Negu frente a QuickJS-ng `v0.19.0`, Static Hermes (`2d30846`, rama `static_h`) y MicroQuickJS (`7dbcb77`) en modo fuente y bytecode precompilado (80/80 series, validación cruzada idéntica 10/10 incluyendo `richards` y `deltablue` de Octane; en Negu destacan el menor pico RSS en `object-shapes` con `21.73`/`21.17 MiB` y `array-ops` con `17.68`/`17.12 MiB`, `4.94`/`5.90 MiB` en `richards`/`deltablue` fuente frente a `12.62`/`17.17 MiB` en Hermes y `51.14 MiB` de MicroQuickJS en `deltablue`, y compilación `1.98`/`2.71 ms` en `richards`/`deltablue`; ver [`ADR-0052`](docs/adr/0052-cargas-richards-y-deltablue-en-laboratorio.md)):
 
 ```sh
 cargo build --release -p negu-lab -p negu-cli
@@ -309,7 +309,7 @@ Próximas prioridades para **Fase 7+**:
 ## Documentación y gobernanza
 
 - [`AGENTS.md`](AGENTS.md) — invariantes arquitectónicos, convenciones de código y disciplina obligatoria de ADRs.
-- [`docs/README.md`](docs/README.md) — índice completo de decisiones (`ADR-0001`–`ADR-0051`) y guías técnicas.
+- [`docs/README.md`](docs/README.md) — índice completo de decisiones (`ADR-0001`–`ADR-0052`) y guías técnicas.
 - `Negu Engine — Especificación Técnica de Arquitectura v4.0.pdf` — fuente de verdad normativa del proyecto.
 
 ---
