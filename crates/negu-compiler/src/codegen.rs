@@ -532,6 +532,7 @@ fn compile_inner(
         private_scopes: Vec::new(),
         static_this_reg: None,
         super_binding: "\0super_proto",
+        expr_depth: 0,
     };
 
     compiler.fns.push(FnBuilder::new(
@@ -650,6 +651,7 @@ struct Compiler {
     private_scopes: Vec<(u32, BTreeMap<String, String>)>,
     static_this_reg: Option<u16>,
     super_binding: &'static str,
+    expr_depth: usize,
 }
 
 impl Compiler {
@@ -2369,6 +2371,17 @@ impl Compiler {
     }
 
     fn emit_expr(&mut self, fn_idx: usize, expr: &Expr) -> Result<(), CompileError> {
+        const MAX_CODEGEN_DEPTH: usize = 256;
+        if self.expr_depth >= MAX_CODEGEN_DEPTH {
+            return Err(CompileError::recursion(expr.span));
+        }
+        self.expr_depth += 1;
+        let res = self.emit_expr_inner(fn_idx, expr);
+        self.expr_depth -= 1;
+        res
+    }
+
+    fn emit_expr_inner(&mut self, fn_idx: usize, expr: &Expr) -> Result<(), CompileError> {
         match &expr.kind {
             ExprKind::Undefined => self.fns[fn_idx].emit_op(op::LD_UNDEF),
             ExprKind::Null => self.fns[fn_idx].emit_op(op::LD_NULL),
@@ -2775,15 +2788,51 @@ impl Compiler {
                 }
                 self.fns[fn_idx].free_to(cur_reg);
             }
-            ExprKind::Member { object, property } => {
-                self.emit_expr(fn_idx, object)?;
-                let atom = self.atoms.intern_str(property)?;
-                self.fns[fn_idx].emit_u16_idx_op(op::GET_PROP, atom);
-            }
-            ExprKind::PrivateMember { object, name } => {
-                let atom = self.resolve_private_atom(expr.span, name)?;
-                self.emit_expr(fn_idx, object)?;
-                self.fns[fn_idx].emit_u16_idx_op(op::GET_PROP, atom);
+            ExprKind::Member { .. } | ExprKind::PrivateMember { .. } | ExprKind::Index { .. } => {
+                enum AccessStep<'a> {
+                    Member(&'a str),
+                    PrivateMember(&'a str, Span),
+                    Index(&'a Expr),
+                }
+                let mut cur = expr;
+                let mut steps: Vec<AccessStep<'_>> = Vec::new();
+                loop {
+                    match &cur.kind {
+                        ExprKind::Member { object, property } => {
+                            steps.push(AccessStep::Member(property));
+                            cur = object;
+                        }
+                        ExprKind::PrivateMember { object, name } => {
+                            steps.push(AccessStep::PrivateMember(name, cur.span));
+                            cur = object;
+                        }
+                        ExprKind::Index { object, index } => {
+                            steps.push(AccessStep::Index(index));
+                            cur = object;
+                        }
+                        _ => break,
+                    }
+                }
+                self.emit_expr(fn_idx, cur)?;
+                for step in steps.into_iter().rev() {
+                    match step {
+                        AccessStep::Member(property) => {
+                            let atom = self.atoms.intern_str(property)?;
+                            self.fns[fn_idx].emit_u16_idx_op(op::GET_PROP, atom);
+                        }
+                        AccessStep::PrivateMember(name, sp) => {
+                            let atom = self.resolve_private_atom(sp, name)?;
+                            self.fns[fn_idx].emit_u16_idx_op(op::GET_PROP, atom);
+                        }
+                        AccessStep::Index(index) => {
+                            let obj_reg = self.fns[fn_idx].alloc_reg()?;
+                            self.fns[fn_idx].emit_reg_op(op::STA, obj_reg);
+                            self.emit_expr(fn_idx, index)?;
+                            self.fns[fn_idx].emit_reg_op(op::GET_ELEM, obj_reg);
+                            self.fns[fn_idx].free_to(obj_reg);
+                        }
+                    }
+                }
             }
             ExprKind::PrivateIn { name, object } => {
                 let atom = self.resolve_private_atom(expr.span, name)?;
@@ -2794,14 +2843,6 @@ impl Compiler {
                 self.emit_expr(fn_idx, object)?;
                 self.fns[fn_idx].emit_reg_op(op::IN, key_reg);
                 self.fns[fn_idx].free_to(key_reg);
-            }
-            ExprKind::Index { object, index } => {
-                let obj_reg = self.fns[fn_idx].alloc_reg()?;
-                self.emit_expr(fn_idx, object)?;
-                self.fns[fn_idx].emit_reg_op(op::STA, obj_reg);
-                self.emit_expr(fn_idx, index)?;
-                self.fns[fn_idx].emit_reg_op(op::GET_ELEM, obj_reg);
-                self.fns[fn_idx].free_to(obj_reg);
             }
             ExprKind::Call { callee, args } => {
                 let has_spread = args.iter().any(|a| a.is_spread);
@@ -3268,56 +3309,64 @@ impl Compiler {
                 }
                 self.fns[fn_idx].free_to(old_reg);
             }
-            ExprKind::Binary {
-                op: bop,
-                left,
-                right,
-            } => {
+            ExprKind::Binary { .. } => {
+                let mut cur = expr;
+                let mut chain: Vec<(BinaryOp, &Expr)> = Vec::new();
+                while let ExprKind::Binary { op, left, right } = &cur.kind {
+                    chain.push((*op, right));
+                    cur = left;
+                }
+                self.emit_expr(fn_idx, cur)?;
                 let lhs_reg = self.fns[fn_idx].alloc_reg()?;
-                self.emit_expr(fn_idx, left)?;
-                self.fns[fn_idx].emit_reg_op(op::STA, lhs_reg);
-                self.emit_expr(fn_idx, right)?;
-                let code = match bop {
-                    BinaryOp::Add => op::ADD,
-                    BinaryOp::Sub => op::SUB,
-                    BinaryOp::Mul => op::MUL,
-                    BinaryOp::Div => op::DIV,
-                    BinaryOp::Rem => op::REM,
-                    BinaryOp::Pow => op::POW,
-                    BinaryOp::BitAnd => op::BIT_AND,
-                    BinaryOp::BitOr => op::BIT_OR,
-                    BinaryOp::BitXor => op::BIT_XOR,
-                    BinaryOp::Shl => op::SHL,
-                    BinaryOp::Shr => op::SHR,
-                    BinaryOp::Ushr => op::USHR,
-                    BinaryOp::Eq => op::EQ,
-                    BinaryOp::Ne => op::NE,
-                    BinaryOp::StrictEq => op::STRICT_EQ,
-                    BinaryOp::StrictNe => op::STRICT_NE,
-                    BinaryOp::Lt => op::LT,
-                    BinaryOp::Le => op::LE,
-                    BinaryOp::Gt => op::GT,
-                    BinaryOp::Ge => op::GE,
-                    BinaryOp::In => op::IN,
-                    BinaryOp::InstanceOf => op::INSTANCEOF,
-                };
-                self.fns[fn_idx].emit_reg_op(code, lhs_reg);
+                for (bop, right) in chain.into_iter().rev() {
+                    self.fns[fn_idx].emit_reg_op(op::STA, lhs_reg);
+                    self.emit_expr(fn_idx, right)?;
+                    let code = match bop {
+                        BinaryOp::Add => op::ADD,
+                        BinaryOp::Sub => op::SUB,
+                        BinaryOp::Mul => op::MUL,
+                        BinaryOp::Div => op::DIV,
+                        BinaryOp::Rem => op::REM,
+                        BinaryOp::Pow => op::POW,
+                        BinaryOp::BitAnd => op::BIT_AND,
+                        BinaryOp::BitOr => op::BIT_OR,
+                        BinaryOp::BitXor => op::BIT_XOR,
+                        BinaryOp::Shl => op::SHL,
+                        BinaryOp::Shr => op::SHR,
+                        BinaryOp::Ushr => op::USHR,
+                        BinaryOp::Eq => op::EQ,
+                        BinaryOp::Ne => op::NE,
+                        BinaryOp::StrictEq => op::STRICT_EQ,
+                        BinaryOp::StrictNe => op::STRICT_NE,
+                        BinaryOp::Lt => op::LT,
+                        BinaryOp::Le => op::LE,
+                        BinaryOp::Gt => op::GT,
+                        BinaryOp::Ge => op::GE,
+                        BinaryOp::In => op::IN,
+                        BinaryOp::InstanceOf => op::INSTANCEOF,
+                    };
+                    self.fns[fn_idx].emit_reg_op(code, lhs_reg);
+                }
                 self.fns[fn_idx].free_to(lhs_reg);
             }
-            ExprKind::Logical {
-                op: lop,
-                left,
-                right,
-            } => {
-                self.emit_expr(fn_idx, left)?;
-                let short = match lop {
-                    LogicalOp::And => self.fns[fn_idx].emit_jump(op::JMP_FALSE),
-                    LogicalOp::Or => self.fns[fn_idx].emit_jump(op::JMP_TRUE),
-                    LogicalOp::Nullish => self.fns[fn_idx].emit_jump(op::JMP_NULLISH),
-                };
-                self.emit_expr(fn_idx, right)?;
-                let end = self.fns[fn_idx].pc();
-                self.fns[fn_idx].patch_jump(short, end);
+            ExprKind::Logical { .. } => {
+                let mut cur = expr;
+                let mut chain: Vec<(LogicalOp, &Expr)> = Vec::new();
+                while let ExprKind::Logical { op, left, right } = &cur.kind {
+                    chain.push((*op, right));
+                    cur = left;
+                }
+                self.emit_expr(fn_idx, cur)?;
+                for (lop, right) in chain.into_iter().rev() {
+                    let short = match lop {
+                        LogicalOp::And => self.fns[fn_idx].emit_jump(op::JMP_FALSE),
+                        LogicalOp::Or => self.fns[fn_idx].emit_jump(op::JMP_TRUE),
+                        LogicalOp::Nullish => self.fns[fn_idx].emit_jump(op::JMP_NULLISH),
+                    };
+                    self.emit_expr(fn_idx, right)?;
+                    let end = self.fns[fn_idx].pc();
+                    self.fns[fn_idx].patch_jump(short, end);
+                }
             }
             ExprKind::Conditional {
                 cond,

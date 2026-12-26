@@ -7,7 +7,10 @@ use crate::error::CompileError;
 use crate::lexer::{Lexer, Token, TokenKind};
 use crate::span::Span;
 
-pub const MAX_PARSE_DEPTH: usize = 64;
+#[cfg(debug_assertions)]
+pub const MAX_PARSE_DEPTH: usize = 32;
+#[cfg(not(debug_assertions))]
+pub const MAX_PARSE_DEPTH: usize = 128;
 
 pub struct Parser<'a> {
     lexer: Lexer<'a>,
@@ -315,10 +318,13 @@ impl<'a> Parser<'a> {
                 StmtKind::Debugger
             }
             _ => {
-                let expr = self.parse_expr(true)?;
+                let mut expr = self.parse_expr(true)?;
                 if matches!(self.cur.kind, TokenKind::Colon)
-                    && let ExprKind::Ident(label) = expr.kind
+                    && matches!(expr.kind, ExprKind::Ident(_))
                 {
+                    let ExprKind::Ident(label) = expr.take_kind() else {
+                        unreachable!();
+                    };
                     self.bump()?;
                     let body = Box::new(self.parse_stmt()?);
                     StmtKind::Labeled { label, body }
@@ -1371,7 +1377,14 @@ impl<'a> Parser<'a> {
             }
             self.bump()?;
             let next_min = if right_assoc { prec } else { prec + 1 };
-            let rhs = self.parse_binary_expr(next_min, allow_in)?;
+            let rhs = if right_assoc {
+                self.enter(self.cur.span)?;
+                let r = self.parse_binary_expr(next_min, allow_in);
+                self.leave();
+                r?
+            } else {
+                self.parse_binary_expr(next_min, allow_in)?
+            };
             let span = start.merge(rhs.span);
             lhs = if let Some(op) = bin {
                 Expr {
@@ -1405,7 +1418,10 @@ impl<'a> Parser<'a> {
             && s == "await"
         {
             self.bump()?;
-            let arg = self.parse_unary_expr()?;
+            self.enter(start)?;
+            let arg = self.parse_unary_expr();
+            self.leave();
+            let arg = arg?;
             return Ok(Expr {
                 span: start.merge(arg.span),
                 kind: ExprKind::Await(Box::new(arg)),
@@ -1423,7 +1439,10 @@ impl<'a> Parser<'a> {
         };
         if let Some(op) = unary {
             self.bump()?;
-            let arg = self.parse_unary_expr()?;
+            self.enter(start)?;
+            let arg = self.parse_unary_expr();
+            self.leave();
+            let arg = arg?;
             return Ok(Expr {
                 span: start.merge(arg.span),
                 kind: ExprKind::Unary {
@@ -1438,7 +1457,10 @@ impl<'a> Parser<'a> {
             } else {
                 UpdateOp::Dec
             };
-            let arg = self.parse_unary_expr()?;
+            self.enter(start)?;
+            let arg = self.parse_unary_expr();
+            self.leave();
+            let arg = arg?;
             return Ok(Expr {
                 span: start.merge(arg.span),
                 kind: ExprKind::Update {
@@ -2069,18 +2091,19 @@ fn has_use_strict_directive(stmts: &[Stmt]) -> bool {
     false
 }
 
-fn expr_to_arrow_params(expr: Expr) -> Result<Vec<Param>, CompileError> {
-    let items = match expr.kind {
+fn expr_to_arrow_params(mut expr: Expr) -> Result<Vec<Param>, CompileError> {
+    let sp = expr.span;
+    let items = match expr.take_kind() {
         ExprKind::Sequence(items) => items,
         other => vec![Expr {
             kind: other,
-            span: expr.span,
+            span: sp,
         }],
     };
     let mut params = Vec::with_capacity(items.len());
-    for item in items {
+    for mut item in items {
         let sp = item.span;
-        match item.kind {
+        match item.take_kind() {
             ExprKind::Ident(name) => params.push(Param {
                 pattern: Pattern {
                     kind: PatternKind::Ident(name),
@@ -2103,8 +2126,11 @@ fn expr_to_arrow_params(expr: Expr) -> Result<Vec<Param>, CompileError> {
                     span: sp,
                 });
             }
-            _ => {
-                let pat = expr_to_pattern(item)?;
+            other => {
+                let pat = expr_to_pattern(Expr {
+                    kind: other,
+                    span: sp,
+                })?;
                 params.push(Param {
                     pattern: pat,
                     default: None,
@@ -2117,9 +2143,9 @@ fn expr_to_arrow_params(expr: Expr) -> Result<Vec<Param>, CompileError> {
     Ok(params)
 }
 
-fn expr_to_pattern(expr: Expr) -> Result<Pattern, CompileError> {
+fn expr_to_pattern(mut expr: Expr) -> Result<Pattern, CompileError> {
     let sp = expr.span;
-    let kind = match expr.kind {
+    let kind = match expr.take_kind() {
         ExprKind::Ident(name) => PatternKind::Ident(name),
         ExprKind::Array(elems) => {
             let mut out = Vec::new();

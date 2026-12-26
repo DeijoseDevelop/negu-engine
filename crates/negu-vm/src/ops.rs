@@ -3,8 +3,9 @@
 extern crate alloc;
 
 use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 use negu_gc::{Heap, ObjectKind, TraceRoots};
-use negu_runtime::{StringHandle, Value, format_number_js};
+use negu_runtime::{ObjectHandle, StringHandle, Value, format_number_js};
 
 use crate::context::VmError;
 
@@ -52,6 +53,19 @@ pub fn to_number(heap: &Heap, v: Value) -> f64 {
 }
 
 pub fn to_string_lossy(heap: &Heap, v: Value) -> String {
+    let mut visited = Vec::new();
+    to_string_lossy_inner(heap, v, &mut visited, 0)
+}
+
+fn to_string_lossy_inner(
+    heap: &Heap,
+    v: Value,
+    visited: &mut Vec<ObjectHandle>,
+    depth: usize,
+) -> String {
+    if depth >= 64 {
+        return String::new();
+    }
     if v.is_undefined() {
         return String::from("undefined");
     }
@@ -82,6 +96,10 @@ pub fn to_string_lossy(heap: &Heap, v: Value) -> String {
     {
         return match &obj.kind {
             ObjectKind::Array(arr) => {
+                if visited.contains(&oh) {
+                    return String::new();
+                }
+                visited.push(oh);
                 let mut out = String::new();
                 for i in 0..arr.len() {
                     if i > 0 {
@@ -89,13 +107,22 @@ pub fn to_string_lossy(heap: &Heap, v: Value) -> String {
                     }
                     let el = arr.get(i);
                     if !el.is_undefined() && !el.is_null() && !el.is_hole() {
-                        out.push_str(&to_string_lossy(heap, el));
+                        out.push_str(&to_string_lossy_inner(heap, el, visited, depth + 1));
                     }
                 }
+                visited.pop();
                 out
             }
             ObjectKind::Function(_) | ObjectKind::BoundFunction(_) => String::from("[Function]"),
-            ObjectKind::PrimitiveWrapper(prim) => to_string_lossy(heap, *prim),
+            ObjectKind::PrimitiveWrapper(prim) => {
+                if visited.contains(&oh) {
+                    return String::new();
+                }
+                visited.push(oh);
+                let s = to_string_lossy_inner(heap, *prim, visited, depth + 1);
+                visited.pop();
+                s
+            }
             ObjectKind::RegExp(re) => {
                 let p = heap
                     .get_string(re.pattern)

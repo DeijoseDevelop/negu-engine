@@ -443,3 +443,349 @@ pub enum OptionalOp {
     Index { index: Expr, optional: bool },
     Call { args: Vec<CallArg>, optional: bool },
 }
+
+fn push_pattern_exprs(pat: &mut Pattern, exprs: &mut Vec<Expr>) {
+    let mut stack = vec![core::mem::replace(
+        &mut pat.kind,
+        PatternKind::Ident(String::new()),
+    )];
+    while let Some(kind) = stack.pop() {
+        match kind {
+            PatternKind::Ident(_) => {}
+            PatternKind::Array(elems) => {
+                for mut elem in elems.into_iter().flatten() {
+                    if let Some(d) = elem.default.take() {
+                        exprs.push(d);
+                    }
+                    stack.push(elem.pattern.kind);
+                }
+            }
+            PatternKind::Object(props) => {
+                for mut prop in props {
+                    if let PropKey::Computed(e) = prop.key {
+                        exprs.push(*e);
+                    }
+                    if let Some(d) = prop.default.take() {
+                        exprs.push(d);
+                    }
+                    stack.push(prop.value.kind);
+                }
+            }
+        }
+    }
+}
+
+fn push_function_children(mut func: Function, exprs: &mut Vec<Expr>, stmts: &mut Vec<Stmt>) {
+    for mut p in func.params.drain(..) {
+        push_pattern_exprs(&mut p.pattern, exprs);
+        if let Some(d) = p.default.take() {
+            exprs.push(d);
+        }
+    }
+    stmts.append(&mut func.body);
+}
+
+fn push_class_children(mut cls: ClassDef, exprs: &mut Vec<Expr>, stmts: &mut Vec<Stmt>) {
+    if let Some(sc) = cls.super_class.take() {
+        exprs.push(*sc);
+    }
+    for m in cls.methods.drain(..) {
+        if let PropKey::Computed(e) = m.key {
+            exprs.push(*e);
+        }
+        push_function_children(m.func, exprs, stmts);
+    }
+    for mut f in cls.fields.drain(..) {
+        if let PropKey::Computed(e) = f.key {
+            exprs.push(*e);
+        }
+        if let Some(init) = f.init.take() {
+            exprs.push(init);
+        }
+    }
+    for blk in cls.static_blocks.drain(..) {
+        stmts.extend(blk);
+    }
+}
+
+fn drain_expr_children(kind: ExprKind, exprs: &mut Vec<Expr>, stmts: &mut Vec<Stmt>) {
+    match kind {
+        ExprKind::Undefined
+        | ExprKind::Null
+        | ExprKind::Bool(_)
+        | ExprKind::Number(_)
+        | ExprKind::BigInt(_)
+        | ExprKind::String(_)
+        | ExprKind::RegExp { .. }
+        | ExprKind::This
+        | ExprKind::SuperMember { .. }
+        | ExprKind::Ident(_) => {}
+        ExprKind::SuperCall { args } => {
+            for a in args {
+                exprs.push(a.expr);
+            }
+        }
+        ExprKind::SuperIndex { index } => exprs.push(*index),
+        ExprKind::Array(elems) => {
+            for el in elems {
+                match el {
+                    ArrayElem::Hole => {}
+                    ArrayElem::Expr(e) | ArrayElem::Spread(e) => exprs.push(e),
+                }
+            }
+        }
+        ExprKind::Object(props) => {
+            for p in props {
+                if let PropKey::Computed(e) = p.key {
+                    exprs.push(*e);
+                }
+                exprs.push(p.value);
+            }
+        }
+        ExprKind::Function(f) => push_function_children(*f, exprs, stmts),
+        ExprKind::Class(c) => push_class_children(*c, exprs, stmts),
+        ExprKind::Template { exprs: es, .. } | ExprKind::Sequence(es) => exprs.extend(es),
+        ExprKind::TaggedTemplate { tag, exprs: es, .. } => {
+            exprs.push(*tag);
+            exprs.extend(es);
+        }
+        ExprKind::OptionalChain { base, ops } => {
+            exprs.push(*base);
+            for op in ops {
+                match op {
+                    OptionalOp::Member { .. } | OptionalOp::PrivateMember { .. } => {}
+                    OptionalOp::Index { index, .. } => exprs.push(index),
+                    OptionalOp::Call { args, .. } => {
+                        for a in args {
+                            exprs.push(a.expr);
+                        }
+                    }
+                }
+            }
+        }
+        ExprKind::Member { object, .. }
+        | ExprKind::PrivateMember { object, .. }
+        | ExprKind::PrivateIn { object, .. } => exprs.push(*object),
+        ExprKind::Index { object, index } => {
+            exprs.push(*object);
+            exprs.push(*index);
+        }
+        ExprKind::Call { callee, args } | ExprKind::New { callee, args } => {
+            exprs.push(*callee);
+            for a in args {
+                exprs.push(a.expr);
+            }
+        }
+        ExprKind::Unary { arg, .. } | ExprKind::Update { arg, .. } | ExprKind::Await(arg) => {
+            exprs.push(*arg)
+        }
+        ExprKind::Binary { left, right, .. }
+        | ExprKind::Logical { left, right, .. }
+        | ExprKind::Assign { left, right, .. } => {
+            exprs.push(*left);
+            exprs.push(*right);
+        }
+        ExprKind::Conditional {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            exprs.push(*cond);
+            exprs.push(*then_expr);
+            exprs.push(*else_expr);
+        }
+        ExprKind::Yield { value, .. } => {
+            if let Some(e) = value {
+                exprs.push(*e);
+            }
+        }
+    }
+}
+
+fn drain_stmt_children(kind: StmtKind, exprs: &mut Vec<Expr>, stmts: &mut Vec<Stmt>) {
+    match kind {
+        StmtKind::Empty
+        | StmtKind::Debugger
+        | StmtKind::Break(_)
+        | StmtKind::Continue(_)
+        | StmtKind::Import { .. } => {}
+        StmtKind::Block(b) => stmts.extend(b),
+        StmtKind::VarDecl { decls, .. } => {
+            for mut d in decls {
+                push_pattern_exprs(&mut d.pattern, exprs);
+                if let Some(init) = d.init.take() {
+                    exprs.push(init);
+                }
+            }
+        }
+        StmtKind::FunctionDecl(f) => push_function_children(f, exprs, stmts),
+        StmtKind::ClassDecl(c) => push_class_children(c, exprs, stmts),
+        StmtKind::Expr(e) | StmtKind::Throw(e) => exprs.push(e),
+        StmtKind::Return(opt) => {
+            if let Some(e) = opt {
+                exprs.push(e);
+            }
+        }
+        StmtKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            exprs.push(cond);
+            stmts.push(*then_branch);
+            if let Some(el) = else_branch {
+                stmts.push(*el);
+            }
+        }
+        StmtKind::While { cond, body } => {
+            exprs.push(cond);
+            stmts.push(*body);
+        }
+        StmtKind::DoWhile { body, cond } => {
+            stmts.push(*body);
+            exprs.push(cond);
+        }
+        StmtKind::For {
+            init,
+            cond,
+            update,
+            body,
+        } => {
+            if let Some(init) = init {
+                match init {
+                    ForInit::Var { decls, .. } => {
+                        for mut d in decls {
+                            push_pattern_exprs(&mut d.pattern, exprs);
+                            if let Some(i) = d.init.take() {
+                                exprs.push(i);
+                            }
+                        }
+                    }
+                    ForInit::Expr(e) => exprs.push(e),
+                }
+            }
+            if let Some(c) = cond {
+                exprs.push(c);
+            }
+            if let Some(u) = update {
+                exprs.push(u);
+            }
+            stmts.push(*body);
+        }
+        StmtKind::ForIn { left, right, body }
+        | StmtKind::ForOf {
+            left, right, body, ..
+        } => {
+            match left {
+                ForEachLeft::Var { mut pattern, .. } => push_pattern_exprs(&mut pattern, exprs),
+                ForEachLeft::Expr(e) => exprs.push(e),
+            }
+            exprs.push(right);
+            stmts.push(*body);
+        }
+        StmtKind::Switch {
+            discriminant,
+            cases,
+        } => {
+            exprs.push(discriminant);
+            for case in cases {
+                if let Some(t) = case.test {
+                    exprs.push(t);
+                }
+                stmts.extend(case.consequent);
+            }
+        }
+        StmtKind::Try {
+            block,
+            catch,
+            finally,
+        } => {
+            stmts.extend(block);
+            if let Some(mut c) = catch {
+                if let Some(mut p) = c.param.take() {
+                    push_pattern_exprs(&mut p, exprs);
+                }
+                stmts.extend(c.body);
+            }
+            if let Some(f) = finally {
+                stmts.extend(f);
+            }
+        }
+        StmtKind::Labeled { body, .. } => stmts.push(*body),
+        StmtKind::Export(exp) => match exp {
+            ExportKind::Named { decl, .. } => {
+                if let Some(d) = decl {
+                    stmts.push(*d);
+                }
+            }
+            ExportKind::DefaultExpr(e) => exprs.push(e),
+            ExportKind::DefaultFn(f) => push_function_children(f, exprs, stmts),
+            ExportKind::AllFrom(_) => {}
+        },
+    }
+}
+
+fn drop_ast_iteratively(mut exprs: Vec<Expr>, mut stmts: Vec<Stmt>) {
+    while !exprs.is_empty() || !stmts.is_empty() {
+        while let Some(mut e) = exprs.pop() {
+            let kind = core::mem::replace(&mut e.kind, ExprKind::Undefined);
+            drain_expr_children(kind, &mut exprs, &mut stmts);
+        }
+        while let Some(mut s) = stmts.pop() {
+            let kind = core::mem::replace(&mut s.kind, StmtKind::Empty);
+            drain_stmt_children(kind, &mut exprs, &mut stmts);
+        }
+    }
+}
+
+impl Expr {
+    #[inline]
+    pub fn take_kind(&mut self) -> ExprKind {
+        core::mem::replace(&mut self.kind, ExprKind::Undefined)
+    }
+}
+
+impl Drop for Expr {
+    fn drop(&mut self) {
+        if matches!(
+            self.kind,
+            ExprKind::Undefined
+                | ExprKind::Null
+                | ExprKind::Bool(_)
+                | ExprKind::Number(_)
+                | ExprKind::BigInt(_)
+                | ExprKind::String(_)
+                | ExprKind::RegExp { .. }
+                | ExprKind::This
+                | ExprKind::SuperMember { .. }
+                | ExprKind::Ident(_)
+        ) {
+            return;
+        }
+        let kind = core::mem::replace(&mut self.kind, ExprKind::Undefined);
+        let mut exprs = Vec::new();
+        let mut stmts = Vec::new();
+        drain_expr_children(kind, &mut exprs, &mut stmts);
+        drop_ast_iteratively(exprs, stmts);
+    }
+}
+
+impl Drop for Stmt {
+    fn drop(&mut self) {
+        if matches!(
+            self.kind,
+            StmtKind::Empty
+                | StmtKind::Debugger
+                | StmtKind::Break(_)
+                | StmtKind::Continue(_)
+                | StmtKind::Import { .. }
+        ) {
+            return;
+        }
+        let kind = core::mem::replace(&mut self.kind, StmtKind::Empty);
+        let mut exprs = Vec::new();
+        let mut stmts = Vec::new();
+        drain_stmt_children(kind, &mut exprs, &mut stmts);
+        drop_ast_iteratively(exprs, stmts);
+    }
+}

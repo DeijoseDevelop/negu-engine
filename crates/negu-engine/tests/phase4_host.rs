@@ -267,6 +267,9 @@ fn reentrant_calls_share_instruction_budget_and_stack_limit() {
                 .call_function(ctx, fn_val, Value::UNDEFINED, &[])
                 .map_err(|e| match e {
                     Error::StackOverflow => negu_engine::VmError::StackOverflow,
+                    Error::UncaughtException { name, .. } if name == "RangeError" => {
+                        negu_engine::VmError::StackOverflow
+                    }
                     Error::BudgetExceeded => negu_engine::VmError::BudgetExceeded,
                     _ => negu_engine::VmError::TypeError,
                 })
@@ -280,5 +283,8 @@ fn reentrant_calls_share_instruction_budget_and_stack_limit() {
             "function deep() { return recurse(deep); } deep();",
         )
         .err();
-    assert_eq!(serr, Some(Error::StackOverflow));
+    assert!(matches!(
+        serr,
+        Some(Error::UncaughtException { ref name, .. }) if name == "RangeError"
+    ));
 }

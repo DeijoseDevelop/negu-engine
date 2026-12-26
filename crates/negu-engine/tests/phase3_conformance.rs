@@ -132,10 +132,10 @@ fn enforces_call_stack_limit_and_fast_benchmark_oracles() {
         .instruction_budget(100_000)
         .stack_limit(64)
         .build();
-    assert_eq!(
+    assert!(matches!(
         stack_engine.eval("function r() { return r(); } r();").err(),
-        Some(Error::StackOverflow)
-    );
+        Some(Error::UncaughtException { ref name, .. }) if name == "RangeError"
+    ));
 
     let fast_workloads = [("startup.js", "3"), ("app-bundle.js", "426718")];
     for (file, expected) in fast_workloads {

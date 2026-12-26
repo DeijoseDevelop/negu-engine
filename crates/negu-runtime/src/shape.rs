@@ -72,6 +72,9 @@ pub struct Shape {
     pub properties: Vec<PropertyDescriptor>,
     pub transitions: BTreeMap<(AtomId, PropertyAttrs), ShapeId>,
     pub is_dictionary: bool,
+    pub next_slot: u32,
+    pub free_slots: Vec<u32>,
+    pub dict_index: Option<BTreeMap<AtomId, usize>>,
 }
 
 impl Shape {
@@ -81,12 +84,38 @@ impl Shape {
             properties: Vec::new(),
             transitions: BTreeMap::new(),
             is_dictionary: false,
+            next_slot: 0,
+            free_slots: Vec::new(),
+            dict_index: None,
+        }
+    }
+
+    pub fn rebuild_dict_index(&mut self) {
+        let mut map = BTreeMap::new();
+        for (idx, p) in self.properties.iter().enumerate() {
+            map.insert(p.name, idx);
+        }
+        self.dict_index = Some(map);
+    }
+
+    pub fn alloc_slot(&mut self) -> u32 {
+        if let Some(s) = self.free_slots.pop() {
+            s
+        } else {
+            let s = self.next_slot;
+            self.next_slot = self.next_slot.saturating_add(1);
+            s
         }
     }
 
     #[inline]
     pub fn lookup(&self, name: AtomId) -> Option<PropertyDescriptor> {
-        self.properties.iter().copied().find(|p| p.name == name)
+        if let Some(map) = &self.dict_index {
+            map.get(&name)
+                .and_then(|&i| self.properties.get(i).copied())
+        } else {
+            self.properties.iter().copied().find(|p| p.name == name)
+        }
     }
 
     #[inline]
@@ -197,29 +226,47 @@ impl ShapeTable {
             let slot = self.shapes.get(existing.0 as usize)?.lookup(name)?.slot;
             return Some((*existing, slot));
         }
+        let is_dict = self.shapes.get(id.0 as usize)?.is_dictionary;
+        if is_dict {
+            let shape = self.shapes.get_mut(id.0 as usize)?;
+            if let Some(desc) = shape.lookup(name) {
+                return Some((id, desc.slot));
+            }
+            let slot = shape.alloc_slot();
+            let idx = shape.properties.len();
+            shape
+                .properties
+                .push(PropertyDescriptor { name, slot, attrs });
+            if let Some(map) = &mut shape.dict_index {
+                map.insert(name, idx);
+            } else {
+                shape.rebuild_dict_index();
+            }
+            return Some((id, slot));
+        }
         let base = self.shapes.get(id.0 as usize)?;
         if let Some(desc) = base.lookup(name) {
             return Some((id, desc.slot));
         }
-        let slot = if base.is_dictionary {
-            (0..=base.properties.len() as u32)
-                .find(|&s| !base.properties.iter().any(|p| p.slot == s))
-                .unwrap_or(base.properties.len() as u32)
-        } else {
-            base.properties.len() as u32
-        };
+        let slot = base.properties.len() as u32;
         let mut props = base.properties.clone();
         props.push(PropertyDescriptor { name, slot, attrs });
-        let is_dictionary = base.is_dictionary || props.len() >= DICT_THRESHOLD;
-        let new_shape = Shape {
+        let become_dict = props.len() >= DICT_THRESHOLD;
+        let mut new_shape = Shape {
             prototype: base.prototype,
             properties: props,
             transitions: BTreeMap::new(),
-            is_dictionary,
+            is_dictionary: become_dict,
+            next_slot: slot.saturating_add(1),
+            free_slots: Vec::new(),
+            dict_index: None,
         };
+        if become_dict {
+            new_shape.rebuild_dict_index();
+        }
         let new_id = ShapeId(self.shapes.len() as u32);
         self.shapes.push(new_shape);
-        if !is_dictionary && let Some(parent) = self.shapes.get_mut(id.0 as usize) {
+        if !become_dict && let Some(parent) = self.shapes.get_mut(id.0 as usize) {
             parent.transitions.insert((name, attrs), new_id);
         }
         Some((new_id, slot))
@@ -232,6 +279,8 @@ impl ShapeTable {
                 core::mem::size_of::<Shape>()
                     + s.properties.len() * core::mem::size_of::<PropertyDescriptor>()
                     + s.transitions.len() * 32
+                    + s.free_slots.len() * core::mem::size_of::<u32>()
+                    + s.dict_index.as_ref().map_or(0, |m| m.len() * 32)
             })
             .sum()
     }
@@ -287,5 +336,45 @@ mod tests {
         let s3 = table.create_with_proto(p2);
         assert_eq!(s1, s2);
         assert_ne!(s1, s3);
+    }
+
+    #[test]
+    fn dictionary_shape_adds_and_reuses_slots_in_place() {
+        let mut table = ShapeTable::new();
+        let mut cur = table.root();
+        let count = 8_000u32;
+        for i in 0..count {
+            let (next, slot) = table
+                .transition_add(cur, AtomId(i), PropertyAttrs::DATA_DEFAULT)
+                .unwrap();
+            assert_eq!(slot, i);
+            cur = next;
+        }
+        let shape = table.get(cur).unwrap();
+        assert!(shape.is_dictionary);
+        assert_eq!(shape.prop_count(), count as usize);
+        assert_eq!(shape.lookup(AtomId(7_999)).unwrap().slot, 7_999);
+        assert_eq!(table.len(), DICT_THRESHOLD + 1);
+
+        // Simula delete + re-add reutilizando free_slots sin escanear propiedades.
+        let shape_mut = table.get_mut(cur).unwrap();
+        let removed_slot = shape_mut.lookup(AtomId(100)).unwrap().slot;
+        shape_mut.properties.retain(|p| p.name != AtomId(100));
+        shape_mut.free_slots.push(removed_slot);
+        shape_mut.rebuild_dict_index();
+        let (after, reused) = table
+            .transition_add(cur, AtomId(99_999), PropertyAttrs::DATA_DEFAULT)
+            .unwrap();
+        assert_eq!(after, cur);
+        assert_eq!(reused, removed_slot);
+        assert_eq!(
+            table
+                .get(after)
+                .unwrap()
+                .lookup(AtomId(99_999))
+                .unwrap()
+                .slot,
+            removed_slot
+        );
     }
 }

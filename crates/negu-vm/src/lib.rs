@@ -150,6 +150,7 @@ fn execute_module_inner<const NANO: bool>(
         temp: Value::UNDEFINED,
         last_thrown: None,
         skip_root_handlers: false,
+        active_joins: Vec::new(),
     };
     let result = runner.run_until_depth(0);
     let remaining = runner.budget;
@@ -188,6 +189,7 @@ pub fn call_function(
         temp: Value::UNDEFINED,
         last_thrown: None,
         skip_root_handlers: false,
+        active_joins: Vec::new(),
     };
     let result = runner.invoke_callback(callee, this_val, args);
     let remaining = runner.budget;
@@ -249,6 +251,7 @@ struct Runner<'a, const NANO: bool = false> {
     temp: Value,
     last_thrown: Option<Value>,
     skip_root_handlers: bool,
+    active_joins: Vec<ObjectHandle>,
 }
 
 /// Restaura presupuesto, profundidad de llamada y raíces del marco externo incluso
@@ -361,6 +364,87 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             }
         }
         scope
+    }
+
+    pub(crate) fn join_array(&mut self, arr: ObjectHandle, sep: &str) -> Result<String, VmError> {
+        if self.active_joins.contains(&arr) {
+            return Ok(String::new());
+        }
+        if self.active_joins.len() >= self.ctx.max_native_depth {
+            return Err(VmError::StackOverflow);
+        }
+        self.active_joins.push(arr);
+        let res = (|| {
+            let len = self.ctx.heap.array_len(arr)?;
+            let limit = self.ctx.heap.config().heap_limit_bytes;
+            let mut out = String::new();
+            for i in 0..len {
+                if self.budget == 0 {
+                    return Err(VmError::BudgetExceeded);
+                }
+                self.budget -= 1;
+                if (i & 0xFF) == 0 {
+                    self.check_interrupt()?;
+                }
+                if i > 0 {
+                    if self
+                        .ctx
+                        .heap
+                        .allocated_bytes()
+                        .saturating_add(out.len())
+                        .saturating_add(sep.len())
+                        > limit
+                    {
+                        self.ctx.heap.collect(&vm_roots!(self));
+                        if self
+                            .ctx
+                            .heap
+                            .allocated_bytes()
+                            .saturating_add(out.len())
+                            .saturating_add(sep.len())
+                            > limit
+                        {
+                            return Err(VmError::OutOfMemory);
+                        }
+                    }
+                    out.push_str(sep);
+                }
+                let v = self.ctx.heap.array_get(arr, i)?;
+                if !v.is_undefined() && !v.is_null() && !v.is_hole() {
+                    let part = if let Some(sub) = v.as_object()
+                        && matches!(self.ctx.heap.get_object(sub)?.kind, ObjectKind::Array(_))
+                    {
+                        self.join_array(sub, ",")?
+                    } else {
+                        ops::to_string_lossy(&self.ctx.heap, v)
+                    };
+                    if self
+                        .ctx
+                        .heap
+                        .allocated_bytes()
+                        .saturating_add(out.len())
+                        .saturating_add(part.len())
+                        > limit
+                    {
+                        self.ctx.heap.collect(&vm_roots!(self));
+                        if self
+                            .ctx
+                            .heap
+                            .allocated_bytes()
+                            .saturating_add(out.len())
+                            .saturating_add(part.len())
+                            > limit
+                        {
+                            return Err(VmError::OutOfMemory);
+                        }
+                    }
+                    out.push_str(&part);
+                }
+            }
+            Ok(out)
+        })();
+        self.active_joins.pop();
+        res
     }
 
     fn throw_new_error(
@@ -564,6 +648,14 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 self.throw_new_error(JsErrorKind::TypeError, "TypeError", stop_depth)?;
                 Ok(Value::UNDEFINED)
             }
+            Err(VmError::StackOverflow) => {
+                self.throw_new_error(
+                    JsErrorKind::RangeError,
+                    "Maximum call stack size exceeded",
+                    stop_depth,
+                )?;
+                Ok(Value::UNDEFINED)
+            }
             Err(e) => Err(e),
         }
     }
@@ -624,7 +716,12 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             return Ok(false);
         };
         if self.ctx.active_call_depth + self.frames.len() >= self.ctx.max_call_depth {
-            return Err(VmError::StackOverflow);
+            self.throw_new_error(
+                JsErrorKind::RangeError,
+                "Maximum call stack size exceeded",
+                stop_depth,
+            )?;
+            return Ok(true);
         }
         let (effective_this, construct_obj) = if is_construct {
             let proto = self
@@ -691,11 +788,31 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             )?;
             return Ok(());
         };
-        let bound_call = match &self.ctx.heap.get_object(oh)?.kind {
-            ObjectKind::BoundFunction(bf) => Some((bf.target, bf.this_arg, bf.bound_args.clone())),
-            _ => None,
-        };
-        if let Some((target, bound_this, mut combined)) = bound_call {
+        if matches!(
+            self.ctx.heap.get_object(oh)?.kind,
+            ObjectKind::BoundFunction(_)
+        ) {
+            let mut cur_oh = oh;
+            let mut cur_this = this_val;
+            let mut chunks: Vec<Vec<Value>> = Vec::new();
+            let mut unwrap_steps = 0usize;
+            while let ObjectKind::BoundFunction(bf) = &self.ctx.heap.get_object(cur_oh)?.kind {
+                if unwrap_steps >= 65_536 {
+                    self.throw_new_error(
+                        JsErrorKind::RangeError,
+                        "Maximum call stack size exceeded",
+                        stop_depth,
+                    )?;
+                    return Ok(());
+                }
+                unwrap_steps += 1;
+                cur_this = if is_construct { cur_this } else { bf.this_arg };
+                let next_target = bf.target;
+                if !bf.bound_args.is_empty() {
+                    chunks.push(bf.bound_args.clone());
+                }
+                cur_oh = next_target;
+            }
             let end = args_start
                 .checked_add(argc)
                 .ok_or(VmError::InvalidBytecode)?;
@@ -703,11 +820,14 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 .regs
                 .get(args_start..end)
                 .ok_or(VmError::InvalidBytecode)?;
+            let mut combined = Vec::new();
+            for chunk in chunks.iter().rev() {
+                combined.extend_from_slice(chunk);
+            }
             combined.extend_from_slice(slice);
-            let effective_this = if is_construct { this_val } else { bound_this };
             return self.push_call(
-                Value::from_object(target),
-                effective_this,
+                Value::from_object(cur_oh),
+                cur_this,
                 &combined,
                 is_construct,
                 stop_depth,
@@ -741,7 +861,12 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
         match target {
             FunctionTarget::Bytecode { module_id, fn_idx } => {
                 if self.ctx.active_call_depth + self.frames.len() >= self.ctx.max_call_depth {
-                    return Err(VmError::StackOverflow);
+                    self.throw_new_error(
+                        JsErrorKind::RangeError,
+                        "Maximum call stack size exceeded",
+                        stop_depth,
+                    )?;
+                    return Ok(());
                 }
                 let end = args_start
                     .checked_add(argc)
@@ -903,21 +1028,40 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             )?;
             return Ok(());
         };
-        let bound_call = match &self.ctx.heap.get_object(oh)?.kind {
-            ObjectKind::BoundFunction(bf) => Some((bf.target, bf.this_arg, bf.bound_args.clone())),
-            _ => None,
-        };
-        if let Some((target, bound_this, mut combined)) = bound_call {
+        let mut oh = oh;
+        let mut this_val = this_val;
+        let mut owned_args: Option<Vec<Value>> = None;
+        if matches!(
+            self.ctx.heap.get_object(oh)?.kind,
+            ObjectKind::BoundFunction(_)
+        ) {
+            let mut chunks: Vec<Vec<Value>> = Vec::new();
+            let mut unwrap_steps = 0usize;
+            while let ObjectKind::BoundFunction(bf) = &self.ctx.heap.get_object(oh)?.kind {
+                if unwrap_steps >= 65_536 {
+                    self.throw_new_error(
+                        JsErrorKind::RangeError,
+                        "Maximum call stack size exceeded",
+                        stop_depth,
+                    )?;
+                    return Ok(());
+                }
+                unwrap_steps += 1;
+                this_val = if is_construct { this_val } else { bf.this_arg };
+                let next_target = bf.target;
+                if !bf.bound_args.is_empty() {
+                    chunks.push(bf.bound_args.clone());
+                }
+                oh = next_target;
+            }
+            let mut combined = Vec::new();
+            for chunk in chunks.iter().rev() {
+                combined.extend_from_slice(chunk);
+            }
             combined.extend_from_slice(args);
-            let effective_this = if is_construct { this_val } else { bound_this };
-            return self.push_call(
-                Value::from_object(target),
-                effective_this,
-                &combined,
-                is_construct,
-                stop_depth,
-            );
+            owned_args = Some(combined);
         }
+        let args = owned_args.as_deref().unwrap_or(args);
         if self.is_proxy(oh) {
             if let Some(v) = self.proxy_call(oh, this_val, args, is_construct, stop_depth)? {
                 self.acc = v;
@@ -939,7 +1083,12 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
         match target {
             FunctionTarget::Bytecode { module_id, fn_idx } => {
                 if self.ctx.active_call_depth + self.frames.len() >= self.ctx.max_call_depth {
-                    return Err(VmError::StackOverflow);
+                    self.throw_new_error(
+                        JsErrorKind::RangeError,
+                        "Maximum call stack size exceeded",
+                        stop_depth,
+                    )?;
+                    return Ok(());
                 }
                 let (frame_size, arity, flags) = {
                     let fd =
@@ -1023,9 +1172,16 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 Ok(())
             }
             FunctionTarget::Host(host_id) => {
-                let v = self.run_host_callback(host_id, this_val, args)?;
-                self.acc = v;
-                Ok(())
+                match self.run_host_callback(host_id, this_val, args) {
+                    Ok(v) => {
+                        self.acc = v;
+                        Ok(())
+                    }
+                    Err(e) => {
+                        let _ = self.handle_callback_err(Err(e), stop_depth)?;
+                        Ok(())
+                    }
+                }
             }
             FunctionTarget::Native(native_id) => {
                 let res = self.call_native(native_id, oh, this_val, args, is_construct, stop_depth);
@@ -1289,17 +1445,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 } else {
                     ops::to_string_lossy(&self.ctx.heap, arg0)
                 };
-                let len = self.ctx.heap.array_len(arr)?;
-                let mut out = String::new();
-                for i in 0..len {
-                    if i > 0 {
-                        out.push_str(&sep);
-                    }
-                    let v = self.ctx.heap.array_get(arr, i)?;
-                    if !v.is_undefined() && !v.is_null() && !v.is_hole() {
-                        out.push_str(&ops::to_string_lossy(&self.ctx.heap, v));
-                    }
-                }
+                let out = self.join_array(arr, &sep)?;
                 Ok(Value::from_string(
                     self.ctx.heap.alloc_str(&out, &vm_roots!(self))?,
                 ))
@@ -1989,6 +2135,12 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             );
             if is_fast_kind && atom != well_known::LENGTH {
                 let recv_shape = obj.shape;
+                let recv_is_dict = self
+                    .ctx
+                    .heap
+                    .shapes
+                    .get(recv_shape)
+                    .is_some_and(|s| s.is_dictionary);
                 let epoch = self.ctx.heap.proto_epoch();
                 if let Some(hit) = self
                     .ctx
@@ -2046,7 +2198,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                                 self.ctx
                                     .tier1
                                     .record_get_own(mod_id, fn_idx, site_pc, recv_shape, slot_u16);
-                            } else {
+                            } else if !recv_is_dict {
                                 self.ctx.tier1.record_get_proto(
                                     mod_id,
                                     fn_idx,
@@ -3701,7 +3853,15 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 let id = self.regs[r_iter].as_int32().ok_or(VmError::TypeError)? as usize;
                 let next = match self.iter_stack.get(id).cloned() {
                     Some(IterState::Custom { iter_obj, next_fn }) => {
-                        self.step_custom_iter(iter_obj, next_fn)?
+                        self.frames[s.top].pc = *pc;
+                        let r = self.step_custom_iter(iter_obj, next_fn);
+                        match r {
+                            Ok(v) => v,
+                            Err(e) => {
+                                let _ = self.handle_callback_err(Err(e), s.stop_depth)?;
+                                return Ok(ColdOutcome::Reload);
+                            }
+                        }
                     }
                     Some(IterState::Values { items, idx }) => {
                         if idx < items.len() {

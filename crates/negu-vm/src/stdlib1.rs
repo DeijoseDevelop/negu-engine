@@ -144,19 +144,52 @@ impl<const NANO: bool> Runner<'_, NANO> {
             // --- Function.prototype.bind ---
             native::FN_BIND => {
                 let Some(target) = this_val.as_object() else {
-                    return Some(Err(VmError::TypeError));
+                    let _ = self.throw_new_error(
+                        JsErrorKind::TypeError,
+                        "Function.prototype.bind called on non-callable",
+                        stop_depth,
+                    );
+                    return Some(Ok(Value::UNDEFINED));
                 };
-                let bound_args = if args.len() > 1 {
-                    args[1..].to_vec()
-                } else {
-                    Vec::new()
-                };
+                let is_callable = self.is_proxy(target)
+                    || matches!(
+                        self.ctx.heap.get_object(target).map(|o| &o.kind),
+                        Ok(ObjectKind::Function(_) | ObjectKind::BoundFunction(_))
+                    );
+                if !is_callable {
+                    let _ = self.throw_new_error(
+                        JsErrorKind::TypeError,
+                        "Function.prototype.bind called on non-callable",
+                        stop_depth,
+                    );
+                    return Some(Ok(Value::UNDEFINED));
+                }
+                let (real_target, real_this, mut bound_args) =
+                    match self.ctx.heap.get_object(target).map(|o| &o.kind) {
+                        Ok(ObjectKind::BoundFunction(bf)) => {
+                            (bf.target, bf.this_arg, bf.bound_args.clone())
+                        }
+                        _ => (target, arg0, Vec::new()),
+                    };
+                let extra = if args.len() > 1 { &args[1..] } else { &[] };
+                let added_bytes = bound_args
+                    .len()
+                    .saturating_add(extra.len())
+                    .saturating_mul(core::mem::size_of::<Value>());
+                let limit = self.ctx.heap.config().heap_limit_bytes;
+                if self.ctx.heap.allocated_bytes().saturating_add(added_bytes) > limit {
+                    self.ctx.heap.collect(&roots!(self));
+                    if self.ctx.heap.allocated_bytes().saturating_add(added_bytes) > limit {
+                        return Some(Err(VmError::OutOfMemory));
+                    }
+                }
+                bound_args.extend_from_slice(extra);
                 self.ctx
                     .heap
                     .alloc_bound_function(
                         Some(self.ctx.intrinsics.function_proto),
-                        target,
-                        arg0,
+                        real_target,
+                        real_this,
                         bound_args,
                         &roots!(self),
                     )
@@ -208,7 +241,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
             native::ARRAY_EVERY => self.arr_some_every(this_val, arg0, true),
             native::ARRAY_FIND => self.arr_find(this_val, arg0, false),
             native::ARRAY_FIND_INDEX => self.arr_find(this_val, arg0, true),
-            native::ARRAY_FLAT => self.arr_flat(this_val, arg0),
+            native::ARRAY_FLAT => self.arr_flat(this_val, arg0, stop_depth),
             native::ARRAY_FILL => self.arr_fill(this_val, args),
             native::ARRAY_AT => self.arr_at(this_val, arg0),
             native::ARRAY_REDUCE_RIGHT => self.arr_reduce_right(this_val, args),
@@ -1062,7 +1095,12 @@ impl<const NANO: bool> Runner<'_, NANO> {
         })
     }
 
-    fn arr_flat(&mut self, this_val: Value, depth_val: Value) -> Result<Value, VmError> {
+    fn arr_flat(
+        &mut self,
+        this_val: Value,
+        depth_val: Value,
+        stop_depth: usize,
+    ) -> Result<Value, VmError> {
         let arr = this_val.as_object().ok_or(VmError::TypeError)?;
         let depth = if depth_val.is_undefined() {
             1usize
@@ -1073,28 +1111,59 @@ impl<const NANO: bool> Runner<'_, NANO> {
             .ctx
             .heap
             .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?;
-        let mut stack: Vec<(negu_runtime::ObjectHandle, usize, usize)> =
-            alloc::vec![(arr, 0, depth)];
-        while let Some((cur, idx, rem)) = stack.pop() {
-            let len = self.ctx.heap.array_len(cur)?;
-            if idx >= len {
-                continue;
+        let scope = self.ctx.roots.open_scope();
+        self.ctx.roots.push(Value::from_object(out));
+        let res = (|| {
+            let mut stack: Vec<(negu_runtime::ObjectHandle, usize, usize)> =
+                alloc::vec![(arr, 0, depth)];
+            let mut steps = 0usize;
+            while let Some((cur, idx, rem)) = stack.pop() {
+                if self.budget == 0 {
+                    return Err(VmError::BudgetExceeded);
+                }
+                self.budget -= 1;
+                steps = steps.wrapping_add(1);
+                if (steps & 0xFF) == 0 {
+                    self.check_interrupt()?;
+                }
+                let len = self.ctx.heap.array_len(cur)?;
+                if idx >= len {
+                    continue;
+                }
+                if stack.len() >= self.ctx.max_call_depth {
+                    self.throw_new_error(
+                        JsErrorKind::RangeError,
+                        "Maximum call stack size exceeded",
+                        stop_depth,
+                    )?;
+                    return Ok(Value::UNDEFINED);
+                }
+                stack.push((cur, idx + 1, rem));
+                let v = self.ctx.heap.array_get(cur, idx)?;
+                if v.is_hole() {
+                    continue;
+                }
+                if rem > 0
+                    && let Some(sub) = v.as_object()
+                    && matches!(self.ctx.heap.get_object(sub)?.kind, ObjectKind::Array(_))
+                {
+                    if stack.len() >= self.ctx.max_call_depth {
+                        self.throw_new_error(
+                            JsErrorKind::RangeError,
+                            "Maximum call stack size exceeded",
+                            stop_depth,
+                        )?;
+                        return Ok(Value::UNDEFINED);
+                    }
+                    stack.push((sub, 0, rem - 1));
+                } else {
+                    self.ctx.heap.array_push(out, v, &roots!(self))?;
+                }
             }
-            stack.push((cur, idx + 1, rem));
-            let v = self.ctx.heap.array_get(cur, idx)?;
-            if v.is_hole() {
-                continue;
-            }
-            if rem > 0
-                && let Some(sub) = v.as_object()
-                && matches!(self.ctx.heap.get_object(sub)?.kind, ObjectKind::Array(_))
-            {
-                stack.push((sub, 0, rem - 1));
-            } else {
-                self.ctx.heap.array_push(out, v, &roots!(self))?;
-            }
-        }
-        Ok(Value::from_object(out))
+            Ok(Value::from_object(out))
+        })();
+        self.ctx.roots.close_scope(scope);
+        res
     }
 
     fn arr_fill(&mut self, this_val: Value, args: &[Value]) -> Result<Value, VmError> {
@@ -1196,7 +1265,13 @@ impl<const NANO: bool> Runner<'_, NANO> {
     }
 
     fn arr_to_string(&mut self, this_val: Value) -> Result<Value, VmError> {
-        let s = ops::to_string_lossy(&self.ctx.heap, this_val);
+        let s = if let Some(arr) = this_val.as_object()
+            && matches!(self.ctx.heap.get_object(arr)?.kind, ObjectKind::Array(_))
+        {
+            self.join_array(arr, ",")?
+        } else {
+            ops::to_string_lossy(&self.ctx.heap, this_val)
+        };
         Ok(Value::from_string(
             self.ctx.heap.alloc_str(&s, &roots!(self))?,
         ))

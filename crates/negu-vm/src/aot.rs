@@ -91,6 +91,7 @@ fn runner_for<'a>(
         temp: Value::UNDEFINED,
         last_thrown: None,
         skip_root_handlers: true,
+        active_joins: Vec::new(),
     }
 }
 
@@ -1318,6 +1319,7 @@ pub fn exec_interpreted_fn(
         temp: Value::UNDEFINED,
         last_thrown: None,
         skip_root_handlers: false,
+        active_joins: Vec::new(),
     };
     let res = (|| -> Result<Value, VmError> {
         if (flags & (negu_bytecode::fn_flags::GENERATOR | negu_bytecode::fn_flags::ASYNC)) != 0

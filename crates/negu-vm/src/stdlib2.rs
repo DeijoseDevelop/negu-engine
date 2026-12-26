@@ -178,7 +178,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
         receiver: Value,
         stop_depth: usize,
     ) -> Result<Value, VmError> {
-        self.with_native_depth(|s| {
+        let res = self.with_native_depth(|s| {
             let Some((target, handler)) = s.proxy_parts(proxy, stop_depth)? else {
                 return Ok(Value::UNDEFINED);
             };
@@ -193,7 +193,19 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 );
             }
             s.read_prop_value(Value::from_object(target), atom, stop_depth)
-        })
+        });
+        match res {
+            Ok(v) => Ok(v),
+            Err(VmError::StackOverflow) => {
+                self.throw_new_error(
+                    JsErrorKind::RangeError,
+                    "Maximum call stack size exceeded",
+                    stop_depth,
+                )?;
+                Ok(Value::UNDEFINED)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     #[inline(never)]
@@ -205,7 +217,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
         receiver: Value,
         stop_depth: usize,
     ) -> Result<bool, VmError> {
-        self.with_native_depth(|s| {
+        let res = self.with_native_depth(|s| {
             let Some((target, handler)) = s.proxy_parts(proxy, stop_depth)? else {
                 return Ok(false);
             };
@@ -230,7 +242,19 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 PropertyAttrs::DATA_DEFAULT,
                 &roots!(s),
             )?)
-        })
+        });
+        match res {
+            Ok(v) => Ok(v),
+            Err(VmError::StackOverflow) => {
+                self.throw_new_error(
+                    JsErrorKind::RangeError,
+                    "Maximum call stack size exceeded",
+                    stop_depth,
+                )?;
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub(crate) fn proxy_has(
@@ -239,7 +263,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
         atom: AtomId,
         stop_depth: usize,
     ) -> Result<bool, VmError> {
-        self.with_native_depth(|s| {
+        let res = self.with_native_depth(|s| {
             let Some((target, handler)) = s.proxy_parts(proxy, stop_depth)? else {
                 return Ok(false);
             };
@@ -258,7 +282,19 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 return s.proxy_has(target, atom, stop_depth);
             }
             Ok(s.ctx.heap.has_property(target, atom)?)
-        })
+        });
+        match res {
+            Ok(v) => Ok(v),
+            Err(VmError::StackOverflow) => {
+                self.throw_new_error(
+                    JsErrorKind::RangeError,
+                    "Maximum call stack size exceeded",
+                    stop_depth,
+                )?;
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub(crate) fn proxy_delete(
@@ -312,7 +348,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
         proxy: ObjectHandle,
         stop_depth: usize,
     ) -> Result<Value, VmError> {
-        self.with_native_depth(|s| {
+        let res = self.with_native_depth(|s| {
             let Some((target, handler)) = s.proxy_parts(proxy, stop_depth)? else {
                 return Ok(Value::NULL);
             };
@@ -330,7 +366,19 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 .get_prototype(target)?
                 .map(Value::from_object)
                 .unwrap_or(Value::NULL))
-        })
+        });
+        match res {
+            Ok(v) => Ok(v),
+            Err(VmError::StackOverflow) => {
+                self.throw_new_error(
+                    JsErrorKind::RangeError,
+                    "Maximum call stack size exceeded",
+                    stop_depth,
+                )?;
+                Ok(Value::NULL)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub(crate) fn proxy_set_proto(
@@ -339,7 +387,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
         proto: Option<ObjectHandle>,
         stop_depth: usize,
     ) -> Result<bool, VmError> {
-        self.with_native_depth(|s| {
+        let res = self.with_native_depth(|s| {
             let Some((target, handler)) = s.proxy_parts(proxy, stop_depth)? else {
                 return Ok(false);
             };
@@ -356,7 +404,19 @@ impl<const NANO: bool> Runner<'_, NANO> {
             }
             s.ctx.heap.set_prototype(target, proto)?;
             Ok(true)
-        })
+        });
+        match res {
+            Ok(v) => Ok(v),
+            Err(VmError::StackOverflow) => {
+                self.throw_new_error(
+                    JsErrorKind::RangeError,
+                    "Maximum call stack size exceeded",
+                    stop_depth,
+                )?;
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     #[inline(never)]
@@ -368,7 +428,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
         is_construct: bool,
         stop_depth: usize,
     ) -> Result<Option<Value>, VmError> {
-        self.with_native_depth(|s| {
+        let res = self.with_native_depth(|s| {
             let Some((target, handler)) = s.proxy_parts(proxy, stop_depth)? else {
                 return Ok(None);
             };
@@ -404,7 +464,19 @@ impl<const NANO: bool> Runner<'_, NANO> {
             }
             let res = s.invoke_callback(Value::from_object(target), this_val, args)?;
             Ok(Some(res))
-        })
+        });
+        match res {
+            Ok(v) => Ok(v),
+            Err(VmError::StackOverflow) => {
+                self.throw_new_error(
+                    JsErrorKind::RangeError,
+                    "Maximum call stack size exceeded",
+                    stop_depth,
+                )?;
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub(crate) fn typed_array_get(&self, oh: ObjectHandle, idx: usize) -> Result<Value, VmError> {

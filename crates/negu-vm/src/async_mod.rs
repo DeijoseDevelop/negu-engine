@@ -630,6 +630,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
                                 temp: Value::UNDEFINED,
                                 last_thrown: None,
                                 skip_root_handlers: false,
+                                active_joins: Vec::new(),
                             };
                             runner.drive_async_gen(gen_h, promise_h, v, false)?;
                             Ok(Value::UNDEFINED)
@@ -655,6 +656,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
                                 temp: Value::UNDEFINED,
                                 last_thrown: None,
                                 skip_root_handlers: false,
+                                active_joins: Vec::new(),
                             };
                             runner.drive_async_gen(gen_h, promise_h, v, true)?;
                             Ok(Value::UNDEFINED)
@@ -679,6 +681,26 @@ impl<const NANO: bool> Runner<'_, NANO> {
                         &self.ctx.intrinsics,
                         kind,
                         &message,
+                        &roots!(self),
+                    )
+                    .map_err(|_| VmError::OutOfMemory)?;
+                    self.ctx.roots.push(Value::from_object(eo));
+                    let s = snap!(self);
+                    settle_promise_in_ctx(
+                        self.ctx,
+                        promise_h,
+                        PromiseState::Rejected,
+                        Value::from_object(eo),
+                        Some(&s),
+                    )?;
+                }
+                Err(VmError::StackOverflow) => {
+                    let eo = negu_builtins::error::create(
+                        &mut self.ctx.heap,
+                        &self.ctx.atoms,
+                        &self.ctx.intrinsics,
+                        JsErrorKind::RangeError,
+                        "Maximum call stack size exceeded",
                         &roots!(self),
                     )
                     .map_err(|_| VmError::OutOfMemory)?;
@@ -780,6 +802,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
                                 temp: Value::UNDEFINED,
                                 last_thrown: None,
                                 skip_root_handlers: false,
+                                active_joins: Vec::new(),
                             };
                             runner.drive_async(gen_h, v, false)?;
                             Ok(Value::UNDEFINED)
@@ -805,6 +828,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
                                 temp: Value::UNDEFINED,
                                 last_thrown: None,
                                 skip_root_handlers: false,
+                                active_joins: Vec::new(),
                             };
                             runner.drive_async(gen_h, v, true)?;
                             Ok(Value::UNDEFINED)
@@ -829,6 +853,26 @@ impl<const NANO: bool> Runner<'_, NANO> {
                         &self.ctx.intrinsics,
                         kind,
                         &message,
+                        &roots!(self),
+                    )
+                    .map_err(|_| VmError::OutOfMemory)?;
+                    self.ctx.roots.push(Value::from_object(eo));
+                    let s = snap!(self);
+                    settle_promise_in_ctx(
+                        self.ctx,
+                        promise_h,
+                        PromiseState::Rejected,
+                        Value::from_object(eo),
+                        Some(&s),
+                    )?;
+                }
+                Err(VmError::StackOverflow) => {
+                    let eo = negu_builtins::error::create(
+                        &mut self.ctx.heap,
+                        &self.ctx.atoms,
+                        &self.ctx.intrinsics,
+                        JsErrorKind::RangeError,
+                        "Maximum call stack size exceeded",
                         &roots!(self),
                     )
                     .map_err(|_| VmError::OutOfMemory)?;
@@ -1004,6 +1048,55 @@ impl<const NANO: bool> Runner<'_, NANO> {
         let Some(ro) = res.as_object() else {
             return Ok(None);
         };
+        if let ObjectKind::Promise(pd) = &self.ctx.heap.get_object(ro)?.kind
+            && pd.state == PromiseState::Rejected
+        {
+            let reason = pd.result;
+            let (name, message) = if let Some(eh) = reason.as_object() {
+                if let ObjectKind::Error(e) = &self.ctx.heap.get_object(eh)?.kind {
+                    let msg = self
+                        .ctx
+                        .heap
+                        .get_string(e.message)
+                        .map(|s| s.to_utf8_lossy())
+                        .unwrap_or_default();
+                    (String::from(e.kind.as_str()), msg)
+                } else {
+                    let name_v = self
+                        .ctx
+                        .heap
+                        .get_property(eh, negu_runtime::atom::well_known::NAME)
+                        .unwrap_or(Value::UNDEFINED);
+                    let msg_v = self
+                        .ctx
+                        .heap
+                        .get_property(eh, negu_runtime::atom::well_known::MESSAGE)
+                        .unwrap_or(Value::UNDEFINED);
+                    let n = if name_v.is_undefined() || name_v.is_null() {
+                        String::from("Error")
+                    } else {
+                        ops::to_string_lossy(&self.ctx.heap, name_v)
+                    };
+                    let m = if msg_v.is_undefined() {
+                        ops::to_string_lossy(&self.ctx.heap, reason)
+                    } else {
+                        ops::to_string_lossy(&self.ctx.heap, msg_v)
+                    };
+                    (n, m)
+                }
+            } else {
+                (
+                    String::from("Error"),
+                    ops::to_string_lossy(&self.ctx.heap, reason),
+                )
+            };
+            self.last_thrown = Some(reason);
+            return Err(VmError::UncaughtException {
+                name,
+                message,
+                stack: String::new(),
+            });
+        }
         let a_done = self.ctx.atoms.intern_str("done");
         let a_val = self.ctx.atoms.intern_str("value");
         let done = ops::to_boolean(&self.ctx.heap, self.ctx.heap.get_property(ro, a_done)?);

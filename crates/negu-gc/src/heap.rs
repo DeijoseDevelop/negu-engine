@@ -858,6 +858,11 @@ impl Heap {
         }
     }
 
+    #[inline]
+    pub fn allocated_bytes(&self) -> usize {
+        self.allocated_bytes
+    }
+
     pub fn config(&self) -> HeapConfig {
         self.config
     }
@@ -1597,7 +1602,9 @@ impl Heap {
         let mut next = old_shape;
         next.transitions.clear();
         next.properties.retain(|p| p.name != name);
+        next.free_slots.push(desc.slot);
         next.is_dictionary = true;
+        next.rebuild_dict_index();
         let new_shape_id = self.shapes.alloc_shape(next);
         let obj = self.get_object_mut(handle)?;
         let was_proto = obj.is_proto;
@@ -1769,6 +1776,9 @@ impl Heap {
                 if p.name == name {
                     p.attrs = attrs;
                 }
+            }
+            if next.is_dictionary {
+                next.rebuild_dict_index();
             }
             let new_shape_id = self.shapes.alloc_shape(next);
             self.write_barrier(handle, value);

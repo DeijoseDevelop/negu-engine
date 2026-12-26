@@ -627,110 +627,113 @@ impl Analyzer {
         }
     }
 
-    fn visit_expr(&mut self, expr: &Expr) {
-        match &expr.kind {
-            ExprKind::Undefined
-            | ExprKind::Null
-            | ExprKind::Bool(_)
-            | ExprKind::Number(_)
-            | ExprKind::BigInt(_)
-            | ExprKind::String(_)
-            | ExprKind::RegExp { .. } => {}
-            ExprKind::This => self.reference_this(),
-            ExprKind::SuperCall { args } => {
-                self.reference("\0super");
-                self.reference_this();
-                for a in args {
-                    self.visit_expr(&a.expr);
-                }
-            }
-            ExprKind::SuperMember { .. } => {
-                self.reference("\0super");
-                self.reference("\0super_proto");
-            }
-            ExprKind::SuperIndex { index } => {
-                self.reference("\0super");
-                self.reference("\0super_proto");
-                self.visit_expr(index);
-            }
-            ExprKind::Ident(n) => self.reference(n),
-            ExprKind::Array(elems) => {
-                for el in elems {
-                    match el {
-                        ArrayElem::Hole => {}
-                        ArrayElem::Expr(e) | ArrayElem::Spread(e) => self.visit_expr(e),
+    fn visit_expr(&mut self, root: &Expr) {
+        let mut stack: Vec<&Expr> = vec![root];
+        while let Some(expr) = stack.pop() {
+            match &expr.kind {
+                ExprKind::Undefined
+                | ExprKind::Null
+                | ExprKind::Bool(_)
+                | ExprKind::Number(_)
+                | ExprKind::BigInt(_)
+                | ExprKind::String(_)
+                | ExprKind::RegExp { .. } => {}
+                ExprKind::This => self.reference_this(),
+                ExprKind::SuperCall { args } => {
+                    self.reference("\0super");
+                    self.reference_this();
+                    for a in args.iter().rev() {
+                        stack.push(&a.expr);
                     }
                 }
-            }
-            ExprKind::Object(props) => {
-                for p in props {
-                    if let PropKey::Computed(e) = &p.key {
-                        self.visit_expr(e);
-                    }
-                    self.visit_expr(&p.value);
+                ExprKind::SuperMember { .. } => {
+                    self.reference("\0super");
+                    self.reference("\0super_proto");
                 }
-            }
-            ExprKind::Function(f) => self.visit_function(f),
-            ExprKind::Class(c) => self.visit_class(c),
-            ExprKind::Template { exprs, .. } | ExprKind::Sequence(exprs) => {
-                for e in exprs {
-                    self.visit_expr(e);
+                ExprKind::SuperIndex { index } => {
+                    self.reference("\0super");
+                    self.reference("\0super_proto");
+                    stack.push(index);
                 }
-            }
-            ExprKind::TaggedTemplate { tag, exprs, .. } => {
-                self.visit_expr(tag);
-                for e in exprs {
-                    self.visit_expr(e);
-                }
-            }
-            ExprKind::OptionalChain { base, ops } => {
-                self.visit_expr(base);
-                for op in ops {
-                    match op {
-                        OptionalOp::Member { .. } | OptionalOp::PrivateMember { .. } => {}
-                        OptionalOp::Index { index, .. } => self.visit_expr(index),
-                        OptionalOp::Call { args, .. } => {
-                            for a in args {
-                                self.visit_expr(&a.expr);
-                            }
+                ExprKind::Ident(n) => self.reference(n),
+                ExprKind::Array(elems) => {
+                    for el in elems.iter().rev() {
+                        match el {
+                            ArrayElem::Hole => {}
+                            ArrayElem::Expr(e) | ArrayElem::Spread(e) => stack.push(e),
                         }
                     }
                 }
-            }
-            ExprKind::Yield { value, .. } => {
-                if let Some(e) = value {
-                    self.visit_expr(e);
+                ExprKind::Object(props) => {
+                    for p in props.iter().rev() {
+                        stack.push(&p.value);
+                        if let PropKey::Computed(e) = &p.key {
+                            stack.push(e);
+                        }
+                    }
                 }
-            }
-            ExprKind::Await(e) => self.visit_expr(e),
-            ExprKind::Member { object, .. }
-            | ExprKind::PrivateMember { object, .. }
-            | ExprKind::PrivateIn { object, .. } => self.visit_expr(object),
-            ExprKind::Index { object, index } => {
-                self.visit_expr(object);
-                self.visit_expr(index);
-            }
-            ExprKind::Call { callee, args } | ExprKind::New { callee, args } => {
-                self.visit_expr(callee);
-                for a in args {
-                    self.visit_expr(&a.expr);
+                ExprKind::Function(f) => self.visit_function(f),
+                ExprKind::Class(c) => self.visit_class(c),
+                ExprKind::Template { exprs, .. } | ExprKind::Sequence(exprs) => {
+                    for e in exprs.iter().rev() {
+                        stack.push(e);
+                    }
                 }
-            }
-            ExprKind::Unary { arg, .. } | ExprKind::Update { arg, .. } => self.visit_expr(arg),
-            ExprKind::Binary { left, right, .. }
-            | ExprKind::Logical { left, right, .. }
-            | ExprKind::Assign { left, right, .. } => {
-                self.visit_expr(left);
-                self.visit_expr(right);
-            }
-            ExprKind::Conditional {
-                cond,
-                then_expr,
-                else_expr,
-            } => {
-                self.visit_expr(cond);
-                self.visit_expr(then_expr);
-                self.visit_expr(else_expr);
+                ExprKind::TaggedTemplate { tag, exprs, .. } => {
+                    for e in exprs.iter().rev() {
+                        stack.push(e);
+                    }
+                    stack.push(tag);
+                }
+                ExprKind::OptionalChain { base, ops } => {
+                    for op in ops.iter().rev() {
+                        match op {
+                            OptionalOp::Member { .. } | OptionalOp::PrivateMember { .. } => {}
+                            OptionalOp::Index { index, .. } => stack.push(index),
+                            OptionalOp::Call { args, .. } => {
+                                for a in args.iter().rev() {
+                                    stack.push(&a.expr);
+                                }
+                            }
+                        }
+                    }
+                    stack.push(base);
+                }
+                ExprKind::Yield { value, .. } => {
+                    if let Some(e) = value {
+                        stack.push(e);
+                    }
+                }
+                ExprKind::Await(e) => stack.push(e),
+                ExprKind::Member { object, .. }
+                | ExprKind::PrivateMember { object, .. }
+                | ExprKind::PrivateIn { object, .. } => stack.push(object),
+                ExprKind::Index { object, index } => {
+                    stack.push(index);
+                    stack.push(object);
+                }
+                ExprKind::Call { callee, args } | ExprKind::New { callee, args } => {
+                    for a in args.iter().rev() {
+                        stack.push(&a.expr);
+                    }
+                    stack.push(callee);
+                }
+                ExprKind::Unary { arg, .. } | ExprKind::Update { arg, .. } => stack.push(arg),
+                ExprKind::Binary { left, right, .. }
+                | ExprKind::Logical { left, right, .. }
+                | ExprKind::Assign { left, right, .. } => {
+                    stack.push(right);
+                    stack.push(left);
+                }
+                ExprKind::Conditional {
+                    cond,
+                    then_expr,
+                    else_expr,
+                } => {
+                    stack.push(else_expr);
+                    stack.push(then_expr);
+                    stack.push(cond);
+                }
             }
         }
     }
