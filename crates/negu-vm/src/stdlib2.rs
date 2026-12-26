@@ -110,7 +110,7 @@ fn write_ta_elem(bytes: &mut [u8], kind: TypedArrayKind, byte_offset: usize, n: 
     true
 }
 
-impl Runner<'_> {
+impl<const NANO: bool> Runner<'_, NANO> {
     pub(crate) fn key_to_atom(&mut self, key: Value) -> AtomId {
         if let Some(sym) = key.as_symbol() {
             self.ctx.atoms.intern_symbol(sym)
@@ -136,10 +136,12 @@ impl Runner<'_> {
     }
 
     pub(crate) fn is_proxy(&self, oh: ObjectHandle) -> bool {
-        self.ctx
-            .heap
-            .get_object(oh)
-            .is_ok_and(|o| matches!(o.kind, ObjectKind::Proxy { .. }))
+        !NANO
+            && self
+                .ctx
+                .heap
+                .get_object(oh)
+                .is_ok_and(|o| matches!(o.kind, ObjectKind::Proxy { .. }))
     }
 
     fn proxy_parts(
@@ -625,9 +627,9 @@ impl Runner<'_> {
             }
             let k = match &self.ctx.heap.get_object(oh)?.kind {
                 ObjectKind::Array(_) => Kind::Array,
-                ObjectKind::Map(entries) => Kind::Map(entries.as_ref().clone()),
-                ObjectKind::Set(values) => Kind::Set(values.as_ref().clone()),
-                ObjectKind::TypedArray(ta) => Kind::TypedArray(ta.length),
+                ObjectKind::Map(entries) if !NANO => Kind::Map(entries.as_ref().clone()),
+                ObjectKind::Set(values) if !NANO => Kind::Set(values.as_ref().clone()),
+                ObjectKind::TypedArray(ta) if !NANO => Kind::TypedArray(ta.length),
                 _ => Kind::Array,
             };
             return match k {

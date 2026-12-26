@@ -29,7 +29,7 @@ macro_rules! roots {
     };
 }
 
-impl Runner<'_> {
+impl<const NANO: bool> Runner<'_, NANO> {
     pub(crate) fn call_native_ext(
         &mut self,
         id: NativeFnId,
@@ -1427,7 +1427,8 @@ impl Runner<'_> {
         all: bool,
         stop_depth: usize,
     ) -> Result<Value, VmError> {
-        if let Some(re_obj) = search.as_object()
+        if !NANO
+            && let Some(re_obj) = search.as_object()
             && matches!(
                 self.ctx.heap.get_object(re_obj)?.kind,
                 ObjectKind::RegExp(_)

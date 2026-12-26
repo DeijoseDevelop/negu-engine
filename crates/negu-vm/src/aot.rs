@@ -1308,7 +1308,7 @@ pub fn exec_interpreted_fn(
         };
         (fd.frame_size as usize, fd.arity as usize, fd.flags)
     };
-    let mut runner = Runner {
+    let mut runner = Runner::<false> {
         ctx,
         budget: *budget,
         regs: vec![Value::UNDEFINED; frame_size],

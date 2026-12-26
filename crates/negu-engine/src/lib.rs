@@ -423,7 +423,7 @@ impl Nano {
         if module.requires_modern_runtime() {
             return Err(Error::VerifyError(VerifyError::RequiresModernRuntime));
         }
-        negu_vm::execute_module(&mut self.ctx, module, self.budget).map_err(Error::from)
+        negu_vm::execute_nano(&mut self.ctx, module, self.budget).map_err(Error::from)
     }
 
     pub fn register_native(

@@ -31,7 +31,7 @@ y consume parte del límite por instancia.
 La feature aditiva `nano` expone el constructor. Usar `Engine::new` sigue
 creando Core. Para comprobar que el compilador está ausente se construye el
 ejemplo en una invocación aislada de Cargo. T0 se inicializa sin caché.
-Parte del código de T1 y de las operaciones modernas sigue compartido.
+El ejecutable aislado omite el despacho T1 y moderno (ADR-0041). El contexto y el heap conservan estructuras compartidas.
 Los prototipos modernos se omiten en Nano (ADR-0040). El límite de heap actual permite
 OOM controlado. Un buffer fijo requiere trabajo adicional.
 
@@ -87,7 +87,7 @@ diferentes. Sus tamaños no miden el coste marginal de la biblioteca.
 
 1. Completar la medición por perfil, plataforma y feature. Añadir Boa y XS con
    referencias fijadas y cargas equivalentes. Medir memoria por instancia y GC.
-2. Excluir físicamente las rutas T1 y modernas innecesarias en Nano. Validar
+2. Medir y reducir las estructuras compartidas que aún retiene Nano. Validar
    un heap preasignado y contabilizar reservas auxiliares antes de prometer
    memoria fija. Comprobar ABI y paquetes independientes.
 3. Perfilar llamadas, registros e IC. Aceptar cambios sólo con paridad T0,

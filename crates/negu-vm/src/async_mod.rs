@@ -476,7 +476,7 @@ fn restore_iters(snaps: &[(u8, Vec<Value>, usize)]) -> Vec<IterState> {
         .collect()
 }
 
-impl Runner<'_> {
+impl<const NANO: bool> Runner<'_, NANO> {
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn start_generator_or_async(
@@ -595,7 +595,7 @@ impl Runner<'_> {
                         Some(&s),
                         Rc::new(move |ctx: &mut VmContext, _this, args| {
                             let v = args.first().copied().unwrap_or(Value::UNDEFINED);
-                            let mut runner = Runner {
+                            let mut runner = Runner::<NANO> {
                                 ctx,
                                 budget: 500_000,
                                 regs: Vec::new(),
@@ -620,7 +620,7 @@ impl Runner<'_> {
                         Some(&s),
                         Rc::new(move |ctx: &mut VmContext, _this, args| {
                             let v = args.first().copied().unwrap_or(Value::UNDEFINED);
-                            let mut runner = Runner {
+                            let mut runner = Runner::<NANO> {
                                 ctx,
                                 budget: 500_000,
                                 regs: Vec::new(),
@@ -725,7 +725,7 @@ impl Runner<'_> {
                         Some(&s),
                         Rc::new(move |ctx: &mut VmContext, _this, args| {
                             let v = args.first().copied().unwrap_or(Value::UNDEFINED);
-                            let mut runner = Runner {
+                            let mut runner = Runner::<NANO> {
                                 ctx,
                                 budget: 500_000,
                                 regs: Vec::new(),
@@ -750,7 +750,7 @@ impl Runner<'_> {
                         Some(&s),
                         Rc::new(move |ctx: &mut VmContext, _this, args| {
                             let v = args.first().copied().unwrap_or(Value::UNDEFINED);
-                            let mut runner = Runner {
+                            let mut runner = Runner::<NANO> {
                                 ctx,
                                 budget: 500_000,
                                 regs: Vec::new(),

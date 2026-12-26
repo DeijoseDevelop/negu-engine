@@ -84,7 +84,7 @@ pub fn execute_module(
     module: Arc<VerifiedModule>,
     budget: usize,
 ) -> Result<Value, VmError> {
-    execute_module_inner(ctx, module, None, budget)
+    execute_module_inner::<false>(ctx, module, None, budget)
 }
 
 /// Ejecuta un módulo ES bajo una clave canónica para `import`/`export`.
@@ -94,10 +94,23 @@ pub fn execute_named_module(
     module: Arc<VerifiedModule>,
     budget: usize,
 ) -> Result<Value, VmError> {
-    execute_module_inner(ctx, module, Some(key), budget)
+    execute_module_inner::<false>(ctx, module, Some(key), budget)
 }
 
-fn execute_module_inner(
+/// Entrada T0 especializada. El host puede enlazar también Core en el mismo proceso.
+#[cfg(feature = "nano")]
+pub fn execute_nano(
+    ctx: &mut VmContext,
+    module: Arc<VerifiedModule>,
+    budget: usize,
+) -> Result<Value, VmError> {
+    if ctx.intrinsics.modern().is_ok() || ctx.tier1.is_enabled() {
+        return Err(VmError::TypeError);
+    }
+    execute_module_inner::<true>(ctx, module, None, budget)
+}
+
+fn execute_module_inner<const NANO: bool>(
     ctx: &mut VmContext,
     module: Arc<VerifiedModule>,
     cache_key: Option<alloc::string::String>,
@@ -107,7 +120,7 @@ fn execute_module_inner(
         return Err(VmError::Interrupted);
     }
     let effective_budget = ctx.active_budget.map_or(budget, |b| b.min(budget));
-    let mod_id = ctx.load_module(module)?;
+    let mod_id = ctx.load_module_for::<NANO>(module)?;
     if let Some(key) = cache_key {
         ctx.module_cache.insert(key, mod_id);
     }
@@ -115,7 +128,7 @@ fn execute_module_inner(
     let frame_size =
         ctx.modules[mod_id as usize].module.functions()[entry_fn as usize].frame_size as usize;
     let this_val = Value::from_object(ctx.intrinsics.global_obj);
-    let mut runner = Runner {
+    let mut runner = Runner::<NANO> {
         ctx,
         budget: effective_budget,
         regs: vec![Value::UNDEFINED; frame_size],
@@ -165,7 +178,7 @@ pub fn call_function(
         ctx.validate_value(arg)?;
     }
     let effective_budget = ctx.active_budget.map_or(budget, |b| b.min(budget));
-    let mut runner = Runner {
+    let mut runner = Runner::<false> {
         ctx,
         budget: effective_budget,
         regs: Vec::new(),
@@ -226,7 +239,7 @@ pub fn heap_stats(ctx: &VmContext) -> HeapStats {
     ctx.heap_stats()
 }
 
-struct Runner<'a> {
+struct Runner<'a, const NANO: bool = false> {
     ctx: &'a mut VmContext,
     budget: usize,
     regs: Vec<Value>,
@@ -284,7 +297,7 @@ fn map_builtin_err(err: BuiltinError) -> VmError {
     }
 }
 
-impl<'a> Runner<'a> {
+impl<'a, const NANO: bool> Runner<'a, NANO> {
     #[inline]
     fn check_interrupt(&self) -> Result<(), VmError> {
         if self.ctx.interrupt.is_interrupted() {
@@ -696,7 +709,7 @@ impl<'a> Runner<'a> {
                         &self.ctx.modules[module_id as usize].module.functions()[fn_idx as usize];
                     (fd.frame_size as usize, fd.arity as usize, fd.flags)
                 };
-                if (flags & (fn_flags::GENERATOR | fn_flags::ASYNC)) != 0 {
+                if !NANO && (flags & (fn_flags::GENERATOR | fn_flags::ASYNC)) != 0 {
                     let end = args_start
                         .checked_add(argc)
                         .ok_or(VmError::InvalidBytecode)?;
@@ -713,7 +726,8 @@ impl<'a> Runner<'a> {
                     return Ok(());
                 }
                 #[cfg(feature = "aot-hooks")]
-                if (flags & (fn_flags::GENERATOR | fn_flags::ASYNC)) == 0
+                if !NANO
+                    && (flags & (fn_flags::GENERATOR | fn_flags::ASYNC)) == 0
                     && self.ctx.aot_dispatcher.is_some()
                 {
                     let call_args = self.regs[args_start..end].to_vec();
@@ -755,7 +769,9 @@ impl<'a> Runner<'a> {
                 } else {
                     (this_val, None)
                 };
-                self.ctx.tier1.record_call(module_id, fn_idx);
+                if !NANO {
+                    self.ctx.tier1.record_call(module_id, fn_idx);
+                }
                 self.frames.push(CallFrame {
                     module_id,
                     fn_idx,
@@ -871,7 +887,7 @@ impl<'a> Runner<'a> {
                         &self.ctx.modules[module_id as usize].module.functions()[fn_idx as usize];
                     (fd.frame_size as usize, fd.arity as usize, fd.flags)
                 };
-                if (flags & (fn_flags::GENERATOR | fn_flags::ASYNC)) != 0 {
+                if !NANO && (flags & (fn_flags::GENERATOR | fn_flags::ASYNC)) != 0 {
                     let is_async = (flags & fn_flags::ASYNC) != 0;
                     let is_gen = (flags & fn_flags::GENERATOR) != 0;
                     self.acc = self.start_generator_or_async(
@@ -880,7 +896,8 @@ impl<'a> Runner<'a> {
                     return Ok(());
                 }
                 #[cfg(feature = "aot-hooks")]
-                if (flags & (fn_flags::GENERATOR | fn_flags::ASYNC)) == 0
+                if !NANO
+                    && (flags & (fn_flags::GENERATOR | fn_flags::ASYNC)) == 0
                     && self.try_dispatch_aot(
                         oh,
                         module_id,
@@ -920,7 +937,9 @@ impl<'a> Runner<'a> {
                 } else {
                     (this_val, None)
                 };
-                self.ctx.tier1.record_call(module_id, fn_idx);
+                if !NANO {
+                    self.ctx.tier1.record_call(module_id, fn_idx);
+                }
                 self.frames.push(CallFrame {
                     module_id,
                     fn_idx,
@@ -1442,7 +1461,8 @@ impl<'a> Runner<'a> {
                 ))
             }
             native::STRING_SPLIT => {
-                if let Some(re_obj) = arg0.as_object()
+                if !NANO
+                    && let Some(re_obj) = arg0.as_object()
                     && matches!(
                         self.ctx.heap.get_object(re_obj)?.kind,
                         ObjectKind::RegExp(_)
@@ -1647,6 +1667,17 @@ impl<'a> Runner<'a> {
                     self.call_native_ext(id, this_val, args, _is_construct, _stop_depth)
                 {
                     res
+                } else if NANO {
+                    if id == native::FUNCTION_CTOR {
+                        self.throw_new_error(
+                            JsErrorKind::TypeError,
+                            "compilador deshabilitado",
+                            _stop_depth,
+                        )?;
+                        Ok(Value::UNDEFINED)
+                    } else {
+                        Err(VmError::TypeError)
+                    }
                 } else if let Some(res) =
                     self.call_native_layer2(id, this_val, args, _is_construct, _stop_depth)
                 {
@@ -1729,7 +1760,7 @@ impl<'a> Runner<'a> {
         if self.is_proxy(oh) {
             return self.proxy_get(oh, atom, obj_val, stop_depth);
         }
-        if self.ctx.tier1.is_enabled() {
+        if !NANO && self.ctx.tier1.is_enabled() {
             let obj = self.ctx.heap.get_object(oh)?;
             let is_fast_kind = matches!(
                 obj.kind,
@@ -1908,7 +1939,7 @@ impl<'a> Runner<'a> {
             }
             return Ok(());
         }
-        if self.ctx.tier1.is_enabled() {
+        if !NANO && self.ctx.tier1.is_enabled() {
             let (recv_shape, is_fast_kind, is_proto, extensible) = {
                 let o = self.ctx.heap.get_object(obj)?;
                 let fast = matches!(
@@ -2112,7 +2143,7 @@ impl<'a> Runner<'a> {
                 (fd.code_offset + fd.code_len) as usize,
             )
         };
-        let tier1_on = self.ctx.tier1.is_enabled();
+        let tier1_on = !NANO && self.ctx.tier1.is_enabled();
         let has_observer = self.ctx.observer.is_some() && self.ctx.sample_interval > 0;
         let mut sample_ctr = 0u64;
 
@@ -2207,7 +2238,12 @@ impl<'a> Runner<'a> {
                             Value::from_string(h)
                         }
                         Constant::BigInt(_) => {
-                            let h = loaded.bigint_consts[k].ok_or(VmError::InvalidBytecode)?;
+                            let h = loaded
+                                .bigint_consts
+                                .get(k)
+                                .copied()
+                                .flatten()
+                                .ok_or(VmError::InvalidBytecode)?;
                             Value::from_bigint(h)
                         }
                         Constant::Function(_) => Value::UNDEFINED,
@@ -2412,7 +2448,7 @@ impl<'a> Runner<'a> {
                         && a != i32::MIN
                     {
                         self.acc = Value::from_int32(-a);
-                    } else if let Some(bh) = self.acc.as_bigint() {
+                    } else if !NANO && let Some(bh) = self.acc.as_bigint() {
                         let neg = self.ctx.heap.get_bigint(bh)?.neg();
                         self.acc =
                             Value::from_bigint(self.ctx.heap.alloc_bigint(neg, &vm_roots!(self))?);
@@ -2525,7 +2561,7 @@ impl<'a> Runner<'a> {
                 }
                 op::JMP => {
                     let target = read_jmp(self.ctx, &mut pc)?;
-                    if target < pc {
+                    if !NANO && target < pc {
                         self.ctx.tier1.record_back_edge();
                     }
                     pc = target;
@@ -2533,7 +2569,7 @@ impl<'a> Runner<'a> {
                 op::JMP_FALSE => {
                     let target = read_jmp(self.ctx, &mut pc)?;
                     if !ops::to_boolean(&self.ctx.heap, self.acc) {
-                        if target < pc {
+                        if !NANO && target < pc {
                             self.ctx.tier1.record_back_edge();
                         }
                         pc = target;
@@ -2542,7 +2578,7 @@ impl<'a> Runner<'a> {
                 op::JMP_TRUE => {
                     let target = read_jmp(self.ctx, &mut pc)?;
                     if ops::to_boolean(&self.ctx.heap, self.acc) {
-                        if target < pc {
+                        if !NANO && target < pc {
                             self.ctx.tier1.record_back_edge();
                         }
                         pc = target;
@@ -2798,6 +2834,9 @@ impl<'a> Runner<'a> {
             self.temp = Value::UNDEFINED;
             self.acc = Value::from_string(joined);
         } else if lhs.is_bigint() || rhs.is_bigint() {
+            if NANO {
+                return Err(VmError::TypeError);
+            }
             if let Some(bi_res) = self.bigint_binop(op::ADD, lhs, rhs, stop_depth)? {
                 self.acc = bi_res;
             }
@@ -2820,6 +2859,9 @@ impl<'a> Runner<'a> {
         stop_depth: usize,
     ) -> Result<(), VmError> {
         if lhs.is_bigint() || rhs.is_bigint() {
+            if NANO {
+                return Err(VmError::TypeError);
+            }
             if let Some(bi_res) = self.bigint_binop(opcode, lhs, rhs, stop_depth)? {
                 self.acc = bi_res;
             }
@@ -2858,7 +2900,7 @@ impl<'a> Runner<'a> {
 
     #[inline(never)]
     fn slow_cmp(&mut self, opcode: u8, lhs: Value, rhs: Value) -> Result<(), VmError> {
-        let ord = if let Some(o) = self.bigint_cmp(lhs, rhs)? {
+        let ord = if !NANO && let Some(o) = self.bigint_cmp(lhs, rhs)? {
             Some(o)
         } else if lhs.is_bigint() || rhs.is_bigint() {
             None
@@ -2918,10 +2960,12 @@ impl<'a> Runner<'a> {
             {
                 let v = self.ctx.heap.array_get(oh, n as usize)?;
                 self.acc = if v.is_hole() { Value::UNDEFINED } else { v };
-            } else if matches!(
-                self.ctx.heap.get_object(oh)?.kind,
-                ObjectKind::TypedArray(_)
-            ) && let Some(n) = key.as_number()
+            } else if !NANO
+                && matches!(
+                    self.ctx.heap.get_object(oh)?.kind,
+                    ObjectKind::TypedArray(_)
+                )
+                && let Some(n) = key.as_number()
                 && n >= 0.0
                 && negu_builtins::math::trunc(n) == n
             {
@@ -2969,10 +3013,12 @@ impl<'a> Runner<'a> {
             self.ctx
                 .heap
                 .array_set(obj, n as usize, val, &vm_roots!(self))?;
-        } else if matches!(
-            self.ctx.heap.get_object(obj)?.kind,
-            ObjectKind::TypedArray(_)
-        ) && let Some(n) = key.as_number()
+        } else if !NANO
+            && matches!(
+                self.ctx.heap.get_object(obj)?.kind,
+                ObjectKind::TypedArray(_)
+            )
+            && let Some(n) = key.as_number()
             && n >= 0.0
             && negu_builtins::math::trunc(n) == n
         {
@@ -2995,6 +3041,9 @@ impl<'a> Runner<'a> {
         stop_depth: usize,
     ) -> Result<(), VmError> {
         if lhs.is_bigint() || rhs.is_bigint() {
+            if NANO {
+                return Err(VmError::TypeError);
+            }
             if let Some(bi_res) = self.bigint_binop(opcode, lhs, rhs, stop_depth)? {
                 self.acc = bi_res;
             }
@@ -3113,7 +3162,7 @@ impl<'a> Runner<'a> {
                 }
             }
             op::BIT_NOT => {
-                if let Some(bh) = self.acc.as_bigint() {
+                if !NANO && let Some(bh) = self.acc.as_bigint() {
                     let inv = self.ctx.heap.get_bigint(bh)?.bit_not();
                     self.acc =
                         Value::from_bigint(self.ctx.heap.alloc_bigint(inv, &vm_roots!(self))?);
@@ -3513,7 +3562,7 @@ impl<'a> Runner<'a> {
                 )?;
                 self.acc = Value::from_object(fn_obj);
             }
-            op::NEW_REGEXP => {
+            op::NEW_REGEXP if !NANO => {
                 let p_idx = read_u32w(self.ctx, pc)? as usize;
                 let f_idx = read_u32w(self.ctx, pc)? as usize;
                 let (pat_units, flags_s) = {
@@ -3550,7 +3599,7 @@ impl<'a> Runner<'a> {
                 self.push_call(callee, recv, &args, is_construct, s.stop_depth)?;
                 reload_frame = true;
             }
-            op::YIELD | op::AWAIT => {
+            op::YIELD | op::AWAIT if !NANO => {
                 let is_await = s.opcode == op::AWAIT;
                 let done =
                     self.suspend_current_generator(s.top, *pc, self.acc, is_await, s.stop_depth)?;
@@ -3560,12 +3609,12 @@ impl<'a> Runner<'a> {
                     ColdOutcome::Reload
                 });
             }
-            op::EXPORT_BINDING => {
+            op::EXPORT_BINDING if !NANO => {
                 let a_idx = read_u32w(self.ctx, pc)? as usize;
                 let export_atom = self.ctx.modules[s.mod_id as usize].atom_map[a_idx];
                 self.export_binding(s.mod_id, export_atom, self.acc);
             }
-            op::IMPORT_BINDING => {
+            op::IMPORT_BINDING if !NANO => {
                 let m_idx = read_u32w(self.ctx, pc)? as usize;
                 let e_idx = read_u32w(self.ctx, pc)? as usize;
                 let spec_atom = self.ctx.modules[s.mod_id as usize].atom_map[m_idx];

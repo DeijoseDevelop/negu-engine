@@ -461,7 +461,14 @@ impl VmContext {
     /// Registra un `Arc<VerifiedModule>` en esta instancia, remapeando sus
     /// átomos locales a los `AtomId` de esta instancia.
     pub fn load_module(&mut self, module: Arc<VerifiedModule>) -> Result<u32, VmError> {
-        if module.requires_modern_runtime() && self.intrinsics.modern().is_err() {
+        self.load_module_for::<false>(module)
+    }
+
+    pub(crate) fn load_module_for<const NANO: bool>(
+        &mut self,
+        module: Arc<VerifiedModule>,
+    ) -> Result<u32, VmError> {
+        if module.requires_modern_runtime() && (NANO || self.intrinsics.modern().is_err()) {
             return Err(VmError::InvalidBytecode);
         }
         if self.modules.len() >= self.max_modules {
@@ -477,7 +484,7 @@ impl VmContext {
         }
 
         let mut string_consts = Vec::with_capacity(module.constants().len());
-        let mut bigint_consts = Vec::with_capacity(module.constants().len());
+        let mut bigint_consts = Vec::with_capacity(if NANO { 0 } else { module.constants().len() });
         for c in module.constants() {
             match *c {
                 Constant::String(atom_idx) => {
@@ -489,9 +496,11 @@ impl VmContext {
                     // Raíz permanente para constantes string del módulo.
                     self.roots.push(Value::from_string(handle));
                     string_consts.push(Some(handle));
-                    bigint_consts.push(None);
+                    if !NANO {
+                        bigint_consts.push(None);
+                    }
                 }
-                Constant::BigInt(atom_idx) => {
+                Constant::BigInt(atom_idx) if !NANO => {
                     let s = match &module.atoms()[atom_idx as usize] {
                         AtomEntry::Latin1(bytes) => JsString::from_latin1(bytes.to_vec()),
                         AtomEntry::Utf16(units) => JsString::from_utf16(units),
@@ -505,7 +514,9 @@ impl VmContext {
                 }
                 _ => {
                     string_consts.push(None);
-                    bigint_consts.push(None);
+                    if !NANO {
+                        bigint_consts.push(None);
+                    }
                 }
             }
         }
@@ -519,7 +530,9 @@ impl VmContext {
             bigint_consts,
         });
         self.module_exports.push(BTreeMap::new());
-        self.tier1.register_module(fn_count);
+        if !NANO {
+            self.tier1.register_module(fn_count);
+        }
         Ok(id)
     }
 

@@ -85,13 +85,14 @@ ampliada de 30 directorios, cero dependencias externas en el workspace raíz,
 workspace opcional aislado `backends/negu-aot/` únicamente en
 `crates/negu-aot-rt/src/abi.rs`), medición de RSS vía `rss-run` (incluyendo
 estudio multi-instancia en `ADR-0018` y comparativa AOT en `ADR-0034`), y
-decisiones `ADR-0001`..`ADR-0040`.
+decisiones `ADR-0001`..`ADR-0041`.
 
 Consolidación en curso ([perfiles](docs/perfiles.md)). Core es el perfil
 predeterminado. Nano experimental utiliza T0 sin IC y omite las raíces de capa 2.
 Full añade un callback de depuración. El runtime nativo activa `aot-hooks`
 de forma explícita. El laboratorio admite `negu-nano`, `negu` y `negu-full`.
-Quedan pendientes el heap fijo, la exclusión completa de T1 y capa 2 en
+El despacho especializado de Nano omite las IC y las rutas modernas.
+Quedan pendientes el heap fijo, el recorte de estructuras compartidas en
 Nano, los mapas de fuentes externos y la validación final de perfiles.
 
 **No existe todavía** (no fingir que existe):

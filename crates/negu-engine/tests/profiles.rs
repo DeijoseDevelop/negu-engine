@@ -97,3 +97,38 @@ fn only_installed_prototypes_survive_collection() {
         .unwrap();
     assert_eq!(core.format_value(value), "42");
 }
+
+#[test]
+fn nano_keeps_essential_dispatch_without_modern_tables() {
+    let compiler = Engine::new(10000);
+    let mut nano = Nano::new(10000, Default::default()).unwrap();
+    for (source, expected) in [
+        ("'a,b,c'.replace('b', 'B').split(',').join('-');", "a-B-c"),
+        ("var count=0; for (var n of [2,3,4]) count+=n; count;", "9"),
+        (
+            "var caught=false; try { new Function('return 1'); } catch(e){caught=e instanceof TypeError;} caught;",
+            "true",
+        ),
+        ("var o={x:2}; o.x+=40; o.x;", "42"),
+    ] {
+        let bytes = compiler.compile_to_nbc(source).unwrap();
+        let value = nano.run(Arc::from(bytes)).unwrap();
+        assert_eq!(nano.format_value(value), expected, "{source}");
+    }
+    nano.register_native(
+        "inspectModule",
+        0,
+        Engine::make_host_callback(|ctx, _, _| {
+            for m in &ctx.modules {
+                assert_eq!(m.bigint_consts.capacity(), 0);
+            }
+            assert_eq!(ctx.tier1.ic_table_bytes(), 0);
+            Ok(negu_engine::Value::UNDEFINED)
+        }),
+    )
+    .unwrap();
+    let bytes = compiler
+        .compile_to_nbc("'string'; inspectModule();")
+        .unwrap();
+    nano.run(Arc::from(bytes)).unwrap();
+}

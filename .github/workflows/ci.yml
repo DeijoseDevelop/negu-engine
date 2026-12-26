@@ -33,6 +33,10 @@ jobs:
           test "$(./target/debug/examples/nano /tmp/suma.nbc)" = "3"
           ./target/debug/negu build benchmarks/workloads/closures.js --target bytecode -o /tmp/closures-nano.nbc
           test "$(./target/debug/examples/nano /tmp/closures-nano.nbc)" = "3001579"
+      - name: Comprobar el despacho del ejecutable Nano aislado
+        run: |
+          cargo build --locked --release -p negu-engine --no-default-features --features nano --example nano
+          bash benchmarks/experiments/check-nano-symbols.sh target/release/examples/nano
       - run: cargo test -p negu-ffi --no-default-features
       - run: cargo test -p negu-bytecode --test verifier_fuzz
       - run: cargo check -p negu-engine --no-default-features --target wasm32-unknown-unknown
