@@ -9,6 +9,7 @@ use negu_builtins::Intrinsics;
 use negu_gc::{RootStack, TraceRoots, Tracer};
 use negu_runtime::{ObjectHandle, Value};
 
+#[cfg(feature = "aot-hooks")]
 use crate::aot::AotRootTracer;
 use crate::context::Job;
 
@@ -40,6 +41,7 @@ pub struct ContextRoots<'a> {
     pub intrinsics: &'a Intrinsics,
     pub extra: &'a RootStack,
     pub jobs: &'a VecDeque<Job>,
+    #[cfg(feature = "aot-hooks")]
     pub aot_roots: Option<&'a dyn AotRootTracer>,
 }
 
@@ -54,6 +56,7 @@ impl<'a> TraceRoots for ContextRoots<'a> {
                 tracer.mark_value(arg);
             }
         }
+        #[cfg(feature = "aot-hooks")]
         if let Some(aot) = self.aot_roots {
             aot.trace_roots(tracer);
         }
@@ -65,6 +68,7 @@ pub struct VmRoots<'a> {
     pub intrinsics: &'a Intrinsics,
     pub extra: &'a RootStack,
     pub jobs: &'a VecDeque<Job>,
+    #[cfg(feature = "aot-hooks")]
     pub aot_roots: Option<&'a dyn AotRootTracer>,
     pub regs: &'a [Value],
     pub frames: &'a [CallFrame],
@@ -84,6 +88,7 @@ impl<'a> TraceRoots for VmRoots<'a> {
                 tracer.mark_value(arg);
             }
         }
+        #[cfg(feature = "aot-hooks")]
         if let Some(aot) = self.aot_roots {
             aot.trace_roots(tracer);
         }

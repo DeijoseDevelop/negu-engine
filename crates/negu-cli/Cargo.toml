@@ -12,6 +12,7 @@ name = "negu"
 path = "src/main.rs"
 
 [features]
+full = ["negu-engine/full"]
 default = []
 intl = ["negu-engine/intl"]
 

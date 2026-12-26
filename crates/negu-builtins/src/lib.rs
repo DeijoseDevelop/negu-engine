@@ -496,6 +496,13 @@ fn def_native(
 
 /// Inicializa la cadena de prototipos, constructores y el objeto global de capa 1.
 pub fn bootstrap(heap: &mut Heap, atoms: &mut AtomTable) -> Result<Intrinsics, GcError> {
+    bootstrap_with_library::<true>(heap, atoms)
+}
+
+pub fn bootstrap_with_library<const MODERN: bool>(
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+) -> Result<Intrinsics, GcError> {
     let empty_roots = ();
     let object_proto = heap.alloc_ordinary(None, &empty_roots)?;
     let function_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
@@ -692,16 +699,17 @@ pub fn bootstrap(heap: &mut Heap, atoms: &mut AtomTable) -> Result<Intrinsics, G
         native::GLOBAL_DECODE_URI_COMP,
         1,
     )?;
-    def_native(
-        heap,
-        atoms,
-        &intrinsics,
-        global_obj,
-        "eval",
-        native::GLOBAL_EVAL,
-        1,
-    )?;
-
+    if MODERN {
+        def_native(
+            heap,
+            atoms,
+            &intrinsics,
+            global_obj,
+            "eval",
+            native::GLOBAL_EVAL,
+            1,
+        )?;
+    }
     // `Object` y `Object.prototype`.
     let a_proto = atoms.intern_str("prototype");
     let a_ctor = atoms.intern_str("constructor");
@@ -1248,9 +1256,11 @@ pub fn bootstrap(heap: &mut Heap, atoms: &mut AtomTable) -> Result<Intrinsics, G
         0,
     )?;
 
-    layer2::bootstrap_layer2(heap, atoms, &mut intrinsics)?;
-    #[cfg(feature = "intl")]
-    intl::bootstrap_intl(heap, atoms, &intrinsics)?;
+    if MODERN {
+        layer2::bootstrap_layer2(heap, atoms, &mut intrinsics)?;
+        #[cfg(feature = "intl")]
+        intl::bootstrap_intl(heap, atoms, &intrinsics)?;
+    }
 
     Ok(intrinsics)
 }

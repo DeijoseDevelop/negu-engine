@@ -8,7 +8,12 @@ publish.workspace = true
 workspace = true
 
 [features]
-default = ["compiler"]
+nano = ["negu-vm/nano"]
+aot-hooks = ["negu-vm/aot-hooks"]
+default = ["core"]
+core = ["compiler"]
+full = ["core", "debug"]
+debug = ["negu-vm/debug"]
 compiler = ["dep:negu-compiler"]
 intl = ["negu-vm/intl", "negu-builtins/intl"]
 
@@ -23,3 +28,7 @@ negu-vm = { path = "../negu-vm" }
 [[example]]
 name = "multi_instance"
 required-features = ["compiler"]
+
+[[example]]
+name = "nano"
+required-features = ["nano"]

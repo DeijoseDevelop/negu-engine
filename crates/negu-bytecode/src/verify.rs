@@ -22,6 +22,7 @@ use crate::opcodes::{self, OperandKind, op};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VerifyError {
+    RequiresModernRuntime,
     Truncated,
     TooLarge,
     BadMagic,
@@ -82,6 +83,7 @@ pub struct SectionSummary {
 /// sin copia directa desde la imagen `Arc<[u8]>` verificada.
 #[derive(Clone, Debug)]
 pub struct VerifiedModule {
+    requires_modern: bool,
     header: VerifiedHeader,
     sections: Vec<SectionSummary>,
     module: Module,
@@ -90,6 +92,11 @@ pub struct VerifiedModule {
 }
 
 impl VerifiedModule {
+    /// Incluye funciones anidadas incluso en imágenes antiguas con máscara cero.
+    pub fn requires_modern_runtime(&self) -> bool {
+        self.requires_modern
+    }
+
     #[inline]
     pub fn header(&self) -> VerifiedHeader {
         self.header
@@ -410,7 +417,11 @@ pub fn decode_and_verify_arc(image: Arc<[u8]>) -> Result<VerifiedModule, VerifyE
     }
 
     // Verificar cada función: fronteras, operandos, saltos, excepciones y upvalues.
-    for (fn_idx, f) in functions.iter().enumerate() {
+    let mut requires_modern = !imports.is_empty()
+        || !exports.is_empty()
+        || constants.iter().any(|c| matches!(c, Constant::BigInt(_)));
+    for f in &functions {
+        requires_modern |= f.flags & (crate::fn_flags::ASYNC | crate::fn_flags::GENERATOR) != 0;
         if f.name_atom != NO_ATOM && (f.name_atom as usize) >= atoms.len() {
             return Err(VerifyError::InvalidAtomIndex);
         }
@@ -462,7 +473,7 @@ pub fn decode_and_verify_arc(image: Arc<[u8]>) -> Result<VerifiedModule, VerifyE
             &constants,
             &functions,
             fn_exc,
-            fn_idx as u32,
+            &mut requires_modern,
         )?;
     }
 
@@ -477,6 +488,7 @@ pub fn decode_and_verify_arc(image: Arc<[u8]>) -> Result<VerifiedModule, VerifyE
     }
 
     Ok(VerifiedModule {
+        requires_modern,
         header: VerifiedHeader {
             major,
             minor,
@@ -694,7 +706,7 @@ fn verify_function_code(
     constants: &[Constant],
     functions: &[FunctionDesc],
     handlers: &[ExceptionHandler],
-    _fn_idx: u32,
+    requires_modern: &mut bool,
 ) -> Result<(), VerifyError> {
     let mut boundaries = vec![false; code.len()];
     let mut jumps: Vec<u32> = Vec::new();
@@ -720,6 +732,10 @@ fn verify_function_code(
             (first, false)
         };
         let s = opcodes::spec(opcode).ok_or(VerifyError::InvalidOpcode(opcode))?;
+        *requires_modern |= matches!(
+            opcode,
+            op::NEW_REGEXP | op::AWAIT | op::YIELD | op::IMPORT_BINDING | op::EXPORT_BINDING
+        );
         let need = opcodes::operands_len(s, wide);
         let end = pc.checked_add(need).ok_or(VerifyError::Truncated)?;
         if end > code.len() {

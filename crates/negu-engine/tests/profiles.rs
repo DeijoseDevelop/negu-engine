@@ -1,0 +1,77 @@
+#![cfg(all(feature = "nano", feature = "compiler"))]
+
+use negu_engine::{Engine, Error, Nano, VerifyError};
+use std::sync::Arc;
+
+#[test]
+fn nano_accepts_external_bytecode_and_isolates_its_globals() {
+    let compiler = Engine::new(10000);
+    let mut nano = Nano::new(10000, Default::default()).unwrap();
+    for (source, expected) in [
+        ("function add(x){return x+1;} add(41);", "42"),
+        (
+            "typeof Promise + typeof Map + typeof eval;",
+            "undefinedundefinedundefined",
+        ),
+        ("JSON.stringify([1,2]);", "[1,2]"),
+    ] {
+        let bytes = compiler.compile_to_nbc_compact(source).unwrap();
+        let out = nano.run(Arc::from(bytes)).unwrap();
+        assert_eq!(nano.format_value(out), expected);
+    }
+    assert!(
+        compiler
+            .eval("typeof Map === 'function';")
+            .unwrap()
+            .as_bool()
+            .unwrap()
+    );
+}
+
+#[test]
+fn nano_rejects_implicit_requirements_before_side_effects() {
+    let compiler = Engine::new(10000);
+    let mut nano = Nano::new(10000, Default::default()).unwrap();
+    for src in [
+        "1n;",
+        "function f(){return /a/;}",
+        "async function f(){}",
+        "function* f(){yield 1;}",
+    ] {
+        let bytes = compiler
+            .compile_to_nbc(&format!("var touched=1; {src}"))
+            .unwrap();
+        let module = compiler.load_nbc(&bytes).unwrap();
+        assert!(matches!(
+            nano.run_module(module),
+            Err(Error::VerifyError(VerifyError::RequiresModernRuntime))
+        ));
+    }
+    let check = compiler.compile_to_nbc("typeof touched;").unwrap();
+    let out = nano.run(Arc::from(check)).unwrap();
+    assert_eq!(nano.format_value(out), "undefined");
+}
+
+#[test]
+fn nano_enforces_limits_and_rejects_module_bindings() {
+    let compiler = Engine::new(10000);
+    let image = compiler
+        .compile_module_to_nbc("export const n = 1;")
+        .unwrap();
+    let mut nano = Nano::new(64, Default::default()).unwrap();
+    assert!(matches!(
+        nano.run(Arc::from(image)),
+        Err(Error::VerifyError(VerifyError::RequiresModernRuntime))
+    ));
+    let loop_image = compiler.compile_to_nbc_compact("while(true) {}").unwrap();
+    assert!(matches!(
+        nano.run(Arc::from(loop_image)),
+        Err(Error::BudgetExceeded)
+    ));
+    nano.interrupt_handle().request_interrupt();
+    let image = compiler.compile_to_nbc_compact("1;").unwrap();
+    assert!(matches!(
+        nano.run(Arc::from(image)),
+        Err(Error::Interrupted)
+    ));
+}

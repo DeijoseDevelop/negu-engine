@@ -7,9 +7,12 @@
 
 extern crate alloc;
 
+#[cfg(feature = "aot-hooks")]
 pub mod aot;
 mod async_mod;
 pub mod context;
+#[cfg(feature = "debug")]
+pub mod debug;
 pub mod frame;
 pub mod ops;
 mod stdlib1;
@@ -29,6 +32,7 @@ use negu_runtime::{
     AtomId, JsErrorKind, JsString, ObjectHandle, Value, atom::well_known, ops as num_ops,
 };
 
+#[cfg(feature = "aot-hooks")]
 pub use aot::{AotCallOutcome, AotDispatcher, AotRootTracer};
 pub use context::{
     EvalCompiler, HostCallback, InterruptHandle, Job, LoadedModule, Observer, VmContext, VmError,
@@ -261,6 +265,7 @@ macro_rules! vm_roots {
             intrinsics: &$s.ctx.intrinsics,
             extra: &$s.ctx.roots,
             jobs: &$s.ctx.jobs,
+            #[cfg(feature = "aot-hooks")]
             aot_roots: $s.ctx.aot_root_tracer.as_deref(),
             regs: &$s.regs,
             frames: &$s.frames,
@@ -545,6 +550,7 @@ impl<'a> Runner<'a> {
         res
     }
 
+    #[cfg(feature = "aot-hooks")]
     #[allow(clippy::too_many_arguments)]
     fn try_dispatch_aot(
         &mut self,
@@ -706,6 +712,7 @@ impl<'a> Runner<'a> {
                     )?;
                     return Ok(());
                 }
+                #[cfg(feature = "aot-hooks")]
                 if (flags & (fn_flags::GENERATOR | fn_flags::ASYNC)) == 0
                     && self.ctx.aot_dispatcher.is_some()
                 {
@@ -872,6 +879,7 @@ impl<'a> Runner<'a> {
                     )?;
                     return Ok(());
                 }
+                #[cfg(feature = "aot-hooks")]
                 if (flags & (fn_flags::GENERATOR | fn_flags::ASYNC)) == 0
                     && self.try_dispatch_aot(
                         oh,
@@ -2124,6 +2132,22 @@ impl<'a> Runner<'a> {
             if self.budget == 0 {
                 self.frames[top].pc = pc;
                 return Err(VmError::BudgetExceeded);
+            }
+            #[cfg(feature = "debug")]
+            if let Some(hook) = self.ctx.debug_hook.as_mut() {
+                let frame = debug::DebugFrame {
+                    module_id: mod_id,
+                    function: fn_idx,
+                    pc,
+                    depth: self.frames.len(),
+                    module: &self.ctx.modules[mod_id as usize].module,
+                    registers: &self.regs[reg_base..reg_base + self.frames[top].frame_size],
+                    accumulator: self.acc,
+                };
+                if hook(frame).is_break() {
+                    self.frames[top].pc = pc;
+                    return Err(VmError::Interrupted);
+                }
             }
             self.budget -= 1;
 

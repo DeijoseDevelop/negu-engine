@@ -17,6 +17,8 @@ pub use negu_bytecode::{
 };
 pub use negu_gc::{GcCycleStats, HeapConfig, HeapDiagnostics, HeapStats};
 pub use negu_runtime::Value;
+#[cfg(feature = "debug")]
+pub use negu_vm::debug::DebugFrame;
 pub use negu_vm::{
     DEFAULT_IC_BUDGET_BYTES, ExecutionTier, HostCallback, InterruptHandle, Job, Observer,
     VmContext, VmError,
@@ -204,13 +206,12 @@ impl Engine {
     }
 
     pub fn create_context(&self) -> Result<VmContext, Error> {
-        VmContext::new(self.heap_config)
+        VmContext::new_with_tier(self.heap_config, self.execution_tier, self.ic_budget_bytes)
             .map(|ctx| {
                 let ctx = ctx
                     .with_max_call_depth(self.stack_limit)
                     .with_max_jobs(self.max_jobs)
-                    .with_max_modules(self.max_modules)
-                    .with_execution_tier(self.execution_tier, self.ic_budget_bytes);
+                    .with_max_modules(self.max_modules);
                 #[cfg(feature = "compiler")]
                 let ctx = ctx.with_eval_compiler(Rc::new(|source: &str| {
                     let bytes =
@@ -394,6 +395,56 @@ impl Engine {
         F: Fn(&mut VmContext, Value, &[Value]) -> Result<Value, VmError> + 'static,
     {
         Rc::new(f)
+    }
+}
+
+/// Instancia T0 para imágenes externas con biblioteca esencial y sin compilador dinámico.
+#[cfg(feature = "nano")]
+pub struct Nano {
+    ctx: VmContext,
+    budget: usize,
+}
+
+#[cfg(feature = "nano")]
+impl Nano {
+    pub fn new(budget: usize, heap: HeapConfig) -> Result<Self, Error> {
+        Ok(Self {
+            ctx: VmContext::nano(heap)?,
+            budget,
+        })
+    }
+
+    pub fn run(&mut self, bytes: Arc<[u8]>) -> Result<Value, Error> {
+        let module = decode_and_verify_arc(bytes).map_err(Error::VerifyError)?;
+        self.run_module(Arc::new(module))
+    }
+
+    pub fn run_module(&mut self, module: Arc<VerifiedModule>) -> Result<Value, Error> {
+        if module.requires_modern_runtime() {
+            return Err(Error::VerifyError(VerifyError::RequiresModernRuntime));
+        }
+        negu_vm::execute_module(&mut self.ctx, module, self.budget).map_err(Error::from)
+    }
+
+    pub fn register_native(
+        &mut self,
+        name: &str,
+        arity: u8,
+        callback: HostCallback,
+    ) -> Result<(), Error> {
+        Engine::register_native(&mut self.ctx, name, arity, callback)
+    }
+
+    pub fn interrupt_handle(&self) -> InterruptHandle {
+        self.ctx.interrupt_handle()
+    }
+
+    pub fn format_value(&self, value: Value) -> String {
+        self.ctx.format_value(value)
+    }
+
+    pub fn heap_diagnostics(&self) -> HeapDiagnostics {
+        Engine::heap_diagnostics(&self.ctx)
     }
 }
 

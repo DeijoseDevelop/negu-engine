@@ -16,4 +16,4 @@ negu-bytecode = { path = "../../../../crates/negu-bytecode" }
 negu-engine = { path = "../../../../crates/negu-engine" }
 negu-gc = { path = "../../../../crates/negu-gc" }
 negu-runtime = { path = "../../../../crates/negu-runtime" }
-negu-vm = { path = "../../../../crates/negu-vm" }
+negu-vm = { path = "../../../../crates/negu-vm", features = ["aot-hooks"] }

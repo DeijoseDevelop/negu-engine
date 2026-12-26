@@ -14,7 +14,7 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use negu_builtins::{Intrinsics, bootstrap};
+use negu_builtins::{Intrinsics, bootstrap_with_library};
 use negu_bytecode::{AtomEntry, Constant, VerifiedModule};
 use negu_gc::{
     FunctionTarget, GcCycleStats, GcError, Heap, HeapConfig, HeapDiagnostics, HeapStats, HostFnId,
@@ -25,6 +25,7 @@ use negu_runtime::{
     SymbolId, Value,
 };
 
+#[cfg(feature = "aot-hooks")]
 use crate::aot::{AotDispatcher, AotRootTracer};
 use crate::frame::ContextRoots;
 use crate::tier1::{DEFAULT_IC_BUDGET_BYTES, ExecutionTier, Tier1State};
@@ -135,6 +136,7 @@ pub struct LoadedModule {
 
 /// Estado mutable aislado de una instancia de VM (§19).
 pub struct VmContext {
+    modern: bool,
     pub heap: Heap,
     pub atoms: AtomTable,
     pub intrinsics: Intrinsics,
@@ -160,16 +162,55 @@ pub struct VmContext {
     pub eval_compiler: Option<EvalCompiler>,
     pub observer: Option<Rc<RefCell<Box<dyn Observer>>>>,
     pub sample_interval: u64,
+    #[cfg(feature = "debug")]
+    pub(crate) debug_hook: Option<Box<crate::debug::DebugHook>>,
+    #[cfg(feature = "aot-hooks")]
     pub aot_root_tracer: Option<Rc<dyn AotRootTracer>>,
+    #[cfg(feature = "aot-hooks")]
     pub aot_dispatcher: Option<Rc<dyn AotDispatcher>>,
     pub base_proto_epoch: u64,
 }
 
 impl VmContext {
+    /// El host puede inspeccionar cada paso o interrumpir con `ControlFlow::Break(())`.
+    #[cfg(feature = "debug")]
+    pub fn set_debug_hook(
+        &mut self,
+        hook: impl FnMut(crate::debug::DebugFrame<'_>) -> core::ops::ControlFlow<()> + 'static,
+    ) {
+        self.debug_hook = Some(Box::new(hook));
+    }
+
+    #[cfg(feature = "debug")]
+    pub fn clear_debug_hook(&mut self) {
+        self.debug_hook = None;
+    }
+
     pub fn new(config: HeapConfig) -> Result<Self, VmError> {
+        Self::new_with_tier(config, ExecutionTier::default(), DEFAULT_IC_BUDGET_BYTES)
+    }
+
+    pub fn new_with_tier(
+        config: HeapConfig,
+        tier: ExecutionTier,
+        ic_budget_bytes: usize,
+    ) -> Result<Self, VmError> {
+        Self::initialize::<true>(config, tier, ic_budget_bytes)
+    }
+
+    #[cfg(feature = "nano")]
+    pub fn nano(config: HeapConfig) -> Result<Self, VmError> {
+        Self::initialize::<false>(config, ExecutionTier::T0, 0)
+    }
+
+    fn initialize<const MODERN: bool>(
+        config: HeapConfig,
+        tier: ExecutionTier,
+        ic_budget_bytes: usize,
+    ) -> Result<Self, VmError> {
         let mut heap = Heap::new(config);
         let mut atoms = AtomTable::with_builtins();
-        let intrinsics = bootstrap(&mut heap, &mut atoms)?;
+        let intrinsics = bootstrap_with_library::<MODERN>(&mut heap, &mut atoms)?;
         let base_proto_epoch = heap.proto_epoch();
         let symbol_descs = vec![
             Some(String::from("Symbol.iterator")),
@@ -179,13 +220,14 @@ impl VmContext {
             Some(String::from("Symbol.asyncIterator")),
         ];
         Ok(Self {
+            modern: MODERN,
             heap,
             atoms,
             intrinsics,
             roots: RootStack::new(),
             modules: Vec::new(),
             host_fns: Vec::new(),
-            tier1: Tier1State::new(ExecutionTier::T1, DEFAULT_IC_BUDGET_BYTES),
+            tier1: Tier1State::new(tier, ic_budget_bytes),
             interrupt: InterruptHandle::new(),
             jobs: VecDeque::new(),
             max_jobs: DEFAULT_MAX_JOBS,
@@ -204,12 +246,17 @@ impl VmContext {
             eval_compiler: None,
             observer: None,
             sample_interval: 0,
+            #[cfg(feature = "debug")]
+            debug_hook: None,
+            #[cfg(feature = "aot-hooks")]
             aot_root_tracer: None,
+            #[cfg(feature = "aot-hooks")]
             aot_dispatcher: None,
             base_proto_epoch,
         })
     }
 
+    #[cfg(feature = "aot-hooks")]
     pub fn set_aot_hooks(
         &mut self,
         root_tracer: Rc<dyn AotRootTracer>,
@@ -219,6 +266,7 @@ impl VmContext {
         self.aot_dispatcher = Some(dispatcher);
     }
 
+    #[cfg(feature = "aot-hooks")]
     pub fn clear_aot_hooks(&mut self) {
         self.aot_root_tracer = None;
         self.aot_dispatcher = None;
@@ -341,6 +389,7 @@ impl VmContext {
             intrinsics: &self.intrinsics,
             extra: &self.roots,
             jobs: &self.jobs,
+            #[cfg(feature = "aot-hooks")]
             aot_roots: self.aot_root_tracer.as_deref(),
         };
         let reclaimed = self.heap.collect(&roots);
@@ -379,6 +428,7 @@ impl VmContext {
                 intrinsics: &self.intrinsics,
                 extra: &self.roots,
                 jobs: &self.jobs,
+                #[cfg(feature = "aot-hooks")]
                 aot_roots: self.aot_root_tracer.as_deref(),
             };
             self.heap.set_property_attrs(
@@ -399,6 +449,7 @@ impl VmContext {
             intrinsics: &self.intrinsics,
             extra: &self.roots,
             jobs: &self.jobs,
+            #[cfg(feature = "aot-hooks")]
             aot_roots: self.aot_root_tracer.as_deref(),
         };
         let handle = self.heap.alloc_str(text, &roots)?;
@@ -412,6 +463,9 @@ impl VmContext {
     /// Registra un `Arc<VerifiedModule>` en esta instancia, remapeando sus
     /// átomos locales a los `AtomId` de esta instancia.
     pub fn load_module(&mut self, module: Arc<VerifiedModule>) -> Result<u32, VmError> {
+        if !self.modern && module.requires_modern_runtime() {
+            return Err(VmError::InvalidBytecode);
+        }
         if self.modules.len() >= self.max_modules {
             return Err(VmError::ModuleLimitExceeded);
         }
@@ -502,5 +556,25 @@ impl VmContext {
     /// Formatea un valor JS usando el estándar `ToString` para diagnósticos.
     pub fn format_value(&self, v: Value) -> alloc::string::String {
         crate::ops::to_string_lossy(&self.heap, v)
+    }
+}
+
+#[cfg(test)]
+mod tier_tests {
+    use super::*;
+
+    #[test]
+    fn constructs_only_the_requested_cache() {
+        for (tier, budget, enabled) in [
+            (ExecutionTier::T0, DEFAULT_IC_BUDGET_BYTES, false),
+            (ExecutionTier::T1, 0, false),
+            (ExecutionTier::T1, 4096, true),
+        ] {
+            let ctx = VmContext::new_with_tier(HeapConfig::default(), tier, budget).unwrap();
+            assert_eq!(ctx.tier1.tier(), tier);
+            assert_eq!(ctx.tier1.ic_budget_bytes(), budget);
+            assert_eq!(ctx.tier1.ic_table_bytes() > 0, enabled);
+            assert!(ctx.tier1.ic_table_bytes() <= budget);
+        }
     }
 }

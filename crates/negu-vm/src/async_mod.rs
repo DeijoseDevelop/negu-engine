@@ -26,6 +26,7 @@ macro_rules! roots {
             intrinsics: &$s.ctx.intrinsics,
             extra: &$s.ctx.roots,
             jobs: &$s.ctx.jobs,
+            #[cfg(feature = "aot-hooks")]
             aot_roots: $s.ctx.aot_root_tracer.as_deref(),
             regs: &$s.regs,
             frames: &$s.frames,
@@ -42,6 +43,7 @@ macro_rules! ctx_roots {
             intrinsics: &$ctx.intrinsics,
             extra: &$ctx.roots,
             jobs: &$ctx.jobs,
+            #[cfg(feature = "aot-hooks")]
             aot_roots: $ctx.aot_root_tracer.as_deref(),
         }
     };
@@ -72,6 +74,7 @@ struct CombinedRoots<'a> {
     intrinsics: &'a negu_builtins::Intrinsics,
     extra: &'a negu_gc::RootStack,
     jobs: &'a alloc::collections::VecDeque<Job>,
+    #[cfg(feature = "aot-hooks")]
     aot_roots: Option<&'a dyn crate::aot::AotRootTracer>,
     runner: Option<RunnerSnapshot<'a>>,
 }
@@ -83,6 +86,7 @@ impl negu_gc::TraceRoots for CombinedRoots<'_> {
                 intrinsics: self.intrinsics,
                 extra: self.extra,
                 jobs: self.jobs,
+                #[cfg(feature = "aot-hooks")]
                 aot_roots: self.aot_roots,
                 regs: r.regs,
                 frames: r.frames,
@@ -96,6 +100,7 @@ impl negu_gc::TraceRoots for CombinedRoots<'_> {
                 intrinsics: self.intrinsics,
                 extra: self.extra,
                 jobs: self.jobs,
+                #[cfg(feature = "aot-hooks")]
                 aot_roots: self.aot_roots,
             }
             .trace(tracer);
@@ -123,6 +128,7 @@ fn push_host_fn(
             intrinsics: &ctx.intrinsics,
             extra: &ctx.roots,
             jobs: &ctx.jobs,
+            #[cfg(feature = "aot-hooks")]
             aot_roots: ctx.aot_root_tracer.as_deref(),
             runner: runner.copied(),
         };
@@ -154,6 +160,7 @@ fn make_iter_result(
                 intrinsics: &ctx.intrinsics,
                 extra: &ctx.roots,
                 jobs: &ctx.jobs,
+                #[cfg(feature = "aot-hooks")]
                 aot_roots: ctx.aot_root_tracer.as_deref(),
                 runner: runner.copied(),
             };
@@ -167,6 +174,7 @@ fn make_iter_result(
             intrinsics: &ctx.intrinsics,
             extra: &ctx.roots,
             jobs: &ctx.jobs,
+            #[cfg(feature = "aot-hooks")]
             aot_roots: ctx.aot_root_tracer.as_deref(),
             runner: runner.copied(),
         };
@@ -340,6 +348,7 @@ fn attach_then_in_ctx(
                 intrinsics: &ctx.intrinsics,
                 extra: &ctx.roots,
                 jobs: &ctx.jobs,
+                #[cfg(feature = "aot-hooks")]
                 aot_roots: ctx.aot_root_tracer.as_deref(),
                 runner: runner.copied(),
             };

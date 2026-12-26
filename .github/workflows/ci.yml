@@ -22,6 +22,17 @@ jobs:
       - run: cargo test --workspace
       - run: cargo test --workspace --features negu-engine/intl
       - run: cargo test -p negu-engine --no-default-features
+      - run: cargo test -p negu-engine --features full,nano --test profiles --test debug
+      - run: cargo check -p negu-engine --no-default-features --features nano --target wasm32-unknown-unknown
+      - run: cargo check -p negu-engine --no-default-features --features debug --target wasm32-unknown-unknown
+      - run: cargo build -p negu-cli --features full
+      - name: Nano sin compilador y con bytecode externo
+        run: |
+          cargo build -p negu-engine --no-default-features --features nano --example nano
+          ./target/debug/negu build benchmarks/workloads/negu-suma.js --target bytecode --strip-debug -o /tmp/suma.nbc
+          test "$(./target/debug/examples/nano /tmp/suma.nbc)" = "3"
+          ./target/debug/negu build benchmarks/workloads/closures.js --target bytecode -o /tmp/closures-nano.nbc
+          test "$(./target/debug/examples/nano /tmp/closures-nano.nbc)" = "3001579"
       - run: cargo test -p negu-ffi --no-default-features
       - run: cargo test -p negu-bytecode --test verifier_fuzz
       - run: cargo check -p negu-engine --no-default-features --target wasm32-unknown-unknown

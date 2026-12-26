@@ -8,6 +8,9 @@ publish.workspace = true
 workspace = true
 
 [features]
+nano = []
+debug = []
+aot-hooks = []
 default = []
 intl = ["negu-builtins/intl"]
 
