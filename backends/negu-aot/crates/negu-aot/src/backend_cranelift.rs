@@ -61,6 +61,7 @@ struct RtFuncs {
     cmp: FuncId,
     eq: FuncId,
     unary: FuncId,
+    update: FuncId,
     op_in: FuncId,
     op_instanceof: FuncId,
     load_global: FuncId,
@@ -170,6 +171,12 @@ fn declare_rt(module: &mut ObjectModule, ptr: types::Type) -> Result<RtFuncs, St
             module,
             "negu_aot_rt_unary",
             &[ptr, i32t, i32t, i8t, i64t, ptr],
+            Some(i32t),
+        )?,
+        update: decl_import(
+            module,
+            "negu_aot_rt_update",
+            &[ptr, i32t, i32t, i8t, i64t, ptr, ptr],
             Some(i32t),
         )?,
         op_in: decl_import(
@@ -1018,6 +1025,49 @@ impl<'a, 'b> ClEmitter<'a, 'b> {
                     .b
                     .ins()
                     .call(rf, &[self.v_rt, fn_idx, pc_val, opv, v, ap]);
+                let st = self.b.inst_results(c)[0];
+                self.check_status(st, pc);
+                self.b.ins().jump(done, &[]);
+                self.b.switch_to_block(done);
+            }
+            op::INC | op::DEC => {
+                let MirOperands::Reg(r) = inst.operands else {
+                    return;
+                };
+                let is_inc = inst.opcode == op::INC;
+                let v = self.load_acc();
+                let tag = self.b.ins().band_imm(v, TAG_MASK as i64);
+                let is_i32 = self.b.ins().icmp_imm(IntCC::Equal, tag, TAG_INT32 as i64);
+                let i = self.b.ins().ireduce(types::I32, v);
+                let lim = if is_inc {
+                    i32::MAX as i64
+                } else {
+                    i32::MIN as i64
+                };
+                let ok_lim = self.b.ins().icmp_imm(IntCC::NotEqual, i, lim);
+                let is_fast = self.b.ins().band(is_i32, ok_lim);
+                let fast = self.b.create_block();
+                let slow = self.b.create_block();
+                let done = self.b.create_block();
+                self.b.ins().brif(is_fast, fast, &[], slow, &[]);
+                self.b.switch_to_block(fast);
+                self.store_reg(r, v);
+                let res_i = self.b.ins().iadd_imm(i, if is_inc { 1 } else { -1 });
+                let boxed = self.box_i32(res_i);
+                self.store_acc(boxed);
+                self.b.ins().jump(done, &[]);
+                self.b.switch_to_block(slow);
+                let opv = self.b.ins().iconst(types::I8, inst.opcode as i64);
+                let rp = self
+                    .b
+                    .ins()
+                    .stack_addr(self.ptr, self.ss_regs, (r as i32) * 8);
+                let ap = self.acc_ptr();
+                let rf = self.rt_ref(self.rt.update);
+                let c = self
+                    .b
+                    .ins()
+                    .call(rf, &[self.v_rt, fn_idx, pc_val, opv, v, rp, ap]);
                 let st = self.b.inst_results(c)[0];
                 self.check_status(st, pc);
                 self.b.ins().jump(done, &[]);

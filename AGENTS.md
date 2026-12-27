@@ -83,13 +83,13 @@ y verificador `.nbc`, incluyendo verificación sin `compiler` y target
 80/80 series y validación cruzada 10/10 en los 4 motores (incl. `richards` y
 `deltablue` standalone de Octane aisladas en `benchmarks/workloads/`), corrida real `tc39/test262`
 (`3bdf15a6e251`, incl. `flags: [async]` y `flags: [module]`):
-Nano 11208 aprobadas de 16211 ejecutadas en los 17 directorios base.
-Core 17104 aprobadas y 13107 fallidas en la base. Core y Full 19434 aprobadas,
-17714 fallidas y 1052 omitidas en los 31 directorios ampliados. Cero crashes.
+Nano 11884 aprobadas de 16220 ejecutadas en los 17 directorios base.
+Core 20177 aprobadas y 10034 fallidas en la base. Core y Full 23048 aprobadas,
+14100 fallidas y 1052 omitidas en los 31 directorios ampliados. Cero crashes.
 La lista de regresión Test262 (`conformance/regression_passlist.txt`) verifica
-19434/19434 tras retirar tres falsos positivos de `copyWithin` (ADR-0056).
+23048/23048 tras ampliar iteradores, Promise, RegExp y Set (ADR-0058).
 Corpus diferencial de tres vías (`quickjs-ng v0.19.0`, `negu run` y
-`negu build --target native`, `tests/differential/corpus.js`, 66 casos, diff 0 B),
+`negu build --target native`, `tests/differential/corpus.js`, 68 salidas, diff 0 B),
 shapes diccionario *in-place* (8 000 `var` globales en `0.03 s`), alcance correcto de
 `var` en bloques/`for`/`catch` (Annex B.3.5)/`static {}`, predeclaración de
 patrones sin clobbering, opcodes `COPY_DATA_PROPS`/`CHECK_OBJ_COERCIBLE`/
@@ -108,7 +108,7 @@ opcional aislado `backends/negu-aot/` únicamente en
 `crates/negu-aot-rt/src/abi.rs`), medición de RSS vía `rss-run` (incluyendo
 estudio multi-instancia en `ADR-0018`, comparativa AOT en `ADR-0034` y
 re-medición `20261226T142608Z` en `ADR-0051` y ampliación `20261226T145700Z` en `ADR-0052`), y decisiones
-`ADR-0001`..`ADR-0056`.
+`ADR-0001`..`ADR-0058`.
 
 [Perfiles](docs/perfiles.md) formalizados en ADR-0054. Core predeterminado,
 Nano T0 con estado moderno ausente y presupuesto opcional para handles, shapes
@@ -230,6 +230,23 @@ semántica T0/T1 estable y evidencia empírica de necesidad. T0 (intérprete)
 es la semántica de referencia y oráculo de todas las pruebas diferenciales.
 
 ## 6. Verificación obligatoria antes de cada commit
+
+### Protección de los recursos del equipo
+
+- Ejecutar una sola carga pesada a la vez, incluidos compilación, Test262,
+  AOT y laboratorio. Separar los perfiles y evitar procesos en paralelo.
+- En Linux con systemd usar `scripts/limit-load.sh programa argumentos...`.
+  Aplica a todo el grupo una cuota del 75 % de **un núcleo**, prioridad
+  nice 15, presión de memoria a 2 GiB, máximo 3 GiB, sin swap y un trabajador.
+  Respetar estos límites también en comandos que especifican sus propios jobs.
+- Comprobar CPU y RAM antes y durante la ejecución con `free -h`,
+  `systemctl --user show negu-load.scope -p MemoryCurrent -p CPUUsageNSec`
+  y la carga del sistema. Con menos del 20 % de RAM disponible o menos de
+  4 GiB, o si la CPU global se mantiene sobre el 85 %, detener la carga
+  propia y esperar a recuperar margen. Investigar OOM antes de reintentar.
+  Sin systemd, aplicar límites equivalentes o aplazar la carga.
+- Registrar las restricciones al medir. No comparar tiempos obtenidos con
+  cuotas distintas ni quitar límites sin autorización del usuario.
 
 Ejecutar desde la raíz y en este orden; todo debe pasar:
 

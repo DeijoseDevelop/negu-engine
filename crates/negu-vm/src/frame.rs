@@ -156,7 +156,9 @@ impl<'a> TraceRoots for VmRoots<'a> {
                 }
                 IterState::Array { obj, .. } => tracer.mark_object(*obj),
                 IterState::String { str_h, .. } => tracer.mark_string(*str_h),
-                IterState::Custom { iter_obj, next_fn } => {
+                IterState::Custom {
+                    iter_obj, next_fn, ..
+                } => {
                     tracer.mark_object(*iter_obj);
                     tracer.mark_value(*next_fn);
                 }
@@ -186,5 +188,6 @@ pub enum IterState {
     Custom {
         iter_obj: ObjectHandle,
         next_fn: Value,
+        done: bool,
     },
 }

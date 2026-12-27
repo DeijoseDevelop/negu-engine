@@ -418,6 +418,26 @@ pub mod native {
     pub const ERROR_STACK_GET: NativeFnId = NativeFnId(493);
     pub const ERROR_STACK_SET: NativeFnId = NativeFnId(494);
     pub const TA_METHOD_BASE: u16 = 500;
+    pub const REGEXP_SYM_MATCH: NativeFnId = NativeFnId(530);
+    pub const REGEXP_SYM_REPLACE: NativeFnId = NativeFnId(531);
+    pub const REGEXP_SYM_SEARCH: NativeFnId = NativeFnId(532);
+    pub const REGEXP_SYM_SPLIT: NativeFnId = NativeFnId(533);
+    pub const REGEXP_SYM_MATCH_ALL: NativeFnId = NativeFnId(534);
+    pub const SET_UNION: NativeFnId = NativeFnId(535);
+    pub const SET_INTERSECTION: NativeFnId = NativeFnId(536);
+    pub const SET_DIFFERENCE: NativeFnId = NativeFnId(537);
+    pub const SET_SYMMETRIC_DIFFERENCE: NativeFnId = NativeFnId(538);
+    pub const SET_IS_SUBSET_OF: NativeFnId = NativeFnId(539);
+    pub const SET_IS_SUPERSET_OF: NativeFnId = NativeFnId(540);
+    pub const SET_IS_DISJOINT_FROM: NativeFnId = NativeFnId(541);
+    pub const REGEXP_GLOBAL: NativeFnId = NativeFnId(542);
+    pub const REGEXP_IGNORE_CASE: NativeFnId = NativeFnId(543);
+    pub const REGEXP_MULTILINE: NativeFnId = NativeFnId(544);
+    pub const REGEXP_DOT_ALL: NativeFnId = NativeFnId(545);
+    pub const REGEXP_UNICODE: NativeFnId = NativeFnId(546);
+    pub const REGEXP_UNICODE_SETS: NativeFnId = NativeFnId(547);
+    pub const REGEXP_STICKY: NativeFnId = NativeFnId(548);
+    pub const REGEXP_HAS_INDICES: NativeFnId = NativeFnId(549);
     pub const FUNCTION_TO_STRING: NativeFnId = NativeFnId(477);
 }
 

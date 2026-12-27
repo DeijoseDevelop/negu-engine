@@ -486,3 +486,67 @@ emit("typed_sort", [numeric.join(","), 1 / numeric[1], numeric.includes(NaN)].jo
 var typed = Uint8Array.from([1, 2, 3], x => x + 1).filter(x => x > 2).map(x => x * 2);
 emit("typed_iter", [typed[Symbol.toStringTag], [...typed.keys()], [...typed.values()]].join("|"));
 emit("string_methods", [" x ".trimLeft(), "b".localeCompare("a"), [..."aba".matchAll(/a/g)].length].join("|"));
+
+// 27. Fase B: escapes Unicode, métodos de objeto, destructuring con iteradores,
+// BigInt ++/--, RegExp [Symbol.*], Set ES2025, Array/TypedArray y Promise.all
+var \u0062val = 7;
+var bEsc = { v\u0061r: 12 };
+var bAccK = "prop";
+var bObj = {
+    *gen() { yield 3; yield 4; },
+    async af() { return 5; },
+    get [bAccK]() { return 8; },
+    set [bAccK](v) { this._p = v; },
+};
+bObj.prop = 15;
+var bClosed = 0;
+function bIter() {
+    var i = 0;
+    return {
+        [Symbol.iterator]() {
+            return {
+                next() { return i < 4 ? { value: ++i, done: false } : { value: undefined, done: true }; },
+                return() { bClosed++; return { done: true }; },
+            };
+        },
+    };
+}
+var [bD1, bD2] = bIter();
+var bNullErr = "";
+try { var [] = null; } catch (e) { bNullErr = e.name; }
+let bBi = 2n;
+let bBiOld = bBi++;
+let bBiPre = ++bBi;
+let bBiDec = --bBi;
+var bRe = /(?<g>a)/gimsyd;
+var bCustomM = {
+    [Symbol.match](x) { return "M:" + x; },
+    [Symbol.search]() { return 55; },
+    [Symbol.replace](x, y) { return "R:" + x + ":" + y; },
+    [Symbol.split](x, l) { return [x, l]; },
+};
+var bSetA = new Set([1, 2, 3]);
+var bSetB = new Set([2, 3, 4]);
+var bLike = { size: 2, has(v) { return v === 2 || v === 4; }, *keys() { yield 2; yield 4; } };
+var bAf = Array.from(bIter(), function (x) { return x + this.o; }, { o: 10 });
+var bSp = { 0: "p", 1: "q", length: 2, [Symbol.isConcatSpreadable]: true };
+var bTa = new Uint8Array([1, 2, 3, 4, 5]);
+bTa.set(bTa.subarray(0, 3), 1);
+var bTaRange = "";
+try { bTa.set([1, 2, 3], 4); } catch (e) { bTaRange = e.name; }
+emit("phase_b_core", [
+    bval, bEsc.var, [...bObj.gen()].join(","), bObj.prop, bObj._p,
+    bD1, bD2, bClosed, bNullErr,
+    bBiOld.toString(), bBiPre.toString(), bBiDec.toString(), bBi.toString(),
+    bRe.global, bRe.ignoreCase, bRe.multiline, bRe.dotAll, bRe.sticky, bRe.hasIndices,
+    "z".match(bCustomM), "z".search(bCustomM), "z".replace(bCustomM, "!"), "z".split(bCustomM, 2).join(","),
+    [...bSetA.union(bSetB)].join(","),
+    [...bSetA.intersection(bSetB)].join(","),
+    [...bSetA.difference(bSetB)].join(","),
+    [...bSetA.symmetricDifference(bSetB)].join(","),
+    bSetA.isSupersetOf(bLike),
+    bSetA.isDisjointFrom(new Set([9])),
+    bAf.join(","), [0].concat(bSp).join(","),
+    bTa.join(","), new Uint8Array([0, 0, 0, 0]).fill(7, 1, 3).join(","), bTaRange,
+].join("|"));
+Promise.all(new Set([Promise.resolve(1), 2])).then(v => emit("phase_b_pall", v.join(",")));

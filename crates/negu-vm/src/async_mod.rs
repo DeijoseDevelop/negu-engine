@@ -512,9 +512,15 @@ fn snapshot_iters(iters: &[IterState]) -> Vec<(u8, Vec<Value>, usize)> {
             IterState::Values { items, idx } => (1, items.clone(), *idx),
             IterState::Array { obj, idx } => (2, vec![Value::from_object(*obj)], *idx),
             IterState::String { str_h, idx } => (3, vec![Value::from_string(*str_h)], *idx),
-            IterState::Custom { iter_obj, next_fn } => {
-                (4, vec![Value::from_object(*iter_obj), *next_fn], 0)
-            }
+            IterState::Custom {
+                iter_obj,
+                next_fn,
+                done,
+            } => (
+                4,
+                vec![Value::from_object(*iter_obj), *next_fn],
+                usize::from(*done),
+            ),
         })
         .collect()
 }
@@ -542,7 +548,11 @@ fn restore_iters(snaps: &[(u8, Vec<Value>, usize)]) -> Vec<IterState> {
             4 => {
                 let iter_obj = vals.first().and_then(|v| v.as_object())?;
                 let next_fn = vals.get(1).copied()?;
-                Some(IterState::Custom { iter_obj, next_fn })
+                Some(IterState::Custom {
+                    iter_obj,
+                    next_fn,
+                    done: *idx != 0,
+                })
             }
             _ => None,
         })
@@ -1016,6 +1026,35 @@ impl<const NANO: bool> Runner<'_, NANO> {
         let saved_regs = core::mem::take(&mut self.regs);
         let saved_iters = core::mem::take(&mut self.iter_stack);
         let saved_acc = self.acc;
+        let caller_scope = self.ctx.roots.open_scope();
+        self.ctx.roots.push(Value::from_object(gen_h));
+        self.ctx.roots.push(sent);
+        self.ctx.roots.push(saved_acc);
+        for &v in &saved_regs {
+            self.ctx.roots.push(v);
+        }
+        for it in &saved_iters {
+            match it {
+                IterState::Keys { keys, .. } => {
+                    for &k in keys {
+                        self.ctx.roots.push(k);
+                    }
+                }
+                IterState::Values { items, .. } => {
+                    for &v in items {
+                        self.ctx.roots.push(v);
+                    }
+                }
+                IterState::Array { obj, .. } => self.ctx.roots.push(Value::from_object(*obj)),
+                IterState::String { str_h, .. } => self.ctx.roots.push(Value::from_string(*str_h)),
+                IterState::Custom {
+                    iter_obj, next_fn, ..
+                } => {
+                    self.ctx.roots.push(Value::from_object(*iter_obj));
+                    self.ctx.roots.push(*next_fn);
+                }
+            }
+        }
         let stop_depth = self.frames.len();
         let frame_size = gen_regs.len();
         self.regs = gen_regs;
@@ -1059,6 +1098,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
         self.regs = saved_regs;
         self.iter_stack = saved_iters;
         self.acc = saved_acc;
+        self.ctx.roots.close_scope(caller_scope);
         run_res.map(|v| ResumeOutcome::Stepped(v, done))
     }
 
@@ -1094,89 +1134,222 @@ impl<const NANO: bool> Runner<'_, NANO> {
         let Some(oh) = val.as_object() else {
             return Ok(None);
         };
-        let a_iter = self.ctx.atoms.intern_symbol(sym::ITERATOR);
-        let iter_method =
-            self.read_prop_value(Value::from_object(oh), a_iter, self.frames.len())?;
-        if iter_method.is_undefined() || iter_method.is_null() {
-            return Ok(None);
-        }
-        let iter_v = self.invoke_callback(iter_method, val, &[])?;
-        let Some(iter_obj) = iter_v.as_object() else {
-            return Ok(None);
-        };
-        let a_next = self.ctx.atoms.intern_str("next");
-        let next_fn = self.ctx.heap.get_property(iter_obj, a_next)?;
-        if !is_callable(self.ctx, next_fn) {
-            return Ok(None);
-        }
-        Ok(Some(IterState::Custom { iter_obj, next_fn }))
+        let scope = self.ctx.roots.open_scope();
+        self.ctx.roots.push(val);
+        let res = (|| -> Result<Option<IterState>, VmError> {
+            let a_iter = self.ctx.atoms.intern_symbol(sym::ITERATOR);
+            let iter_method =
+                self.read_prop_value(Value::from_object(oh), a_iter, self.frames.len())?;
+            if iter_method.is_undefined() || iter_method.is_null() {
+                return Ok(None);
+            }
+            self.ctx.roots.push(iter_method);
+            if !is_callable(self.ctx, iter_method) {
+                return Err(VmError::UncaughtException {
+                    name: String::from("TypeError"),
+                    message: String::from("Symbol.iterator is not a function"),
+                    stack: String::new(),
+                });
+            }
+            let iter_v = self.invoke_callback(iter_method, val, &[])?;
+            self.ctx.roots.push(iter_v);
+            let Some(iter_obj) = iter_v.as_object() else {
+                return Err(VmError::UncaughtException {
+                    name: String::from("TypeError"),
+                    message: String::from("Result of the Symbol.iterator method is not an object"),
+                    stack: String::new(),
+                });
+            };
+            let a_next = self.ctx.atoms.intern_str("next");
+            let next_fn = self.read_prop_value(iter_v, a_next, self.frames.len())?;
+            self.ctx.roots.push(next_fn);
+            Ok(Some(IterState::Custom {
+                iter_obj,
+                next_fn,
+                done: false,
+            }))
+        })();
+        self.ctx.roots.close_scope(scope);
+        res
     }
 
     pub(crate) fn step_custom_iter(
         &mut self,
+        iter_id: Option<usize>,
         iter_obj: ObjectHandle,
         next_fn: Value,
     ) -> Result<Option<Value>, VmError> {
-        let res = self.invoke_callback(next_fn, Value::from_object(iter_obj), &[])?;
-        let Some(ro) = res.as_object() else {
-            return Ok(None);
-        };
-        if let ObjectKind::Promise(pd) = &self.ctx.heap.get_object(ro)?.kind
-            && pd.state == PromiseState::Rejected
+        if let Some(id) = iter_id
+            && matches!(
+                self.iter_stack.get(id),
+                Some(IterState::Custom { done: true, .. })
+            )
         {
-            let reason = pd.result;
-            let (name, message) = if let Some(eh) = reason.as_object() {
-                if let ObjectKind::Error(e) = &self.ctx.heap.get_object(eh)?.kind {
-                    let msg = self
-                        .ctx
-                        .heap
-                        .get_string(e.message)
-                        .map(|s| s.to_utf8_lossy())
-                        .unwrap_or_default();
-                    (String::from(e.kind.as_str()), msg)
-                } else {
-                    let name_v = self
-                        .ctx
-                        .heap
-                        .get_property(eh, negu_runtime::atom::well_known::NAME)
-                        .unwrap_or(Value::UNDEFINED);
-                    let msg_v = self
-                        .ctx
-                        .heap
-                        .get_property(eh, negu_runtime::atom::well_known::MESSAGE)
-                        .unwrap_or(Value::UNDEFINED);
-                    let n = if name_v.is_undefined() || name_v.is_null() {
-                        String::from("Error")
-                    } else {
-                        ops::to_string_lossy(&self.ctx.heap, name_v)
-                    };
-                    let m = if msg_v.is_undefined() {
-                        ops::to_string_lossy(&self.ctx.heap, reason)
-                    } else {
-                        ops::to_string_lossy(&self.ctx.heap, msg_v)
-                    };
-                    (n, m)
-                }
-            } else {
-                (
-                    String::from("Error"),
-                    ops::to_string_lossy(&self.ctx.heap, reason),
-                )
-            };
-            self.last_thrown = Some(reason);
+            return Ok(None);
+        }
+        if !is_callable(self.ctx, next_fn) {
             return Err(VmError::UncaughtException {
-                name,
-                message,
+                name: String::from("TypeError"),
+                message: String::from("iterator next is not a function"),
                 stack: String::new(),
             });
         }
-        let a_done = self.ctx.atoms.intern_str("done");
-        let a_val = self.ctx.atoms.intern_str("value");
-        let done = ops::to_boolean(&self.ctx.heap, self.ctx.heap.get_property(ro, a_done)?);
-        if done {
-            Ok(None)
+        let scope = self.ctx.roots.open_scope();
+        self.ctx.roots.push(Value::from_object(iter_obj));
+        self.ctx.roots.push(next_fn);
+        let out = (|| -> Result<Option<Value>, VmError> {
+            let res = match self.invoke_callback(next_fn, Value::from_object(iter_obj), &[]) {
+                Ok(v) => v,
+                Err(e) => {
+                    if let Some(id) = iter_id
+                        && let Some(IterState::Custom { done: d, .. }) = self.iter_stack.get_mut(id)
+                    {
+                        *d = true;
+                    }
+                    return Err(e);
+                }
+            };
+            self.ctx.roots.push(res);
+            let Some(ro) = res.as_object() else {
+                if let Some(id) = iter_id
+                    && let Some(IterState::Custom { done, .. }) = self.iter_stack.get_mut(id)
+                {
+                    *done = true;
+                }
+                return Err(VmError::UncaughtException {
+                    name: String::from("TypeError"),
+                    message: String::from("Iterator result is not an object"),
+                    stack: String::new(),
+                });
+            };
+            if let ObjectKind::Promise(pd) = &self.ctx.heap.get_object(ro)?.kind
+                && pd.state == PromiseState::Rejected
+            {
+                let reason = pd.result;
+                let (name, message) = if let Some(eh) = reason.as_object() {
+                    if let ObjectKind::Error(e) = &self.ctx.heap.get_object(eh)?.kind {
+                        let msg = self
+                            .ctx
+                            .heap
+                            .get_string(e.message)
+                            .map(|s| s.to_utf8_lossy())
+                            .unwrap_or_default();
+                        (String::from(e.kind.as_str()), msg)
+                    } else {
+                        let name_v = self
+                            .ctx
+                            .heap
+                            .get_property(eh, negu_runtime::atom::well_known::NAME)
+                            .unwrap_or(Value::UNDEFINED);
+                        let msg_v = self
+                            .ctx
+                            .heap
+                            .get_property(eh, negu_runtime::atom::well_known::MESSAGE)
+                            .unwrap_or(Value::UNDEFINED);
+                        let n = if name_v.is_undefined() || name_v.is_null() {
+                            String::from("Error")
+                        } else {
+                            ops::to_string_lossy(&self.ctx.heap, name_v)
+                        };
+                        let m = if msg_v.is_undefined() {
+                            ops::to_string_lossy(&self.ctx.heap, reason)
+                        } else {
+                            ops::to_string_lossy(&self.ctx.heap, msg_v)
+                        };
+                        (n, m)
+                    }
+                } else {
+                    (
+                        String::from("Error"),
+                        ops::to_string_lossy(&self.ctx.heap, reason),
+                    )
+                };
+                self.last_thrown = Some(reason);
+                return Err(VmError::UncaughtException {
+                    name,
+                    message,
+                    stack: String::new(),
+                });
+            }
+            let a_done = self.ctx.atoms.intern_str("done");
+            let a_val = self.ctx.atoms.intern_str("value");
+            let done_v = match self.read_prop_value(res, a_done, self.frames.len()) {
+                Ok(v) => v,
+                Err(e) => {
+                    if let Some(id) = iter_id
+                        && let Some(IterState::Custom { done: d, .. }) = self.iter_stack.get_mut(id)
+                    {
+                        *d = true;
+                    }
+                    return Err(e);
+                }
+            };
+            let done = ops::to_boolean(&self.ctx.heap, done_v);
+            if done {
+                if let Some(id) = iter_id
+                    && let Some(IterState::Custom { done: d, .. }) = self.iter_stack.get_mut(id)
+                {
+                    *d = true;
+                }
+                Ok(None)
+            } else {
+                Ok(Some(self.read_prop_value(res, a_val, self.frames.len())?))
+            }
+        })();
+        self.ctx.roots.close_scope(scope);
+        out
+    }
+
+    pub(crate) fn close_iter(
+        &mut self,
+        id: usize,
+        preserve_exception: bool,
+    ) -> Result<(), VmError> {
+        let iter_obj = match self.iter_stack.get_mut(id) {
+            Some(IterState::Custom { iter_obj, done, .. }) if !*done => {
+                *done = true;
+                *iter_obj
+            }
+            _ => return Ok(()),
+        };
+        let saved_thrown = if preserve_exception {
+            self.last_thrown.take()
         } else {
-            Ok(Some(self.ctx.heap.get_property(ro, a_val)?))
+            None
+        };
+        let scope = self.ctx.roots.open_scope();
+        self.ctx.roots.push(Value::from_object(iter_obj));
+        let res = (|| -> Result<(), VmError> {
+            let a_ret = self.ctx.atoms.intern_str("return");
+            let ret_fn =
+                self.read_prop_value(Value::from_object(iter_obj), a_ret, self.frames.len())?;
+            if ret_fn.is_undefined() || ret_fn.is_null() {
+                return Ok(());
+            }
+            self.ctx.roots.push(ret_fn);
+            if !is_callable(self.ctx, ret_fn) {
+                return Err(VmError::UncaughtException {
+                    name: String::from("TypeError"),
+                    message: String::from("iterator return is not a function"),
+                    stack: String::new(),
+                });
+            }
+            let inner = self.invoke_callback(ret_fn, Value::from_object(iter_obj), &[])?;
+            if !inner.is_object() {
+                return Err(VmError::UncaughtException {
+                    name: String::from("TypeError"),
+                    message: String::from("Iterator result is not an object"),
+                    stack: String::new(),
+                });
+            }
+            Ok(())
+        })();
+        self.ctx.roots.close_scope(scope);
+        if preserve_exception {
+            self.last_thrown = saved_thrown;
+            Ok(())
+        } else {
+            res
         }
     }
 
@@ -1339,10 +1512,10 @@ impl<const NANO: bool> Runner<'_, NANO> {
             native::PROMISE_CTOR => self.promise_ctor(arg0, stop_depth),
             native::PROMISE_RESOLVE => self.promise_resolve_static(arg0),
             native::PROMISE_REJECT => self.promise_reject_static(arg0),
-            native::PROMISE_ALL => self.promise_combinator(arg0, 0),
-            native::PROMISE_RACE => self.promise_combinator(arg0, 1),
-            native::PROMISE_ALL_SETTLED => self.promise_combinator(arg0, 2),
-            native::PROMISE_ANY => self.promise_combinator(arg0, 3),
+            native::PROMISE_ALL => self.promise_combinator(this_val, arg0, 0, stop_depth),
+            native::PROMISE_RACE => self.promise_combinator(this_val, arg0, 1, stop_depth),
+            native::PROMISE_ALL_SETTLED => self.promise_combinator(this_val, arg0, 2, stop_depth),
+            native::PROMISE_ANY => self.promise_combinator(this_val, arg0, 3, stop_depth),
             native::PROMISE_THEN => self.promise_then(this_val, arg0, arg1),
             native::PROMISE_CATCH => self.promise_then(this_val, Value::UNDEFINED, arg0),
             native::PROMISE_FINALLY => self.promise_finally(this_val, arg0),
@@ -1671,249 +1844,636 @@ impl<const NANO: bool> Runner<'_, NANO> {
         res
     }
 
-    fn promise_combinator(&mut self, iterable: Value, mode: u8) -> Result<Value, VmError> {
-        let scope = self.ctx.roots.open_scope();
-        let res = (|| {
+    fn vm_err_to_reason(&mut self, err: VmError) -> Result<Value, VmError> {
+        if let Some(exc) = self.last_thrown.take() {
+            return Ok(exc);
+        }
+        let (kind, msg) = match err {
+            VmError::UncaughtException { name, message, .. } => {
+                let k = match name.as_str() {
+                    "TypeError" => JsErrorKind::TypeError,
+                    "RangeError" => JsErrorKind::RangeError,
+                    "SyntaxError" => JsErrorKind::SyntaxError,
+                    "ReferenceError" => JsErrorKind::ReferenceError,
+                    "EvalError" => JsErrorKind::EvalError,
+                    "URIError" => JsErrorKind::URIError,
+                    _ => JsErrorKind::Error,
+                };
+                (k, message)
+            }
+            VmError::TypeError => (JsErrorKind::TypeError, String::from("TypeError")),
+            VmError::StackOverflow => (
+                JsErrorKind::RangeError,
+                String::from("Maximum call stack size exceeded"),
+            ),
+            other => return Err(other),
+        };
+        let eo = negu_builtins::error::create(
+            &mut self.ctx.heap,
+            &self.ctx.atoms,
+            &self.ctx.intrinsics,
+            kind,
+            &msg,
+            &roots!(self),
+        )
+        .map_err(|_| VmError::OutOfMemory)?;
+        Ok(Value::from_object(eo))
+    }
+
+    fn new_promise_capability(
+        &mut self,
+        ctor: Value,
+        stop_depth: usize,
+    ) -> Result<Option<(Value, Value, Value, bool)>, VmError> {
+        if !ctor.is_object() {
+            self.throw_new_error(
+                JsErrorKind::TypeError,
+                "Promise constructor must be an object",
+                stop_depth,
+            )?;
+            return Ok(None);
+        }
+        let a_prom = self.ctx.atoms.intern_str("Promise");
+        let intrinsic_prom = self
+            .ctx
+            .heap
+            .get_own_property(self.ctx.intrinsics.global_obj, a_prom)?;
+        if intrinsic_prom.map(Value::raw_bits) == Some(ctor.raw_bits()) {
             let out = self.ctx.heap.alloc_promise(
                 Some(self.ctx.intrinsics.modern()?.promise_proto),
                 &roots!(self),
             )?;
-            self.ctx.roots.push(Value::from_object(out));
-            let mut items = Vec::new();
-            if let Some(arr) = iterable.as_object()
-                && let Ok(len) = self.ctx.heap.array_len(arr)
-            {
-                for i in 0..len {
-                    let v = self.ctx.heap.array_get(arr, i)?;
-                    self.ctx.roots.push(v);
-                    items.push(v);
+            let out_v = Value::from_object(out);
+            self.ctx.roots.push(out_v);
+            let s = snap!(self);
+            let res_fn = push_host_fn(
+                self.ctx,
+                "resolve",
+                1,
+                vec![out_v],
+                Some(&s),
+                Rc::new(move |ctx: &mut VmContext, _this, args| {
+                    let v = args.first().copied().unwrap_or(Value::UNDEFINED);
+                    resolve_promise_in_ctx(ctx, out, v, None)?;
+                    Ok(Value::UNDEFINED)
+                }),
+            )?;
+            self.ctx.roots.push(res_fn);
+            let s = snap!(self);
+            let rej_fn = push_host_fn(
+                self.ctx,
+                "reject",
+                1,
+                vec![out_v],
+                Some(&s),
+                Rc::new(move |ctx: &mut VmContext, _this, args| {
+                    let r = args.first().copied().unwrap_or(Value::UNDEFINED);
+                    settle_promise_in_ctx(ctx, out, PromiseState::Rejected, r, None)?;
+                    Ok(Value::UNDEFINED)
+                }),
+            )?;
+            self.ctx.roots.push(rej_fn);
+            return Ok(Some((out_v, res_fn, rej_fn, true)));
+        }
+        if !is_callable(self.ctx, ctor) {
+            self.throw_new_error(
+                JsErrorKind::TypeError,
+                "Promise constructor is not callable",
+                stop_depth,
+            )?;
+            return Ok(None);
+        }
+        let res_slot = Rc::new(core::cell::Cell::new(Value::UNDEFINED));
+        let rej_slot = Rc::new(core::cell::Cell::new(Value::UNDEFINED));
+        let res_c = Rc::clone(&res_slot);
+        let rej_c = Rc::clone(&rej_slot);
+        let s = snap!(self);
+        let executor = push_host_fn(
+            self.ctx,
+            "getCapabilitiesExecutor",
+            2,
+            Vec::new(),
+            Some(&s),
+            Rc::new(move |ctx: &mut VmContext, _this, args| {
+                if !res_c.get().is_undefined() || !rej_c.get().is_undefined() {
+                    return Err(VmError::UncaughtException {
+                        name: String::from("TypeError"),
+                        message: String::from("Promise executor already called"),
+                        stack: String::new(),
+                    });
                 }
-            }
-            let total = items.len();
-            if total == 0 {
-                if mode == 0 || mode == 2 {
-                    let empty = self
-                        .ctx
-                        .heap
-                        .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?;
-                    self.ctx.roots.push(Value::from_object(empty));
-                    let s = snap!(self);
-                    settle_promise_in_ctx(
-                        self.ctx,
-                        out,
-                        PromiseState::Fulfilled,
-                        Value::from_object(empty),
-                        Some(&s),
-                    )?;
-                } else if mode == 3 {
-                    let list = self
-                        .ctx
-                        .heap
-                        .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?;
-                    self.ctx.roots.push(Value::from_object(list));
-                    let s = snap!(self);
-                    let eo = aggregate_rejection(self.ctx, list, Some(&s))?;
-                    let s = snap!(self);
-                    settle_promise_in_ctx(
-                        self.ctx,
-                        out,
-                        PromiseState::Rejected,
-                        Value::from_object(eo),
-                        Some(&s),
-                    )?;
+                let rv = args.first().copied().unwrap_or(Value::UNDEFINED);
+                let jv = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+                res_c.set(rv);
+                rej_c.set(jv);
+                ctx.roots.push(rv);
+                ctx.roots.push(jv);
+                Ok(Value::UNDEFINED)
+            }),
+        )?;
+        self.ctx.roots.push(executor);
+        let out_v = self.invoke_function(ctor, Value::UNDEFINED, &[executor], true)?;
+        self.ctx.roots.push(out_v);
+        let res_fn = res_slot.get();
+        let rej_fn = rej_slot.get();
+        if !is_callable(self.ctx, res_fn) || !is_callable(self.ctx, rej_fn) {
+            self.throw_new_error(
+                JsErrorKind::TypeError,
+                "Promise resolve or reject function is not callable",
+                stop_depth,
+            )?;
+            return Ok(None);
+        }
+        self.ctx.roots.push(res_fn);
+        self.ctx.roots.push(rej_fn);
+        Ok(Some((out_v, res_fn, rej_fn, false)))
+    }
+
+    fn promise_combinator(
+        &mut self,
+        ctor: Value,
+        iterable: Value,
+        mode: u8,
+        stop_depth: usize,
+    ) -> Result<Value, VmError> {
+        let scope = self.ctx.roots.open_scope();
+        self.ctx.roots.push(ctor);
+        self.ctx.roots.push(iterable);
+        let res = (|| {
+            let Some((out_v, cap_resolve, cap_reject, is_intrinsic)) =
+                self.new_promise_capability(ctor, stop_depth)?
+            else {
+                return Ok(Value::UNDEFINED);
+            };
+            let reject_with = |s: &mut Self, err: VmError| -> Result<Value, VmError> {
+                let reason = s.vm_err_to_reason(err)?;
+                s.ctx.roots.push(reason);
+                if is_intrinsic && let Some(oh) = out_v.as_object() {
+                    let sn = snap!(s);
+                    settle_promise_in_ctx(s.ctx, oh, PromiseState::Rejected, reason, Some(&sn))?;
+                } else {
+                    let _ = s.invoke_callback(cap_reject, Value::UNDEFINED, &[reason])?;
                 }
-                return Ok(Value::from_object(out));
+                Ok(out_v)
+            };
+            let resolve_out = |s: &mut Self, val: Value| -> Result<(), VmError> {
+                if is_intrinsic && let Some(oh) = out_v.as_object() {
+                    let sn = snap!(s);
+                    resolve_promise_in_ctx(s.ctx, oh, val, Some(&sn))?;
+                } else {
+                    let _ = s.invoke_callback(cap_resolve, Value::UNDEFINED, &[val])?;
+                }
+                Ok(())
+            };
+            let a_resolve = self.ctx.atoms.intern_str("resolve");
+            let saved_depth = self.frames.len();
+            let saved_pc = self.frames.last().map(|f| f.pc);
+            let prom_resolve = match self.read_prop_value(ctor, a_resolve, saved_depth) {
+                Ok(v) => {
+                    if self.frames.len() != saved_depth
+                        || self.frames.last().map(|f| f.pc) != saved_pc
+                    {
+                        let reason = self.last_thrown.take().unwrap_or(Value::UNDEFINED);
+                        return reject_with(
+                            self,
+                            VmError::UncaughtException {
+                                name: String::from("Error"),
+                                message: ops::to_string_lossy(&self.ctx.heap, reason),
+                                stack: String::new(),
+                            },
+                        );
+                    }
+                    v
+                }
+                Err(e) => return reject_with(self, e),
+            };
+            if !is_callable(self.ctx, prom_resolve) {
+                return reject_with(
+                    self,
+                    VmError::UncaughtException {
+                        name: String::from("TypeError"),
+                        message: String::from("Promise resolve is not a function"),
+                        stack: String::new(),
+                    },
+                );
             }
+            self.ctx.roots.push(prom_resolve);
+
+            let iter_state = match self.for_of_init(iterable) {
+                Ok(st) => st,
+                Err(e) => return reject_with(self, e),
+            };
+            let iter_id = self.iter_stack.len();
+            self.iter_stack.push(iter_state);
 
             let results = self
                 .ctx
                 .heap
                 .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?;
             self.ctx.roots.push(Value::from_object(results));
-            for _ in 0..total {
-                self.ctx
-                    .heap
-                    .array_push(results, Value::UNDEFINED, &roots!(self))?;
-            }
-            let remaining = Rc::new(core::cell::Cell::new(total));
-            for (i, item) in items.into_iter().enumerate() {
-                let iter_scope = self.ctx.roots.open_scope();
-                let p_val = self.promise_resolve_static(item)?;
-                self.ctx.roots.push(p_val);
-                let Some(ph) = p_val.as_object() else {
-                    self.ctx.roots.close_scope(iter_scope);
-                    continue;
+            let remaining = Rc::new(core::cell::Cell::new(1usize));
+            let a_then = self.ctx.atoms.intern_str("then");
+            let mut idx = 0usize;
+            loop {
+                if self.budget == 0 {
+                    self.iter_stack.pop();
+                    return Err(VmError::BudgetExceeded);
+                }
+                self.budget -= 1;
+                if (idx & 0xFF) == 0 {
+                    self.check_interrupt()?;
+                }
+                let next_res = match self.iter_stack.get(iter_id).cloned() {
+                    Some(IterState::Custom {
+                        iter_obj,
+                        next_fn,
+                        done,
+                    }) => {
+                        if done {
+                            Ok(None)
+                        } else {
+                            self.step_custom_iter(Some(iter_id), iter_obj, next_fn)
+                        }
+                    }
+                    Some(IterState::Values { items, idx: i }) => {
+                        if i < items.len() {
+                            if let Some(IterState::Values { idx: p, .. }) =
+                                self.iter_stack.get_mut(iter_id)
+                            {
+                                *p += 1;
+                            }
+                            Ok(Some(items[i]))
+                        } else {
+                            Ok(None)
+                        }
+                    }
+                    Some(IterState::Array { obj, idx: i }) => {
+                        let len = self.ctx.heap.array_len(obj).unwrap_or(0);
+                        if i < len {
+                            if let Some(IterState::Array { idx: p, .. }) =
+                                self.iter_stack.get_mut(iter_id)
+                            {
+                                *p += 1;
+                            }
+                            match self.ctx.heap.array_get(obj, i) {
+                                Ok(v) => Ok(Some(if v.is_hole() { Value::UNDEFINED } else { v })),
+                                Err(e) => Err(VmError::from(e)),
+                            }
+                        } else {
+                            Ok(None)
+                        }
+                    }
+                    Some(IterState::String { str_h, idx: i }) => {
+                        match self
+                            .ctx
+                            .heap
+                            .flatten_string(str_h)
+                            .map(|s| s.char_code_at(i))
+                        {
+                            Ok(Some(u)) => {
+                                if let Some(IterState::String { idx: p, .. }) =
+                                    self.iter_stack.get_mut(iter_id)
+                                {
+                                    *p += 1;
+                                }
+                                match self.ctx.heap.alloc_string(
+                                    negu_runtime::JsString::from_utf16(&[u]),
+                                    &roots!(self),
+                                ) {
+                                    Ok(st) => Ok(Some(Value::from_string(st))),
+                                    Err(e) => Err(VmError::from(e)),
+                                }
+                            }
+                            Ok(None) => Ok(None),
+                            Err(e) => Err(VmError::from(e)),
+                        }
+                    }
+                    _ => Ok(None),
                 };
-                let rem_ok = Rc::clone(&remaining);
-                let rem_err = Rc::clone(&remaining);
-                let s = snap!(self);
-                let on_ful = push_host_fn(
-                    self.ctx,
-                    "combOk",
-                    1,
-                    vec![Value::from_object(out), Value::from_object(results)],
-                    Some(&s),
-                    Rc::new(move |ctx: &mut VmContext, _this, args| {
-                        let v = args.first().copied().unwrap_or(Value::UNDEFINED);
-                        let cb_scope = ctx.roots.open_scope();
-                        ctx.roots.push(v);
-                        ctx.roots.push(Value::from_object(out));
-                        ctx.roots.push(Value::from_object(results));
-                        let cb_res = (|| {
-                            match mode {
-                                0 => {
-                                    ctx.heap.array_set(results, i, v, &ctx_roots!(ctx))?;
-                                    let left = rem_ok.get() - 1;
-                                    rem_ok.set(left);
-                                    if left == 0 {
-                                        settle_promise_in_ctx(
-                                            ctx,
-                                            out,
-                                            PromiseState::Fulfilled,
-                                            Value::from_object(results),
-                                            None,
-                                        )?;
-                                    }
-                                }
-                                1 | 3 => {
-                                    settle_promise_in_ctx(
-                                        ctx,
-                                        out,
-                                        PromiseState::Fulfilled,
-                                        v,
-                                        None,
-                                    )?;
-                                }
-                                _ => {
-                                    let obj = ctx.heap.alloc_ordinary(
-                                        Some(ctx.intrinsics.object_proto),
-                                        &ctx_roots!(ctx),
-                                    )?;
-                                    ctx.roots.push(Value::from_object(obj));
-                                    let a_st = ctx.atoms.intern_str("status");
-                                    let a_val = ctx.atoms.intern_str("value");
-                                    let st_s = ctx.heap.alloc_str("fulfilled", &ctx_roots!(ctx))?;
-                                    ctx.roots.push(Value::from_string(st_s));
-                                    ctx.heap.set_property(
-                                        obj,
-                                        a_st,
-                                        Value::from_string(st_s),
-                                        &ctx_roots!(ctx),
-                                    )?;
-                                    ctx.heap.set_property(obj, a_val, v, &ctx_roots!(ctx))?;
-                                    ctx.heap.array_set(
-                                        results,
-                                        i,
-                                        Value::from_object(obj),
-                                        &ctx_roots!(ctx),
-                                    )?;
-                                    let left = rem_ok.get() - 1;
-                                    rem_ok.set(left);
-                                    if left == 0 {
-                                        settle_promise_in_ctx(
-                                            ctx,
-                                            out,
-                                            PromiseState::Fulfilled,
-                                            Value::from_object(results),
-                                            None,
-                                        )?;
-                                    }
-                                }
+                let item = match next_res {
+                    Ok(Some(v)) => v,
+                    Ok(None) => break,
+                    Err(e) => {
+                        self.iter_stack.truncate(iter_id);
+                        return reject_with(self, e);
+                    }
+                };
+                let iter_scope = self.ctx.roots.open_scope();
+                self.ctx.roots.push(item);
+                let step_res = (|| -> Result<(), VmError> {
+                    self.ctx
+                        .heap
+                        .array_push(results, Value::UNDEFINED, &roots!(self))?;
+                    let next_p = self.invoke_callback(prom_resolve, ctor, &[item])?;
+                    self.ctx.roots.push(next_p);
+                    remaining.set(remaining.get() + 1);
+                    let called = Rc::new(core::cell::Cell::new(false));
+                    let called_ok = Rc::clone(&called);
+                    let called_err = Rc::clone(&called);
+                    let rem_ok = Rc::clone(&remaining);
+                    let rem_err = Rc::clone(&remaining);
+                    let elem_idx = idx;
+                    let s = snap!(self);
+                    let on_ful = push_host_fn(
+                        self.ctx,
+                        "combOk",
+                        1,
+                        vec![out_v, cap_resolve, Value::from_object(results)],
+                        Some(&s),
+                        Rc::new(move |ctx: &mut VmContext, _this, args| {
+                            if called_ok.get() {
+                                return Ok(Value::UNDEFINED);
                             }
-                            Ok(Value::UNDEFINED)
-                        })();
-                        ctx.roots.close_scope(cb_scope);
-                        cb_res
-                    }),
-                )?;
-                self.ctx.roots.push(on_ful);
-                let s = snap!(self);
-                let on_rej = push_host_fn(
-                    self.ctx,
-                    "combErr",
-                    1,
-                    vec![Value::from_object(out), Value::from_object(results)],
-                    Some(&s),
-                    Rc::new(move |ctx: &mut VmContext, _this, args| {
-                        let reason = args.first().copied().unwrap_or(Value::UNDEFINED);
-                        let cb_scope = ctx.roots.open_scope();
-                        ctx.roots.push(reason);
-                        ctx.roots.push(Value::from_object(out));
-                        ctx.roots.push(Value::from_object(results));
-                        let cb_res = (|| {
-                            match mode {
-                                0 | 1 => {
-                                    settle_promise_in_ctx(
-                                        ctx,
-                                        out,
-                                        PromiseState::Rejected,
-                                        reason,
-                                        None,
-                                    )?;
-                                }
-                                2 => {
-                                    let obj = ctx.heap.alloc_ordinary(
-                                        Some(ctx.intrinsics.object_proto),
-                                        &ctx_roots!(ctx),
-                                    )?;
-                                    ctx.roots.push(Value::from_object(obj));
-                                    let a_st = ctx.atoms.intern_str("status");
-                                    let a_re = ctx.atoms.intern_str("reason");
-                                    let st_s = ctx.heap.alloc_str("rejected", &ctx_roots!(ctx))?;
-                                    ctx.roots.push(Value::from_string(st_s));
-                                    ctx.heap.set_property(
-                                        obj,
-                                        a_st,
-                                        Value::from_string(st_s),
-                                        &ctx_roots!(ctx),
-                                    )?;
-                                    ctx.heap.set_property(obj, a_re, reason, &ctx_roots!(ctx))?;
-                                    ctx.heap.array_set(
-                                        results,
-                                        i,
-                                        Value::from_object(obj),
-                                        &ctx_roots!(ctx),
-                                    )?;
-                                    let left = rem_err.get() - 1;
-                                    rem_err.set(left);
-                                    if left == 0 {
-                                        settle_promise_in_ctx(
-                                            ctx,
-                                            out,
-                                            PromiseState::Fulfilled,
-                                            Value::from_object(results),
-                                            None,
+                            called_ok.set(true);
+                            let v = args.first().copied().unwrap_or(Value::UNDEFINED);
+                            let cb_scope = ctx.roots.open_scope();
+                            ctx.roots.push(v);
+                            ctx.roots.push(out_v);
+                            ctx.roots.push(cap_resolve);
+                            ctx.roots.push(Value::from_object(results));
+                            let cb_res = (|| {
+                                match mode {
+                                    0 => {
+                                        ctx.heap.array_set(
+                                            results,
+                                            elem_idx,
+                                            v,
+                                            &ctx_roots!(ctx),
                                         )?;
+                                        let left = rem_ok.get() - 1;
+                                        rem_ok.set(left);
+                                        if left == 0 {
+                                            if is_intrinsic && let Some(oh) = out_v.as_object() {
+                                                resolve_promise_in_ctx(
+                                                    ctx,
+                                                    oh,
+                                                    Value::from_object(results),
+                                                    None,
+                                                )?;
+                                            } else {
+                                                let _ = crate::call_function(
+                                                    ctx,
+                                                    cap_resolve,
+                                                    Value::UNDEFINED,
+                                                    &[Value::from_object(results)],
+                                                    500_000,
+                                                )?;
+                                            }
+                                        }
+                                    }
+                                    1 | 3 => {
+                                        if is_intrinsic && let Some(oh) = out_v.as_object() {
+                                            resolve_promise_in_ctx(ctx, oh, v, None)?;
+                                        } else {
+                                            let _ = crate::call_function(
+                                                ctx,
+                                                cap_resolve,
+                                                Value::UNDEFINED,
+                                                &[v],
+                                                500_000,
+                                            )?;
+                                        }
+                                    }
+                                    _ => {
+                                        let obj = ctx.heap.alloc_ordinary(
+                                            Some(ctx.intrinsics.object_proto),
+                                            &ctx_roots!(ctx),
+                                        )?;
+                                        ctx.roots.push(Value::from_object(obj));
+                                        let a_st = ctx.atoms.intern_str("status");
+                                        let a_val = ctx.atoms.intern_str("value");
+                                        let st_s =
+                                            ctx.heap.alloc_str("fulfilled", &ctx_roots!(ctx))?;
+                                        ctx.roots.push(Value::from_string(st_s));
+                                        ctx.heap.set_property(
+                                            obj,
+                                            a_st,
+                                            Value::from_string(st_s),
+                                            &ctx_roots!(ctx),
+                                        )?;
+                                        ctx.heap.set_property(obj, a_val, v, &ctx_roots!(ctx))?;
+                                        ctx.heap.array_set(
+                                            results,
+                                            elem_idx,
+                                            Value::from_object(obj),
+                                            &ctx_roots!(ctx),
+                                        )?;
+                                        let left = rem_ok.get() - 1;
+                                        rem_ok.set(left);
+                                        if left == 0 {
+                                            if is_intrinsic && let Some(oh) = out_v.as_object() {
+                                                resolve_promise_in_ctx(
+                                                    ctx,
+                                                    oh,
+                                                    Value::from_object(results),
+                                                    None,
+                                                )?;
+                                            } else {
+                                                let _ = crate::call_function(
+                                                    ctx,
+                                                    cap_resolve,
+                                                    Value::UNDEFINED,
+                                                    &[Value::from_object(results)],
+                                                    500_000,
+                                                )?;
+                                            }
+                                        }
                                     }
                                 }
-                                _ => {
-                                    ctx.heap.array_set(results, i, reason, &ctx_roots!(ctx))?;
-                                    let left = rem_err.get() - 1;
-                                    rem_err.set(left);
-                                    if left == 0 {
-                                        let error = aggregate_rejection(ctx, results, None)?;
-                                        settle_promise_in_ctx(
-                                            ctx,
-                                            out,
-                                            PromiseState::Rejected,
-                                            Value::from_object(error),
-                                            None,
-                                        )?;
-                                    }
-                                }
+                                Ok(Value::UNDEFINED)
+                            })();
+                            ctx.roots.close_scope(cb_scope);
+                            cb_res
+                        }),
+                    )?;
+                    self.ctx.roots.push(on_ful);
+                    let s = snap!(self);
+                    let on_rej = push_host_fn(
+                        self.ctx,
+                        "combErr",
+                        1,
+                        vec![out_v, cap_resolve, cap_reject, Value::from_object(results)],
+                        Some(&s),
+                        Rc::new(move |ctx: &mut VmContext, _this, args| {
+                            if called_err.get() {
+                                return Ok(Value::UNDEFINED);
                             }
-                            Ok(Value::UNDEFINED)
-                        })();
-                        ctx.roots.close_scope(cb_scope);
-                        cb_res
-                    }),
-                )?;
-                self.ctx.roots.push(on_rej);
-                let s = snap!(self);
-                let _ = attach_then_in_ctx(self.ctx, ph, Some(on_ful), Some(on_rej), Some(&s))?;
+                            called_err.set(true);
+                            let reason = args.first().copied().unwrap_or(Value::UNDEFINED);
+                            let cb_scope = ctx.roots.open_scope();
+                            ctx.roots.push(reason);
+                            ctx.roots.push(out_v);
+                            ctx.roots.push(cap_resolve);
+                            ctx.roots.push(cap_reject);
+                            ctx.roots.push(Value::from_object(results));
+                            let cb_res = (|| {
+                                match mode {
+                                    0 | 1 => {
+                                        if is_intrinsic && let Some(oh) = out_v.as_object() {
+                                            settle_promise_in_ctx(
+                                                ctx,
+                                                oh,
+                                                PromiseState::Rejected,
+                                                reason,
+                                                None,
+                                            )?;
+                                        } else {
+                                            let _ = crate::call_function(
+                                                ctx,
+                                                cap_reject,
+                                                Value::UNDEFINED,
+                                                &[reason],
+                                                500_000,
+                                            )?;
+                                        }
+                                    }
+                                    2 => {
+                                        let obj = ctx.heap.alloc_ordinary(
+                                            Some(ctx.intrinsics.object_proto),
+                                            &ctx_roots!(ctx),
+                                        )?;
+                                        ctx.roots.push(Value::from_object(obj));
+                                        let a_st = ctx.atoms.intern_str("status");
+                                        let a_re = ctx.atoms.intern_str("reason");
+                                        let st_s =
+                                            ctx.heap.alloc_str("rejected", &ctx_roots!(ctx))?;
+                                        ctx.roots.push(Value::from_string(st_s));
+                                        ctx.heap.set_property(
+                                            obj,
+                                            a_st,
+                                            Value::from_string(st_s),
+                                            &ctx_roots!(ctx),
+                                        )?;
+                                        ctx.heap.set_property(
+                                            obj,
+                                            a_re,
+                                            reason,
+                                            &ctx_roots!(ctx),
+                                        )?;
+                                        ctx.heap.array_set(
+                                            results,
+                                            elem_idx,
+                                            Value::from_object(obj),
+                                            &ctx_roots!(ctx),
+                                        )?;
+                                        let left = rem_err.get() - 1;
+                                        rem_err.set(left);
+                                        if left == 0 {
+                                            if is_intrinsic && let Some(oh) = out_v.as_object() {
+                                                resolve_promise_in_ctx(
+                                                    ctx,
+                                                    oh,
+                                                    Value::from_object(results),
+                                                    None,
+                                                )?;
+                                            } else {
+                                                let _ = crate::call_function(
+                                                    ctx,
+                                                    cap_resolve,
+                                                    Value::UNDEFINED,
+                                                    &[Value::from_object(results)],
+                                                    500_000,
+                                                )?;
+                                            }
+                                        }
+                                    }
+                                    _ => {
+                                        ctx.heap.array_set(
+                                            results,
+                                            elem_idx,
+                                            reason,
+                                            &ctx_roots!(ctx),
+                                        )?;
+                                        let left = rem_err.get() - 1;
+                                        rem_err.set(left);
+                                        if left == 0 {
+                                            let error = aggregate_rejection(ctx, results, None)?;
+                                            if is_intrinsic && let Some(oh) = out_v.as_object() {
+                                                settle_promise_in_ctx(
+                                                    ctx,
+                                                    oh,
+                                                    PromiseState::Rejected,
+                                                    Value::from_object(error),
+                                                    None,
+                                                )?;
+                                            } else {
+                                                let _ = crate::call_function(
+                                                    ctx,
+                                                    cap_reject,
+                                                    Value::UNDEFINED,
+                                                    &[Value::from_object(error)],
+                                                    500_000,
+                                                )?;
+                                            }
+                                        }
+                                    }
+                                }
+                                Ok(Value::UNDEFINED)
+                            })();
+                            ctx.roots.close_scope(cb_scope);
+                            cb_res
+                        }),
+                    )?;
+                    self.ctx.roots.push(on_rej);
+                    let then_fn = self.read_prop_value(next_p, a_then, self.frames.len())?;
+                    if !is_callable(self.ctx, then_fn) {
+                        return Err(VmError::UncaughtException {
+                            name: String::from("TypeError"),
+                            message: String::from("then is not a function"),
+                            stack: String::new(),
+                        });
+                    }
+                    let (f_arg, r_arg) = if mode == 1 {
+                        (cap_resolve, cap_reject)
+                    } else if mode == 0 {
+                        (on_ful, cap_reject)
+                    } else if mode == 3 {
+                        (cap_resolve, on_rej)
+                    } else {
+                        (on_ful, on_rej)
+                    };
+                    let _ = self.invoke_callback(then_fn, next_p, &[f_arg, r_arg])?;
+                    Ok(())
+                })();
                 self.ctx.roots.close_scope(iter_scope);
+                if let Err(e) = step_res {
+                    let _ = self.close_iter(iter_id, true);
+                    self.iter_stack.truncate(iter_id);
+                    return reject_with(self, e);
+                }
+                idx += 1;
             }
-            Ok(Value::from_object(out))
+            self.iter_stack.truncate(iter_id);
+            let left = remaining.get() - 1;
+            remaining.set(left);
+            if left == 0 {
+                if mode == 0 || mode == 2 {
+                    if let Err(e) = resolve_out(self, Value::from_object(results)) {
+                        return reject_with(self, e);
+                    }
+                } else if mode == 3 {
+                    let s = snap!(self);
+                    let eo = aggregate_rejection(self.ctx, results, Some(&s))?;
+                    self.ctx.roots.push(Value::from_object(eo));
+                    if is_intrinsic && let Some(oh) = out_v.as_object() {
+                        let sn = snap!(self);
+                        settle_promise_in_ctx(
+                            self.ctx,
+                            oh,
+                            PromiseState::Rejected,
+                            Value::from_object(eo),
+                            Some(&sn),
+                        )?;
+                    } else {
+                        let _ = self.invoke_callback(
+                            cap_reject,
+                            Value::UNDEFINED,
+                            &[Value::from_object(eo)],
+                        )?;
+                    }
+                }
+            }
+            Ok(out_v)
         })();
         self.ctx.roots.close_scope(scope);
         res

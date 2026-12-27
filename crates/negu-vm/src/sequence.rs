@@ -238,7 +238,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
         res
     }
 
-    fn typed_species(
+    pub(crate) fn typed_species(
         &mut self,
         recv: Value,
         len: usize,
@@ -436,6 +436,9 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 out
             }
             ARRAY_SORT | ARRAY_TO_SORTED => {
+                if id == ARRAY_SORT && len <= 1 {
+                    return Ok(receiver);
+                }
                 let out = if id == ARRAY_SORT {
                     h
                 } else {

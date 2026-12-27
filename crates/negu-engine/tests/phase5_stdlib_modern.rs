@@ -254,3 +254,216 @@ fn weak_map_gc_collects_dead_keys_from_js() {
         "GC debe recolectar entradas muertas"
     );
 }
+
+#[test]
+fn phase_b_syntax_destructuring_promise_regexp_set_and_arrays() {
+    let out = eval_both_tiers(
+        r#"
+        // Escapes Unicode en identificadores y claves de propiedad
+        var \u0061 = 10;
+        var escObj = { v\u0061r: 20 };
+        var escOk = a === 10 && escObj.var === 20;
+
+        // Métodos generadores, async, async* y accessors computados en objetos
+        var ak = "acc";
+        var om = {
+            *g() { yield 1; yield 2; },
+            async af() { return 7; },
+            async *ag() { yield 9; },
+            get [ak]() { return 42; },
+            set [ak](v) { this._v = v; },
+        };
+        om.acc = 99;
+        var omOk = [...om.g()].join(",") === "1,2" && om.acc === 42 && om._v === 99;
+
+        // Campos de instancia en clases derivadas se inicializan tras super()
+        class Base {
+            constructor(v) { this.baseVal = v; }
+        }
+        class Sub extends Base {
+            derived = this.baseVal * 2;
+            constructor(v) { super(v); }
+        }
+        var subInst = new Sub(5);
+        var clsOk = subInst.derived === 10;
+
+        // Destructuring con iteradores, [] = null, IteratorClose y ...rest
+        var closedEarly = 0;
+        var closedErr = 0;
+        function makeIter(onClose) {
+            var i = 0;
+            return {
+                [Symbol.iterator]() {
+                    return {
+                        next() { return i < 4 ? { value: ++i, done: false } : { value: undefined, done: true }; },
+                        return() { onClose(); return { done: true }; }
+                    };
+                }
+            };
+        }
+        var [d1, d2] = makeIter(() => { closedEarly++; });
+        try {
+            var [e1 = (() => { throw new Error("boom"); })()] = makeIter(() => { closedErr++; });
+        } catch (e) {}
+        var [r1, ...rest] = makeIter(() => {});
+        var nullErr = "";
+        try { var [] = null; } catch (e) { nullErr = e.name; }
+
+        // SetFunctionName
+        var myFn = function() {};
+        var myObj = { m() {}, get x() { return 1; }, set x(v) {} };
+        var dName = Object.getOwnPropertyDescriptor(myObj, "x");
+
+        // BigInt y coerción numérica en ++/--
+        let bi = 1n;
+        let biOld = bi++;
+        let biPre = ++bi;
+        let biDec = --bi;
+        let biPost = bi--;
+        let s = "5";
+        let sOld = s++;
+        let sNew = s;
+
+        // RegExp flags y [Symbol.*] + objetos custom en String.prototype.*
+        var re = /(?<k>a)/gimsyd;
+        var reFlags = [re.global, re.ignoreCase, re.multiline, re.dotAll, re.sticky, re.hasIndices].join(",");
+        var customMatcher = {
+            [Symbol.match](x) { return "M:" + x; },
+            [Symbol.search](x) { return 77; },
+            [Symbol.replace](x, y) { return "R:" + x + ":" + y; },
+            [Symbol.split](x, l) { return [x, l]; },
+        };
+        var symReOk = "hi".match(customMatcher) === "M:hi"
+            && "hi".search(customMatcher) === 77
+            && "hi".replace(customMatcher, "!") === "R:hi:!"
+            && "hi".split(customMatcher, 3).join(",") === "hi,3";
+
+        // ES2025 Set.prototype methods con Set y set-like
+        var sA = new Set([1, 2, 3]);
+        var sB = new Set([2, 3, 4]);
+        var like = {
+            size: 2,
+            has(v) { return v === 2 || v === 4; },
+            *keys() { yield 2; yield 4; },
+        };
+        var setOk = [
+            [...sA.union(sB)].join(","),
+            [...sA.intersection(sB)].join(","),
+            [...sA.difference(sB)].join(","),
+            [...sA.symmetricDifference(sB)].join(","),
+            new Set([2, 3]).isSubsetOf(sA),
+            sA.isSupersetOf(like) === false,
+            sA.isDisjointFrom(new Set([5, 6])),
+            [...sA.intersection(like)].join(","),
+        ].join("|");
+
+        // Array.from con thisArg e iterable, concat con Symbol.isConcatSpreadable
+        var afObj = { mul: 10 };
+        var af = Array.from(makeIter(() => {}), function(x) { return x * this.mul; }, afObj);
+        var spreadObj = { 0: "a", 1: "b", length: 2, [Symbol.isConcatSpreadable]: true };
+        var cc = [0].concat(spreadObj);
+        var nonSpread = [1, 2];
+        nonSpread[Symbol.isConcatSpreadable] = false;
+        var cc2 = [0].concat(nonSpread);
+
+        // TypedArray fill/set/slice/subarray con solapamiento y RangeError
+        var ta = new Uint8Array([1, 2, 3, 4, 5]);
+        ta.set(ta.subarray(0, 3), 1);
+        var taFilled = new Uint8Array([0, 0, 0, 0]).fill(9, 1, 3);
+        var taRange = "";
+        try { ta.set([1, 2, 3], 4); } catch (e) { taRange = e.name; }
+
+        JSON.stringify([
+            escOk, omOk, clsOk,
+            d1, d2, closedEarly, closedErr, r1, rest.join(","), nullErr,
+            myFn.name, myObj.m.name, dName.get.name, dName.set.name,
+            biOld.toString(), biPre.toString(), biDec.toString(), biPost.toString(), bi.toString(),
+            sOld, sNew,
+            reFlags, symReOk,
+            setOk,
+            af.join(","), cc.join(","), cc2.length,
+            ta.join(","), taFilled.join(","), taRange,
+        ]);
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"[true,true,true,1,2,1,1,1,"2,3,4","TypeError","myFn","m","get x","set x","1","3","2","2","1",5,6,"true,true,true,true,true,true",true,"1,2,3,4|2,3|1|1,4|true|true|true|2","10,20,30,40","0,a,b",2,"1,1,2,3,5","0,9,9,0","RangeError"]"#
+    );
+
+    let eng = Engine::new(200_000);
+    for bad in [
+        r#"var v\u0061r = 1;"#,
+        r#"class A { constructor() {} constructor() {} }"#,
+        r#"class B { async constructor() {} }"#,
+        r#"class C { static prototype() {} }"#,
+        r#"class D { #constructor() {} }"#,
+        r#"class E { #x = 1; #x = 2; }"#,
+        r#"class F { x = arguments; }"#,
+        r#"class G { static { super(); } }"#,
+    ] {
+        assert!(
+            eng.eval(bad).is_err(),
+            "se esperaba SyntaxError para: {bad}"
+        );
+    }
+}
+
+#[test]
+fn promise_combinators_follow_iterator_and_reject_on_abrupt() {
+    let eng = Engine::new(500_000);
+    let mut ctx = eng.create_context().expect("ctx");
+    eng.eval_in(
+        &mut ctx,
+        r#"
+        var res = [];
+        Promise.all(new Set([Promise.resolve(1), 2])).then(v => res.push("all:" + v.join(",")));
+        Promise.all(null).catch(e => res.push("null:" + e.name));
+        Promise.allSettled([Promise.resolve("ok"), Promise.reject("no")]).then(v =>
+            res.push("settled:" + v.map(x => x.status).join(","))
+        );
+        Promise.any([Promise.reject(1), Promise.resolve(9)]).then(v => res.push("any:" + v));
+        Promise.race([Promise.resolve(42), Promise.reject(99)]).then(v => res.push("race:" + v));
+        function BadCtor(exec) {
+            exec(() => {}, e => res.push("custom:" + e.name));
+        }
+        Object.defineProperty(BadCtor, "resolve", {
+            get() { throw new RangeError("bad-resolve"); },
+        });
+        Promise.all.call(BadCtor, [1]);
+        "#,
+    )
+    .expect("eval");
+    eng.poll_jobs(&mut ctx, 10_000).expect("poll");
+    let got = eng.eval_in(&mut ctx, "res.join('|')").expect("read res");
+    let s = ctx.format_value(got);
+    assert!(s.contains("all:1,2"), "got={s}");
+    assert!(s.contains("null:TypeError"), "got={s}");
+    assert!(s.contains("settled:fulfilled,rejected"), "got={s}");
+    assert!(s.contains("any:9"), "got={s}");
+    assert!(s.contains("race:42"), "got={s}");
+    assert!(s.contains("custom:RangeError"), "got={s}");
+}
+
+#[test]
+fn concat_charges_sparse_indices_to_the_instruction_budget() {
+    let engine = Engine::new(500);
+    let result = engine.eval("[].concat({length: 10000, [Symbol.isConcatSpreadable]: true});");
+    assert_eq!(result.err(), Some(Error::BudgetExceeded));
+}
+
+#[test]
+fn concat_checks_safe_length_before_accessing_indices() {
+    assert_eq!(
+        eval_both_tiers(
+            r#"
+        let a = {length:Number.MAX_SAFE_INTEGER, [Symbol.isConcatSpreadable]:true,
+                 get 0(){throw Error("index");}};
+        let message = "";
+        try { [1].concat(a); } catch (e) { message = e.name; }
+        message;
+    "#
+        ),
+        "TypeError"
+    );
+}

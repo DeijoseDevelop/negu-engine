@@ -410,7 +410,9 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 }
                 IterState::Array { obj, .. } => self.ctx.roots.push(Value::from_object(*obj)),
                 IterState::String { str_h, .. } => self.ctx.roots.push(Value::from_string(*str_h)),
-                IterState::Custom { iter_obj, next_fn } => {
+                IterState::Custom {
+                    iter_obj, next_fn, ..
+                } => {
                     self.ctx.roots.push(Value::from_object(*iter_obj));
                     self.ctx.roots.push(*next_fn);
                 }
@@ -1575,21 +1577,100 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             )
         {
             if this_val.is_null() || this_val.is_undefined() {
-                return Err(VmError::TypeError);
+                self.throw_new_error(
+                    JsErrorKind::TypeError,
+                    "String.prototype method called on null or undefined",
+                    _stop_depth,
+                )?;
+                return Ok(Value::UNDEFINED);
             }
             if !NANO
-                && matches!(id, native::STRING_REPLACE_ALL | native::STRING_MATCH_ALL)
-                && let Some(&pattern) = args.first()
-                && let Some(h) = pattern.as_object()
-                && matches!(self.ctx.heap.get_object(h)?.kind, ObjectKind::RegExp(_))
+                && matches!(
+                    id,
+                    native::STRING_MATCH
+                        | native::STRING_SEARCH
+                        | native::STRING_REPLACE
+                        | native::STRING_REPLACE_ALL
+                        | native::STRING_SPLIT
+                        | native::STRING_MATCH_ALL
+                )
             {
-                let flags = self.ctx.atoms.intern_str("flags");
-                let f = self.read_prop_value(pattern, flags, _stop_depth)?;
-                if f.is_null()
-                    || f.is_undefined()
-                    || !self.string_argument(f, _stop_depth)?.contains('g')
+                let arg0 = args.first().copied().unwrap_or(Value::UNDEFINED);
+                let arg1 = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+                if matches!(id, native::STRING_REPLACE_ALL | native::STRING_MATCH_ALL)
+                    && !arg0.is_null()
+                    && !arg0.is_undefined()
                 {
-                    return Err(VmError::TypeError);
+                    let is_re = if let Some(h) = arg0.as_object() {
+                        let a_m = self
+                            .ctx
+                            .atoms
+                            .intern_symbol(negu_builtins::layer2::sym::MATCH);
+                        let mv = self.read_prop_value(arg0, a_m, _stop_depth)?;
+                        if !mv.is_undefined() {
+                            ops::to_boolean(&self.ctx.heap, mv)
+                        } else {
+                            matches!(self.ctx.heap.get_object(h)?.kind, ObjectKind::RegExp(_))
+                        }
+                    } else {
+                        false
+                    };
+                    if is_re {
+                        let flags = self.ctx.atoms.intern_str("flags");
+                        let f = self.read_prop_value(arg0, flags, _stop_depth)?;
+                        if f.is_null()
+                            || f.is_undefined()
+                            || !self.string_argument(f, _stop_depth)?.contains('g')
+                        {
+                            self.throw_new_error(
+                                JsErrorKind::TypeError,
+                                "String.prototype method called with a non-global RegExp argument",
+                                _stop_depth,
+                            )?;
+                            return Ok(Value::UNDEFINED);
+                        }
+                    }
+                }
+                if arg0.is_object() {
+                    let sym_id = match id {
+                        native::STRING_MATCH => Some(negu_builtins::layer2::sym::MATCH),
+                        native::STRING_SEARCH => Some(negu_builtins::layer2::sym::SEARCH),
+                        native::STRING_REPLACE | native::STRING_REPLACE_ALL => {
+                            Some(negu_builtins::layer2::sym::REPLACE)
+                        }
+                        native::STRING_SPLIT => Some(negu_builtins::layer2::sym::SPLIT),
+                        native::STRING_MATCH_ALL => Some(negu_builtins::layer2::sym::MATCH_ALL),
+                        _ => None,
+                    };
+                    if let Some(sid) = sym_id {
+                        let sym_atom = self.ctx.atoms.intern_symbol(sid);
+                        let method = self.read_prop_value(arg0, sym_atom, _stop_depth)?;
+                        if !method.is_undefined() && !method.is_null() {
+                            if !async_mod::is_callable(self.ctx, method) {
+                                self.throw_new_error(
+                                    JsErrorKind::TypeError,
+                                    "Symbol method is not a function",
+                                    _stop_depth,
+                                )?;
+                                return Ok(Value::UNDEFINED);
+                            }
+                            let scope = self.ctx.roots.open_scope();
+                            self.ctx.roots.push(arg0);
+                            self.ctx.roots.push(method);
+                            self.ctx.roots.push(this_val);
+                            self.ctx.roots.push(arg1);
+                            let call_res = match id {
+                                native::STRING_REPLACE
+                                | native::STRING_REPLACE_ALL
+                                | native::STRING_SPLIT => {
+                                    self.invoke_callback(method, arg0, &[this_val, arg1])
+                                }
+                                _ => self.invoke_callback(method, arg0, &[this_val]),
+                            };
+                            self.ctx.roots.close_scope(scope);
+                            return call_res;
+                        }
+                    }
                 }
             }
             if !this_val.is_string() && id != native::STRING_VALUE_OF {
@@ -1975,18 +2056,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     self.ctx.heap.alloc_str(&text, &vm_roots!(self))?,
                 ))
             }
-            native::STRING_SPLIT => {
-                if !NANO
-                    && let Some(re_obj) = arg0.as_object()
-                    && matches!(
-                        self.ctx.heap.get_object(re_obj)?.kind,
-                        ObjectKind::RegExp(_)
-                    )
-                {
-                    return self.str_split_regexp(this_val, re_obj, arg1, _stop_depth);
-                }
-                self.split_literal(this_val, arg0, arg1)
-            }
+            native::STRING_SPLIT => self.split_literal(this_val, arg0, arg1),
             native::STRING_FROM_CHAR_CODE => {
                 let units: Vec<u16> = args
                     .iter()
@@ -3314,6 +3384,48 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     }
                 }
                 op::POS if self.acc.is_number() => {}
+                op::INC => {
+                    let r = reg_base + read_u16_w(code, &mut pc, wide)? as usize;
+                    if let Some(i) = self.acc.as_int32() {
+                        self.regs[r] = self.acc;
+                        self.acc = match i.checked_add(1) {
+                            Some(n) => Value::from_int32(n),
+                            None => Value::from_f64(i as f64 + 1.0),
+                        };
+                    } else if let Some(f) = self.acc.as_number() {
+                        self.regs[r] = self.acc;
+                        self.acc = Value::from_f64(f + 1.0);
+                    } else {
+                        self.frames[top].pc = pc;
+                        let r_rel = r - reg_base;
+                        if let Some(out) = self.exec_inc_dec(r_rel, true, stop_depth)?
+                            && out == ColdOutcome::Reload
+                        {
+                            reload_frame = true;
+                        }
+                    }
+                }
+                op::DEC => {
+                    let r = reg_base + read_u16_w(code, &mut pc, wide)? as usize;
+                    if let Some(i) = self.acc.as_int32() {
+                        self.regs[r] = self.acc;
+                        self.acc = match i.checked_sub(1) {
+                            Some(n) => Value::from_int32(n),
+                            None => Value::from_f64(i as f64 - 1.0),
+                        };
+                    } else if let Some(f) = self.acc.as_number() {
+                        self.regs[r] = self.acc;
+                        self.acc = Value::from_f64(f - 1.0);
+                    } else {
+                        self.frames[top].pc = pc;
+                        let r_rel = r - reg_base;
+                        if let Some(out) = self.exec_inc_dec(r_rel, false, stop_depth)?
+                            && out == ColdOutcome::Reload
+                        {
+                            reload_frame = true;
+                        }
+                    }
+                }
                 op::LOG_NOT => {
                     self.acc = Value::from_bool(
                         !fast_to_bool(self.acc)
@@ -4650,24 +4762,62 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             }
             op::FOR_OF_INIT => {
                 let r_iter = read_reg(self.ctx, pc)?;
-                let state = self.for_of_init(self.acc)?;
+                self.frames[s.top].pc = *pc;
+                let state = match self.for_of_init(self.acc) {
+                    Ok(st) => {
+                        if self.did_unwind(s.top, *pc) {
+                            return Ok(ColdOutcome::Reload);
+                        }
+                        st
+                    }
+                    Err(e) => {
+                        let _ = self.handle_callback_err(Err(e), s.stop_depth)?;
+                        return Ok(ColdOutcome::Reload);
+                    }
+                };
                 let id = self.iter_stack.len();
                 self.iter_stack.push(state);
                 self.regs[r_iter] = Value::from_int32(id as i32);
+            }
+            op::FOR_OF_CLOSE => {
+                let r_iter = read_reg(self.ctx, pc)?;
+                if !NANO && let Some(id) = self.regs[r_iter].as_int32().filter(|&i| i >= 0) {
+                    self.frames[s.top].pc = *pc;
+                    if let Err(e) = self.close_iter(id as usize, false) {
+                        let _ = self.handle_callback_err(Err(e), s.stop_depth)?;
+                        return Ok(ColdOutcome::Reload);
+                    }
+                    if self.did_unwind(s.top, *pc) {
+                        return Ok(ColdOutcome::Reload);
+                    }
+                }
             }
             op::FOR_OF_NEXT => {
                 let r_iter = read_reg(self.ctx, pc)?;
                 let r_val = read_reg(self.ctx, pc)?;
                 let id = self.regs[r_iter].as_int32().ok_or(VmError::TypeError)? as usize;
                 let next = match self.iter_stack.get(id).cloned() {
-                    Some(IterState::Custom { iter_obj, next_fn }) => {
-                        self.frames[s.top].pc = *pc;
-                        let r = self.step_custom_iter(iter_obj, next_fn);
-                        match r {
-                            Ok(v) => v,
-                            Err(e) => {
-                                let _ = self.handle_callback_err(Err(e), s.stop_depth)?;
-                                return Ok(ColdOutcome::Reload);
+                    Some(IterState::Custom {
+                        iter_obj,
+                        next_fn,
+                        done,
+                    }) => {
+                        if done {
+                            None
+                        } else {
+                            self.frames[s.top].pc = *pc;
+                            let r = self.step_custom_iter(Some(id), iter_obj, next_fn);
+                            match r {
+                                Ok(v) => {
+                                    if self.did_unwind(s.top, *pc) {
+                                        return Ok(ColdOutcome::Reload);
+                                    }
+                                    v
+                                }
+                                Err(e) => {
+                                    let _ = self.handle_callback_err(Err(e), s.stop_depth)?;
+                                    return Ok(ColdOutcome::Reload);
+                                }
                             }
                         }
                     }
@@ -4874,6 +5024,47 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
         } else {
             ColdOutcome::Continue
         })
+    }
+
+    #[inline(never)]
+    fn exec_inc_dec(
+        &mut self,
+        r_rel: usize,
+        is_inc: bool,
+        stop_depth: usize,
+    ) -> Result<Option<ColdOutcome>, VmError> {
+        let top = self.frames.len() - 1;
+        let reg_base = self.frames[top].reg_base;
+        let r = reg_base + r_rel;
+        let saved_pc = self.frames[top].pc;
+        let mut val = self.acc;
+        if val.is_object() {
+            val = self.coerce_primitive(val, stdlib1::PrimitiveHint::Number, stop_depth)?;
+            if self.did_unwind(top, saved_pc) {
+                return Ok(Some(ColdOutcome::Reload));
+            }
+        }
+        if val.is_symbol() {
+            self.throw_new_error(
+                JsErrorKind::TypeError,
+                "Cannot convert a Symbol value to a number",
+                stop_depth,
+            )?;
+            return Ok(Some(ColdOutcome::Reload));
+        }
+        if !NANO && let Some(bh) = val.as_bigint() {
+            self.regs[r] = val;
+            let cur = self.ctx.heap.get_bigint(bh)?.clone();
+            let one = negu_runtime::JsBigInt::from_i64(1);
+            let next = if is_inc { cur.add(&one) } else { cur.sub(&one) };
+            let nh = self.ctx.heap.alloc_bigint(next, &vm_roots!(self))?;
+            self.acc = Value::from_bigint(nh);
+            return Ok(Some(ColdOutcome::Continue));
+        }
+        let n = ops::to_number(&self.ctx.heap, val);
+        self.regs[r] = Value::from_f64(n);
+        self.acc = Value::from_f64(if is_inc { n + 1.0 } else { n - 1.0 });
+        Ok(Some(ColdOutcome::Continue))
     }
 
     #[inline]
@@ -5302,7 +5493,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
 
 use negu_gc::heap::parse_canonical_index;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ColdOutcome {
     Continue,
     Reload,

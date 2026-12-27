@@ -19,7 +19,13 @@ pub mod sym {
     pub const HAS_INSTANCE: SymbolId = SymbolId(3);
     pub const ASYNC_ITERATOR: SymbolId = SymbolId(4);
     pub const SPECIES: SymbolId = SymbolId(5);
-    pub const FIRST_USER: u32 = 6;
+    pub const MATCH: SymbolId = SymbolId(6);
+    pub const REPLACE: SymbolId = SymbolId(7);
+    pub const SEARCH: SymbolId = SymbolId(8);
+    pub const SPLIT: SymbolId = SymbolId(9);
+    pub const MATCH_ALL: SymbolId = SymbolId(10);
+    pub const IS_CONCAT_SPREADABLE: SymbolId = SymbolId(11);
+    pub const FIRST_USER: u32 = 12;
 }
 
 pub const TYPED_ARRAY_KINDS: [TypedArrayKind; 9] = [
@@ -133,6 +139,13 @@ pub fn bootstrap_layer2(
     let _ = atoms.intern_symbol(sym::TO_PRIMITIVE);
     let _ = atoms.intern_symbol(sym::HAS_INSTANCE);
     let _ = atoms.intern_symbol(sym::ASYNC_ITERATOR);
+    let _ = atoms.intern_symbol(sym::SPECIES);
+    let _ = atoms.intern_symbol(sym::MATCH);
+    let _ = atoms.intern_symbol(sym::REPLACE);
+    let _ = atoms.intern_symbol(sym::SEARCH);
+    let _ = atoms.intern_symbol(sym::SPLIT);
+    let _ = atoms.intern_symbol(sym::MATCH_ALL);
+    let _ = atoms.intern_symbol(sym::IS_CONCAT_SPREADABLE);
 
     // `Symbol`
     let a_sym = atoms.intern_str("Symbol");
@@ -174,6 +187,12 @@ pub fn bootstrap_layer2(
         ("hasInstance", sym::HAS_INSTANCE),
         ("asyncIterator", sym::ASYNC_ITERATOR),
         ("species", sym::SPECIES),
+        ("match", sym::MATCH),
+        ("replace", sym::REPLACE),
+        ("search", sym::SEARCH),
+        ("split", sym::SPLIT),
+        ("matchAll", sym::MATCH_ALL),
+        ("isConcatSpreadable", sym::IS_CONCAT_SPREADABLE),
     ] {
         let atom = atoms.intern_str(name);
         heap.set_property_attrs(
@@ -274,6 +293,13 @@ pub fn bootstrap_layer2(
         ("keys", native::SET_VALUES, 0),
         ("values", native::SET_VALUES, 0),
         ("entries", native::SET_ENTRIES, 0),
+        ("union", native::SET_UNION, 1),
+        ("intersection", native::SET_INTERSECTION, 1),
+        ("difference", native::SET_DIFFERENCE, 1),
+        ("symmetricDifference", native::SET_SYMMETRIC_DIFFERENCE, 1),
+        ("isSubsetOf", native::SET_IS_SUBSET_OF, 1),
+        ("isSupersetOf", native::SET_IS_SUPERSET_OF, 1),
+        ("isDisjointFrom", native::SET_IS_DISJOINT_FROM, 1),
     ] {
         def_native(heap, atoms, intrinsics, modern.set_proto, name, id, arity)?;
     }
@@ -744,6 +770,18 @@ pub fn bootstrap_layer2(
         "flags",
         native::REGEXP_FLAGS,
     )?;
+    for (name, id) in [
+        ("global", native::REGEXP_GLOBAL),
+        ("ignoreCase", native::REGEXP_IGNORE_CASE),
+        ("multiline", native::REGEXP_MULTILINE),
+        ("dotAll", native::REGEXP_DOT_ALL),
+        ("unicode", native::REGEXP_UNICODE),
+        ("unicodeSets", native::REGEXP_UNICODE_SETS),
+        ("sticky", native::REGEXP_STICKY),
+        ("hasIndices", native::REGEXP_HAS_INDICES),
+    ] {
+        def_getter(heap, atoms, intrinsics, modern.regexp_proto, name, id)?;
+    }
     for (name, id, arity) in [
         ("test", native::REGEXP_TEST, 1),
         ("exec", native::REGEXP_EXEC, 1),
@@ -757,6 +795,35 @@ pub fn bootstrap_layer2(
             name,
             id,
             arity,
+        )?;
+    }
+    for (sym_id, fn_name, id, arity) in [
+        (sym::MATCH, "[Symbol.match]", native::REGEXP_SYM_MATCH, 1),
+        (
+            sym::REPLACE,
+            "[Symbol.replace]",
+            native::REGEXP_SYM_REPLACE,
+            2,
+        ),
+        (sym::SEARCH, "[Symbol.search]", native::REGEXP_SYM_SEARCH, 1),
+        (sym::SPLIT, "[Symbol.split]", native::REGEXP_SYM_SPLIT, 2),
+        (
+            sym::MATCH_ALL,
+            "[Symbol.matchAll]",
+            native::REGEXP_SYM_MATCH_ALL,
+            1,
+        ),
+    ] {
+        let key_atom = atoms.intern_symbol(sym_id);
+        let name_atom = atoms.intern_str(fn_name);
+        let fn_obj =
+            alloc_native_fn_with_atom(heap, atoms, intrinsics, name_atom, fn_name, id, arity)?;
+        heap.define_property(
+            modern.regexp_proto,
+            key_atom,
+            Value::from_object(fn_obj),
+            PropertyAttrs(PropertyAttrs::WRITABLE | PropertyAttrs::CONFIGURABLE),
+            intrinsics,
         )?;
     }
     heap.set_property(global_obj, a_re, Value::from_object(re_ctor), intrinsics)?;

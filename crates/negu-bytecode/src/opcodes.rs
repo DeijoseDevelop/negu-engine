@@ -110,6 +110,10 @@ pub mod op {
     pub const COPY_DATA_PROPS: u8 = 0x6D;
     pub const CHECK_OBJ_COERCIBLE: u8 = 0x6E;
     pub const TO_PROP_KEY: u8 = 0x6F;
+    pub const INC: u8 = 0x70;
+    pub const DEC: u8 = 0x71;
+    // 0x72..=0x79 reserved for Phase C superinstructions.
+    pub const FOR_OF_CLOSE: u8 = 0x7A;
 
     /// Prefijo que ensancha operandos `r8 -> r16` y `u16 -> u32` en la
     /// instrucción inmediatamente siguiente (estilo V8 Ignition).
@@ -295,6 +299,9 @@ pub const fn spec(opcode: u8) -> Option<OpSpec> {
         op::COPY_DATA_PROPS => ("COPY_DATA_PROPS", REG_REG),
         op::CHECK_OBJ_COERCIBLE => ("CHECK_OBJ_COERCIBLE", NONE),
         op::TO_PROP_KEY => ("TO_PROP_KEY", NONE),
+        op::INC => ("INC", REG),
+        op::DEC => ("DEC", REG),
+        op::FOR_OF_CLOSE => ("FOR_OF_CLOSE", REG),
 
         _ => return None,
     };

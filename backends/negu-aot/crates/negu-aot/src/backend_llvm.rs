@@ -132,6 +132,11 @@ pub fn emit_llvm_ir(
     .ok();
     writeln!(
         out,
+        "declare i32 @negu_aot_rt_update(ptr, i32, i32, i8, i64, ptr, ptr) cold"
+    )
+    .ok();
+    writeln!(
+        out,
         "declare i32 @negu_aot_rt_in(ptr, i32, i32, i64, i64, ptr) cold"
     )
     .ok();
@@ -974,6 +979,60 @@ impl<'a> FnEmitter<'a> {
                     self.out,
                     "  {st} = call i32 @negu_aot_rt_unary(ptr %rt, i32 {fn_idx}, i32 {pc}, i8 {}, i64 {v}, ptr %acc)",
                     op::NEG
+                )
+                .ok();
+                self.emit_check_status(&st, pc);
+                writeln!(self.out, "  br label %{}", &done[1..]).ok();
+                writeln!(self.out, "{}:", &done[1..]).ok();
+            }
+            op::INC | op::DEC => {
+                let MirOperands::Reg(r) = inst.operands else {
+                    return;
+                };
+                let is_inc = inst.opcode == op::INC;
+                let v = self.emit_load_acc();
+                let tag = self.tmp("ut");
+                let is_i32 = self.tmp("ui");
+                let i = self.tmp("uv");
+                let lim = if is_inc { i32::MAX } else { i32::MIN };
+                let ok_lim = self.tmp("ul");
+                let fast = self.tmp("ufast");
+                let slow = self.tmp("uslow");
+                let done = self.tmp("udone");
+                let is_fast = self.tmp("uf");
+                writeln!(self.out, "  {tag} = and i64 {v}, {TAG_MASK}").ok();
+                writeln!(self.out, "  {is_i32} = icmp eq i64 {tag}, {TAG_INT32}").ok();
+                writeln!(self.out, "  {i} = trunc i64 {v} to i32").ok();
+                writeln!(self.out, "  {ok_lim} = icmp ne i32 {i}, {lim}").ok();
+                writeln!(self.out, "  {is_fast} = and i1 {is_i32}, {ok_lim}").ok();
+                writeln!(
+                    self.out,
+                    "  br i1 {is_fast}, label %{}, label %{}",
+                    &fast[1..],
+                    &slow[1..]
+                )
+                .ok();
+                writeln!(self.out, "{}:", &fast[1..]).ok();
+                self.emit_store_reg(r, &v);
+                let res_i = self.tmp("ur");
+                let delta = if is_inc { 1 } else { -1 };
+                writeln!(self.out, "  {res_i} = add i32 {i}, {delta}").ok();
+                let boxed = self.box_i32(&res_i);
+                self.emit_store_acc(&boxed);
+                writeln!(self.out, "  br label %{}", &done[1..]).ok();
+                writeln!(self.out, "{}:", &slow[1..]).ok();
+                let rp = self.tmp("urp");
+                writeln!(
+                    self.out,
+                    "  {rp} = getelementptr inbounds [{} x i64], ptr %regs, i64 0, i64 {r}",
+                    self.func.frame_size.max(1)
+                )
+                .ok();
+                let st = self.tmp("st");
+                writeln!(
+                    self.out,
+                    "  {st} = call i32 @negu_aot_rt_update(ptr %rt, i32 {fn_idx}, i32 {pc}, i8 {}, i64 {v}, ptr {rp}, ptr %acc)",
+                    inst.opcode
                 )
                 .ok();
                 self.emit_check_status(&st, pc);

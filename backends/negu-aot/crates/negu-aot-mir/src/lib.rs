@@ -128,6 +128,7 @@ fn is_fallback_op(opcode: u8) -> bool {
             | op::FOR_IN_NEXT
             | op::FOR_OF_INIT
             | op::FOR_OF_NEXT
+            | op::FOR_OF_CLOSE
             | op::YIELD
             | op::AWAIT
             | op::EXPORT_BINDING

@@ -140,12 +140,12 @@ modernos. Core es el valor por defecto. Los denominadores difieren.
 
 | Serie | Aprobadas y tasa | Fallidas | Omitidas | Crashes |
 |---|---:|---:|---:|---:|
-| Nano, 17 directorios | 11 208 (`69.1%`) | 5 003 | 15 051 | **0** |
-| Core, 17 directorios | 17 104 (`56.6%`) | 13 107 | 1 051 | **0** |
-| Core y Full, 31 directorios | 19 434 (`52.3%`) | 17 714 | 1 052 | **0** |
+| Nano, 17 directorios | 11 884 (`73.3%`) | 4 336 | 15 042 | **0** |
+| Core, 17 directorios | 20 177 (`66.8%`) | 10 034 | 1 051 | **0** |
+| Core y Full, 31 directorios | 23 048 (`62.0%`) | 14 100 | 1 052 | **0** |
 
-Las tasas excluyen las omisiones. La tabla de [ADR-0056](adr/0056-conformidad-fase5-object-error-typedarray-y-cobertura-por-perfil.md)
+Las tasas excluyen las omisiones. La tabla de [ADR-0058](adr/0058-conformidad-fase5-objetos-destructuring-promise-regexp-set.md)
 desglosa los directorios y documenta el procedimiento. El heap contabilizado
-al arrancar mide 26 696 B en Nano y 63 876 B en Core en Linux x86_64.
-El contexto con la feature `nano` mide 960 B. El presupuesto de 512 objetos,
+al arrancar mide 26 696 B en Nano y 68 083 B en Core en Linux x86_64.
+El contexto con la feature `nano` mide 968 B. El presupuesto de 512 objetos,
 512 cadenas y 1024 shapes reserva 185 344 B para las tablas y el marcado.

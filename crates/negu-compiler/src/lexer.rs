@@ -119,6 +119,7 @@ pub struct Token {
     pub kind: TokenKind,
     pub span: Span,
     pub had_newline_before: bool,
+    pub has_escape: bool,
 }
 
 pub struct Lexer<'a> {
@@ -292,9 +293,11 @@ impl<'a> Lexer<'a> {
                 kind: TokenKind::Eof,
                 span: Span::new(start, start),
                 had_newline_before,
+                has_escape: false,
             });
         };
 
+        let mut has_escape = false;
         let kind = match b {
             b'(' => {
                 self.pos += 1;
@@ -562,7 +565,9 @@ impl<'a> Lexer<'a> {
             b'#' => {
                 self.pos += 1;
                 let id_start = self.pos;
-                match self.read_ident_or_keyword(id_start)? {
+                let (tk, esc) = self.read_ident_or_keyword(id_start)?;
+                has_escape = esc;
+                match tk {
                     TokenKind::Ident(s) => TokenKind::PrivateIdent(s),
                     _ => match self.src.get(id_start..self.pos) {
                         Some(s) if !s.is_empty() => TokenKind::PrivateIdent(String::from(s)),
@@ -578,13 +583,18 @@ impl<'a> Lexer<'a> {
             b'\'' | b'"' => self.read_string(b, start)?,
             b'`' => self.read_template(start, true)?,
             b'0'..=b'9' => self.read_number(start)?,
-            _ => self.read_ident_or_keyword(start)?,
+            _ => {
+                let (tk, esc) = self.read_ident_or_keyword(start)?;
+                has_escape = esc;
+                tk
+            }
         };
 
         Ok(Token {
             kind,
             span: Span::new(start, self.pos),
             had_newline_before,
+            has_escape,
         })
     }
 
@@ -595,6 +605,7 @@ impl<'a> Lexer<'a> {
             kind,
             span: Span::new(start, self.pos),
             had_newline_before: false,
+            has_escape: false,
         })
     }
 
@@ -985,26 +996,120 @@ impl<'a> Lexer<'a> {
         Ok(TokenKind::Number(val))
     }
 
-    fn read_ident_or_keyword(&mut self, start: usize) -> Result<TokenKind, CompileError> {
-        let Some(first) = self.peek_char() else {
+    fn read_ident_unicode_escape(&mut self, start: usize) -> Result<char, CompileError> {
+        // Consume `\u` already checked by caller.
+        self.pos += 2;
+        let val = if self.peek() == Some(b'{') {
+            self.pos += 1;
+            let mut v = 0u32;
+            let mut digits = 0usize;
+            let mut closed = false;
+            while let Some(b) = self.peek() {
+                if b == b'}' {
+                    self.pos += 1;
+                    closed = true;
+                    break;
+                }
+                let d = hex_val(b).ok_or_else(|| {
+                    CompileError::syntax(Span::new(start, self.pos), "escape Unicode inválido")
+                })?;
+                v = v
+                    .checked_mul(16)
+                    .and_then(|acc| acc.checked_add(d as u32))
+                    .ok_or_else(|| {
+                        CompileError::syntax(
+                            Span::new(start, self.pos),
+                            "code point Unicode fuera de rango",
+                        )
+                    })?;
+                digits += 1;
+                self.pos += 1;
+            }
+            if !closed || digits == 0 || v > 0x10_FFFF {
+                return Err(CompileError::syntax(
+                    Span::new(start, self.pos),
+                    "escape Unicode inválido en identificador",
+                ));
+            }
+            v
+        } else {
+            self.read_hex_digits(4, start)?
+        };
+        if (0xD800..=0xDFFF).contains(&val) {
             return Err(CompileError::syntax(
                 Span::new(start, self.pos),
-                "carácter inesperado",
+                "subrogado no permitido en identificador",
             ));
+        }
+        char::from_u32(val).ok_or_else(|| {
+            CompileError::syntax(
+                Span::new(start, self.pos),
+                "code point Unicode inválido en identificador",
+            )
+        })
+    }
+
+    fn read_ident_or_keyword(&mut self, start: usize) -> Result<(TokenKind, bool), CompileError> {
+        let mut has_escape = false;
+        let mut decoded = String::new();
+        let first = if self.peek() == Some(b'\\') {
+            if self.peek_at(1) != Some(b'u') {
+                return Err(CompileError::syntax(
+                    Span::new(start, self.pos + 1),
+                    "carácter inesperado '\\'",
+                ));
+            }
+            has_escape = true;
+            self.read_ident_unicode_escape(start)?
+        } else {
+            let Some(ch) = self.peek_char() else {
+                return Err(CompileError::syntax(
+                    Span::new(start, self.pos),
+                    "carácter inesperado",
+                ));
+            };
+            self.pos += ch.len_utf8();
+            ch
         };
-        if !(first == '_' || first == '$' || first.is_alphabetic()) {
+        if !is_ident_start(first) {
             return Err(CompileError::syntax(
-                Span::new(start, self.pos + first.len_utf8()),
+                Span::new(start, self.pos),
                 format!("carácter inesperado '{first}'"),
             ));
         }
-        self.pos += first.len_utf8();
-        while let Some(ch) = self.peek_char() {
-            if ch == '_' || ch == '$' || ch.is_alphanumeric() {
+        if has_escape {
+            decoded.push(first);
+        }
+        while let Some(b) = self.peek() {
+            if b == b'\\' {
+                if self.peek_at(1) != Some(b'u') {
+                    break;
+                }
+                if !has_escape {
+                    decoded.push_str(&self.src[start..self.pos]);
+                    has_escape = true;
+                }
+                let ch = self.read_ident_unicode_escape(start)?;
+                if !is_ident_continue(ch) {
+                    return Err(CompileError::syntax(
+                        Span::new(start, self.pos),
+                        format!("escape Unicode inválido '{ch}' en identificador"),
+                    ));
+                }
+                decoded.push(ch);
+            } else if let Some(ch) = self.peek_char()
+                && is_ident_continue(ch)
+            {
                 self.pos += ch.len_utf8();
+                if has_escape {
+                    decoded.push(ch);
+                }
             } else {
                 break;
             }
+        }
+        if has_escape {
+            return Ok((TokenKind::Ident(decoded), true));
         }
         let text = &self.src[start..self.pos];
         let kind = match text {
@@ -1045,8 +1150,19 @@ impl<'a> Lexer<'a> {
             "debugger" => TokenKind::Debugger,
             _ => TokenKind::Ident(text.to_string()),
         };
-        Ok(kind)
+        Ok((kind, false))
     }
+}
+
+#[inline]
+fn is_ident_start(ch: char) -> bool {
+    ch != '\u{2E2F}' && (ch == '_' || ch == '$' || ch.is_alphabetic())
+}
+
+#[inline]
+fn is_ident_continue(ch: char) -> bool {
+    ch != '\u{2E2F}'
+        && (ch == '_' || ch == '$' || ch.is_alphanumeric() || ch == '\u{200C}' || ch == '\u{200D}')
 }
 
 #[inline]

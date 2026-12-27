@@ -72,7 +72,10 @@ fn vm_context_executes_object_and_array_bytecodes_with_shapes_and_gc() {
 
 #[test]
 fn vm_context_enforces_oom_limit_without_panicking() {
-    let engine = Engine::new(10_000).with_heap_limit(64 * 1024);
+    // Aísla el presupuesto del bucle del coste de instalar los builtins.
+    let initial = Engine::new(10_000).create_context().unwrap();
+    let startup = Engine::heap_diagnostics(&initial).peak_bytes;
+    let engine = Engine::new(10_000).with_heap_limit(startup + 8 * 1024);
     let mut ctx = engine.create_context().unwrap();
     // Intenta asignar muchos objetos hasta agotar el heap.
     let raw = wrap_nbc(

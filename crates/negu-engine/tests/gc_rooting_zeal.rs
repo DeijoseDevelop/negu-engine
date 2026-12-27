@@ -18,9 +18,12 @@ fn eval_with_zeal(src: &str, zeal: u32) -> (String, u64) {
     .expect("register print");
     let before = ctx.heap_diagnostics().total_collections;
     ctx.heap.set_gc_zeal(zeal);
-    engine
-        .eval_in(&mut ctx, src)
-        .unwrap_or_else(|e| panic!("eval failed under gc_zeal={zeal}: {e:?}\nsrc:\n{src}"));
+    engine.eval_in(&mut ctx, src).unwrap_or_else(|e| {
+        panic!(
+            "eval failed under gc_zeal={zeal}: {e:?}\nprinted:\n{:?}\nsrc:\n{src}",
+            buf.borrow()
+        )
+    });
     engine
         .poll_jobs(&mut ctx, 10_000)
         .unwrap_or_else(|e| panic!("poll_jobs failed under gc_zeal={zeal}: {e:?}\nsrc:\n{src}"));
@@ -284,6 +287,41 @@ fn intl_survives_gc_zeal_1() {
         var pr = new Intl.PluralRules('en-US', { type: 'ordinal' });
         print(locs.join(','), loc.language, loc.region, nf.format(12.5), col.compare('a', 'A'), pr.select(2));
         print(nf.resolvedOptions().locale);
+        "#,
+        1,
+    );
+}
+
+#[test]
+fn phase_b_new_paths_survive_gc_zeal_1() {
+    assert_zeal_matches(
+        "phase_b",
+        r#"
+        var s1 = new Set([{ a: 1 }, { a: 2 }, 3, 4]);
+        var s2 = new Set([3, 4, { b: 5 }]);
+        var like = { size: 2, has: function(x) { return x === 3 || x === 5; }, keys: function*() { yield 3; yield 5; } };
+        print(s1.union(s2).size, s1.intersection(s2).size, s1.difference(s2).size, s1.symmetricDifference(s2).size);
+        print(s1.isSubsetOf(s2), s1.isSupersetOf(new Set([3])), s1.isDisjointFrom(new Set([9])), s1.intersection(like).size);
+        var [x, y, ...rest] = (function*() { yield { v: 1 }; yield { v: 2 }; yield { v: 3 }; yield { v: 4 }; })();
+        print(x.v, y.v, rest.length, rest[1].v);
+        var bi = 10n;
+        print((bi++).toString(), (++bi).toString(), (--bi).toString(), (bi--).toString(), bi.toString());
+        var af = Array.from(new Set([{ k: 1 }, { k: 2 }]), function(o) { return o.k + this.off; }, { off: 10 });
+        var sp = { 0: { z: 7 }, 1: { z: 8 }, length: 2, [Symbol.isConcatSpreadable]: true };
+        var cc = [{ z: 6 }].concat(sp);
+        print(af.join(','), cc.length, cc[2].z);
+        var ta = new Int32Array([1, 2, 3, 4, 5]);
+        ta.set(ta.subarray(0, 3), 1);
+        var ts = ta.slice(1, 4);
+        print(ta.join(','), ts.join(','), ta.fill(9, 2, 4).join(','));
+        var re = /(?<k>[a-z]+)(\d+)/g;
+        print('a1b2'.replace(re, function(m, p1, p2) { return p1 + ':' + p2 + ';'; }));
+        print('a1b2'.match(re).join(','), 'zzb2'.search(re), 'x1y2z'.split(/\d/).join('|'));
+        var prOut = [];
+        Promise.all(new Set([Promise.resolve({ q: 1 }), { q: 2 }])).then(function(vs) { prOut.push(vs[0].q + ',' + vs[1].q); });
+        Promise.allSettled([Promise.resolve(1), Promise.reject('e')]).then(function(vs) { prOut.push(vs.map(function(v) { return v.status; }).join(',')); });
+        Promise.any([Promise.reject(1), Promise.resolve(99)]).then(function(v) { prOut.push(v); });
+        print('ok');
         "#,
         1,
     );

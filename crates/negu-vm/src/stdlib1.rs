@@ -261,12 +261,18 @@ impl<const NANO: bool> Runner<'_, NANO> {
             native::ARRAY_SHIFT => self.arr_shift(this_val),
             native::ARRAY_UNSHIFT => self.arr_unshift(this_val, args),
             native::ARRAY_SPLICE => self.arr_splice(this_val, args),
-            native::ARRAY_CONCAT => self.arr_concat(this_val, args),
+            native::ARRAY_CONCAT => self.arr_concat(this_val, args, stop_depth),
             native::ARRAY_FLAT => self.arr_flat(this_val, arg0, stop_depth),
             native::ARRAY_FILL => self.arr_fill(this_val, args),
             native::ARRAY_AT => self.arr_at(this_val, arg0),
             native::ARRAY_TO_STRING => self.arr_to_string(this_val),
-            native::ARRAY_FROM => self.arr_from(arg0, arg1),
+            native::ARRAY_FROM => self.arr_from(
+                this_val,
+                arg0,
+                arg1,
+                args.get(2).copied().unwrap_or(Value::UNDEFINED),
+                stop_depth,
+            ),
             native::ARRAY_OF => self.arr_of(args),
 
             // --- String.* ---
@@ -379,94 +385,103 @@ impl<const NANO: bool> Runner<'_, NANO> {
         let Some(oh) = val.as_object() else {
             return Ok(val);
         };
+        let scope = self.ctx.roots.open_scope();
+        self.ctx.roots.push(val);
         let saved = (self.frames.len(), self.frames.last().map(|f| f.pc));
-        if !NANO {
-            let a_tp = self
-                .ctx
-                .atoms
-                .intern_symbol(negu_builtins::layer2::sym::TO_PRIMITIVE);
-            let exotic = self.read_prop_value(val, a_tp, stop_depth)?;
-            if (self.frames.len(), self.frames.last().map(|f| f.pc)) != saved {
-                return Ok(Value::UNDEFINED);
-            }
-            if !exotic.is_undefined() && !exotic.is_null() {
-                let callable = exotic.as_object().is_some_and(|fh| {
-                    self.is_proxy(fh)
-                        || matches!(
-                            self.ctx.heap.get_object(fh).map(|o| &o.kind),
-                            Ok(ObjectKind::Function(_) | ObjectKind::BoundFunction(_))
-                        )
-                });
-                if !callable {
+        let res = (|| -> Result<Value, VmError> {
+            if !NANO {
+                let a_tp = self
+                    .ctx
+                    .atoms
+                    .intern_symbol(negu_builtins::layer2::sym::TO_PRIMITIVE);
+                let exotic = self.read_prop_value(val, a_tp, stop_depth)?;
+                if (self.frames.len(), self.frames.last().map(|f| f.pc)) != saved {
+                    return Ok(Value::UNDEFINED);
+                }
+                if !exotic.is_undefined() && !exotic.is_null() {
+                    let callable = exotic.as_object().is_some_and(|fh| {
+                        self.is_proxy(fh)
+                            || matches!(
+                                self.ctx.heap.get_object(fh).map(|o| &o.kind),
+                                Ok(ObjectKind::Function(_) | ObjectKind::BoundFunction(_))
+                            )
+                    });
+                    if !callable {
+                        self.throw_new_error(
+                            JsErrorKind::TypeError,
+                            "Symbol.toPrimitive is not a function",
+                            stop_depth,
+                        )?;
+                        return Ok(Value::UNDEFINED);
+                    }
+                    self.ctx.roots.push(exotic);
+                    let hint_str = match hint {
+                        PrimitiveHint::Default => "default",
+                        PrimitiveHint::Number => "number",
+                        PrimitiveHint::String => "string",
+                    };
+                    let hs = self.ctx.heap.alloc_str(hint_str, &roots!(self))?;
+                    let hv = Value::from_string(hs);
+                    self.ctx.roots.push(hv);
+                    let r = self.invoke_callback(exotic, val, &[hv]);
+                    let out = self.handle_callback_err(r, stop_depth)?;
+                    if (self.frames.len(), self.frames.last().map(|f| f.pc)) != saved {
+                        return Ok(Value::UNDEFINED);
+                    }
+                    if !out.is_object() {
+                        return Ok(out);
+                    }
                     self.throw_new_error(
                         JsErrorKind::TypeError,
-                        "Symbol.toPrimitive is not a function",
+                        "Cannot convert object to primitive value",
                         stop_depth,
                     )?;
                     return Ok(Value::UNDEFINED);
                 }
-                let hint_str = match hint {
-                    PrimitiveHint::Default => "default",
-                    PrimitiveHint::Number => "number",
-                    PrimitiveHint::String => "string",
-                };
-                let hs = self.ctx.heap.alloc_str(hint_str, &roots!(self))?;
-                let r = self.invoke_callback(exotic, val, &[Value::from_string(hs)]);
-                let out = self.handle_callback_err(r, stop_depth)?;
+            }
+            let methods = if hint == PrimitiveHint::String {
+                ["toString", "valueOf"]
+            } else {
+                ["valueOf", "toString"]
+            };
+            for m in methods {
+                let atom = self.ctx.atoms.intern_str(m);
+                let func = self.read_prop_value(Value::from_object(oh), atom, stop_depth)?;
                 if (self.frames.len(), self.frames.last().map(|f| f.pc)) != saved {
                     return Ok(Value::UNDEFINED);
                 }
-                if !out.is_object() {
-                    return Ok(out);
+                if let Some(fh) = func.as_object()
+                    && (self.is_proxy(fh)
+                        || matches!(
+                            self.ctx.heap.get_object(fh)?.kind,
+                            ObjectKind::Function(_) | ObjectKind::BoundFunction(_)
+                        ))
+                {
+                    let r = self.invoke_callback(func, val, &[]);
+                    let out = self.handle_callback_err(r, stop_depth)?;
+                    if (self.frames.len(), self.frames.last().map(|f| f.pc)) != saved {
+                        return Ok(Value::UNDEFINED);
+                    }
+                    if !out.is_object() {
+                        return Ok(out);
+                    }
                 }
-                self.throw_new_error(
-                    JsErrorKind::TypeError,
-                    "Cannot convert object to primitive value",
-                    stop_depth,
-                )?;
-                return Ok(Value::UNDEFINED);
             }
-        }
-        let methods = if hint == PrimitiveHint::String {
-            ["toString", "valueOf"]
-        } else {
-            ["valueOf", "toString"]
-        };
-        for m in methods {
-            let atom = self.ctx.atoms.intern_str(m);
-            let func = self.read_prop_value(Value::from_object(oh), atom, stop_depth)?;
-            if (self.frames.len(), self.frames.last().map(|f| f.pc)) != saved {
-                return Ok(Value::UNDEFINED);
-            }
-            if let Some(fh) = func.as_object()
-                && (self.is_proxy(fh)
-                    || matches!(
-                        self.ctx.heap.get_object(fh)?.kind,
-                        ObjectKind::Function(_) | ObjectKind::BoundFunction(_)
-                    ))
+            if NANO
+                && let Ok(ObjectKind::PrimitiveWrapper(prim)) =
+                    self.ctx.heap.get_object(oh).map(|o| &o.kind)
             {
-                let r = self.invoke_callback(func, val, &[]);
-                let out = self.handle_callback_err(r, stop_depth)?;
-                if (self.frames.len(), self.frames.last().map(|f| f.pc)) != saved {
-                    return Ok(Value::UNDEFINED);
-                }
-                if !out.is_object() {
-                    return Ok(out);
-                }
+                return Ok(*prim);
             }
-        }
-        if NANO
-            && let Ok(ObjectKind::PrimitiveWrapper(prim)) =
-                self.ctx.heap.get_object(oh).map(|o| &o.kind)
-        {
-            return Ok(*prim);
-        }
-        self.throw_new_error(
-            JsErrorKind::TypeError,
-            "Cannot convert object to primitive value",
-            stop_depth,
-        )?;
-        Ok(Value::UNDEFINED)
+            self.throw_new_error(
+                JsErrorKind::TypeError,
+                "Cannot convert object to primitive value",
+                stop_depth,
+            )?;
+            Ok(Value::UNDEFINED)
+        })();
+        self.ctx.roots.close_scope(scope);
+        res
     }
 
     pub(crate) fn coerce_number(&mut self, val: Value, stop_depth: usize) -> Result<f64, VmError> {
@@ -1433,31 +1448,174 @@ impl<const NANO: bool> Runner<'_, NANO> {
         res
     }
 
-    fn arr_concat(&mut self, this_val: Value, args: &[Value]) -> Result<Value, VmError> {
-        let out = self
-            .ctx
-            .heap
-            .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?;
+    fn is_concat_spreadable(&mut self, v: Value, stop_depth: usize) -> Result<bool, VmError> {
+        let Some(oh) = v.as_object() else {
+            return Ok(false);
+        };
+        if !NANO {
+            let sym = self
+                .ctx
+                .atoms
+                .intern_symbol(negu_builtins::layer2::sym::IS_CONCAT_SPREADABLE);
+            let flag = self.read_prop_value(v, sym, stop_depth)?;
+            if !flag.is_undefined() {
+                return Ok(ops::to_boolean(&self.ctx.heap, flag));
+            }
+        }
+        let mut current = oh;
+        loop {
+            match self.ctx.heap.get_object(current)?.kind {
+                ObjectKind::Array(_) => return Ok(true),
+                ObjectKind::Proxy { revoked: true, .. } => return Err(VmError::TypeError),
+                ObjectKind::Proxy { target, .. } => current = target,
+                _ => return Ok(false),
+            }
+            self.sequence_tick()?;
+        }
+    }
+
+    fn arr_concat(
+        &mut self,
+        this_val: Value,
+        args: &[Value],
+        stop_depth: usize,
+    ) -> Result<Value, VmError> {
+        if this_val.is_null() || this_val.is_undefined() {
+            self.throw_new_error(
+                JsErrorKind::TypeError,
+                "Array.prototype.concat called on null or undefined",
+                stop_depth,
+            )?;
+            return Ok(Value::UNDEFINED);
+        }
         let scope = self.ctx.roots.open_scope();
-        self.ctx.roots.push(Value::from_object(out));
+        self.ctx.roots.push(this_val);
+        for &a in args {
+            self.ctx.roots.push(a);
+        }
         let res = (|| {
-            let push_item = |s: &mut Self, v: Value| -> Result<(), VmError> {
-                if let Some(oh) = v.as_object()
-                    && matches!(s.ctx.heap.get_object(oh)?.kind, ObjectKind::Array(_))
-                {
-                    let l = s.ctx.heap.array_len(oh)?;
-                    for i in 0..l {
-                        let el = s.ctx.heap.array_get(oh, i)?;
-                        s.ctx.heap.array_push(out, el, &roots!(s))?;
+            let mut out_is_array = true;
+            let out = if !NANO
+                && let Some(th) = this_val.as_object()
+                && matches!(self.ctx.heap.get_object(th)?.kind, ObjectKind::Array(_))
+            {
+                let a_ctor = self.ctx.atoms.intern_str("constructor");
+                let ctor = self.read_prop_value(this_val, a_ctor, stop_depth)?;
+                if ctor.is_object() {
+                    let a_arr = self.ctx.atoms.intern_str("Array");
+                    let intrinsic_arr = self
+                        .ctx
+                        .heap
+                        .get_own_property(self.ctx.intrinsics.global_obj, a_arr)?;
+                    if ctor.raw_bits() != intrinsic_arr.map(Value::raw_bits).unwrap_or(0) {
+                        self.ctx.roots.push(ctor);
+                        let a_sp = self
+                            .ctx
+                            .atoms
+                            .intern_symbol(negu_builtins::layer2::sym::SPECIES);
+                        let sp = self.read_prop_value(ctor, a_sp, stop_depth)?;
+                        if !sp.is_undefined() && !sp.is_null() {
+                            if !crate::async_mod::is_callable(self.ctx, sp) {
+                                return Err(VmError::TypeError);
+                            }
+                            self.ctx.roots.push(sp);
+                            let v = self.invoke_function(
+                                sp,
+                                Value::UNDEFINED,
+                                &[Value::from_int32(0)],
+                                true,
+                            )?;
+                            let obj = v.as_object().ok_or(VmError::TypeError)?;
+                            out_is_array =
+                                matches!(self.ctx.heap.get_object(obj)?.kind, ObjectKind::Array(_));
+                            obj
+                        } else {
+                            self.ctx
+                                .heap
+                                .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?
+                        }
+                    } else {
+                        self.ctx
+                            .heap
+                            .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?
+                    }
+                } else if !ctor.is_undefined() {
+                    return Err(VmError::TypeError);
+                } else {
+                    self.ctx
+                        .heap
+                        .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?
+                }
+            } else {
+                self.ctx
+                    .heap
+                    .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?
+            };
+            self.ctx.roots.push(Value::from_object(out));
+            let mut n = 0usize;
+            let mut append = |s: &mut Self, v: Value| -> Result<(), VmError> {
+                if s.is_concat_spreadable(v, stop_depth)? {
+                    let oh = v.as_object().ok_or(VmError::TypeError)?;
+                    // ToLength debe conservar los 53 bits incluso en wasm32.
+                    let len = if let ObjectKind::Array(arr) = &s.ctx.heap.get_object(oh)?.kind {
+                        arr.len() as u64
+                    } else {
+                        let lv = s.read_prop_value(v, well_known::LENGTH, stop_depth)?;
+                        if lv.is_symbol() || lv.is_bigint() {
+                            return Err(VmError::TypeError);
+                        }
+                        s.coerce_number(lv, stop_depth)?
+                            .clamp(0., 9_007_199_254_740_991.) as u64
+                    };
+                    if len > 9_007_199_254_740_991 - n as u64 {
+                        return Err(VmError::TypeError);
+                    }
+                    for i in 0..len {
+                        s.sequence_tick()?;
+                        let i = usize::try_from(i).map_err(|_| VmError::TypeError)?;
+                        if s.has_elem(oh, i, stop_depth)? {
+                            let el = s.sequence_get(oh, i, stop_depth)?;
+                            s.ctx.roots.push(el);
+                            if out_is_array {
+                                s.ctx.heap.array_set(out, n, el, &roots!(s))?;
+                            } else {
+                                let na = s.ctx.atoms.intern_str(&n.to_string());
+                                s.ctx.heap.set_property(out, na, el, &roots!(s))?;
+                            }
+                        }
+                        n = n.saturating_add(1);
                     }
                 } else {
-                    s.ctx.heap.array_push(out, v, &roots!(s))?;
+                    if out_is_array {
+                        s.ctx.heap.array_set(out, n, v, &roots!(s))?;
+                    } else {
+                        let na = s.ctx.atoms.intern_str(&n.to_string());
+                        s.ctx.heap.set_property(out, na, v, &roots!(s))?;
+                    }
+                    n = n.saturating_add(1);
                 }
                 Ok(())
             };
-            push_item(self, this_val)?;
+            append(self, this_val)?;
             for &a in args {
-                push_item(self, a)?;
+                append(self, a)?;
+            }
+            if out_is_array {
+                let cur_len = self.ctx.heap.array_len(out)?;
+                if n > cur_len {
+                    self.ctx
+                        .heap
+                        .array_set(out, n - 1, Value::HOLE, &roots!(self))?;
+                } else {
+                    let _ = self.ctx.heap.array_set_len(out, n);
+                }
+            } else {
+                let _ = self.ctx.heap.set_property(
+                    out,
+                    well_known::LENGTH,
+                    Value::from_f64(n as f64),
+                    &roots!(self),
+                );
             }
             Ok(Value::from_object(out))
         })();
@@ -1592,20 +1750,157 @@ impl<const NANO: bool> Runner<'_, NANO> {
         ))
     }
 
-    fn arr_from(&mut self, src: Value, map_fn: Value) -> Result<Value, VmError> {
-        let out = self
-            .ctx
-            .heap
-            .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?;
+    fn arr_from(
+        &mut self,
+        this_val: Value,
+        src: Value,
+        map_fn: Value,
+        this_arg: Value,
+        stop_depth: usize,
+    ) -> Result<Value, VmError> {
+        let has_map = !map_fn.is_undefined();
+        if has_map && !crate::async_mod::is_callable(self.ctx, map_fn) {
+            self.throw_new_error(
+                JsErrorKind::TypeError,
+                "Array.from mapFn must be a function",
+                stop_depth,
+            )?;
+            return Ok(Value::UNDEFINED);
+        }
+        if src.is_null() || src.is_undefined() {
+            self.throw_new_error(
+                JsErrorKind::TypeError,
+                "Cannot convert undefined or null to object",
+                stop_depth,
+            )?;
+            return Ok(Value::UNDEFINED);
+        }
         let scope = self.ctx.roots.open_scope();
-        self.ctx.roots.push(Value::from_object(out));
+        self.ctx.roots.push(this_val);
+        self.ctx.roots.push(src);
+        self.ctx.roots.push(map_fn);
+        self.ctx.roots.push(this_arg);
         let res = (|| {
-            let has_map = map_fn.is_object();
+            let a_arr = self.ctx.atoms.intern_str("Array");
+            let intrinsic_arr = self
+                .ctx
+                .heap
+                .get_own_property(self.ctx.intrinsics.global_obj, a_arr)?;
+            let custom_ctor = this_val.raw_bits()
+                != intrinsic_arr.map(Value::raw_bits).unwrap_or(0)
+                && crate::async_mod::is_callable(self.ctx, this_val);
+            let alloc_out = |s: &mut Self,
+                             len_opt: Option<usize>|
+             -> Result<(ObjectHandle, bool), VmError> {
+                if custom_ctor {
+                    let args_slice: [Value; 1];
+                    let call_args = if let Some(l) = len_opt {
+                        args_slice = [Value::from_f64(l as f64)];
+                        &args_slice[..]
+                    } else {
+                        &[]
+                    };
+                    let v = s.invoke_function(this_val, Value::UNDEFINED, call_args, true)?;
+                    let oh = v.as_object().ok_or(VmError::TypeError)?;
+                    let is_arr = matches!(s.ctx.heap.get_object(oh)?.kind, ObjectKind::Array(_));
+                    Ok((oh, is_arr))
+                } else {
+                    let oh = s
+                        .ctx
+                        .heap
+                        .alloc_array(Some(s.ctx.intrinsics.array_proto), &roots!(s))?;
+                    Ok((oh, true))
+                }
+            };
+            if !NANO && src.is_object() {
+                let iter_opt = match self.try_custom_iter(src) {
+                    Ok(opt) => opt,
+                    Err(e) => {
+                        let _ = self.handle_callback_err(Err(e), stop_depth)?;
+                        return Ok(Value::UNDEFINED);
+                    }
+                };
+                if let Some(iter_state) = iter_opt {
+                    let (out, out_is_arr) = alloc_out(self, None)?;
+                    self.ctx.roots.push(Value::from_object(out));
+                    let iter_id = self.iter_stack.len();
+                    self.iter_stack.push(iter_state);
+                    let mut i = 0usize;
+                    let loop_res = (|| -> Result<(), VmError> {
+                        loop {
+                            let (iter_obj, next_fn) = match self.iter_stack.get(iter_id).cloned() {
+                                Some(crate::frame::IterState::Custom {
+                                    iter_obj,
+                                    next_fn,
+                                    done,
+                                }) if !done => (iter_obj, next_fn),
+                                _ => break,
+                            };
+                            let Some(item) =
+                                self.step_custom_iter(Some(iter_id), iter_obj, next_fn)?
+                            else {
+                                break;
+                            };
+                            let iter_scope = self.ctx.roots.open_scope();
+                            self.ctx.roots.push(item);
+                            let step_r = (|| -> Result<(), VmError> {
+                                let val = if has_map {
+                                    match self.invoke_callback(
+                                        map_fn,
+                                        this_arg,
+                                        &[item, Value::from_f64(i as f64)],
+                                    ) {
+                                        Ok(m) => {
+                                            self.ctx.roots.push(m);
+                                            m
+                                        }
+                                        Err(e) => {
+                                            let _ = self.close_iter(iter_id, true);
+                                            return Err(e);
+                                        }
+                                    }
+                                } else {
+                                    item
+                                };
+                                if out_is_arr {
+                                    self.ctx.heap.array_set(out, i, val, &roots!(self))?;
+                                } else {
+                                    let na = self.ctx.atoms.intern_str(&i.to_string());
+                                    self.ctx.heap.set_property(out, na, val, &roots!(self))?;
+                                }
+                                Ok(())
+                            })();
+                            self.ctx.roots.close_scope(iter_scope);
+                            step_r?;
+                            i = i.saturating_add(1);
+                        }
+                        Ok(())
+                    })();
+                    self.iter_stack.truncate(iter_id);
+                    if let Err(e) = loop_res {
+                        let _ = self.handle_callback_err(Err(e), stop_depth)?;
+                        return Ok(Value::UNDEFINED);
+                    }
+                    if out_is_arr {
+                        let _ = self.ctx.heap.array_set_len(out, i);
+                    } else {
+                        let _ = self.ctx.heap.set_property(
+                            out,
+                            well_known::LENGTH,
+                            Value::from_f64(i as f64),
+                            &roots!(self),
+                        );
+                    }
+                    return Ok(Value::from_object(out));
+                }
+            }
             if let Some(sh) = src.as_string() {
                 let flat = self.ctx.heap.flatten_string(sh)?;
                 let units: Vec<u16> = (0..flat.len())
                     .filter_map(|i| flat.char_code_at(i))
                     .collect();
+                let (out, out_is_arr) = alloc_out(self, Some(units.len()))?;
+                self.ctx.roots.push(Value::from_object(out));
                 for (i, u) in units.into_iter().enumerate() {
                     let iter_scope = self.ctx.roots.open_scope();
                     let r = (|| {
@@ -1618,7 +1913,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
                         let val = if has_map {
                             let mapped = self.invoke_callback(
                                 map_fn,
-                                Value::UNDEFINED,
+                                this_arg,
                                 &[cs, Value::from_f64(i as f64)],
                             )?;
                             self.ctx.roots.push(mapped);
@@ -1626,37 +1921,54 @@ impl<const NANO: bool> Runner<'_, NANO> {
                         } else {
                             cs
                         };
-                        self.ctx.heap.array_push(out, val, &roots!(self))?;
+                        if out_is_arr {
+                            self.ctx.heap.array_set(out, i, val, &roots!(self))?;
+                        } else {
+                            let na = self.ctx.atoms.intern_str(&i.to_string());
+                            self.ctx.heap.set_property(out, na, val, &roots!(self))?;
+                        }
                         Ok::<_, VmError>(())
                     })();
                     self.ctx.roots.close_scope(iter_scope);
                     r?;
                 }
-            } else if let Some(oh) = src.as_object() {
-                let len = if matches!(self.ctx.heap.get_object(oh)?.kind, ObjectKind::Array(_)) {
+                return Ok(Value::from_object(out));
+            }
+            let len = if let Some(oh) = src.as_object() {
+                if matches!(self.ctx.heap.get_object(oh)?.kind, ObjectKind::Array(_)) {
                     self.ctx.heap.array_len(oh)?
                 } else {
-                    ops::to_number(
-                        &self.ctx.heap,
-                        self.ctx.heap.get_property(oh, well_known::LENGTH)?,
-                    )
-                    .max(0.0) as usize
-                };
+                    let lv = self.read_prop_value(src, well_known::LENGTH, stop_depth)?;
+                    let f = ops::to_number(&self.ctx.heap, lv);
+                    if f.is_nan() || f <= 0.0 {
+                        0
+                    } else {
+                        f.min(u32::MAX as f64) as usize
+                    }
+                }
+            } else {
+                0
+            };
+            let (out, out_is_arr) = alloc_out(self, Some(len))?;
+            self.ctx.roots.push(Value::from_object(out));
+            if let Some(oh) = src.as_object() {
+                let is_arr = matches!(self.ctx.heap.get_object(oh)?.kind, ObjectKind::Array(_));
                 for i in 0..len {
+                    self.sequence_tick()?;
                     let iter_scope = self.ctx.roots.open_scope();
                     let r = (|| {
-                        let item =
-                            if matches!(self.ctx.heap.get_object(oh)?.kind, ObjectKind::Array(_)) {
-                                self.ctx.heap.array_get(oh, i)?
-                            } else {
-                                let atom = self.ctx.atoms.intern_str(&i.to_string());
-                                self.ctx.heap.get_property(oh, atom)?
-                            };
+                        let item = if is_arr {
+                            let v = self.ctx.heap.array_get(oh, i)?;
+                            if v.is_hole() { Value::UNDEFINED } else { v }
+                        } else {
+                            let atom = self.ctx.atoms.intern_str(&i.to_string());
+                            self.read_prop_value(src, atom, stop_depth)?
+                        };
                         self.ctx.roots.push(item);
                         let val = if has_map {
                             let mapped = self.invoke_callback(
                                 map_fn,
-                                Value::UNDEFINED,
+                                this_arg,
                                 &[item, Value::from_f64(i as f64)],
                             )?;
                             self.ctx.roots.push(mapped);
@@ -1664,12 +1976,25 @@ impl<const NANO: bool> Runner<'_, NANO> {
                         } else {
                             item
                         };
-                        self.ctx.heap.array_push(out, val, &roots!(self))?;
+                        if out_is_arr {
+                            self.ctx.heap.array_set(out, i, val, &roots!(self))?;
+                        } else {
+                            let na = self.ctx.atoms.intern_str(&i.to_string());
+                            self.ctx.heap.set_property(out, na, val, &roots!(self))?;
+                        }
                         Ok::<_, VmError>(())
                     })();
                     self.ctx.roots.close_scope(iter_scope);
                     r?;
                 }
+            }
+            if !out_is_arr {
+                let _ = self.ctx.heap.set_property(
+                    out,
+                    well_known::LENGTH,
+                    Value::from_f64(len as f64),
+                    &roots!(self),
+                );
             }
             Ok(Value::from_object(out))
         })();
@@ -1928,18 +2253,10 @@ impl<const NANO: bool> Runner<'_, NANO> {
         this_val: Value,
         search: Value,
         replacement: Value,
-        all: bool,
-        stop_depth: usize,
+        _all: bool,
+        _stop_depth: usize,
     ) -> Result<Value, VmError> {
-        if !NANO
-            && let Some(re_obj) = search.as_object()
-            && matches!(
-                self.ctx.heap.get_object(re_obj)?.kind,
-                ObjectKind::RegExp(_)
-            )
-        {
-            return self.str_replace_regexp(this_val, re_obj, replacement, all, stop_depth);
-        }
+        let all = _all;
         let input_s = ops::to_js_string(&mut self.ctx.heap, this_val, &roots!(self))?;
         let scope = self.ctx.roots.open_scope();
         self.ctx.roots.push(Value::from_string(input_s));

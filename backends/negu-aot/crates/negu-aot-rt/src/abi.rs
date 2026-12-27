@@ -841,6 +841,41 @@ pub unsafe extern "C" fn negu_aot_rt_unary(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn negu_aot_rt_update(
+    state: *mut AotState,
+    fn_idx: u32,
+    pc: u32,
+    opcode: u8,
+    operand: u64,
+    old_out: *mut u64,
+    acc_out: *mut u64,
+) -> i32 {
+    // SAFETY: `state`, `old_out` y `acc_out` son válidos en el hilo actual.
+    unsafe {
+        let mod_id = (*state).mod_id;
+        let cl = cur_closure(state);
+        let th = cur_this(state);
+        let mut b = (*state).header.budget;
+        let (o, old_v) = aot::update(
+            ctx_mut(state),
+            mod_id,
+            fn_idx,
+            pc as usize,
+            cl,
+            th,
+            opcode,
+            val(operand),
+            &mut b,
+        );
+        (*state).header.budget = b;
+        if !old_out.is_null() {
+            *old_out = old_v.raw_bits();
+        }
+        store_outcome(state, acc_out, o)
+    }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn negu_aot_rt_in(
     state: *mut AotState,
     fn_idx: u32,

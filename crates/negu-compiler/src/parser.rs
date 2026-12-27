@@ -22,6 +22,7 @@ pub struct Parser<'a> {
     in_loop: usize,
     in_switch: usize,
     is_module: bool,
+    is_strict: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -38,11 +39,13 @@ impl<'a> Parser<'a> {
             in_loop: 0,
             in_switch: 0,
             is_module: false,
+            is_strict: false,
         })
     }
 
     pub fn parse_module(&mut self) -> Result<Script, CompileError> {
         self.is_module = true;
+        self.is_strict = true;
         let mut body = Vec::new();
         while !matches!(self.cur.kind, TokenKind::Eof) {
             body.push(self.parse_stmt()?);
@@ -52,10 +55,24 @@ impl<'a> Parser<'a> {
 
     pub fn parse_script(&mut self) -> Result<Script, CompileError> {
         let mut body = Vec::new();
+        let mut in_prologue = true;
         while !matches!(self.cur.kind, TokenKind::Eof) {
-            body.push(self.parse_stmt()?);
+            let st = self.parse_stmt()?;
+            if in_prologue {
+                if let StmtKind::Expr(ref e) = st.kind
+                    && let ExprKind::String(JsLitStr(ref units)) = e.kind
+                {
+                    let target: Vec<u16> = "use strict".encode_utf16().collect();
+                    if units == &target {
+                        self.is_strict = true;
+                    }
+                } else {
+                    in_prologue = false;
+                }
+            }
+            body.push(st);
         }
-        let strict = has_use_strict_directive(&body);
+        let strict = self.is_strict || has_use_strict_directive(&body);
         Ok(Script { strict, body })
     }
 
@@ -206,12 +223,14 @@ impl<'a> Parser<'a> {
                 let f = self.parse_function(true, false, false)?;
                 StmtKind::FunctionDecl(f)
             }
-            TokenKind::Ident(s) if s == "async" && self.peek_starts_function() => {
+            TokenKind::Ident(s)
+                if s == "async" && !self.cur.has_escape && self.peek_starts_function() =>
+            {
                 self.bump()?;
                 let f = self.parse_function(true, false, true)?;
                 StmtKind::FunctionDecl(f)
             }
-            TokenKind::Ident(s) if s == "import" => {
+            TokenKind::Ident(s) if s == "import" && !self.cur.has_escape => {
                 if !self.is_module {
                     return Err(CompileError::syntax(
                         start,
@@ -220,7 +239,7 @@ impl<'a> Parser<'a> {
                 }
                 self.parse_import()?
             }
-            TokenKind::Ident(s) if s == "export" => {
+            TokenKind::Ident(s) if s == "export" && !self.cur.has_escape => {
                 if !self.is_module {
                     return Err(CompileError::syntax(
                         start,
@@ -276,7 +295,9 @@ impl<'a> Parser<'a> {
                 let label = if !self.cur.had_newline_before
                     && let TokenKind::Ident(_) = &self.cur.kind
                 {
-                    if let TokenKind::Ident(s) = self.bump()?.kind {
+                    let tok = self.bump()?;
+                    self.check_escaped_ident(&tok)?;
+                    if let TokenKind::Ident(s) = tok.kind {
                         Some(s)
                     } else {
                         None
@@ -298,7 +319,9 @@ impl<'a> Parser<'a> {
                 let label = if !self.cur.had_newline_before
                     && let TokenKind::Ident(_) = &self.cur.kind
                 {
-                    if let TokenKind::Ident(s) = self.bump()?.kind {
+                    let tok = self.bump()?;
+                    self.check_escaped_ident(&tok)?;
+                    if let TokenKind::Ident(s) = tok.kind {
                         Some(s)
                     } else {
                         None
@@ -386,7 +409,21 @@ impl<'a> Parser<'a> {
         let start = self.cur.span;
         let kind = match &self.cur.kind {
             TokenKind::Ident(_) => {
-                if let TokenKind::Ident(name) = self.bump()?.kind {
+                let tok = self.bump()?;
+                self.check_escaped_ident(&tok)?;
+                if let TokenKind::Ident(name) = tok.kind {
+                    if self.in_async > 0 && name == "await" {
+                        return Err(CompileError::syntax(
+                            tok.span,
+                            "identificador 'await' no permitido en función async",
+                        ));
+                    }
+                    if self.in_generator > 0 && name == "yield" {
+                        return Err(CompileError::syntax(
+                            tok.span,
+                            "identificador 'yield' no permitido en generador",
+                        ));
+                    }
                     PatternKind::Ident(name)
                 } else {
                     return Err(CompileError::syntax(start, "identificador esperado"));
@@ -412,6 +449,15 @@ impl<'a> Parser<'a> {
                         default,
                         is_rest,
                     }));
+                    if is_rest {
+                        if matches!(self.cur.kind, TokenKind::Comma) {
+                            return Err(CompileError::syntax(
+                                self.cur.span,
+                                "el elemento rest debe ser el último",
+                            ));
+                        }
+                        break;
+                    }
                     if !self.eat(&TokenKind::Comma)? {
                         break;
                     }
@@ -432,7 +478,12 @@ impl<'a> Parser<'a> {
                             default: None,
                             is_rest: true,
                         });
-                        let _ = self.eat(&TokenKind::Comma)?;
+                        if matches!(self.cur.kind, TokenKind::Comma) {
+                            return Err(CompileError::syntax(
+                                self.cur.span,
+                                "el elemento rest debe ser el último en objeto",
+                            ));
+                        }
                         break;
                     }
                     let key = self.parse_prop_key()?;
@@ -801,8 +852,51 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn check_escaped_ident(&self, tok: &Token) -> Result<(), CompileError> {
+        if tok.has_escape
+            && let TokenKind::Ident(ref s) = tok.kind
+            && is_escaped_reserved_word(
+                s,
+                self.in_async > 0 || self.is_module,
+                self.in_generator > 0,
+                self.is_strict,
+            )
+        {
+            return Err(CompileError::syntax(
+                tok.span,
+                format!("palabra reservada con escape Unicode: '{s}'"),
+            ));
+        }
+        Ok(())
+    }
+
+    fn peek_next_char_same_line(&self) -> Option<char> {
+        let rest = self.lexer_src_from(self.cur.span.end as usize);
+        let mut chars = rest.chars();
+        while let Some(ch) = chars.next() {
+            if matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
+                return None;
+            }
+            if ch == ' ' || ch == '\t' || ch == '\u{000B}' || ch == '\u{000C}' || ch == '\u{FEFF}' {
+                continue;
+            }
+            if ch == '/' && chars.as_str().starts_with('*') {
+                let after = &chars.as_str()[1..];
+                let end = after.find("*/")?;
+                if after[..end].contains(['\n', '\r', '\u{2028}', '\u{2029}']) {
+                    return None;
+                }
+                chars = after[end + 2..].chars();
+                continue;
+            }
+            return Some(ch);
+        }
+        None
+    }
+
     fn expect_ctx_kw(&mut self, kw: &str) -> Result<(), CompileError> {
-        if let TokenKind::Ident(s) = &self.cur.kind
+        if !self.cur.has_escape
+            && let TokenKind::Ident(s) = &self.cur.kind
             && s == kw
         {
             self.bump()?;
@@ -943,7 +1037,9 @@ impl<'a> Parser<'a> {
         }
         let is_generator = !is_method && self.eat(&TokenKind::Star)?;
         let name = if let TokenKind::Ident(_) = &self.cur.kind {
-            if let TokenKind::Ident(s) = self.bump()?.kind {
+            let tok = self.bump()?;
+            self.check_escaped_ident(&tok)?;
+            if let TokenKind::Ident(s) = tok.kind {
                 Some(s)
             } else {
                 None
@@ -956,28 +1052,84 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        let params = self.parse_params()?;
         let saved_loop = core::mem::take(&mut self.in_loop);
         let saved_switch = core::mem::take(&mut self.in_switch);
+        let saved_strict = self.is_strict;
+        let bumped_gen = !is_method && is_generator;
+        let bumped_async = !is_method && is_async;
         self.in_function += 1;
-        if is_generator {
+        if bumped_gen {
             self.in_generator += 1;
         }
-        if is_async {
+        if bumped_async {
             self.in_async += 1;
         }
-        let body = self.parse_block();
-        if is_generator {
+        let parsed = (|| -> Result<(Vec<Param>, Vec<Stmt>), CompileError> {
+            let params = self.parse_params()?;
+            let body = self.parse_block()?;
+            Ok((params, body))
+        })();
+        if bumped_gen {
             self.in_generator -= 1;
         }
-        if is_async {
+        if bumped_async {
             self.in_async -= 1;
         }
         self.in_function -= 1;
         self.in_loop = saved_loop;
         self.in_switch = saved_switch;
-        let body = body?;
+        self.is_strict = saved_strict;
+        let (params, body) = parsed?;
         let strict = has_use_strict_directive(&body);
+        let has_non_simple = params.iter().any(|p| {
+            p.is_rest || p.default.is_some() || !matches!(p.pattern.kind, PatternKind::Ident(_))
+        });
+        if has_non_simple && strict {
+            return Err(CompileError::syntax(
+                start,
+                "directiva 'use strict' prohibida con parámetros no simples",
+            ));
+        }
+        if has_non_simple
+            || is_method
+            || is_generator
+            || is_async
+            || self.in_generator > 0
+            || self.in_async > 0
+            || strict
+            || self.is_strict
+        {
+            let mut seen = std::collections::BTreeSet::new();
+            for p in &params {
+                check_no_dup_pattern_names(&p.pattern, &mut seen)?;
+            }
+        }
+        // Reject `await`/`yield` expressions in default/computed parameter initializers.
+        for p in &params {
+            if param_has_forbidden_expr(
+                p,
+                is_async || self.in_async > 0,
+                is_generator || self.in_generator > 0,
+            ) {
+                return Err(CompileError::syntax(
+                    p.span,
+                    "no se permite 'await'/'yield' en parámetros",
+                ));
+            }
+        }
+        // Reject lexical redeclaration of parameter names at top level of function body.
+        let mut param_names = std::collections::BTreeSet::new();
+        for p in &params {
+            collect_pat_names_local(&p.pattern, &mut param_names);
+        }
+        for st in &body {
+            if let Some(dup) = top_level_lexical_conflict(st, &param_names) {
+                return Err(CompileError::syntax(
+                    st.span,
+                    format!("redeclaración léxica de parámetro '{dup}'"),
+                ));
+            }
+        }
         Ok(Function {
             name,
             params,
@@ -1029,134 +1181,224 @@ impl<'a> Parser<'a> {
     fn parse_class(&mut self, require_name: bool) -> Result<ClassDef, CompileError> {
         let start = self.cur.span;
         self.expect(&TokenKind::Class)?;
-        let name = if let TokenKind::Ident(_) = &self.cur.kind {
-            if let TokenKind::Ident(s) = self.bump()?.kind {
-                Some(s)
-            } else {
-                None
-            }
-        } else if require_name {
-            return Err(CompileError::syntax(
-                self.cur.span,
-                "se esperaba nombre de clase",
-            ));
-        } else {
-            None
-        };
-        let super_class = if self.eat(&TokenKind::Extends)? {
-            Some(Box::new(self.parse_lhs_expr()?))
-        } else {
-            None
-        };
-        self.expect(&TokenKind::LBrace)?;
-        let mut methods = Vec::new();
-        let mut fields = Vec::new();
-        let mut static_blocks = Vec::new();
-        while !matches!(self.cur.kind, TokenKind::RBrace | TokenKind::Eof) {
-            if self.eat(&TokenKind::Semi)? {
-                continue;
-            }
-            let mstart = self.cur.span;
-            let is_static = self.eat(&TokenKind::Static)?;
-            if is_static && matches!(self.cur.kind, TokenKind::LBrace) {
-                let blk = self.parse_block()?;
-                static_blocks.push(blk);
-                continue;
-            }
-            let mut is_async = false;
-            let mut is_gen = false;
-            let mut accessor_kind = 0u8;
-            if matches!(&self.cur.kind, TokenKind::Ident(s) if s == "async") {
-                let rest = self.lexer_src_from(self.cur.span.end as usize);
-                let trimmed = rest.trim_start();
-                let next_ch = trimmed.chars().next();
-                if !matches!(next_ch, Some('(' | '=' | ';' | '}')) {
-                    self.bump()?;
-                    is_async = true;
-                }
-            }
-            if self.eat(&TokenKind::Star)? {
-                is_gen = true;
-            }
-            if !is_async
-                && !is_gen
-                && matches!(&self.cur.kind, TokenKind::Ident(s) if s == "get" || s == "set")
-            {
-                let rest = self.lexer_src_from(self.cur.span.end as usize);
-                let trimmed = rest.trim_start();
-                let next_ch = trimmed.chars().next();
-                if !matches!(next_ch, Some('(' | '=' | ';' | '}'))
-                    && let TokenKind::Ident(kw) = self.bump()?.kind
-                {
-                    accessor_kind = if kw == "get" { 1 } else { 2 };
-                }
-            }
-            let (is_private, key) = if let TokenKind::PrivateIdent(_) = &self.cur.kind {
-                if let TokenKind::PrivateIdent(name) = self.bump()?.kind {
-                    (true, PropKey::Ident(name))
-                } else {
-                    (false, PropKey::Ident(String::new()))
-                }
-            } else {
-                (false, self.parse_prop_key()?)
-            };
-            if !is_async
-                && !is_gen
-                && accessor_kind == 0
-                && !matches!(self.cur.kind, TokenKind::LParen)
-            {
-                let init = if self.eat(&TokenKind::Eq)? {
-                    Some(self.parse_assign_expr(true)?)
+        let saved_strict = self.is_strict;
+        self.is_strict = true;
+        let res = (|| -> Result<ClassDef, CompileError> {
+            let name = if let TokenKind::Ident(_) = &self.cur.kind {
+                let tok = self.bump()?;
+                self.check_escaped_ident(&tok)?;
+                if let TokenKind::Ident(s) = tok.kind {
+                    Some(s)
                 } else {
                     None
+                }
+            } else if require_name {
+                return Err(CompileError::syntax(
+                    self.cur.span,
+                    "se esperaba nombre de clase",
+                ));
+            } else {
+                None
+            };
+            let super_class = if self.eat(&TokenKind::Extends)? {
+                Some(Box::new(self.parse_lhs_expr()?))
+            } else {
+                None
+            };
+            self.expect(&TokenKind::LBrace)?;
+            let mut methods = Vec::new();
+            let mut fields = Vec::new();
+            let mut static_blocks = Vec::new();
+            let mut has_ctor = false;
+            let mut private_names: std::collections::BTreeMap<(bool, String), u8> =
+                std::collections::BTreeMap::new();
+            while !matches!(self.cur.kind, TokenKind::RBrace | TokenKind::Eof) {
+                if self.eat(&TokenKind::Semi)? {
+                    continue;
+                }
+                let mstart = self.cur.span;
+                let is_static = self.eat(&TokenKind::Static)?;
+                if is_static && matches!(self.cur.kind, TokenKind::LBrace) {
+                    let blk = self.parse_block()?;
+                    for st in &blk {
+                        if stmt_has_direct_super_call_or_arguments(st) {
+                            return Err(CompileError::syntax(
+                                st.span,
+                                "no se permite 'super()' ni 'arguments' en bloque static {}",
+                            ));
+                        }
+                    }
+                    static_blocks.push(blk);
+                    continue;
+                }
+                let mut is_async = false;
+                let mut is_gen = false;
+                let mut accessor_kind = 0u8;
+                if !self.cur.has_escape
+                    && matches!(&self.cur.kind, TokenKind::Ident(s) if s == "async")
+                {
+                    let next_ch = self.peek_next_char_same_line();
+                    if next_ch.is_some() && !matches!(next_ch, Some('(' | '=' | ';' | '}')) {
+                        self.bump()?;
+                        is_async = true;
+                    }
+                }
+                if self.eat(&TokenKind::Star)? {
+                    is_gen = true;
+                }
+                if !is_async
+                    && !is_gen
+                    && !self.cur.has_escape
+                    && matches!(&self.cur.kind, TokenKind::Ident(s) if s == "get" || s == "set")
+                {
+                    let rest = self.lexer_src_from(self.cur.span.end as usize);
+                    let trimmed = rest.trim_start();
+                    let next_ch = trimmed.chars().next();
+                    if !matches!(next_ch, Some('(' | '=' | ';' | '}'))
+                        && let TokenKind::Ident(kw) = self.bump()?.kind
+                    {
+                        accessor_kind = if kw == "get" { 1 } else { 2 };
+                    }
+                }
+                let (is_private, key) = if let TokenKind::PrivateIdent(_) = &self.cur.kind {
+                    if let TokenKind::PrivateIdent(name) = self.bump()?.kind {
+                        if name == "constructor" {
+                            return Err(CompileError::syntax(
+                                mstart,
+                                "nombre privado '#constructor' no permitido",
+                            ));
+                        }
+                        (true, PropKey::Ident(name))
+                    } else {
+                        (false, PropKey::Ident(String::new()))
+                    }
+                } else {
+                    (false, self.parse_prop_key()?)
                 };
-                let _ = self.eat(&TokenKind::Semi)?;
-                fields.push(ClassField {
+                if is_private && let PropKey::Ident(ref pn) = key {
+                    let mask = match accessor_kind {
+                        1 => 1u8,
+                        2 => 2u8,
+                        _ => 4u8,
+                    };
+                    let entry = private_names.entry((is_static, pn.clone())).or_insert(0);
+                    if (*entry & mask) != 0 || (*entry == 4) || (mask == 4 && *entry != 0) {
+                        return Err(CompileError::syntax(
+                            mstart,
+                            format!("identificador privado duplicado '#{pn}'"),
+                        ));
+                    }
+                    *entry |= mask;
+                }
+                if !is_async
+                    && !is_gen
+                    && accessor_kind == 0
+                    && !matches!(self.cur.kind, TokenKind::LParen)
+                {
+                    let init = if self.eat(&TokenKind::Eq)? {
+                        let e = self.parse_assign_expr(true)?;
+                        if expr_has_direct_super_call_or_arguments(&e) {
+                            return Err(CompileError::syntax(
+                                e.span,
+                                "no se permite 'super()' ni 'arguments' en inicializador de campo",
+                            ));
+                        }
+                        Some(e)
+                    } else {
+                        None
+                    };
+                    self.eat_semi()?;
+                    if !is_private
+                        && (matches!(&key, PropKey::Ident(s) if s == "constructor")
+                            || matches!(&key, PropKey::String(JsLitStr(u)) if u == &"constructor".encode_utf16().collect::<Vec<_>>()))
+                    {
+                        return Err(CompileError::syntax(
+                            mstart,
+                            "campo de clase no puede llamarse 'constructor'",
+                        ));
+                    }
+                    if is_static
+                        && !is_private
+                        && (matches!(&key, PropKey::Ident(s) if s == "prototype")
+                            || matches!(&key, PropKey::String(JsLitStr(u)) if u == &"prototype".encode_utf16().collect::<Vec<_>>()))
+                    {
+                        return Err(CompileError::syntax(
+                            mstart,
+                            "propiedad estática no puede llamarse 'prototype'",
+                        ));
+                    }
+                    fields.push(ClassField {
+                        key,
+                        is_static,
+                        is_private,
+                        init,
+                        span: mstart.merge(self.cur.span),
+                    });
+                    continue;
+                }
+                let is_proto_name = matches!(&key, PropKey::Ident(s) if s == "prototype")
+                    || matches!(&key, PropKey::String(JsLitStr(u)) if u == &"prototype".encode_utf16().collect::<Vec<_>>());
+                if is_static && !is_private && is_proto_name {
+                    return Err(CompileError::syntax(
+                        mstart,
+                        "método estático no puede llamarse 'prototype'",
+                    ));
+                }
+                let is_ctor_name = matches!(&key, PropKey::Ident(n) if n == "constructor")
+                    || matches!(&key, PropKey::String(JsLitStr(u)) if u == &"constructor".encode_utf16().collect::<Vec<_>>());
+                if !is_static && !is_private && is_ctor_name {
+                    if is_async || is_gen || accessor_kind != 0 {
+                        return Err(CompileError::syntax(
+                            mstart,
+                            "'constructor' no puede ser async, generador ni accessor",
+                        ));
+                    }
+                    if has_ctor {
+                        return Err(CompileError::syntax(
+                            mstart,
+                            "una clase solo puede tener un constructor",
+                        ));
+                    }
+                    has_ctor = true;
+                }
+                let is_constructor =
+                    !is_static && !is_private && accessor_kind == 0 && is_ctor_name;
+                let saved_gen = self.in_generator;
+                let saved_async = self.in_async;
+                if is_gen {
+                    self.in_generator += 1;
+                }
+                if is_async {
+                    self.in_async += 1;
+                }
+                let mut func = self.parse_function(false, true, is_async)?;
+                self.in_generator = saved_gen;
+                self.in_async = saved_async;
+                func.is_generator = is_gen;
+                func.is_async = is_async;
+                func.strict = true;
+                methods.push(ClassMethod {
                     key,
                     is_static,
                     is_private,
-                    init,
+                    is_constructor,
+                    accessor_kind,
+                    func,
                     span: mstart.merge(self.cur.span),
                 });
-                continue;
             }
-            let is_constructor = !is_static
-                && !is_private
-                && accessor_kind == 0
-                && matches!(&key, PropKey::Ident(n) if n == "constructor");
-            let saved_gen = self.in_generator;
-            let saved_async = self.in_async;
-            if is_gen {
-                self.in_generator += 1;
-            }
-            if is_async {
-                self.in_async += 1;
-            }
-            let mut func = self.parse_function(false, true, is_async)?;
-            self.in_generator = saved_gen;
-            self.in_async = saved_async;
-            func.is_generator = is_gen;
-            func.is_async = is_async;
-            func.strict = true;
-            methods.push(ClassMethod {
-                key,
-                is_static,
-                is_private,
-                is_constructor,
-                accessor_kind,
-                func,
-                span: mstart.merge(self.cur.span),
-            });
-        }
-        self.expect(&TokenKind::RBrace)?;
-        Ok(ClassDef {
-            name,
-            super_class,
-            methods,
-            fields,
-            static_blocks,
-            span: start.merge(self.cur.span),
-        })
+            self.expect(&TokenKind::RBrace)?;
+            Ok(ClassDef {
+                name,
+                super_class,
+                methods,
+                fields,
+                static_blocks,
+                span: start.merge(self.cur.span),
+            })
+        })();
+        self.is_strict = saved_strict;
+        res
     }
 
     pub fn parse_expr(&mut self, allow_in: bool) -> Result<Expr, CompileError> {
@@ -1847,7 +2089,7 @@ impl<'a> Parser<'a> {
                 let (quasis, _raw, exprs) = self.parse_template_parts()?;
                 ExprKind::Template { quasis, exprs }
             }
-            TokenKind::Ident(s) if s == "async" => {
+            TokenKind::Ident(s) if s == "async" && !self.cur.has_escape => {
                 self.bump()?;
                 if matches!(self.cur.kind, TokenKind::Function) {
                     let f = self.parse_function(false, false, true)?;
@@ -1907,7 +2149,21 @@ impl<'a> Parser<'a> {
                 }
             }
             TokenKind::Ident(_) => {
-                if let TokenKind::Ident(s) = self.bump()?.kind {
+                let tok = self.bump()?;
+                self.check_escaped_ident(&tok)?;
+                if let TokenKind::Ident(s) = tok.kind {
+                    if self.in_generator > 0 && s == "yield" {
+                        return Err(CompileError::syntax(
+                            tok.span,
+                            "identificador 'yield' no permitido en generador",
+                        ));
+                    }
+                    if self.in_async > 0 && s == "await" {
+                        return Err(CompileError::syntax(
+                            tok.span,
+                            "identificador 'await' no permitido en función async",
+                        ));
+                    }
                     ExprKind::Ident(s)
                 } else {
                     ExprKind::Undefined
@@ -1973,67 +2229,131 @@ impl<'a> Parser<'a> {
                             span: pstart.merge(self.cur.span),
                         });
                     } else {
-                        let key = self.parse_prop_key()?;
+                        let mut is_async = false;
+                        let mut is_gen = false;
                         let mut accessor_kind = 0u8;
-                        let (final_key, value, is_method) = if let PropKey::Ident(ref kw) = key
-                            && (kw == "get" || kw == "set")
-                            && !matches!(
-                                self.cur.kind,
-                                TokenKind::Colon
-                                    | TokenKind::LParen
-                                    | TokenKind::Comma
-                                    | TokenKind::RBrace
-                            ) {
-                            accessor_kind = if kw == "get" { 1 } else { 2 };
-                            let acc_key = self.parse_prop_key()?;
-                            let f = self.parse_function(false, true, false)?;
-                            (
-                                acc_key,
-                                Expr {
-                                    span: f.span,
-                                    kind: ExprKind::Function(Box::new(f)),
-                                },
-                                true,
-                            )
-                        } else if self.eat(&TokenKind::Colon)? {
-                            (key, self.parse_assign_expr(true)?, false)
-                        } else if matches!(self.cur.kind, TokenKind::LParen) {
-                            let f = self.parse_function(false, true, false)?;
-                            (
-                                key,
-                                Expr {
-                                    span: f.span,
-                                    kind: ExprKind::Function(Box::new(f)),
-                                },
-                                true,
-                            )
-                        } else if let PropKey::Ident(ref name) = key {
-                            let val = if self.eat(&TokenKind::Eq)? {
-                                let def = self.parse_assign_expr(true)?;
-                                Expr {
-                                    span: pstart.merge(def.span),
-                                    kind: ExprKind::Assign {
-                                        op: AssignOp::Assign,
-                                        left: Box::new(Expr {
-                                            span: pstart,
-                                            kind: ExprKind::Ident(name.clone()),
-                                        }),
-                                        right: Box::new(def),
+                        if !self.cur.has_escape
+                            && matches!(&self.cur.kind, TokenKind::Ident(s) if s == "async")
+                            && self
+                                .peek_next_char_same_line()
+                                .is_some_and(|ch| !matches!(ch, ':' | '(' | ',' | '}' | '='))
+                        {
+                            self.bump()?;
+                            is_async = true;
+                        }
+                        if self.eat(&TokenKind::Star)? {
+                            is_gen = true;
+                        }
+                        if !is_async
+                            && !is_gen
+                            && !self.cur.has_escape
+                            && matches!(&self.cur.kind, TokenKind::Ident(s) if s == "get" || s == "set")
+                        {
+                            let rest = self.lexer_src_from(self.cur.span.end as usize);
+                            let trimmed = rest.trim_start();
+                            let next_ch = trimmed.chars().next();
+                            if next_ch.is_some()
+                                && !matches!(next_ch, Some(':' | '(' | ',' | '}' | '='))
+                                && let TokenKind::Ident(kw) = self.bump()?.kind
+                            {
+                                accessor_kind = if kw == "get" { 1 } else { 2 };
+                            }
+                        }
+                        let key_tok_has_escape = self.cur.has_escape;
+                        let key_tok_span = self.cur.span;
+                        let key = self.parse_prop_key()?;
+                        let (final_key, value, is_method) =
+                            if is_async || is_gen || accessor_kind != 0 {
+                                let saved_gen = self.in_generator;
+                                let saved_async = self.in_async;
+                                if is_gen {
+                                    self.in_generator += 1;
+                                }
+                                if is_async {
+                                    self.in_async += 1;
+                                }
+                                let f = self.parse_function(false, true, is_async);
+                                self.in_generator = saved_gen;
+                                self.in_async = saved_async;
+                                let mut f = f?;
+                                f.is_generator = is_gen;
+                                f.is_async = is_async;
+                                if f.params.iter().any(param_has_super_call)
+                                    || f.body.iter().any(stmt_has_direct_super_call)
+                                {
+                                    return Err(CompileError::syntax(
+                                        f.span,
+                                        "no se permite 'super()' en método de objeto",
+                                    ));
+                                }
+                                (
+                                    key,
+                                    Expr {
+                                        span: f.span,
+                                        kind: ExprKind::Function(Box::new(f)),
                                     },
+                                    true,
+                                )
+                            } else if self.eat(&TokenKind::Colon)? {
+                                (key, self.parse_assign_expr(true)?, false)
+                            } else if matches!(self.cur.kind, TokenKind::LParen) {
+                                let f = self.parse_function(false, true, false)?;
+                                if f.params.iter().any(param_has_super_call)
+                                    || f.body.iter().any(stmt_has_direct_super_call)
+                                {
+                                    return Err(CompileError::syntax(
+                                        f.span,
+                                        "no se permite 'super()' en método de objeto",
+                                    ));
                                 }
+                                (
+                                    key,
+                                    Expr {
+                                        span: f.span,
+                                        kind: ExprKind::Function(Box::new(f)),
+                                    },
+                                    true,
+                                )
+                            } else if let PropKey::Ident(ref name) = key {
+                                if key_tok_has_escape
+                                    && is_escaped_reserved_word(
+                                        name,
+                                        self.in_async > 0 || self.is_module,
+                                        self.in_generator > 0,
+                                        self.is_strict,
+                                    )
+                                {
+                                    return Err(CompileError::syntax(
+                                        key_tok_span,
+                                        format!("palabra reservada con escape Unicode: '{name}'"),
+                                    ));
+                                }
+                                let val = if self.eat(&TokenKind::Eq)? {
+                                    let def = self.parse_assign_expr(true)?;
+                                    Expr {
+                                        span: pstart.merge(def.span),
+                                        kind: ExprKind::Assign {
+                                            op: AssignOp::Assign,
+                                            left: Box::new(Expr {
+                                                span: pstart,
+                                                kind: ExprKind::Ident(name.clone()),
+                                            }),
+                                            right: Box::new(def),
+                                        },
+                                    }
+                                } else {
+                                    Expr {
+                                        span: pstart,
+                                        kind: ExprKind::Ident(name.clone()),
+                                    }
+                                };
+                                (key.clone(), val, false)
                             } else {
-                                Expr {
-                                    span: pstart,
-                                    kind: ExprKind::Ident(name.clone()),
-                                }
+                                return Err(CompileError::syntax(
+                                    pstart,
+                                    "se esperaba ':' en literal de objeto",
+                                ));
                             };
-                            (key.clone(), val, false)
-                        } else {
-                            return Err(CompileError::syntax(
-                                pstart,
-                                "se esperaba ':' en literal de objeto",
-                            ));
-                        };
                         props.push(ObjectProp {
                             key: final_key,
                             value,
@@ -2071,6 +2391,618 @@ impl<'a> Parser<'a> {
             span: start.merge(self.cur.span),
         })
     }
+}
+
+fn is_escaped_reserved_word(
+    s: &str,
+    in_async_or_module: bool,
+    in_gen: bool,
+    is_strict: bool,
+) -> bool {
+    matches!(
+        s,
+        "break"
+            | "case"
+            | "catch"
+            | "class"
+            | "const"
+            | "continue"
+            | "debugger"
+            | "default"
+            | "delete"
+            | "do"
+            | "else"
+            | "enum"
+            | "export"
+            | "extends"
+            | "false"
+            | "finally"
+            | "for"
+            | "function"
+            | "if"
+            | "import"
+            | "in"
+            | "instanceof"
+            | "new"
+            | "null"
+            | "return"
+            | "super"
+            | "switch"
+            | "this"
+            | "throw"
+            | "true"
+            | "try"
+            | "typeof"
+            | "var"
+            | "void"
+            | "while"
+            | "with"
+    ) || (in_async_or_module && s == "await")
+        || (in_gen && s == "yield")
+        || (is_strict
+            && matches!(
+                s,
+                "implements"
+                    | "interface"
+                    | "let"
+                    | "package"
+                    | "private"
+                    | "protected"
+                    | "public"
+                    | "static"
+                    | "yield"
+            ))
+}
+
+fn stmt_has_direct_super_call_or_arguments(stmt: &Stmt) -> bool {
+    match &stmt.kind {
+        StmtKind::Empty | StmtKind::Debugger | StmtKind::Break(_) | StmtKind::Continue(_) => false,
+        StmtKind::Block(ss) => ss.iter().any(stmt_has_direct_super_call_or_arguments),
+        StmtKind::VarDecl { decls, .. } => decls.iter().any(|d| {
+            d.init
+                .as_ref()
+                .is_some_and(expr_has_direct_super_call_or_arguments)
+                || pat_has_direct_super_call_or_arguments(&d.pattern)
+        }),
+        StmtKind::Expr(e) | StmtKind::Throw(e) => expr_has_direct_super_call_or_arguments(e),
+        StmtKind::Return(e) => e
+            .as_ref()
+            .is_some_and(expr_has_direct_super_call_or_arguments),
+        StmtKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            expr_has_direct_super_call_or_arguments(cond)
+                || stmt_has_direct_super_call_or_arguments(then_branch)
+                || else_branch
+                    .as_deref()
+                    .is_some_and(stmt_has_direct_super_call_or_arguments)
+        }
+        StmtKind::While { cond, body } | StmtKind::DoWhile { body, cond } => {
+            expr_has_direct_super_call_or_arguments(cond)
+                || stmt_has_direct_super_call_or_arguments(body)
+        }
+        StmtKind::For {
+            init,
+            cond,
+            update,
+            body,
+        } => {
+            init.as_ref().is_some_and(|i| match i {
+                ForInit::Var { decls, .. } => decls.iter().any(|d| {
+                    d.init
+                        .as_ref()
+                        .is_some_and(expr_has_direct_super_call_or_arguments)
+                }),
+                ForInit::Expr(e) => expr_has_direct_super_call_or_arguments(e),
+            }) || cond
+                .as_ref()
+                .is_some_and(expr_has_direct_super_call_or_arguments)
+                || update
+                    .as_ref()
+                    .is_some_and(expr_has_direct_super_call_or_arguments)
+                || stmt_has_direct_super_call_or_arguments(body)
+        }
+        StmtKind::ForIn { left, right, body }
+        | StmtKind::ForOf {
+            left, right, body, ..
+        } => {
+            let l = match left {
+                ForEachLeft::Var { pattern, .. } => pat_has_direct_super_call_or_arguments(pattern),
+                ForEachLeft::Expr(e) => expr_has_direct_super_call_or_arguments(e),
+            };
+            l || expr_has_direct_super_call_or_arguments(right)
+                || stmt_has_direct_super_call_or_arguments(body)
+        }
+        StmtKind::Switch {
+            discriminant,
+            cases,
+        } => {
+            expr_has_direct_super_call_or_arguments(discriminant)
+                || cases.iter().any(|c| {
+                    c.test
+                        .as_ref()
+                        .is_some_and(expr_has_direct_super_call_or_arguments)
+                        || c.consequent
+                            .iter()
+                            .any(stmt_has_direct_super_call_or_arguments)
+                })
+        }
+        StmtKind::Try {
+            block,
+            catch,
+            finally,
+        } => {
+            block.iter().any(stmt_has_direct_super_call_or_arguments)
+                || catch
+                    .as_ref()
+                    .is_some_and(|c| c.body.iter().any(stmt_has_direct_super_call_or_arguments))
+                || finally
+                    .as_ref()
+                    .is_some_and(|f| f.iter().any(stmt_has_direct_super_call_or_arguments))
+        }
+        StmtKind::Labeled { body, .. } => stmt_has_direct_super_call_or_arguments(body),
+        // Non-arrow function/class declarations create their own `super`/`arguments` scope.
+        StmtKind::FunctionDecl(_)
+        | StmtKind::ClassDecl(_)
+        | StmtKind::Import { .. }
+        | StmtKind::Export(_) => false,
+    }
+}
+
+fn pat_has_direct_super_call_or_arguments(pat: &Pattern) -> bool {
+    match &pat.kind {
+        PatternKind::Ident(_) => false,
+        PatternKind::Array(els) => els.iter().flatten().any(|el| {
+            pat_has_direct_super_call_or_arguments(&el.pattern)
+                || el
+                    .default
+                    .as_ref()
+                    .is_some_and(expr_has_direct_super_call_or_arguments)
+        }),
+        PatternKind::Object(ps) => ps.iter().any(|p| {
+            matches!(&p.key, PropKey::Computed(e) if expr_has_direct_super_call_or_arguments(e))
+                || pat_has_direct_super_call_or_arguments(&p.value)
+                || p.default
+                    .as_ref()
+                    .is_some_and(expr_has_direct_super_call_or_arguments)
+        }),
+    }
+}
+
+fn expr_has_direct_super_call_or_arguments(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::SuperCall { .. } => true,
+        ExprKind::Ident(n) => n == "arguments",
+        // Arrow functions inherit enclosing `super()` and `arguments`.
+        ExprKind::Function(f) => {
+            f.is_arrow && f.body.iter().any(stmt_has_direct_super_call_or_arguments)
+        }
+        ExprKind::Class(c) => {
+            c.super_class
+                .as_deref()
+                .is_some_and(expr_has_direct_super_call_or_arguments)
+                || c.methods.iter().any(|m| {
+                    matches!(&m.key, PropKey::Computed(e) if expr_has_direct_super_call_or_arguments(e))
+                })
+                || c.fields.iter().any(|f| {
+                    matches!(&f.key, PropKey::Computed(e) if expr_has_direct_super_call_or_arguments(e))
+                })
+        }
+        ExprKind::Array(els) => els.iter().any(|el| match el {
+            ArrayElem::Hole => false,
+            ArrayElem::Expr(e) | ArrayElem::Spread(e) => {
+                expr_has_direct_super_call_or_arguments(e)
+            }
+        }),
+        ExprKind::Object(ps) => ps.iter().any(|p| {
+            matches!(&p.key, PropKey::Computed(e) if expr_has_direct_super_call_or_arguments(e))
+                || expr_has_direct_super_call_or_arguments(&p.value)
+        }),
+        ExprKind::Template { exprs, .. } | ExprKind::Sequence(exprs) => {
+            exprs.iter().any(expr_has_direct_super_call_or_arguments)
+        }
+        ExprKind::TaggedTemplate { tag, exprs, .. } => {
+            expr_has_direct_super_call_or_arguments(tag)
+                || exprs.iter().any(expr_has_direct_super_call_or_arguments)
+        }
+        ExprKind::OptionalChain { base, ops } => {
+            expr_has_direct_super_call_or_arguments(base)
+                || ops.iter().any(|o| match o {
+                    OptionalOp::Index { index, .. } => {
+                        expr_has_direct_super_call_or_arguments(index)
+                    }
+                    OptionalOp::Call { args, .. } => args
+                        .iter()
+                        .any(|a| expr_has_direct_super_call_or_arguments(&a.expr)),
+                    OptionalOp::Member { .. } | OptionalOp::PrivateMember { .. } => false,
+                })
+        }
+        ExprKind::Member { object, .. }
+        | ExprKind::PrivateMember { object, .. }
+        | ExprKind::PrivateIn { object, .. }
+        | ExprKind::Unary { arg: object, .. }
+        | ExprKind::Update { arg: object, .. }
+        | ExprKind::Await(object) => expr_has_direct_super_call_or_arguments(object),
+        ExprKind::Yield { value, .. } => value
+            .as_deref()
+            .is_some_and(expr_has_direct_super_call_or_arguments),
+        ExprKind::SuperIndex { index } => expr_has_direct_super_call_or_arguments(index),
+        ExprKind::Index { object, index } => {
+            expr_has_direct_super_call_or_arguments(object)
+                || expr_has_direct_super_call_or_arguments(index)
+        }
+        ExprKind::Call { callee, args } | ExprKind::New { callee, args } => {
+            expr_has_direct_super_call_or_arguments(callee)
+                || args
+                    .iter()
+                    .any(|a| expr_has_direct_super_call_or_arguments(&a.expr))
+        }
+        ExprKind::Binary { left, right, .. }
+        | ExprKind::Logical { left, right, .. }
+        | ExprKind::Assign { left, right, .. } => {
+            expr_has_direct_super_call_or_arguments(left)
+                || expr_has_direct_super_call_or_arguments(right)
+        }
+        ExprKind::Conditional {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            expr_has_direct_super_call_or_arguments(cond)
+                || expr_has_direct_super_call_or_arguments(then_expr)
+                || expr_has_direct_super_call_or_arguments(else_expr)
+        }
+        ExprKind::Undefined
+        | ExprKind::Null
+        | ExprKind::Bool(_)
+        | ExprKind::Number(_)
+        | ExprKind::BigInt(_)
+        | ExprKind::String(_)
+        | ExprKind::RegExp { .. }
+        | ExprKind::This
+        | ExprKind::SuperMember { .. } => false,
+    }
+}
+
+fn collect_pat_names_local(pat: &Pattern, out: &mut std::collections::BTreeSet<String>) {
+    match &pat.kind {
+        PatternKind::Ident(n) => {
+            out.insert(n.clone());
+        }
+        PatternKind::Array(els) => {
+            for el in els.iter().flatten() {
+                collect_pat_names_local(&el.pattern, out);
+            }
+        }
+        PatternKind::Object(ps) => {
+            for p in ps {
+                collect_pat_names_local(&p.value, out);
+            }
+        }
+    }
+}
+
+fn top_level_lexical_conflict(
+    stmt: &Stmt,
+    param_names: &std::collections::BTreeSet<String>,
+) -> Option<String> {
+    match &stmt.kind {
+        StmtKind::VarDecl {
+            kind: VarKind::Let | VarKind::Const,
+            decls,
+        } => {
+            let mut names = std::collections::BTreeSet::new();
+            for d in decls {
+                collect_pat_names_local(&d.pattern, &mut names);
+            }
+            names.into_iter().find(|n| param_names.contains(n))
+        }
+        StmtKind::ClassDecl(c) => c
+            .name
+            .as_ref()
+            .filter(|n| param_names.contains(*n))
+            .cloned(),
+        _ => None,
+    }
+}
+
+fn param_has_forbidden_expr(p: &Param, forbid_await: bool, forbid_yield: bool) -> bool {
+    if !forbid_await && !forbid_yield {
+        return false;
+    }
+    pat_has_forbidden_expr(&p.pattern, forbid_await, forbid_yield)
+        || p.default
+            .as_ref()
+            .is_some_and(|e| expr_has_forbidden_expr(e, forbid_await, forbid_yield))
+}
+
+fn pat_has_forbidden_expr(pat: &Pattern, forbid_await: bool, forbid_yield: bool) -> bool {
+    match &pat.kind {
+        PatternKind::Ident(_) => false,
+        PatternKind::Array(els) => els.iter().flatten().any(|el| {
+            pat_has_forbidden_expr(&el.pattern, forbid_await, forbid_yield)
+                || el
+                    .default
+                    .as_ref()
+                    .is_some_and(|e| expr_has_forbidden_expr(e, forbid_await, forbid_yield))
+        }),
+        PatternKind::Object(ps) => ps.iter().any(|p| {
+            matches!(&p.key, PropKey::Computed(e) if expr_has_forbidden_expr(e, forbid_await, forbid_yield))
+                || pat_has_forbidden_expr(&p.value, forbid_await, forbid_yield)
+                || p.default
+                    .as_ref()
+                    .is_some_and(|e| expr_has_forbidden_expr(e, forbid_await, forbid_yield))
+        }),
+    }
+}
+
+fn expr_has_forbidden_expr(expr: &Expr, forbid_await: bool, forbid_yield: bool) -> bool {
+    match &expr.kind {
+        ExprKind::Await(inner) => {
+            forbid_await || expr_has_forbidden_expr(inner, forbid_await, forbid_yield)
+        }
+        ExprKind::Yield { value, .. } => {
+            forbid_yield
+                || value
+                    .as_deref()
+                    .is_some_and(|e| expr_has_forbidden_expr(e, forbid_await, forbid_yield))
+        }
+        ExprKind::Function(_) | ExprKind::Class(_) => false,
+        ExprKind::Array(els) => els.iter().any(|el| match el {
+            ArrayElem::Hole => false,
+            ArrayElem::Expr(e) | ArrayElem::Spread(e) => {
+                expr_has_forbidden_expr(e, forbid_await, forbid_yield)
+            }
+        }),
+        ExprKind::Object(ps) => ps.iter().any(|p| {
+            matches!(&p.key, PropKey::Computed(e) if expr_has_forbidden_expr(e, forbid_await, forbid_yield))
+                || expr_has_forbidden_expr(&p.value, forbid_await, forbid_yield)
+        }),
+        ExprKind::Template { exprs, .. } | ExprKind::Sequence(exprs) => exprs
+            .iter()
+            .any(|e| expr_has_forbidden_expr(e, forbid_await, forbid_yield)),
+        ExprKind::TaggedTemplate { tag, exprs, .. } => {
+            expr_has_forbidden_expr(tag, forbid_await, forbid_yield)
+                || exprs
+                    .iter()
+                    .any(|e| expr_has_forbidden_expr(e, forbid_await, forbid_yield))
+        }
+        ExprKind::OptionalChain { base, ops } => {
+            expr_has_forbidden_expr(base, forbid_await, forbid_yield)
+                || ops.iter().any(|o| match o {
+                    OptionalOp::Index { index, .. } => {
+                        expr_has_forbidden_expr(index, forbid_await, forbid_yield)
+                    }
+                    OptionalOp::Call { args, .. } => args
+                        .iter()
+                        .any(|a| expr_has_forbidden_expr(&a.expr, forbid_await, forbid_yield)),
+                    OptionalOp::Member { .. } | OptionalOp::PrivateMember { .. } => false,
+                })
+        }
+        ExprKind::Member { object, .. }
+        | ExprKind::PrivateMember { object, .. }
+        | ExprKind::PrivateIn { object, .. }
+        | ExprKind::Unary { arg: object, .. }
+        | ExprKind::Update { arg: object, .. } => {
+            expr_has_forbidden_expr(object, forbid_await, forbid_yield)
+        }
+        ExprKind::SuperIndex { index } => expr_has_forbidden_expr(index, forbid_await, forbid_yield),
+        ExprKind::Index { object, index } => {
+            expr_has_forbidden_expr(object, forbid_await, forbid_yield)
+                || expr_has_forbidden_expr(index, forbid_await, forbid_yield)
+        }
+        ExprKind::Call { callee, args } | ExprKind::New { callee, args } => {
+            expr_has_forbidden_expr(callee, forbid_await, forbid_yield)
+                || args
+                    .iter()
+                    .any(|a| expr_has_forbidden_expr(&a.expr, forbid_await, forbid_yield))
+        }
+        ExprKind::SuperCall { args } => args
+            .iter()
+            .any(|a| expr_has_forbidden_expr(&a.expr, forbid_await, forbid_yield)),
+        ExprKind::Binary { left, right, .. }
+        | ExprKind::Logical { left, right, .. }
+        | ExprKind::Assign { left, right, .. } => {
+            expr_has_forbidden_expr(left, forbid_await, forbid_yield)
+                || expr_has_forbidden_expr(right, forbid_await, forbid_yield)
+        }
+        ExprKind::Conditional {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            expr_has_forbidden_expr(cond, forbid_await, forbid_yield)
+                || expr_has_forbidden_expr(then_expr, forbid_await, forbid_yield)
+                || expr_has_forbidden_expr(else_expr, forbid_await, forbid_yield)
+        }
+        _ => false,
+    }
+}
+
+fn param_has_super_call(p: &Param) -> bool {
+    pat_has_super_call(&p.pattern) || p.default.as_ref().is_some_and(expr_has_direct_super_call)
+}
+
+fn pat_has_super_call(pat: &Pattern) -> bool {
+    match &pat.kind {
+        PatternKind::Ident(_) => false,
+        PatternKind::Array(els) => els.iter().flatten().any(|el| {
+            pat_has_super_call(&el.pattern)
+                || el.default.as_ref().is_some_and(expr_has_direct_super_call)
+        }),
+        PatternKind::Object(ps) => ps.iter().any(|p| {
+            matches!(&p.key, PropKey::Computed(e) if expr_has_direct_super_call(e))
+                || pat_has_super_call(&p.value)
+                || p.default.as_ref().is_some_and(expr_has_direct_super_call)
+        }),
+    }
+}
+
+fn stmt_has_direct_super_call(stmt: &Stmt) -> bool {
+    match &stmt.kind {
+        StmtKind::Block(ss) => ss.iter().any(stmt_has_direct_super_call),
+        StmtKind::VarDecl { decls, .. } => decls.iter().any(|d| {
+            d.init.as_ref().is_some_and(expr_has_direct_super_call)
+                || pat_has_super_call(&d.pattern)
+        }),
+        StmtKind::Expr(e) | StmtKind::Throw(e) => expr_has_direct_super_call(e),
+        StmtKind::Return(e) => e.as_ref().is_some_and(expr_has_direct_super_call),
+        StmtKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            expr_has_direct_super_call(cond)
+                || stmt_has_direct_super_call(then_branch)
+                || else_branch
+                    .as_deref()
+                    .is_some_and(stmt_has_direct_super_call)
+        }
+        StmtKind::While { cond, body } | StmtKind::DoWhile { body, cond } => {
+            expr_has_direct_super_call(cond) || stmt_has_direct_super_call(body)
+        }
+        StmtKind::For {
+            init,
+            cond,
+            update,
+            body,
+        } => {
+            init.as_ref().is_some_and(|i| match i {
+                ForInit::Var { decls, .. } => decls
+                    .iter()
+                    .any(|d| d.init.as_ref().is_some_and(expr_has_direct_super_call)),
+                ForInit::Expr(e) => expr_has_direct_super_call(e),
+            }) || cond.as_ref().is_some_and(expr_has_direct_super_call)
+                || update.as_ref().is_some_and(expr_has_direct_super_call)
+                || stmt_has_direct_super_call(body)
+        }
+        StmtKind::ForIn { left, right, body }
+        | StmtKind::ForOf {
+            left, right, body, ..
+        } => {
+            let l = match left {
+                ForEachLeft::Var { pattern, .. } => pat_has_super_call(pattern),
+                ForEachLeft::Expr(e) => expr_has_direct_super_call(e),
+            };
+            l || expr_has_direct_super_call(right) || stmt_has_direct_super_call(body)
+        }
+        StmtKind::Switch {
+            discriminant,
+            cases,
+        } => {
+            expr_has_direct_super_call(discriminant)
+                || cases.iter().any(|c| {
+                    c.test.as_ref().is_some_and(expr_has_direct_super_call)
+                        || c.consequent.iter().any(stmt_has_direct_super_call)
+                })
+        }
+        StmtKind::Try {
+            block,
+            catch,
+            finally,
+        } => {
+            block.iter().any(stmt_has_direct_super_call)
+                || catch
+                    .as_ref()
+                    .is_some_and(|c| c.body.iter().any(stmt_has_direct_super_call))
+                || finally
+                    .as_ref()
+                    .is_some_and(|f| f.iter().any(stmt_has_direct_super_call))
+        }
+        StmtKind::Labeled { body, .. } => stmt_has_direct_super_call(body),
+        _ => false,
+    }
+}
+
+fn expr_has_direct_super_call(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::SuperCall { .. } => true,
+        ExprKind::Function(f) => f.is_arrow && f.body.iter().any(stmt_has_direct_super_call),
+        ExprKind::Class(_) => false,
+        ExprKind::Array(els) => els.iter().any(|el| match el {
+            ArrayElem::Hole => false,
+            ArrayElem::Expr(e) | ArrayElem::Spread(e) => expr_has_direct_super_call(e),
+        }),
+        ExprKind::Object(ps) => ps.iter().any(|p| {
+            matches!(&p.key, PropKey::Computed(e) if expr_has_direct_super_call(e))
+                || expr_has_direct_super_call(&p.value)
+        }),
+        ExprKind::Template { exprs, .. } | ExprKind::Sequence(exprs) => {
+            exprs.iter().any(expr_has_direct_super_call)
+        }
+        ExprKind::TaggedTemplate { tag, exprs, .. } => {
+            expr_has_direct_super_call(tag) || exprs.iter().any(expr_has_direct_super_call)
+        }
+        ExprKind::OptionalChain { base, ops } => {
+            expr_has_direct_super_call(base)
+                || ops.iter().any(|o| match o {
+                    OptionalOp::Index { index, .. } => expr_has_direct_super_call(index),
+                    OptionalOp::Call { args, .. } => {
+                        args.iter().any(|a| expr_has_direct_super_call(&a.expr))
+                    }
+                    OptionalOp::Member { .. } | OptionalOp::PrivateMember { .. } => false,
+                })
+        }
+        ExprKind::Member { object, .. }
+        | ExprKind::PrivateMember { object, .. }
+        | ExprKind::PrivateIn { object, .. }
+        | ExprKind::Unary { arg: object, .. }
+        | ExprKind::Update { arg: object, .. }
+        | ExprKind::Await(object) => expr_has_direct_super_call(object),
+        ExprKind::Yield { value, .. } => value.as_deref().is_some_and(expr_has_direct_super_call),
+        ExprKind::SuperIndex { index } => expr_has_direct_super_call(index),
+        ExprKind::Index { object, index } => {
+            expr_has_direct_super_call(object) || expr_has_direct_super_call(index)
+        }
+        ExprKind::Call { callee, args } | ExprKind::New { callee, args } => {
+            expr_has_direct_super_call(callee)
+                || args.iter().any(|a| expr_has_direct_super_call(&a.expr))
+        }
+        ExprKind::Binary { left, right, .. }
+        | ExprKind::Logical { left, right, .. }
+        | ExprKind::Assign { left, right, .. } => {
+            expr_has_direct_super_call(left) || expr_has_direct_super_call(right)
+        }
+        ExprKind::Conditional {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            expr_has_direct_super_call(cond)
+                || expr_has_direct_super_call(then_expr)
+                || expr_has_direct_super_call(else_expr)
+        }
+        _ => false,
+    }
+}
+
+fn check_no_dup_pattern_names(
+    pat: &Pattern,
+    seen: &mut std::collections::BTreeSet<String>,
+) -> Result<(), CompileError> {
+    match &pat.kind {
+        PatternKind::Ident(n) => {
+            if !seen.insert(n.clone()) {
+                return Err(CompileError::syntax(
+                    pat.span,
+                    format!("parámetro duplicado no permitido: '{n}'"),
+                ));
+            }
+        }
+        PatternKind::Array(els) => {
+            for el in els.iter().flatten() {
+                check_no_dup_pattern_names(&el.pattern, seen)?;
+            }
+        }
+        PatternKind::Object(ps) => {
+            for p in ps {
+                check_no_dup_pattern_names(&p.value, seen)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn has_use_strict_directive(stmts: &[Stmt]) -> bool {

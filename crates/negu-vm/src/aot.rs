@@ -525,6 +525,69 @@ pub fn unary(
     }
 }
 
+/// Ejecuta `ToNumeric(val)` seguido de `±1`/`±1n` para `op::INC` y `op::DEC`.
+/// Devuelve `(outcome, old_numeric_value)`.
+#[allow(clippy::too_many_arguments)]
+pub fn update(
+    ctx: &mut VmContext,
+    mod_id: u32,
+    fn_idx: u32,
+    site_pc: usize,
+    closure: Option<ObjectHandle>,
+    this_val: Value,
+    opcode: u8,
+    operand: Value,
+    budget: &mut usize,
+) -> (AotCallOutcome, Value) {
+    let delta = if opcode == op::INC { 1i32 } else { -1i32 };
+    let old_slot = core::cell::Cell::new(Value::UNDEFINED);
+    let outcome = with_runner_val(
+        ctx,
+        mod_id,
+        fn_idx,
+        site_pc,
+        closure,
+        this_val,
+        budget,
+        |r| {
+            let mut val = operand;
+            if val.is_object() {
+                val = r.coerce_primitive(val, crate::stdlib1::PrimitiveHint::Number, 0)?;
+            }
+            if val.is_symbol() {
+                r.throw_new_error(
+                    JsErrorKind::TypeError,
+                    "Cannot convert a Symbol value to a number",
+                    0,
+                )?;
+                return Ok(Value::UNDEFINED);
+            }
+            if let Some(bh) = val.as_bigint() {
+                let scope = r.ctx.roots.open_scope();
+                r.ctx.roots.push(val);
+                let out = (|| {
+                    old_slot.set(val);
+                    let cur = r.ctx.heap.get_bigint(bh)?.clone();
+                    let one = negu_runtime::JsBigInt::from_i64(1);
+                    let next = if delta > 0 {
+                        cur.add(&one)
+                    } else {
+                        cur.sub(&one)
+                    };
+                    let nh = r.ctx.heap.alloc_bigint(next, &ctx_roots!(r.ctx))?;
+                    Ok(Value::from_bigint(nh))
+                })();
+                r.ctx.roots.close_scope(scope);
+                return out;
+            }
+            let n = ops::to_number(&r.ctx.heap, val);
+            old_slot.set(Value::from_f64(n));
+            Ok(Value::from_f64(n + delta as f64))
+        },
+    );
+    (outcome, old_slot.get())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn op_in(
     ctx: &mut VmContext,

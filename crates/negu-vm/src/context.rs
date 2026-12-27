@@ -159,6 +159,12 @@ impl ModernContextState {
             Some(String::from("Symbol.hasInstance")),
             Some(String::from("Symbol.asyncIterator")),
             Some(String::from("Symbol.species")),
+            Some(String::from("Symbol.match")),
+            Some(String::from("Symbol.replace")),
+            Some(String::from("Symbol.search")),
+            Some(String::from("Symbol.split")),
+            Some(String::from("Symbol.matchAll")),
+            Some(String::from("Symbol.isConcatSpreadable")),
         ];
         Self {
             symbol_descs,
