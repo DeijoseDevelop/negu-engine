@@ -2,6 +2,7 @@
 /backends/negu-aot/target/
 /fuzz/target/
 /benchmarks/results/
+tests/libraries/vendor/
 /benchmarks/vendor/
 /conformance/vendor/
 /conformance/results/

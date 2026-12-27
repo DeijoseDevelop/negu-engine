@@ -1,0 +1,277 @@
+{
+  "version": 1,
+  "description": "Colecci\u00f3n independiente de bibliotecas JavaScript puras fijadas por versi\u00f3n e integridad SHA-256 para AU4 (sin APIs de Node ni DOM en el n\u00facleo).",
+  "libraries": [
+    {
+      "name": "mitt",
+      "version": "3.0.1",
+      "license": "MIT",
+      "tarball_url": "https://registry.npmjs.org/mitt/-/mitt-3.0.1.tgz",
+      "tarball_sha256": "2ef69c669574ad5b86fdb8b30aed8c8c1705931f19a68bc4b1b234c6d26d7306",
+      "entry": "package/dist/mitt.umd.js",
+      "format": "umd",
+      "global_name": "mitt",
+      "fast": true,
+      "expected_stdout": "42\n",
+      "capabilities": [
+        "print"
+      ],
+      "smoke_js": "var e = mitt(); var log = []; e.on('x', function(v){ log.push(v); }); e.emit('x', 42); e.emit('y', 1); print(log.join(','));"
+    },
+    {
+      "name": "ms",
+      "version": "2.1.3",
+      "license": "MIT",
+      "tarball_url": "https://registry.npmjs.org/ms/-/ms-2.1.3.tgz",
+      "tarball_sha256": "f6616e15e530ed552f9daa2d3ce71963947c6bc7c98c9b64fd3e673fd02622c6",
+      "entry": "package/index.js",
+      "format": "cjs",
+      "fast": true,
+      "expected_stdout": "172800000 1 minute\n",
+      "capabilities": [
+        "print"
+      ],
+      "smoke_js": "print(lib('2 days'), lib(60000, { long: true }));"
+    },
+    {
+      "name": "fast-deep-equal",
+      "version": "3.1.3",
+      "license": "MIT",
+      "tarball_url": "https://registry.npmjs.org/fast-deep-equal/-/fast-deep-equal-3.1.3.tgz",
+      "tarball_sha256": "b019a0980f27638dc3f85836b0e478f188e00d7a6e5852c0819fa86f56e47b8f",
+      "entry": "package/index.js",
+      "format": "cjs",
+      "fast": true,
+      "expected_stdout": "true false\n",
+      "capabilities": [
+        "print"
+      ],
+      "smoke_js": "print(lib({a:1,b:[2,3]}, {b:[2,3],a:1}), lib({a:1}, {a:2}));"
+    },
+    {
+      "name": "dlv",
+      "version": "1.1.3",
+      "license": "MIT",
+      "tarball_url": "https://registry.npmjs.org/dlv/-/dlv-1.1.3.tgz",
+      "tarball_sha256": "7c316193a4d49e70b3f552e4d52573ecb5b8154075f049cb30c9c2dc9ebb7c90",
+      "entry": "package/dist/dlv.umd.js",
+      "format": "cjs",
+      "global_name": "dlv",
+      "fast": true,
+      "expected_stdout": "9 fallback\n",
+      "capabilities": [
+        "print"
+      ],
+      "smoke_js": "var o = {a:{b:{c:9}}}; print(lib(o, 'a.b.c'), lib(o, 'a.x', 'fallback'));"
+    },
+    {
+      "name": "dset",
+      "version": "3.1.4",
+      "license": "MIT",
+      "tarball_url": "https://registry.npmjs.org/dset/-/dset-3.1.4.tgz",
+      "tarball_sha256": "ea5753352be6a2416c35f0f23831db3a9986c6d9183c339fbb3f11f94d4c8357",
+      "entry": "package/dist/index.js",
+      "format": "cjs",
+      "fast": true,
+      "expected_stdout": "{\"a\":{\"b\":{\"c\":7}}}\n",
+      "capabilities": [
+        "print"
+      ],
+      "smoke_js": "var o = {}; lib.dset(o, 'a.b.c', 7); print(JSON.stringify(o));"
+    },
+    {
+      "name": "klona",
+      "version": "2.0.6",
+      "license": "MIT",
+      "tarball_url": "https://registry.npmjs.org/klona/-/klona-2.0.6.tgz",
+      "tarball_sha256": "d88f1971bbe433d6601c014927a7c4fba4c24a806a60bb5eef0e0f44497d4c6b",
+      "entry": "package/dist/index.js",
+      "format": "cjs",
+      "fast": true,
+      "expected_stdout": "2 9\n",
+      "capabilities": [
+        "print"
+      ],
+      "smoke_js": "var src = {a:[1,{b:2}]}; var c = lib.klona(src); c.a[1].b = 9; print(src.a[1].b, c.a[1].b);"
+    },
+    {
+      "name": "ini",
+      "version": "1.3.8",
+      "license": "ISC",
+      "tarball_url": "https://registry.npmjs.org/ini/-/ini-1.3.8.tgz",
+      "tarball_sha256": "fd9e1145104d8594ba4ee70596feecb2fe2957f998dc18a2a643e858ee12695a",
+      "entry": "package/ini.js",
+      "format": "cjs",
+      "fast": false,
+      "capabilities": [
+        "print"
+      ],
+      "smoke_js": "var parsed = lib.parse('a=1\\n[sec]\\nb=hello'); print(parsed.a, parsed.sec.b);"
+    },
+    {
+      "name": "mustache",
+      "version": "4.2.0",
+      "license": "MIT",
+      "tarball_url": "https://registry.npmjs.org/mustache/-/mustache-4.2.0.tgz",
+      "tarball_sha256": "05ea84bf212d37d84fb201aa77a82b347a6f744a3fcaef750c88e58f889c357c",
+      "entry": "package/mustache.js",
+      "format": "umd",
+      "global_name": "Mustache",
+      "fast": false,
+      "capabilities": [
+        "print"
+      ],
+      "smoke_js": "print(Mustache.render('Hi {{name}} {{#items}}[{{.}}]{{/items}}', {name:'Negu', items:[1,2]}));"
+    },
+    {
+      "name": "dayjs",
+      "version": "1.11.13",
+      "license": "MIT",
+      "tarball_url": "https://registry.npmjs.org/dayjs/-/dayjs-1.11.13.tgz",
+      "tarball_sha256": "be0396c0f91583421b68f9a034227fb552eb87d93e59add775d533a65f70e47e",
+      "entry": "package/dayjs.min.js",
+      "format": "umd",
+      "global_name": "dayjs",
+      "fast": false,
+      "capabilities": [
+        "print",
+        "Date"
+      ],
+      "smoke_js": "print(dayjs('2026-01-15T00:00:00Z').year(), dayjs('2026-01-15T00:00:00Z').add(3, 'day').date());"
+    },
+    {
+      "name": "big.js",
+      "version": "6.2.2",
+      "license": "MIT",
+      "tarball_url": "https://registry.npmjs.org/big.js/-/big.js-6.2.2.tgz",
+      "tarball_sha256": "62e015b705d95f3d6e5b1063e95cd8c130ccc0688962289465fbb4d28ebe4a98",
+      "entry": "package/big.js",
+      "format": "cjs",
+      "global_name": "Big",
+      "fast": false,
+      "capabilities": [
+        "print"
+      ],
+      "smoke_js": "print(new lib('0.1').plus('0.2').toString());"
+    },
+    {
+      "name": "decimal.js",
+      "version": "10.4.3",
+      "license": "MIT",
+      "tarball_url": "https://registry.npmjs.org/decimal.js/-/decimal.js-10.4.3.tgz",
+      "tarball_sha256": "e1acfe92befb617934e9cb8d0461f22ca2f54696ed89577af70692351fa2f113",
+      "entry": "package/decimal.js",
+      "format": "cjs",
+      "global_name": "Decimal",
+      "fast": false,
+      "capabilities": [
+        "print"
+      ],
+      "smoke_js": "print(new lib('1.1').times('3').toString(), new lib(10).div(4).toString());"
+    },
+    {
+      "name": "lz-string",
+      "version": "1.5.0",
+      "license": "MIT",
+      "tarball_url": "https://registry.npmjs.org/lz-string/-/lz-string-1.5.0.tgz",
+      "tarball_sha256": "ad640cf79fc54bc8035a66edd33974f1334db9ba079c8b845f13e5d54c5e011b",
+      "entry": "package/libs/lz-string.js",
+      "format": "umd",
+      "global_name": "LZString",
+      "fast": false,
+      "capabilities": [
+        "print"
+      ],
+      "smoke_js": "var t = 'negu engine reproducible test string 12345 12345'; var c = LZString.compressToUTF16(t); print(LZString.decompressFromUTF16(c) === t);"
+    },
+    {
+      "name": "underscore",
+      "version": "1.13.7",
+      "license": "MIT",
+      "tarball_url": "https://registry.npmjs.org/underscore/-/underscore-1.13.7.tgz",
+      "tarball_sha256": "a252090ea284c52edc7c8a90e05cf97fb56e2d151a1e70c203e8ec27eb50cd66",
+      "entry": "package/underscore-umd.js",
+      "format": "umd",
+      "global_name": "_",
+      "fast": false,
+      "capabilities": [
+        "print"
+      ],
+      "smoke_js": "print(_.uniq([1,2,2,3,1]).join(','), _.reduce([1,2,3,4], function(a,b){return a+b;}, 0));"
+    },
+    {
+      "name": "marked",
+      "version": "4.3.0",
+      "license": "MIT",
+      "tarball_url": "https://registry.npmjs.org/marked/-/marked-4.3.0.tgz",
+      "tarball_sha256": "bc795399d6e7c096521080d66ce6ca96a00875b4bb0df36e0f041815484f633b",
+      "entry": "package/marked.min.js",
+      "format": "umd",
+      "global_name": "marked",
+      "fast": false,
+      "capabilities": [
+        "print"
+      ],
+      "smoke_js": "print(marked.parse('# Hi\\n\\n**ok**').trim().replace(/\\n/g, '|'));"
+    },
+    {
+      "name": "expr-eval",
+      "version": "2.0.2",
+      "license": "MIT",
+      "tarball_url": "https://registry.npmjs.org/expr-eval/-/expr-eval-2.0.2.tgz",
+      "tarball_sha256": "700019bfd4441ca32ec5daec03129c36654ed20c08cbf3d138f9b88ba30a7e97",
+      "entry": "package/dist/bundle.js",
+      "format": "umd",
+      "global_name": "exprEval",
+      "fast": false,
+      "capabilities": [
+        "print"
+      ],
+      "smoke_js": "print(exprEval.Parser.evaluate('2 * x + y^2', { x: 3, y: 4 }));"
+    },
+    {
+      "name": "js-yaml",
+      "version": "4.1.0",
+      "license": "MIT",
+      "tarball_url": "https://registry.npmjs.org/js-yaml/-/js-yaml-4.1.0.tgz",
+      "tarball_sha256": "0dae332559cf22b21c26ea70e732afd8303ff99412f9c3d9d209faa8882cf2ca",
+      "entry": "package/dist/js-yaml.js",
+      "format": "umd",
+      "global_name": "jsyaml",
+      "fast": false,
+      "capabilities": [
+        "print"
+      ],
+      "smoke_js": "var o = jsyaml.load('name: negu\\nnums:\\n  - 1\\n  - 2'); print(o.name, o.nums.join(','));"
+    },
+    {
+      "name": "papaparse",
+      "version": "5.4.1",
+      "license": "MIT",
+      "tarball_url": "https://registry.npmjs.org/papaparse/-/papaparse-5.4.1.tgz",
+      "tarball_sha256": "149cb54355704a4248d255912f2cfece7acbc98e8a0acd59b5e04a2dda08b5a9",
+      "entry": "package/papaparse.js",
+      "format": "cjs",
+      "global_name": "Papa",
+      "fast": false,
+      "capabilities": [
+        "print"
+      ],
+      "smoke_js": "var r = lib.parse('a,b\\n1,2\\n3,4'); print(r.data.length, r.data[1].join(':'));"
+    },
+    {
+      "name": "semver",
+      "version": "7.6.3",
+      "license": "ISC",
+      "tarball_url": "https://registry.npmjs.org/semver/-/semver-7.6.3.tgz",
+      "tarball_sha256": "",
+      "entry": "package/preload.js",
+      "format": "cjs",
+      "fast": false,
+      "capabilities": [
+        "print"
+      ],
+      "skip_reason": "uses node require graph"
+    }
+  ]
+}

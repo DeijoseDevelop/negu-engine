@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: '0 4 * * 1'
+  workflow_dispatch:
 
 jobs:
   verify-linux:
@@ -53,6 +56,25 @@ jobs:
           test "$(./target/release/negu run /tmp/closures.nbc)" = "3001579"
           ./target/release/negu benchmark benchmarks/smoke.js --runs 5 --warmup 1 --json /tmp/bench.json
           test -s /tmp/bench.json
+
+      - name: Auditoría rápida AU1–AU4
+        timeout-minutes: 10
+        run: |
+          cargo test --release -p negu-engine --test audit_au1 --test audit_au3
+          cargo test --release -p negu-engine --test audit_au2 au2_await_controls_rejected_and_cancelled au2_job_queue_capacity_4096_and_finalizer_retention
+          cargo test --release -p negu-cli --test cli_promises
+
+      - name: Caché de bibliotecas AU4
+        uses: actions/cache@v4
+        with:
+          path: tests/libraries/vendor
+          key: au4-libs-${{ hashFiles('tests/libraries/manifest.json') }}
+
+      - name: Bibliotecas reales (selección rápida AU4)
+        timeout-minutes: 5
+        run: |
+          python3 tests/libraries/setup.py --fast
+          python3 tests/libraries/run_libraries.py --fast --no-qjs --require-all-pass --negu ./target/release/negu --tier t1
 
       - name: ABI C (dinámica y estática)
         run: |
@@ -217,3 +239,45 @@ jobs:
         run: |
           ./target/release/negu-test262 setup
           ./target/release/negu-test262 run --check-passlist conformance/regression_passlist.txt
+
+  verify-long-audit:
+    name: Auditoría larga AU2–AU4 (programada / manual)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_BUILD_JOBS: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.97.1
+
+      - name: Compilar QuickJS-ng v0.19.0
+        run: |
+          git clone --depth 1 --branch v0.19.0 https://github.com/quickjs-ng/quickjs.git /tmp/qjs
+          cmake -S /tmp/qjs -B /tmp/qjs/build -DCMAKE_BUILD_TYPE=Release
+          cmake --build /tmp/qjs/build --target qjs -j 1
+
+      - run: cargo build --release -p negu-cli
+
+      - name: AU2 (3x100k awaits en 64 MiB + 100k en 256 MiB) y ráfaga de 5000 promesas
+        timeout-minutes: 15
+        run: |
+          cargo test --release -p negu-engine --test audit_au2
+          cargo test --release -p negu-cli --test cli_promises
+
+      - name: AU3 (cadenas .then() largas y desestructuración profunda)
+        timeout-minutes: 10
+        run: cargo test --release -p negu-engine --test audit_au3
+
+      - name: Caché de bibliotecas AU4
+        uses: actions/cache@v4
+        with:
+          path: tests/libraries/vendor
+          key: au4-libs-full-${{ hashFiles('tests/libraries/manifest.json') }}
+
+      - name: AU4 (colección completa de 17 bibliotecas vs QuickJS-ng)
+        timeout-minutes: 15
+        run: |
+          python3 tests/libraries/setup.py
+          python3 tests/libraries/run_libraries.py --negu ./target/release/negu --qjs /tmp/qjs/build/qjs --tier t1 --require-all-qjs --min-passed 13 --out /tmp/libraries-after.json
