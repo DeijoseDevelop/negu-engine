@@ -442,6 +442,20 @@ pub mod native {
     pub const SET_ITER_NEXT: NativeFnId = NativeFnId(551);
     pub const STRING_ITER: NativeFnId = NativeFnId(552);
     pub const STRING_ITER_NEXT: NativeFnId = NativeFnId(553);
+    pub const PROMISE_REACTION_JOB: NativeFnId = NativeFnId(554);
+    pub const PROMISE_RESOLVE_FN: NativeFnId = NativeFnId(555);
+    pub const PROMISE_REJECT_FN: NativeFnId = NativeFnId(556);
+    pub const ASYNC_GEN_RESUME_OK: NativeFnId = NativeFnId(557);
+    pub const ASYNC_GEN_RESUME_ERR: NativeFnId = NativeFnId(558);
+    pub const ASYNC_RESUME_OK: NativeFnId = NativeFnId(559);
+    pub const ASYNC_RESUME_ERR: NativeFnId = NativeFnId(560);
+    pub const MODULE_NS_GETTER: NativeFnId = NativeFnId(561);
+    pub const PROMISE_FINALLY_OK: NativeFnId = NativeFnId(562);
+    pub const PROMISE_FINALLY_ERR: NativeFnId = NativeFnId(563);
+    pub const PROMISE_CAP_EXECUTOR: NativeFnId = NativeFnId(564);
+    pub const PROMISE_COMB_OK: NativeFnId = NativeFnId(565);
+    pub const PROMISE_COMB_ERR: NativeFnId = NativeFnId(566);
+    pub const PROXY_REVOKE: NativeFnId = NativeFnId(567);
     pub const FUNCTION_TO_STRING: NativeFnId = NativeFnId(477);
 }
 

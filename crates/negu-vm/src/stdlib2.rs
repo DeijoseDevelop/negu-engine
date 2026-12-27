@@ -1345,6 +1345,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
     pub(crate) fn call_native_layer2(
         &mut self,
         id: NativeFnId,
+        fn_obj: ObjectHandle,
         this_val: Value,
         args: &[Value],
         is_construct: bool,
@@ -2133,6 +2134,28 @@ impl<const NANO: bool> Runner<'_, NANO> {
             native::ARRAY_ENTRIES => self.alloc_array_iter(this_val, 2),
             native::ARRAY_ITER_NEXT => self.array_iter_next(this_val, stop_depth),
             native::ARRAY_FLAT_MAP => self.arr_flat_map(this_val, arg0, stop_depth),
+            native::PROXY_REVOKE => {
+                let cell_opt = match &self.ctx.heap.get_object(fn_obj) {
+                    Ok(o) => match &o.kind {
+                        ObjectKind::Function(fd) => fd.upvalues.first().copied(),
+                        _ => None,
+                    },
+                    Err(e) => return Some(Err(VmError::from(*e))),
+                };
+                if let Some(cell_v) = cell_opt
+                    && let Some(cell_h) = cell_v.as_object()
+                    && let Ok(proxy_v) = self.ctx.heap.get_upvalue(cell_h)
+                {
+                    if let Some(proxy_h) = proxy_v.as_object()
+                        && let Ok(obj) = self.ctx.heap.get_object_mut(proxy_h)
+                        && let ObjectKind::Proxy { revoked, .. } = &mut obj.kind
+                    {
+                        *revoked = true;
+                    }
+                    let _ = self.ctx.heap.set_upvalue(cell_h, Value::UNDEFINED);
+                }
+                Ok(Value::UNDEFINED)
+            }
             _ => return None,
         };
         Some(res)
@@ -4086,29 +4109,19 @@ impl<const NANO: bool> Runner<'_, NANO> {
         let scope = self.ctx.roots.open_scope();
         let res = (|| {
             let proxy_v = self.proxy_ctor(target, handler, stop_depth)?;
-            let Some(proxy_h) = proxy_v.as_object() else {
+            let Some(_proxy_h) = proxy_v.as_object() else {
                 return Ok(Value::UNDEFINED);
             };
             self.ctx.roots.push(proxy_v);
-            let host_id =
-                u16::try_from(self.ctx.host_fns.len()).map_err(|_| VmError::OutOfMemory)?;
-            self.ctx
-                .host_fns
-                .push(alloc::rc::Rc::new(move |ctx, _this, _args| {
-                    if let Ok(obj) = ctx.heap.get_object_mut(proxy_h)
-                        && let ObjectKind::Proxy { revoked, .. } = &mut obj.kind
-                    {
-                        *revoked = true;
-                    }
-                    Ok(Value::UNDEFINED)
-                }));
+            let proxy_cell = self.ctx.heap.alloc_upvalue(proxy_v, &roots!(self))?;
+            self.ctx.roots.push(Value::from_object(proxy_cell));
             let a_rev = self.ctx.atoms.intern_str("revoke");
             let revoke_fn = self.ctx.heap.alloc_function(
                 Some(self.ctx.intrinsics.function_proto),
                 a_rev,
                 0,
-                negu_gc::FunctionTarget::Host(negu_gc::HostFnId(host_id)),
-                Vec::new(),
+                negu_gc::FunctionTarget::Native(native::PROXY_REVOKE),
+                alloc::vec![Value::from_object(proxy_cell)],
                 &roots!(self),
             )?;
             self.ctx.roots.push(Value::from_object(revoke_fn));

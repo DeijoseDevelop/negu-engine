@@ -377,10 +377,14 @@ impl VmContext {
     /// Mueve finalizadores pendientes del GC a la cola FIFO de `jobs` sin
     /// ejecutarlos; el host decide cuándo drenarlos en `poll_jobs`.
     pub fn drain_finalizers_to_jobs(&mut self) -> Result<usize, VmError> {
-        let pending = self.heap.take_pending_finalizers();
+        let mut pending = self.heap.take_pending_finalizers().into_iter();
         let mut count = 0usize;
-        for (callback, held) in pending {
+        while let Some((callback, held)) = pending.next() {
             if self.jobs.len() >= self.max_jobs {
+                let mut rest = Vec::with_capacity(pending.len() + 1);
+                rest.push((callback, held));
+                rest.extend(pending);
+                self.heap.restore_pending_finalizers(rest);
                 return Err(VmError::JobQueueFull);
             }
             self.jobs.push_back(Job {

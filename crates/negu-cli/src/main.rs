@@ -10,15 +10,16 @@ use negu_engine::{
 };
 
 const DEFAULT_BUDGET: usize = 500_000_000;
+const DEFAULT_CLI_MAX_JOBS: usize = 65_536;
 const DEFAULT_BENCH_RUNS: usize = 15;
 const DEFAULT_BENCH_WARMUP: usize = 3;
 
 const USAGE: &str = "\
 Uso:
-  negu run <archivo.js|archivo.mjs|archivo.nbc> [--module] [--heap-limit <bytes|K|M>] [--stack-limit <frames>] [--budget <instrucciones>] [--tier <t0|t1>] [--trace-gc] [--profile-json <salida.json>]
+  negu run <archivo.js|archivo.mjs|archivo.nbc> [--module] [--heap-limit <bytes|K|M>] [--stack-limit <frames>] [--budget <instrucciones>] [--max-jobs <N>] [--tier <t0|t1>] [--trace-gc] [--profile-json <salida.json>]
   negu build <archivo.js|archivo.nbc> --target <bytecode|native> [-o <salida>] [--strip-debug] [--backend <cranelift|llvm>] [--opt <0|2|3|z>]
   negu inspect <archivo.nbc>
-  negu benchmark <archivo.js|archivo.nbc> [--runs <N>] [--warmup <W>] [--mode <source|bytecode|both>] [--budget <instrucciones>] [--heap-limit <bytes|K|M>] [--tier <t0|t1>] [--json <salida.json>]
+  negu benchmark <archivo.js|archivo.nbc> [--runs <N>] [--warmup <W>] [--mode <source|bytecode|both>] [--budget <instrucciones>] [--heap-limit <bytes|K|M>] [--max-jobs <N>] [--tier <t0|t1>] [--json <salida.json>]
   negu --help | --version | --profiles";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +39,7 @@ enum CliCmd {
         heap_limit: Option<usize>,
         stack_limit: Option<usize>,
         budget: usize,
+        max_jobs: usize,
         tier: ExecutionTier,
         is_module: bool,
         trace_gc: bool,
@@ -61,6 +63,7 @@ enum CliCmd {
         mode: BenchMode,
         budget: usize,
         heap_limit: Option<usize>,
+        max_jobs: usize,
         tier: ExecutionTier,
         json_out: Option<PathBuf>,
     },
@@ -129,6 +132,7 @@ fn parse_args(args: &[String]) -> Result<CliCmd, String> {
             let mut heap_limit = None;
             let mut stack_limit = None;
             let mut budget = DEFAULT_BUDGET;
+            let mut max_jobs = DEFAULT_CLI_MAX_JOBS;
             let mut tier = ExecutionTier::T1;
             let mut is_module = false;
             let mut trace_gc = false;
@@ -164,6 +168,11 @@ fn parse_args(args: &[String]) -> Result<CliCmd, String> {
                         budget = parse_usize_flag("--budget", val)?;
                         i += 2;
                     }
+                    "--max-jobs" => {
+                        let val = args.get(i + 1).ok_or("falta valor para --max-jobs")?;
+                        max_jobs = parse_usize_flag("--max-jobs", val)?;
+                        i += 2;
+                    }
                     "--tier" => {
                         let val = args.get(i + 1).ok_or("falta valor para --tier")?;
                         tier = parse_tier(val)?;
@@ -177,6 +186,7 @@ fn parse_args(args: &[String]) -> Result<CliCmd, String> {
                 heap_limit,
                 stack_limit,
                 budget,
+                max_jobs,
                 tier,
                 is_module,
                 trace_gc,
@@ -250,6 +260,7 @@ fn parse_args(args: &[String]) -> Result<CliCmd, String> {
             let mut warmup = DEFAULT_BENCH_WARMUP;
             let mut mode = BenchMode::Both;
             let mut budget = DEFAULT_BUDGET;
+            let mut max_jobs = DEFAULT_CLI_MAX_JOBS;
             let mut heap_limit = None;
             let mut tier = ExecutionTier::T1;
             let mut json_out = None;
@@ -281,6 +292,11 @@ fn parse_args(args: &[String]) -> Result<CliCmd, String> {
                         budget = parse_usize_flag("--budget", val)?;
                         i += 2;
                     }
+                    "--max-jobs" => {
+                        let val = args.get(i + 1).ok_or("falta valor para --max-jobs")?;
+                        max_jobs = parse_usize_flag("--max-jobs", val)?;
+                        i += 2;
+                    }
                     "--heap-limit" => {
                         let val = args.get(i + 1).ok_or("falta valor para --heap-limit")?;
                         heap_limit = Some(parse_size_bytes(val)?);
@@ -308,6 +324,7 @@ fn parse_args(args: &[String]) -> Result<CliCmd, String> {
                 mode,
                 budget,
                 heap_limit,
+                max_jobs,
                 tier,
                 json_out,
             })
@@ -372,10 +389,12 @@ fn build_engine(
     budget: usize,
     heap_limit: Option<usize>,
     stack_limit: Option<usize>,
+    max_jobs: usize,
     tier: ExecutionTier,
 ) -> Engine {
     let mut b = Engine::builder()
         .instruction_budget(budget)
+        .max_jobs(max_jobs)
         .execution_tier(tier);
     if let Some(h) = heap_limit {
         b = b.heap_limit(h);
@@ -436,13 +455,14 @@ fn run_file(
     heap_limit: Option<usize>,
     stack_limit: Option<usize>,
     budget: usize,
+    max_jobs: usize,
     tier: ExecutionTier,
     is_module: bool,
     trace_gc: bool,
     profile_json: Option<PathBuf>,
 ) -> Result<(), String> {
     let bytes = fs::read(&path).map_err(|e| format!("{path:?}: {e}"))?;
-    let engine = build_engine(budget, heap_limit, stack_limit, tier);
+    let engine = build_engine(budget, heap_limit, stack_limit, max_jobs, tier);
     let mut ctx = engine.create_context().map_err(format_error)?;
     ctx.set_clock(Rc::new(|| {
         std::time::SystemTime::now()
@@ -937,11 +957,12 @@ fn benchmark_file(
     requested_mode: BenchMode,
     budget: usize,
     heap_limit: Option<usize>,
+    max_jobs: usize,
     tier: ExecutionTier,
     json_out: Option<PathBuf>,
 ) -> Result<(), String> {
     let bytes = fs::read(&path).map_err(|e| format!("{path:?}: {e}"))?;
-    let engine = build_engine(budget, heap_limit, None, tier);
+    let engine = build_engine(budget, heap_limit, None, max_jobs, tier);
     let input_is_nbc = is_nbc_input(&path, &bytes);
     let mode = if input_is_nbc {
         BenchMode::Bytecode
@@ -1069,6 +1090,7 @@ fn run() -> Result<(), String> {
             heap_limit,
             stack_limit,
             budget,
+            max_jobs,
             tier,
             is_module,
             trace_gc,
@@ -1078,6 +1100,7 @@ fn run() -> Result<(), String> {
             heap_limit,
             stack_limit,
             budget,
+            max_jobs,
             tier,
             is_module,
             trace_gc,
@@ -1099,9 +1122,12 @@ fn run() -> Result<(), String> {
             mode,
             budget,
             heap_limit,
+            max_jobs,
             tier,
             json_out,
-        } => benchmark_file(path, runs, warmup, mode, budget, heap_limit, tier, json_out)?,
+        } => benchmark_file(
+            path, runs, warmup, mode, budget, heap_limit, max_jobs, tier, json_out,
+        )?,
     }
     Ok(())
 }
@@ -1155,6 +1181,7 @@ mod tests {
                 heap_limit: Some(32 * 1024 * 1024),
                 stack_limit: Some(256),
                 budget: 1000,
+                max_jobs: DEFAULT_CLI_MAX_JOBS,
                 tier: ExecutionTier::T1,
                 is_module: false,
                 trace_gc: false,
@@ -1242,6 +1269,7 @@ mod tests {
                 mode: BenchMode::Bytecode,
                 budget: DEFAULT_BUDGET,
                 heap_limit: None,
+                max_jobs: DEFAULT_CLI_MAX_JOBS,
                 tier: ExecutionTier::T1,
                 json_out: Some(PathBuf::from("out.json")),
             }

@@ -4,7 +4,6 @@
 
 extern crate alloc;
 
-use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -12,8 +11,8 @@ use alloc::vec::Vec;
 use negu_builtins::layer2::sym;
 use negu_builtins::native;
 use negu_gc::{
-    FunctionTarget, GeneratorData, GeneratorState, HostFnId, NativeFnId, ObjectKind,
-    PromiseReaction, PromiseState,
+    FunctionTarget, GeneratorData, GeneratorState, NativeFnId, ObjectKind, PromiseReaction,
+    PromiseState,
 };
 use negu_runtime::{AtomId, JsErrorKind, ObjectHandle, PropertyAttrs, Value};
 
@@ -36,19 +35,6 @@ macro_rules! roots {
             last_thrown: $s.last_thrown,
             active_joins: &$s.active_joins,
             iter_stack: &$s.iter_stack,
-        }
-    };
-}
-
-macro_rules! ctx_roots {
-    ($ctx:expr) => {
-        crate::frame::ContextRoots {
-            intrinsics: &$ctx.intrinsics,
-            extra: &$ctx.roots,
-            jobs: &$ctx.jobs,
-            modern: $ctx.modern.as_deref(),
-            #[cfg(feature = "aot-hooks")]
-            aot_roots: $ctx.aot_root_tracer.as_deref(),
         }
     };
 }
@@ -175,21 +161,19 @@ fn aggregate_rejection(
     ctx.roots.close_scope(scope);
     res
 }
-fn push_host_fn(
+fn push_internal_fn(
     ctx: &mut VmContext,
     name: &str,
     arity: u8,
+    native_id: NativeFnId,
     upvalues: Vec<Value>,
     runner: Option<&RunnerSnapshot<'_>>,
-    cb: crate::HostCallback,
 ) -> Result<Value, VmError> {
     let scope = ctx.roots.open_scope();
     for &u in &upvalues {
         ctx.roots.push(u);
     }
     let res = (|| {
-        let id = u16::try_from(ctx.host_fns.len()).map_err(|_| VmError::OutOfMemory)?;
-        ctx.host_fns.push(cb);
         let atom = ctx.atoms.intern_str(name);
         let roots = CombinedRoots {
             intrinsics: &ctx.intrinsics,
@@ -204,7 +188,7 @@ fn push_host_fn(
             Some(ctx.intrinsics.function_proto),
             atom,
             arity,
-            FunctionTarget::Host(HostFnId(id)),
+            FunctionTarget::Native(native_id),
             upvalues,
             &roots,
         )?;
@@ -270,59 +254,20 @@ fn enqueue_reaction_job(
         PromiseState::Pending => None,
     };
     let child = reaction.child;
-    let mut upvalues = vec![Value::from_object(child), settled_val];
-    if let Some(h) = handler {
-        upvalues.push(h);
-    }
-    let job_fn = push_host_fn(
+    let is_rejected = settled_state == PromiseState::Rejected;
+    let upvalues = vec![
+        Value::from_object(child),
+        settled_val,
+        handler.unwrap_or(Value::UNDEFINED),
+        Value::from_bool(is_rejected),
+    ];
+    let job_fn = push_internal_fn(
         ctx,
         "promiseJob",
         0,
+        native::PROMISE_REACTION_JOB,
         upvalues,
         runner,
-        Rc::new(move |ctx: &mut VmContext, _this, _args| {
-            let (out_val, is_reject) = match handler {
-                Some(cb) => {
-                    match crate::call_function(ctx, cb, Value::UNDEFINED, &[settled_val], 500_000) {
-                        Ok(v) => (v, false),
-                        Err(VmError::UncaughtException { name, message, .. }) => {
-                            let kind = match name.as_str() {
-                                "TypeError" => JsErrorKind::TypeError,
-                                "RangeError" => JsErrorKind::RangeError,
-                                "SyntaxError" => JsErrorKind::SyntaxError,
-                                "ReferenceError" => JsErrorKind::ReferenceError,
-                                "EvalError" => JsErrorKind::EvalError,
-                                "URIError" => JsErrorKind::URIError,
-                                _ => JsErrorKind::Error,
-                            };
-                            let eo = negu_builtins::error::create(
-                                &mut ctx.heap,
-                                &ctx.atoms,
-                                &ctx.intrinsics,
-                                kind,
-                                &message,
-                                &ctx_roots!(ctx),
-                            )
-                            .map_err(|_| VmError::OutOfMemory)?;
-                            (Value::from_object(eo), true)
-                        }
-                        Err(e) => return Err(e),
-                    }
-                }
-                None => (settled_val, settled_state == PromiseState::Rejected),
-            };
-            let scope = ctx.roots.open_scope();
-            ctx.roots.push(out_val);
-            ctx.roots.push(Value::from_object(child));
-            let res = if is_reject {
-                settle_promise_in_ctx(ctx, child, PromiseState::Rejected, out_val, None)
-            } else {
-                resolve_promise_in_ctx(ctx, child, out_val, None)
-            };
-            ctx.roots.close_scope(scope);
-            res?;
-            Ok(Value::UNDEFINED)
-        }),
     )?;
     if ctx.jobs.len() >= ctx.max_jobs {
         return Err(VmError::JobQueueFull);
@@ -473,30 +418,35 @@ fn make_resolve_reject(
     let scope = ctx.roots.open_scope();
     ctx.roots.push(Value::from_object(promise));
     let res = (|| {
-        let resolve_fn = push_host_fn(
+        let already = {
+            let roots = CombinedRoots {
+                intrinsics: &ctx.intrinsics,
+                extra: &ctx.roots,
+                jobs: &ctx.jobs,
+                modern: ctx.modern.as_deref(),
+                #[cfg(feature = "aot-hooks")]
+                aot_roots: ctx.aot_root_tracer.as_deref(),
+                runner: runner.copied(),
+            };
+            ctx.heap.alloc_upvalue(Value::FALSE, &roots)?
+        };
+        ctx.roots.push(Value::from_object(already));
+        let resolve_fn = push_internal_fn(
             ctx,
             "resolve",
             1,
-            vec![Value::from_object(promise)],
+            native::PROMISE_RESOLVE_FN,
+            vec![Value::from_object(promise), Value::from_object(already)],
             runner,
-            Rc::new(move |ctx: &mut VmContext, _this, args| {
-                let v = args.first().copied().unwrap_or(Value::UNDEFINED);
-                resolve_promise_in_ctx(ctx, promise, v, None)?;
-                Ok(Value::UNDEFINED)
-            }),
         )?;
         ctx.roots.push(resolve_fn);
-        let reject_fn = push_host_fn(
+        let reject_fn = push_internal_fn(
             ctx,
             "reject",
             1,
-            vec![Value::from_object(promise)],
+            native::PROMISE_REJECT_FN,
+            vec![Value::from_object(promise), Value::from_object(already)],
             runner,
-            Rc::new(move |ctx: &mut VmContext, _this, args| {
-                let v = args.first().copied().unwrap_or(Value::UNDEFINED);
-                settle_promise_in_ctx(ctx, promise, PromiseState::Rejected, v, None)?;
-                Ok(Value::UNDEFINED)
-            }),
         )?;
         Ok((resolve_fn, reject_fn))
     })();
@@ -690,55 +640,23 @@ impl<const NANO: bool> Runner<'_, NANO> {
                     };
                     self.ctx.roots.push(Value::from_object(p_obj));
                     let s = snap!(self);
-                    let ok_cb = push_host_fn(
+                    let ok_cb = push_internal_fn(
                         self.ctx,
                         "asyncGenResumeOk",
                         1,
+                        native::ASYNC_GEN_RESUME_OK,
                         vec![Value::from_object(gen_h), Value::from_object(promise_h)],
                         Some(&s),
-                        Rc::new(move |ctx: &mut VmContext, _this, args| {
-                            let v = args.first().copied().unwrap_or(Value::UNDEFINED);
-                            let mut runner = Runner::<NANO> {
-                                ctx,
-                                budget: 500_000,
-                                regs: Vec::new(),
-                                frames: Vec::new(),
-                                iter_stack: Vec::new(),
-                                acc: Value::UNDEFINED,
-                                temp: Value::UNDEFINED,
-                                last_thrown: None,
-                                skip_root_handlers: false,
-                                active_joins: Vec::new(),
-                            };
-                            runner.drive_async_gen(gen_h, promise_h, v, false)?;
-                            Ok(Value::UNDEFINED)
-                        }),
                     )?;
                     self.ctx.roots.push(ok_cb);
                     let s = snap!(self);
-                    let err_cb = push_host_fn(
+                    let err_cb = push_internal_fn(
                         self.ctx,
                         "asyncGenResumeErr",
                         1,
+                        native::ASYNC_GEN_RESUME_ERR,
                         vec![Value::from_object(gen_h), Value::from_object(promise_h)],
                         Some(&s),
-                        Rc::new(move |ctx: &mut VmContext, _this, args| {
-                            let v = args.first().copied().unwrap_or(Value::UNDEFINED);
-                            let mut runner = Runner::<NANO> {
-                                ctx,
-                                budget: 500_000,
-                                regs: Vec::new(),
-                                frames: Vec::new(),
-                                iter_stack: Vec::new(),
-                                acc: Value::UNDEFINED,
-                                temp: Value::UNDEFINED,
-                                last_thrown: None,
-                                skip_root_handlers: false,
-                                active_joins: Vec::new(),
-                            };
-                            runner.drive_async_gen(gen_h, promise_h, v, true)?;
-                            Ok(Value::UNDEFINED)
-                        }),
                     )?;
                     self.ctx.roots.push(err_cb);
                     let s = snap!(self);
@@ -864,55 +782,23 @@ impl<const NANO: bool> Runner<'_, NANO> {
                     };
                     self.ctx.roots.push(Value::from_object(p_obj));
                     let s = snap!(self);
-                    let ok_cb = push_host_fn(
+                    let ok_cb = push_internal_fn(
                         self.ctx,
                         "asyncResumeOk",
                         1,
+                        native::ASYNC_RESUME_OK,
                         vec![Value::from_object(gen_h)],
                         Some(&s),
-                        Rc::new(move |ctx: &mut VmContext, _this, args| {
-                            let v = args.first().copied().unwrap_or(Value::UNDEFINED);
-                            let mut runner = Runner::<NANO> {
-                                ctx,
-                                budget: 500_000,
-                                regs: Vec::new(),
-                                frames: Vec::new(),
-                                iter_stack: Vec::new(),
-                                acc: Value::UNDEFINED,
-                                temp: Value::UNDEFINED,
-                                last_thrown: None,
-                                skip_root_handlers: false,
-                                active_joins: Vec::new(),
-                            };
-                            runner.drive_async(gen_h, v, false)?;
-                            Ok(Value::UNDEFINED)
-                        }),
                     )?;
                     self.ctx.roots.push(ok_cb);
                     let s = snap!(self);
-                    let err_cb = push_host_fn(
+                    let err_cb = push_internal_fn(
                         self.ctx,
                         "asyncResumeErr",
                         1,
+                        native::ASYNC_RESUME_ERR,
                         vec![Value::from_object(gen_h)],
                         Some(&s),
-                        Rc::new(move |ctx: &mut VmContext, _this, args| {
-                            let v = args.first().copied().unwrap_or(Value::UNDEFINED);
-                            let mut runner = Runner::<NANO> {
-                                ctx,
-                                budget: 500_000,
-                                regs: Vec::new(),
-                                frames: Vec::new(),
-                                iter_stack: Vec::new(),
-                                acc: Value::UNDEFINED,
-                                temp: Value::UNDEFINED,
-                                last_thrown: None,
-                                skip_root_handlers: false,
-                                active_joins: Vec::new(),
-                            };
-                            runner.drive_async(gen_h, v, true)?;
-                            Ok(Value::UNDEFINED)
-                        }),
                     )?;
                     self.ctx.roots.push(err_cb);
                     let s = snap!(self);
@@ -1455,20 +1341,13 @@ impl<const NANO: bool> Runner<'_, NANO> {
                     .unwrap_or_default();
                 for (k_atom, cell_val) in entries {
                     let s = snap!(self);
-                    let getter = push_host_fn(
+                    let getter = push_internal_fn(
                         self.ctx,
                         "nsGet",
                         0,
+                        native::MODULE_NS_GETTER,
                         vec![cell_val],
                         Some(&s),
-                        Rc::new(move |ctx: &mut VmContext, _this, _args| {
-                            if let Some(ch) = cell_val.as_object()
-                                && matches!(ctx.heap.get_object(ch)?.kind, ObjectKind::Upvalue(_))
-                            {
-                                return Ok(ctx.heap.get_upvalue(ch)?);
-                            }
-                            Ok(cell_val)
-                        }),
                     )?;
                     self.ctx.roots.push(getter);
                     let acc = self
@@ -1508,9 +1387,17 @@ impl<const NANO: bool> Runner<'_, NANO> {
             .unwrap_or(Value::UNDEFINED))
     }
 
+    fn fn_upvalues(&self, fn_obj: ObjectHandle) -> Result<Vec<Value>, VmError> {
+        match &self.ctx.heap.get_object(fn_obj)?.kind {
+            ObjectKind::Function(fd) => Ok(fd.upvalues.to_vec()),
+            _ => Err(VmError::TypeError),
+        }
+    }
+
     pub(crate) fn call_native_async_intl(
         &mut self,
         id: NativeFnId,
+        fn_obj: ObjectHandle,
         this_val: Value,
         args: &[Value],
         stop_depth: usize,
@@ -1518,6 +1405,531 @@ impl<const NANO: bool> Runner<'_, NANO> {
         let arg0 = args.first().copied().unwrap_or(Value::UNDEFINED);
         let arg1 = args.get(1).copied().unwrap_or(Value::UNDEFINED);
         let res = match id {
+            native::PROMISE_REACTION_JOB => {
+                let uvs = match self.fn_upvalues(fn_obj) {
+                    Ok(u) => u,
+                    Err(e) => return Some(Err(e)),
+                };
+                let (Some(child), Some(settled_val), Some(handler_v), Some(is_rej_v)) = (
+                    uvs.first().copied().and_then(Value::as_object),
+                    uvs.get(1).copied(),
+                    uvs.get(2).copied(),
+                    uvs.get(3).copied(),
+                ) else {
+                    return Some(Err(VmError::TypeError));
+                };
+                let handler = (!handler_v.is_undefined()).then_some(handler_v);
+                let is_rej_state = handler.is_none() && is_rej_v.as_bool() == Some(true);
+                let (out_val, is_reject) = match handler {
+                    Some(cb) => {
+                        let call_budget = self.budget;
+                        match crate::call_function(
+                            self.ctx,
+                            cb,
+                            Value::UNDEFINED,
+                            &[settled_val],
+                            call_budget,
+                        ) {
+                            Ok(v) => {
+                                self.budget = self.ctx.last_budget_left;
+                                (v, false)
+                            }
+                            Err(VmError::UncaughtException { name, message, .. }) => {
+                                self.budget = self.ctx.last_budget_left;
+                                let kind = match name.as_str() {
+                                    "TypeError" => JsErrorKind::TypeError,
+                                    "RangeError" => JsErrorKind::RangeError,
+                                    "SyntaxError" => JsErrorKind::SyntaxError,
+                                    "ReferenceError" => JsErrorKind::ReferenceError,
+                                    "EvalError" => JsErrorKind::EvalError,
+                                    "URIError" => JsErrorKind::URIError,
+                                    _ => JsErrorKind::Error,
+                                };
+                                match negu_builtins::error::create(
+                                    &mut self.ctx.heap,
+                                    &self.ctx.atoms,
+                                    &self.ctx.intrinsics,
+                                    kind,
+                                    &message,
+                                    &roots!(self),
+                                ) {
+                                    Ok(eo) => (Value::from_object(eo), true),
+                                    Err(_) => return Some(Err(VmError::OutOfMemory)),
+                                }
+                            }
+                            Err(e) => return Some(Err(e)),
+                        }
+                    }
+                    None => (settled_val, is_rej_state),
+                };
+                let scope = self.ctx.roots.open_scope();
+                self.ctx.roots.push(out_val);
+                self.ctx.roots.push(Value::from_object(child));
+                let s = snap!(self);
+                let r = if is_reject {
+                    settle_promise_in_ctx(
+                        self.ctx,
+                        child,
+                        PromiseState::Rejected,
+                        out_val,
+                        Some(&s),
+                    )
+                } else {
+                    resolve_promise_in_ctx(self.ctx, child, out_val, Some(&s))
+                };
+                self.ctx.roots.close_scope(scope);
+                r.map(|()| Value::UNDEFINED)
+            }
+            native::PROMISE_RESOLVE_FN | native::PROMISE_REJECT_FN => {
+                let uvs = match self.fn_upvalues(fn_obj) {
+                    Ok(u) => u,
+                    Err(e) => return Some(Err(e)),
+                };
+                let Some(promise) = uvs.first().copied().and_then(Value::as_object) else {
+                    return Some(Err(VmError::TypeError));
+                };
+                if let Some(cell_h) = uvs.get(1).copied().and_then(Value::as_object)
+                    && matches!(
+                        self.ctx.heap.get_object(cell_h).map(|o| &o.kind),
+                        Ok(ObjectKind::Upvalue(_))
+                    )
+                {
+                    if self
+                        .ctx
+                        .heap
+                        .get_upvalue(cell_h)
+                        .ok()
+                        .and_then(Value::as_bool)
+                        == Some(true)
+                    {
+                        return Some(Ok(Value::UNDEFINED));
+                    }
+                    let _ = self.ctx.heap.set_upvalue(cell_h, Value::TRUE);
+                }
+                let s = snap!(self);
+                let r = if id == native::PROMISE_RESOLVE_FN {
+                    resolve_promise_in_ctx(self.ctx, promise, arg0, Some(&s))
+                } else {
+                    settle_promise_in_ctx(self.ctx, promise, PromiseState::Rejected, arg0, Some(&s))
+                };
+                r.map(|()| Value::UNDEFINED)
+            }
+            native::ASYNC_GEN_RESUME_OK | native::ASYNC_GEN_RESUME_ERR => {
+                let uvs = match self.fn_upvalues(fn_obj) {
+                    Ok(u) => u,
+                    Err(e) => return Some(Err(e)),
+                };
+                let (Some(gen_h), Some(promise_h)) = (
+                    uvs.first().copied().and_then(Value::as_object),
+                    uvs.get(1).copied().and_then(Value::as_object),
+                ) else {
+                    return Some(Err(VmError::TypeError));
+                };
+                let is_throw = id == native::ASYNC_GEN_RESUME_ERR;
+                let mut runner = Runner::<NANO> {
+                    ctx: self.ctx,
+                    budget: self.budget,
+                    regs: Vec::new(),
+                    frames: Vec::new(),
+                    iter_stack: Vec::new(),
+                    acc: Value::UNDEFINED,
+                    temp: Value::UNDEFINED,
+                    last_thrown: None,
+                    skip_root_handlers: false,
+                    active_joins: Vec::new(),
+                };
+                let r = runner.drive_async_gen(gen_h, promise_h, arg0, is_throw);
+                self.budget = runner.budget;
+                r.map(|()| Value::UNDEFINED)
+            }
+            native::ASYNC_RESUME_OK | native::ASYNC_RESUME_ERR => {
+                let uvs = match self.fn_upvalues(fn_obj) {
+                    Ok(u) => u,
+                    Err(e) => return Some(Err(e)),
+                };
+                let Some(gen_h) = uvs.first().copied().and_then(Value::as_object) else {
+                    return Some(Err(VmError::TypeError));
+                };
+                let is_throw = id == native::ASYNC_RESUME_ERR;
+                let mut runner = Runner::<NANO> {
+                    ctx: self.ctx,
+                    budget: self.budget,
+                    regs: Vec::new(),
+                    frames: Vec::new(),
+                    iter_stack: Vec::new(),
+                    acc: Value::UNDEFINED,
+                    temp: Value::UNDEFINED,
+                    last_thrown: None,
+                    skip_root_handlers: false,
+                    active_joins: Vec::new(),
+                };
+                let r = runner.drive_async(gen_h, arg0, is_throw);
+                self.budget = runner.budget;
+                r.map(|()| Value::UNDEFINED)
+            }
+            native::MODULE_NS_GETTER => {
+                let uvs = match self.fn_upvalues(fn_obj) {
+                    Ok(u) => u,
+                    Err(e) => return Some(Err(e)),
+                };
+                let cell_val = uvs.first().copied().unwrap_or(Value::UNDEFINED);
+                if let Some(ch) = cell_val.as_object()
+                    && matches!(
+                        self.ctx.heap.get_object(ch).map(|o| &o.kind),
+                        Ok(ObjectKind::Upvalue(_))
+                    )
+                {
+                    return Some(self.ctx.heap.get_upvalue(ch).map_err(VmError::from));
+                }
+                Ok(cell_val)
+            }
+            native::PROMISE_FINALLY_OK => {
+                let uvs = match self.fn_upvalues(fn_obj) {
+                    Ok(u) => u,
+                    Err(e) => return Some(Err(e)),
+                };
+                let on_finally = uvs.first().copied().unwrap_or(Value::UNDEFINED);
+                let call_budget = self.budget;
+                let r =
+                    crate::call_function(self.ctx, on_finally, Value::UNDEFINED, &[], call_budget);
+                self.budget = self.ctx.last_budget_left;
+                r.map(|_| arg0)
+            }
+            native::PROMISE_FINALLY_ERR => {
+                let uvs = match self.fn_upvalues(fn_obj) {
+                    Ok(u) => u,
+                    Err(e) => return Some(Err(e)),
+                };
+                let on_finally = uvs.first().copied().unwrap_or(Value::UNDEFINED);
+                let call_budget = self.budget;
+                if let Err(e) =
+                    crate::call_function(self.ctx, on_finally, Value::UNDEFINED, &[], call_budget)
+                {
+                    self.budget = self.ctx.last_budget_left;
+                    return Some(Err(e));
+                }
+                self.budget = self.ctx.last_budget_left;
+                self.last_thrown = Some(arg0);
+                Err(VmError::UncaughtException {
+                    name: String::from("Error"),
+                    message: ops::to_string_lossy(&self.ctx.heap, arg0),
+                    stack: String::new(),
+                })
+            }
+            native::PROMISE_CAP_EXECUTOR => {
+                let uvs = match self.fn_upvalues(fn_obj) {
+                    Ok(u) => u,
+                    Err(e) => return Some(Err(e)),
+                };
+                let (Some(res_cell), Some(rej_cell)) = (
+                    uvs.first().copied().and_then(Value::as_object),
+                    uvs.get(1).copied().and_then(Value::as_object),
+                ) else {
+                    return Some(Err(VmError::TypeError));
+                };
+                let prev_r = self
+                    .ctx
+                    .heap
+                    .get_upvalue(res_cell)
+                    .unwrap_or(Value::UNDEFINED);
+                let prev_j = self
+                    .ctx
+                    .heap
+                    .get_upvalue(rej_cell)
+                    .unwrap_or(Value::UNDEFINED);
+                if !prev_r.is_undefined() || !prev_j.is_undefined() {
+                    return Some(Err(VmError::UncaughtException {
+                        name: String::from("TypeError"),
+                        message: String::from("Promise executor already called"),
+                        stack: String::new(),
+                    }));
+                }
+                let _ = self.ctx.heap.set_upvalue(res_cell, arg0);
+                let _ = self.ctx.heap.set_upvalue(rej_cell, arg1);
+                Ok(Value::UNDEFINED)
+            }
+            native::PROMISE_COMB_OK | native::PROMISE_COMB_ERR => {
+                let uvs = match self.fn_upvalues(fn_obj) {
+                    Ok(u) => u,
+                    Err(e) => return Some(Err(e)),
+                };
+                if uvs.len() < 9 {
+                    return Some(Err(VmError::TypeError));
+                }
+                let out_v = uvs[0];
+                let cap_resolve = uvs[1];
+                let cap_reject = uvs[2];
+                let Some(results) = uvs[3].as_object() else {
+                    return Some(Err(VmError::TypeError));
+                };
+                let Some(rem_cell) = uvs[4].as_object() else {
+                    return Some(Err(VmError::TypeError));
+                };
+                let elem_idx = uvs[5].as_number().unwrap_or(0.0) as usize;
+                let mode = uvs[6].as_int32().unwrap_or(0) as u8;
+                let is_intrinsic = uvs[7].as_bool() == Some(true);
+                let Some(called_cell) = uvs[8].as_object() else {
+                    return Some(Err(VmError::TypeError));
+                };
+                if self
+                    .ctx
+                    .heap
+                    .get_upvalue(called_cell)
+                    .ok()
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                {
+                    return Some(Ok(Value::UNDEFINED));
+                }
+                let _ = self.ctx.heap.set_upvalue(called_cell, Value::TRUE);
+                let scope = self.ctx.roots.open_scope();
+                self.ctx.roots.push(arg0);
+                self.ctx.roots.push(out_v);
+                self.ctx.roots.push(cap_resolve);
+                self.ctx.roots.push(cap_reject);
+                self.ctx.roots.push(Value::from_object(results));
+                let cb_res = (|| -> Result<Value, VmError> {
+                    if id == native::PROMISE_COMB_OK {
+                        match mode {
+                            0 => {
+                                self.ctx
+                                    .heap
+                                    .array_set(results, elem_idx, arg0, &roots!(self))?;
+                                let left = self
+                                    .ctx
+                                    .heap
+                                    .get_upvalue(rem_cell)?
+                                    .as_number()
+                                    .unwrap_or(1.0)
+                                    as usize
+                                    - 1;
+                                self.ctx
+                                    .heap
+                                    .set_upvalue(rem_cell, Value::from_f64(left as f64))?;
+                                if left == 0 {
+                                    if is_intrinsic && let Some(oh) = out_v.as_object() {
+                                        let s = snap!(self);
+                                        resolve_promise_in_ctx(
+                                            self.ctx,
+                                            oh,
+                                            Value::from_object(results),
+                                            Some(&s),
+                                        )?;
+                                    } else {
+                                        let call_budget = self.budget;
+                                        let _ = crate::call_function(
+                                            self.ctx,
+                                            cap_resolve,
+                                            Value::UNDEFINED,
+                                            &[Value::from_object(results)],
+                                            call_budget,
+                                        )?;
+                                        self.budget = self.ctx.last_budget_left;
+                                    }
+                                }
+                            }
+                            1 | 3 => {
+                                if is_intrinsic && let Some(oh) = out_v.as_object() {
+                                    let s = snap!(self);
+                                    resolve_promise_in_ctx(self.ctx, oh, arg0, Some(&s))?;
+                                } else {
+                                    let call_budget = self.budget;
+                                    let _ = crate::call_function(
+                                        self.ctx,
+                                        cap_resolve,
+                                        Value::UNDEFINED,
+                                        &[arg0],
+                                        call_budget,
+                                    )?;
+                                    self.budget = self.ctx.last_budget_left;
+                                }
+                            }
+                            _ => {
+                                let obj = self.ctx.heap.alloc_ordinary(
+                                    Some(self.ctx.intrinsics.object_proto),
+                                    &roots!(self),
+                                )?;
+                                self.ctx.roots.push(Value::from_object(obj));
+                                let a_st = self.ctx.atoms.intern_str("status");
+                                let a_val = self.ctx.atoms.intern_str("value");
+                                let st_s = self.ctx.heap.alloc_str("fulfilled", &roots!(self))?;
+                                self.ctx.roots.push(Value::from_string(st_s));
+                                self.ctx.heap.set_property(
+                                    obj,
+                                    a_st,
+                                    Value::from_string(st_s),
+                                    &roots!(self),
+                                )?;
+                                self.ctx
+                                    .heap
+                                    .set_property(obj, a_val, arg0, &roots!(self))?;
+                                self.ctx.heap.array_set(
+                                    results,
+                                    elem_idx,
+                                    Value::from_object(obj),
+                                    &roots!(self),
+                                )?;
+                                let left = self
+                                    .ctx
+                                    .heap
+                                    .get_upvalue(rem_cell)?
+                                    .as_number()
+                                    .unwrap_or(1.0)
+                                    as usize
+                                    - 1;
+                                self.ctx
+                                    .heap
+                                    .set_upvalue(rem_cell, Value::from_f64(left as f64))?;
+                                if left == 0 {
+                                    if is_intrinsic && let Some(oh) = out_v.as_object() {
+                                        let s = snap!(self);
+                                        resolve_promise_in_ctx(
+                                            self.ctx,
+                                            oh,
+                                            Value::from_object(results),
+                                            Some(&s),
+                                        )?;
+                                    } else {
+                                        let call_budget = self.budget;
+                                        let _ = crate::call_function(
+                                            self.ctx,
+                                            cap_resolve,
+                                            Value::UNDEFINED,
+                                            &[Value::from_object(results)],
+                                            call_budget,
+                                        )?;
+                                        self.budget = self.ctx.last_budget_left;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        match mode {
+                            0 | 1 => {
+                                if is_intrinsic && let Some(oh) = out_v.as_object() {
+                                    let s = snap!(self);
+                                    settle_promise_in_ctx(
+                                        self.ctx,
+                                        oh,
+                                        PromiseState::Rejected,
+                                        arg0,
+                                        Some(&s),
+                                    )?;
+                                } else {
+                                    let call_budget = self.budget;
+                                    let _ = crate::call_function(
+                                        self.ctx,
+                                        cap_reject,
+                                        Value::UNDEFINED,
+                                        &[arg0],
+                                        call_budget,
+                                    )?;
+                                    self.budget = self.ctx.last_budget_left;
+                                }
+                            }
+                            2 => {
+                                let obj = self.ctx.heap.alloc_ordinary(
+                                    Some(self.ctx.intrinsics.object_proto),
+                                    &roots!(self),
+                                )?;
+                                self.ctx.roots.push(Value::from_object(obj));
+                                let a_st = self.ctx.atoms.intern_str("status");
+                                let a_re = self.ctx.atoms.intern_str("reason");
+                                let st_s = self.ctx.heap.alloc_str("rejected", &roots!(self))?;
+                                self.ctx.roots.push(Value::from_string(st_s));
+                                self.ctx.heap.set_property(
+                                    obj,
+                                    a_st,
+                                    Value::from_string(st_s),
+                                    &roots!(self),
+                                )?;
+                                self.ctx.heap.set_property(obj, a_re, arg0, &roots!(self))?;
+                                self.ctx.heap.array_set(
+                                    results,
+                                    elem_idx,
+                                    Value::from_object(obj),
+                                    &roots!(self),
+                                )?;
+                                let left = self
+                                    .ctx
+                                    .heap
+                                    .get_upvalue(rem_cell)?
+                                    .as_number()
+                                    .unwrap_or(1.0)
+                                    as usize
+                                    - 1;
+                                self.ctx
+                                    .heap
+                                    .set_upvalue(rem_cell, Value::from_f64(left as f64))?;
+                                if left == 0 {
+                                    if is_intrinsic && let Some(oh) = out_v.as_object() {
+                                        let s = snap!(self);
+                                        resolve_promise_in_ctx(
+                                            self.ctx,
+                                            oh,
+                                            Value::from_object(results),
+                                            Some(&s),
+                                        )?;
+                                    } else {
+                                        let call_budget = self.budget;
+                                        let _ = crate::call_function(
+                                            self.ctx,
+                                            cap_resolve,
+                                            Value::UNDEFINED,
+                                            &[Value::from_object(results)],
+                                            call_budget,
+                                        )?;
+                                        self.budget = self.ctx.last_budget_left;
+                                    }
+                                }
+                            }
+                            _ => {
+                                self.ctx
+                                    .heap
+                                    .array_set(results, elem_idx, arg0, &roots!(self))?;
+                                let left = self
+                                    .ctx
+                                    .heap
+                                    .get_upvalue(rem_cell)?
+                                    .as_number()
+                                    .unwrap_or(1.0)
+                                    as usize
+                                    - 1;
+                                self.ctx
+                                    .heap
+                                    .set_upvalue(rem_cell, Value::from_f64(left as f64))?;
+                                if left == 0 {
+                                    let s = snap!(self);
+                                    let error = aggregate_rejection(self.ctx, results, Some(&s))?;
+                                    if is_intrinsic && let Some(oh) = out_v.as_object() {
+                                        let s = snap!(self);
+                                        settle_promise_in_ctx(
+                                            self.ctx,
+                                            oh,
+                                            PromiseState::Rejected,
+                                            Value::from_object(error),
+                                            Some(&s),
+                                        )?;
+                                    } else {
+                                        let call_budget = self.budget;
+                                        let _ = crate::call_function(
+                                            self.ctx,
+                                            cap_reject,
+                                            Value::UNDEFINED,
+                                            &[Value::from_object(error)],
+                                            call_budget,
+                                        )?;
+                                        self.budget = self.ctx.last_budget_left;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(Value::UNDEFINED)
+                })();
+                self.ctx.roots.close_scope(scope);
+                cb_res
+            }
             native::PROMISE_CTOR => self.promise_ctor(arg0, stop_depth),
             native::PROMISE_RESOLVE => self.promise_resolve_static(arg0),
             native::PROMISE_REJECT => self.promise_reject_static(arg0),
@@ -1814,35 +2226,23 @@ impl<const NANO: bool> Runner<'_, NANO> {
         self.ctx.roots.push(on_finally);
         let res = (|| {
             let s = snap!(self);
-            let cb1 = push_host_fn(
+            let cb1 = push_internal_fn(
                 self.ctx,
                 "finallyOk",
                 1,
+                native::PROMISE_FINALLY_OK,
                 vec![on_finally],
                 Some(&s),
-                Rc::new(move |ctx: &mut VmContext, _this, args| {
-                    let v = args.first().copied().unwrap_or(Value::UNDEFINED);
-                    let _ = crate::call_function(ctx, on_finally, Value::UNDEFINED, &[], 500_000)?;
-                    Ok(v)
-                }),
             )?;
             self.ctx.roots.push(cb1);
             let s = snap!(self);
-            let cb2 = push_host_fn(
+            let cb2 = push_internal_fn(
                 self.ctx,
                 "finallyErr",
                 1,
+                native::PROMISE_FINALLY_ERR,
                 vec![on_finally],
                 Some(&s),
-                Rc::new(move |ctx: &mut VmContext, _this, args| {
-                    let v = args.first().copied().unwrap_or(Value::UNDEFINED);
-                    let _ = crate::call_function(ctx, on_finally, Value::UNDEFINED, &[], 500_000)?;
-                    Err(VmError::UncaughtException {
-                        name: String::from("Error"),
-                        message: ops::to_string_lossy(&ctx.heap, v),
-                        stack: String::new(),
-                    })
-                }),
             )?;
             self.ctx.roots.push(cb2);
             let s = snap!(self);
@@ -1915,32 +2315,8 @@ impl<const NANO: bool> Runner<'_, NANO> {
             let out_v = Value::from_object(out);
             self.ctx.roots.push(out_v);
             let s = snap!(self);
-            let res_fn = push_host_fn(
-                self.ctx,
-                "resolve",
-                1,
-                vec![out_v],
-                Some(&s),
-                Rc::new(move |ctx: &mut VmContext, _this, args| {
-                    let v = args.first().copied().unwrap_or(Value::UNDEFINED);
-                    resolve_promise_in_ctx(ctx, out, v, None)?;
-                    Ok(Value::UNDEFINED)
-                }),
-            )?;
+            let (res_fn, rej_fn) = make_resolve_reject(self.ctx, out, Some(&s))?;
             self.ctx.roots.push(res_fn);
-            let s = snap!(self);
-            let rej_fn = push_host_fn(
-                self.ctx,
-                "reject",
-                1,
-                vec![out_v],
-                Some(&s),
-                Rc::new(move |ctx: &mut VmContext, _this, args| {
-                    let r = args.first().copied().unwrap_or(Value::UNDEFINED);
-                    settle_promise_in_ctx(ctx, out, PromiseState::Rejected, r, None)?;
-                    Ok(Value::UNDEFINED)
-                }),
-            )?;
             self.ctx.roots.push(rej_fn);
             return Ok(Some((out_v, res_fn, rej_fn, true)));
         }
@@ -1952,39 +2328,30 @@ impl<const NANO: bool> Runner<'_, NANO> {
             )?;
             return Ok(None);
         }
-        let res_slot = Rc::new(core::cell::Cell::new(Value::UNDEFINED));
-        let rej_slot = Rc::new(core::cell::Cell::new(Value::UNDEFINED));
-        let res_c = Rc::clone(&res_slot);
-        let rej_c = Rc::clone(&rej_slot);
+        let res_cell = self
+            .ctx
+            .heap
+            .alloc_upvalue(Value::UNDEFINED, &roots!(self))?;
+        self.ctx.roots.push(Value::from_object(res_cell));
+        let rej_cell = self
+            .ctx
+            .heap
+            .alloc_upvalue(Value::UNDEFINED, &roots!(self))?;
+        self.ctx.roots.push(Value::from_object(rej_cell));
         let s = snap!(self);
-        let executor = push_host_fn(
+        let executor = push_internal_fn(
             self.ctx,
             "getCapabilitiesExecutor",
             2,
-            Vec::new(),
+            native::PROMISE_CAP_EXECUTOR,
+            vec![Value::from_object(res_cell), Value::from_object(rej_cell)],
             Some(&s),
-            Rc::new(move |ctx: &mut VmContext, _this, args| {
-                if !res_c.get().is_undefined() || !rej_c.get().is_undefined() {
-                    return Err(VmError::UncaughtException {
-                        name: String::from("TypeError"),
-                        message: String::from("Promise executor already called"),
-                        stack: String::new(),
-                    });
-                }
-                let rv = args.first().copied().unwrap_or(Value::UNDEFINED);
-                let jv = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-                res_c.set(rv);
-                rej_c.set(jv);
-                ctx.roots.push(rv);
-                ctx.roots.push(jv);
-                Ok(Value::UNDEFINED)
-            }),
         )?;
         self.ctx.roots.push(executor);
         let out_v = self.invoke_function(ctor, Value::UNDEFINED, &[executor], true)?;
         self.ctx.roots.push(out_v);
-        let res_fn = res_slot.get();
-        let rej_fn = rej_slot.get();
+        let res_fn = self.ctx.heap.get_upvalue(res_cell)?;
+        let rej_fn = self.ctx.heap.get_upvalue(rej_cell)?;
         if !is_callable(self.ctx, res_fn) || !is_callable(self.ctx, rej_fn) {
             self.throw_new_error(
                 JsErrorKind::TypeError,
@@ -2080,7 +2447,11 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 .heap
                 .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?;
             self.ctx.roots.push(Value::from_object(results));
-            let remaining = Rc::new(core::cell::Cell::new(1usize));
+            let rem_cell = self
+                .ctx
+                .heap
+                .alloc_upvalue(Value::from_f64(1.0), &roots!(self))?;
+            self.ctx.roots.push(Value::from_object(rem_cell));
             let a_then = self.ctx.atoms.intern_str("then");
             let mut idx = 0usize;
             loop {
@@ -2175,253 +2546,46 @@ impl<const NANO: bool> Runner<'_, NANO> {
                         .array_push(results, Value::UNDEFINED, &roots!(self))?;
                     let next_p = self.invoke_callback(prom_resolve, ctor, &[item])?;
                     self.ctx.roots.push(next_p);
-                    remaining.set(remaining.get() + 1);
-                    let called = Rc::new(core::cell::Cell::new(false));
-                    let called_ok = Rc::clone(&called);
-                    let called_err = Rc::clone(&called);
-                    let rem_ok = Rc::clone(&remaining);
-                    let rem_err = Rc::clone(&remaining);
-                    let elem_idx = idx;
+                    let cur_rem = self
+                        .ctx
+                        .heap
+                        .get_upvalue(rem_cell)?
+                        .as_number()
+                        .unwrap_or(1.0);
+                    self.ctx
+                        .heap
+                        .set_upvalue(rem_cell, Value::from_f64(cur_rem + 1.0))?;
+                    let called_cell = self.ctx.heap.alloc_upvalue(Value::FALSE, &roots!(self))?;
+                    self.ctx.roots.push(Value::from_object(called_cell));
+                    let comb_uvs = vec![
+                        out_v,
+                        cap_resolve,
+                        cap_reject,
+                        Value::from_object(results),
+                        Value::from_object(rem_cell),
+                        Value::from_f64(idx as f64),
+                        Value::from_int32(mode as i32),
+                        Value::from_bool(is_intrinsic),
+                        Value::from_object(called_cell),
+                    ];
                     let s = snap!(self);
-                    let on_ful = push_host_fn(
+                    let on_ful = push_internal_fn(
                         self.ctx,
                         "combOk",
                         1,
-                        vec![out_v, cap_resolve, Value::from_object(results)],
+                        native::PROMISE_COMB_OK,
+                        comb_uvs.clone(),
                         Some(&s),
-                        Rc::new(move |ctx: &mut VmContext, _this, args| {
-                            if called_ok.get() {
-                                return Ok(Value::UNDEFINED);
-                            }
-                            called_ok.set(true);
-                            let v = args.first().copied().unwrap_or(Value::UNDEFINED);
-                            let cb_scope = ctx.roots.open_scope();
-                            ctx.roots.push(v);
-                            ctx.roots.push(out_v);
-                            ctx.roots.push(cap_resolve);
-                            ctx.roots.push(Value::from_object(results));
-                            let cb_res = (|| {
-                                match mode {
-                                    0 => {
-                                        ctx.heap.array_set(
-                                            results,
-                                            elem_idx,
-                                            v,
-                                            &ctx_roots!(ctx),
-                                        )?;
-                                        let left = rem_ok.get() - 1;
-                                        rem_ok.set(left);
-                                        if left == 0 {
-                                            if is_intrinsic && let Some(oh) = out_v.as_object() {
-                                                resolve_promise_in_ctx(
-                                                    ctx,
-                                                    oh,
-                                                    Value::from_object(results),
-                                                    None,
-                                                )?;
-                                            } else {
-                                                let _ = crate::call_function(
-                                                    ctx,
-                                                    cap_resolve,
-                                                    Value::UNDEFINED,
-                                                    &[Value::from_object(results)],
-                                                    500_000,
-                                                )?;
-                                            }
-                                        }
-                                    }
-                                    1 | 3 => {
-                                        if is_intrinsic && let Some(oh) = out_v.as_object() {
-                                            resolve_promise_in_ctx(ctx, oh, v, None)?;
-                                        } else {
-                                            let _ = crate::call_function(
-                                                ctx,
-                                                cap_resolve,
-                                                Value::UNDEFINED,
-                                                &[v],
-                                                500_000,
-                                            )?;
-                                        }
-                                    }
-                                    _ => {
-                                        let obj = ctx.heap.alloc_ordinary(
-                                            Some(ctx.intrinsics.object_proto),
-                                            &ctx_roots!(ctx),
-                                        )?;
-                                        ctx.roots.push(Value::from_object(obj));
-                                        let a_st = ctx.atoms.intern_str("status");
-                                        let a_val = ctx.atoms.intern_str("value");
-                                        let st_s =
-                                            ctx.heap.alloc_str("fulfilled", &ctx_roots!(ctx))?;
-                                        ctx.roots.push(Value::from_string(st_s));
-                                        ctx.heap.set_property(
-                                            obj,
-                                            a_st,
-                                            Value::from_string(st_s),
-                                            &ctx_roots!(ctx),
-                                        )?;
-                                        ctx.heap.set_property(obj, a_val, v, &ctx_roots!(ctx))?;
-                                        ctx.heap.array_set(
-                                            results,
-                                            elem_idx,
-                                            Value::from_object(obj),
-                                            &ctx_roots!(ctx),
-                                        )?;
-                                        let left = rem_ok.get() - 1;
-                                        rem_ok.set(left);
-                                        if left == 0 {
-                                            if is_intrinsic && let Some(oh) = out_v.as_object() {
-                                                resolve_promise_in_ctx(
-                                                    ctx,
-                                                    oh,
-                                                    Value::from_object(results),
-                                                    None,
-                                                )?;
-                                            } else {
-                                                let _ = crate::call_function(
-                                                    ctx,
-                                                    cap_resolve,
-                                                    Value::UNDEFINED,
-                                                    &[Value::from_object(results)],
-                                                    500_000,
-                                                )?;
-                                            }
-                                        }
-                                    }
-                                }
-                                Ok(Value::UNDEFINED)
-                            })();
-                            ctx.roots.close_scope(cb_scope);
-                            cb_res
-                        }),
                     )?;
                     self.ctx.roots.push(on_ful);
                     let s = snap!(self);
-                    let on_rej = push_host_fn(
+                    let on_rej = push_internal_fn(
                         self.ctx,
                         "combErr",
                         1,
-                        vec![out_v, cap_resolve, cap_reject, Value::from_object(results)],
+                        native::PROMISE_COMB_ERR,
+                        comb_uvs,
                         Some(&s),
-                        Rc::new(move |ctx: &mut VmContext, _this, args| {
-                            if called_err.get() {
-                                return Ok(Value::UNDEFINED);
-                            }
-                            called_err.set(true);
-                            let reason = args.first().copied().unwrap_or(Value::UNDEFINED);
-                            let cb_scope = ctx.roots.open_scope();
-                            ctx.roots.push(reason);
-                            ctx.roots.push(out_v);
-                            ctx.roots.push(cap_resolve);
-                            ctx.roots.push(cap_reject);
-                            ctx.roots.push(Value::from_object(results));
-                            let cb_res = (|| {
-                                match mode {
-                                    0 | 1 => {
-                                        if is_intrinsic && let Some(oh) = out_v.as_object() {
-                                            settle_promise_in_ctx(
-                                                ctx,
-                                                oh,
-                                                PromiseState::Rejected,
-                                                reason,
-                                                None,
-                                            )?;
-                                        } else {
-                                            let _ = crate::call_function(
-                                                ctx,
-                                                cap_reject,
-                                                Value::UNDEFINED,
-                                                &[reason],
-                                                500_000,
-                                            )?;
-                                        }
-                                    }
-                                    2 => {
-                                        let obj = ctx.heap.alloc_ordinary(
-                                            Some(ctx.intrinsics.object_proto),
-                                            &ctx_roots!(ctx),
-                                        )?;
-                                        ctx.roots.push(Value::from_object(obj));
-                                        let a_st = ctx.atoms.intern_str("status");
-                                        let a_re = ctx.atoms.intern_str("reason");
-                                        let st_s =
-                                            ctx.heap.alloc_str("rejected", &ctx_roots!(ctx))?;
-                                        ctx.roots.push(Value::from_string(st_s));
-                                        ctx.heap.set_property(
-                                            obj,
-                                            a_st,
-                                            Value::from_string(st_s),
-                                            &ctx_roots!(ctx),
-                                        )?;
-                                        ctx.heap.set_property(
-                                            obj,
-                                            a_re,
-                                            reason,
-                                            &ctx_roots!(ctx),
-                                        )?;
-                                        ctx.heap.array_set(
-                                            results,
-                                            elem_idx,
-                                            Value::from_object(obj),
-                                            &ctx_roots!(ctx),
-                                        )?;
-                                        let left = rem_err.get() - 1;
-                                        rem_err.set(left);
-                                        if left == 0 {
-                                            if is_intrinsic && let Some(oh) = out_v.as_object() {
-                                                resolve_promise_in_ctx(
-                                                    ctx,
-                                                    oh,
-                                                    Value::from_object(results),
-                                                    None,
-                                                )?;
-                                            } else {
-                                                let _ = crate::call_function(
-                                                    ctx,
-                                                    cap_resolve,
-                                                    Value::UNDEFINED,
-                                                    &[Value::from_object(results)],
-                                                    500_000,
-                                                )?;
-                                            }
-                                        }
-                                    }
-                                    _ => {
-                                        ctx.heap.array_set(
-                                            results,
-                                            elem_idx,
-                                            reason,
-                                            &ctx_roots!(ctx),
-                                        )?;
-                                        let left = rem_err.get() - 1;
-                                        rem_err.set(left);
-                                        if left == 0 {
-                                            let error = aggregate_rejection(ctx, results, None)?;
-                                            if is_intrinsic && let Some(oh) = out_v.as_object() {
-                                                settle_promise_in_ctx(
-                                                    ctx,
-                                                    oh,
-                                                    PromiseState::Rejected,
-                                                    Value::from_object(error),
-                                                    None,
-                                                )?;
-                                            } else {
-                                                let _ = crate::call_function(
-                                                    ctx,
-                                                    cap_reject,
-                                                    Value::UNDEFINED,
-                                                    &[Value::from_object(error)],
-                                                    500_000,
-                                                )?;
-                                            }
-                                        }
-                                    }
-                                }
-                                Ok(Value::UNDEFINED)
-                            })();
-                            ctx.roots.close_scope(cb_scope);
-                            cb_res
-                        }),
                     )?;
                     self.ctx.roots.push(on_rej);
                     let then_fn = self.read_prop_value(next_p, a_then, self.frames.len())?;
@@ -2453,8 +2617,16 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 idx += 1;
             }
             self.iter_stack.truncate(iter_id);
-            let left = remaining.get() - 1;
-            remaining.set(left);
+            let left = self
+                .ctx
+                .heap
+                .get_upvalue(rem_cell)?
+                .as_number()
+                .unwrap_or(1.0) as usize
+                - 1;
+            self.ctx
+                .heap
+                .set_upvalue(rem_cell, Value::from_f64(left as f64))?;
             if left == 0 {
                 if mode == 0 || mode == 2 {
                     if let Err(e) = resolve_out(self, Value::from_object(results)) {

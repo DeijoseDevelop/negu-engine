@@ -1691,11 +1691,12 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
         }
         if !NANO && id.0 >= 200 {
             if let Some(res) =
-                self.call_native_layer2(id, this_val, args, _is_construct, _stop_depth)
+                self.call_native_layer2(id, _fn_obj, this_val, args, _is_construct, _stop_depth)
             {
                 return res;
             }
-            if let Some(res) = self.call_native_async_intl(id, this_val, args, _stop_depth) {
+            if let Some(res) = self.call_native_async_intl(id, _fn_obj, this_val, args, _stop_depth)
+            {
                 return res;
             }
         }

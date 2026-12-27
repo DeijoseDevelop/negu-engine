@@ -1201,6 +1201,15 @@ impl Heap {
         core::mem::take(&mut self.pending_finalizers)
     }
 
+    pub fn restore_pending_finalizers(&mut self, mut rest: Vec<(Value, Value)>) {
+        if self.pending_finalizers.is_empty() {
+            self.pending_finalizers = rest;
+        } else {
+            rest.append(&mut self.pending_finalizers);
+            self.pending_finalizers = rest;
+        }
+    }
+
     #[inline]
     pub fn proto_epoch(&self) -> u64 {
         self.proto_epoch
