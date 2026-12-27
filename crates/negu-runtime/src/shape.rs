@@ -140,6 +140,23 @@ impl Default for ShapeTable {
 }
 
 impl ShapeTable {
+    /// Capacidad de vectores y contenido útil de mapas, sin nodos del asignador.
+    pub fn indirect_storage_bytes(&self) -> usize {
+        self.proto_roots.len() * size_of::<(Option<u32>, ShapeId)>()
+            + self
+                .shapes
+                .iter()
+                .map(|s| {
+                    s.properties.capacity() * size_of::<PropertyDescriptor>()
+                        + s.transitions.len() * size_of::<((AtomId, PropertyAttrs), ShapeId)>()
+                        + s.free_slots.capacity() * size_of::<u32>()
+                        + s.dict_index
+                            .as_ref()
+                            .map_or(0, |m| m.len() * size_of::<(AtomId, usize)>())
+                })
+                .sum::<usize>()
+    }
+
     pub fn new() -> Self {
         let mut proto_roots = BTreeMap::new();
         proto_roots.insert(None, ShapeId(0));

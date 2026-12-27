@@ -36,6 +36,7 @@ enum Binding {
 }
 
 struct Scope {
+    start_pc: u32,
     bindings: BTreeMap<String, Binding>,
     tdz: BTreeSet<String>,
     consts: BTreeSet<String>,
@@ -77,7 +78,7 @@ struct FnBuilder {
     is_arrow: bool,
     var_scope_base: usize,
     captured: BTreeSet<String>,
-    local_debug_names: Option<Vec<(String, u16)>>,
+    local_debug_names: Option<Vec<negu_bytecode::LocalVarSpan>>,
     scopes: Vec<Scope>,
     upvalues: Vec<UpvalueDesc>,
     upvalue_map: BTreeMap<String, (u16, bool)>,
@@ -116,6 +117,7 @@ impl FnBuilder {
             captured,
             local_debug_names: None,
             scopes: vec![Scope {
+                start_pc: 0,
                 bindings: BTreeMap::new(),
                 tdz: BTreeSet::new(),
                 consts: BTreeSet::new(),
@@ -166,18 +168,24 @@ impl FnBuilder {
 
     fn push_scope(&mut self) {
         self.scopes.push(Scope {
+            start_pc: self.pc(),
             bindings: BTreeMap::new(),
             tdz: BTreeSet::new(),
             consts: BTreeSet::new(),
         });
     }
 
-    fn record_names(names: &mut Vec<(String, u16)>, scope: Scope) {
+    fn record_names(names: &mut Vec<negu_bytecode::LocalVarSpan>, scope: Scope, end_pc: u32) {
         for (name, binding) in scope.bindings {
             if !name.starts_with('\0')
                 && let Binding::Local(r) | Binding::Cell(r) = binding
             {
-                names.push((name, r))
+                names.push(negu_bytecode::LocalVarSpan {
+                    name,
+                    reg: r,
+                    start_pc: scope.start_pc,
+                    end_pc,
+                })
             }
         }
     }
@@ -186,7 +194,7 @@ impl FnBuilder {
             && let Some(scope) = self.scopes.pop()
             && let Some(names) = self.local_debug_names.as_mut()
         {
-            Self::record_names(names, scope)
+            Self::record_names(names, scope, self.code.len() as u32)
         }
     }
 
@@ -606,8 +614,8 @@ pub(crate) fn compile_inner(
         if let Some(out) = locals.as_mut()
             && let Some(mut names) = fb.local_debug_names
         {
-            for scope in fb.scopes {
-                FnBuilder::record_names(&mut names, scope)
+            for scope in fb.scopes.into_iter().rev() {
+                FnBuilder::record_names(&mut names, scope, fb.code.len() as u32)
             }
             out.push(names);
         }

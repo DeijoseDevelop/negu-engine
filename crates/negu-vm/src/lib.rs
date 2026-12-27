@@ -148,11 +148,11 @@ pub fn execute_loaded(ctx: &mut VmContext, mod_id: u32, budget: usize) -> Result
     }
     run_loaded::<false>(ctx, mod_id, budget)
 }
-fn run_loaded<const NANO: bool>(
+fn entry_runner<const NANO: bool>(
     ctx: &mut VmContext,
     mod_id: u32,
     budget: usize,
-) -> Result<Value, VmError> {
+) -> Result<Runner<'_, NANO>, VmError> {
     let effective_budget = ctx.active_budget.map_or(budget, |b| b.min(budget));
     let entry_fn = ctx
         .modules
@@ -163,7 +163,7 @@ fn run_loaded<const NANO: bool>(
     let frame_size =
         ctx.modules[mod_id as usize].module.functions()[entry_fn as usize].frame_size as usize;
     let this_val = Value::from_object(ctx.intrinsics.global_obj);
-    let mut runner = Runner::<NANO> {
+    Ok(Runner::<NANO> {
         ctx,
         budget: effective_budget,
         regs: {
@@ -194,7 +194,14 @@ fn run_loaded<const NANO: bool>(
         last_thrown: None,
         skip_root_handlers: false,
         active_joins: Vec::new(),
-    };
+    })
+}
+fn run_loaded<const NANO: bool>(
+    ctx: &mut VmContext,
+    mod_id: u32,
+    budget: usize,
+) -> Result<Value, VmError> {
+    let mut runner = entry_runner::<NANO>(ctx, mod_id, budget)?;
     let result = runner.run_until_depth(0);
     let remaining = runner.budget;
     if runner.ctx.active_budget.is_some() {
@@ -340,6 +347,8 @@ macro_rules! vm_roots {
     };
 }
 
+#[cfg(feature = "debug")]
+pub mod deopt;
 mod sequence;
 fn map_builtin_err(err: BuiltinError) -> VmError {
     match err {
@@ -2987,6 +2996,14 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
     }
     #[inline(never)]
     fn run_until_depth(&mut self, stop_depth: usize) -> Result<Value, VmError> {
+        self.dispatch_until(stop_depth, |_, _, _| false)
+    }
+
+    fn dispatch_until(
+        &mut self,
+        stop_depth: usize,
+        mut pause: impl FnMut(u32, u32, usize) -> bool,
+    ) -> Result<Value, VmError> {
         let mut top = self.frames.len() - 1;
         let (mut mod_id, mut fn_idx, mut reg_base, mut pc) = {
             let f = &self.frames[top];
@@ -3020,6 +3037,10 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             if self.budget == 0 {
                 self.frames[top].pc = pc;
                 return Err(VmError::BudgetExceeded);
+            }
+            if pause(mod_id, fn_idx, pc) {
+                self.frames[top].pc = pc;
+                return Ok(self.acc);
             }
             #[cfg(feature = "debug")]
             if let Some(hook) = self.ctx.debug_hook.as_mut() {

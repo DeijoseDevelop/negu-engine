@@ -64,8 +64,9 @@ el acumulador. Al retornar `Continue` se ejecuta la instrucción. `Break` termin
 la ejecución con `Interrupted` y no deja una continuación reanudable. Las
 posiciones proceden de DEBUG y son opcionales. Con `eval_in_with_debug(&mut ctx, source, Some(SourceMap::parse(json)?))`
 se pueden consultar `original_location()`, `locals()` y `local_by_name("x")`.
-Las líneas y columnas empiezan en uno. Los nombres pertenecen a la función,
-sin información de vigencia por bloque. Para imágenes externas, adjuntar
+Las líneas y columnas empiezan en uno. Cada `LocalVarSpan` indica registro e intervalo
+`[start_pc, end_pc)` del ámbito. En caso de sombreado se muestra solo el
+nombre más interno, incluso antes de inicializarse. Para imágenes externas, adjuntar
 el mapa y `DebugLocalInfo` al cargar con `load_module_with_debug`.
 `clear_debug_hook` retira el callback. `intl` y `aot-hooks` son independientes.
 
@@ -86,23 +87,28 @@ salida para todas las cargas con y sin DEBUG. Los datos quedan en
 `benchmarks/results/`. El ejemplo Nano y el CLI tienen responsabilidades
 diferentes. Sus tamaños no miden el coste marginal de la biblioteca.
 
-## Condiciones pendientes para la Fase 7
+## Puertas para la Fase 7
 
-1. Completar la medición por perfil, plataforma y feature. Añadir Boa y XS con
-   referencias fijadas y cargas equivalentes. Medir memoria por instancia y GC.
-2. Medir y reducir las estructuras compartidas que aún retiene Nano. Validar
-   un heap preasignado y contabilizar reservas auxiliares antes de prometer
-   memoria fija. Comprobar ABI y paquetes independientes.
-3. Perfilar llamadas, registros e IC. Aceptar cambios sólo con paridad T0,
-   límites exactos y resultados repetibles. Clasificar Test262 por causa y
-   característica. Validar ámbitos léxicos por PC.
-4. Medir el runtime AOT reducido y alternativas de compactación preservando
-   fallback, trazado de raíces y carga zero-copy. Registrar también descartes.
-5. Para Performance, fijar el contrato de transición con módulo, función,
-   PC, registros, acumulador, cierres, excepciones y presupuesto. Probar
-   reconstrucción frente a T0 y raíces precisas en cada safepoint. Exigir
-   W^X y compatibilidad de plataforma. Auditar las puertas anteriores antes de T2.
-   T3 requiere estabilidad T0/T1 y evidencia de necesidad.
+[ADR-0059](laboratorio-0059.md) mide los perfiles, Boa, XS, el resto de
+referencias y AOT en Linux. Quedan la réplica en plataformas P0 y el
+aislamiento de las regresiones de rendimiento observadas.
+
+[ADR-0060](adr/0060-contrato-desoptimizacion-safepoints-y-puerta-fase-7.md)
+define con `debug` el contrato de captura sobre un contexto T0 exclusivo.
+`StackMap::build` describe todas las fronteras del módulo verificado.
+`capture_deopt_at` ejecuta hasta la primera visita al punto solicitado.
+El estado admite `collect()` y se consume una vez con `execute_from_deopt`.
+La ejecución previa puede producir efectos aun si no se alcanza el punto.
+El contrato W^X exige retirar ejecutores para escribir y sincronizar cachés
+antes de publicar. Quedan la implementación nativa, la auditoría de las
+plataformas y el análisis de necesidad de T2. T3 requiere estabilidad T0/T1
+y evidencia de necesidad.
+
+Con `fixed-handles`, `Nano::memory_breakdown()` devuelve los bytes de
+tablas y marcado y los de almacenamiento indirecto registrado. El segundo
+contador incluye capacidades de buffers y carga útil de mapas. Excluye
+nodos de mapas, metadatos del asignador, átomos y reservas del host.
+El heap sigue necesitando asignación dinámica.
 
 ## Dimensionar las tablas de Nano
 

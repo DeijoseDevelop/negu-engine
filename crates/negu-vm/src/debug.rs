@@ -1,9 +1,10 @@
 //! Inspección síncrona controlada por el host. Los préstamos caducan al volver a la VM.
 pub use crate::source_map::{OriginalLocation, SourceMap};
-use alloc::{string::String, vec::Vec};
+use alloc::vec::Vec;
+pub use negu_bytecode::LocalVarSpan;
 #[derive(Clone, Debug, Default)]
 pub struct DebugLocalInfo {
-    pub fn_locals: Vec<Vec<(String, u16)>>,
+    pub fn_locals: Vec<Vec<LocalVarSpan>>,
 }
 use core::ops::ControlFlow;
 use negu_bytecode::VerifiedModule;
@@ -13,7 +14,7 @@ use negu_runtime::Value;
 pub struct DebugFrame<'a> {
     pub(crate) heap: &'a negu_gc::Heap,
     pub(crate) source_map: Option<&'a SourceMap>,
-    pub(crate) locals_info: Option<&'a [(String, u16)]>,
+    pub(crate) locals_info: Option<&'a [LocalVarSpan]>,
     pub module_id: u32,
     pub function: u32,
     pub pc: usize,
@@ -38,15 +39,23 @@ impl<'a> DebugFrame<'a> {
         )
     }
     pub fn local_by_name(&self, name: &str) -> Option<Value> {
-        let (_, r) = self.locals_info?.iter().find(|(n, _)| n == name)?;
-        self.local(*r)
+        let span = self.visible().find(|s| s.name == name)?;
+        self.local(span.reg)
     }
     pub fn locals(&self) -> Vec<(&'a str, Value)> {
+        let mut seen = alloc::collections::BTreeSet::new();
+        self.visible()
+            .filter(|s| seen.insert(s.name.as_str()))
+            .filter_map(|s| Some((s.name.as_str(), self.local(s.reg)?)))
+            .collect()
+    }
+    fn visible(&self) -> impl Iterator<Item = &'a LocalVarSpan> {
+        // El emisor cierra primero el ámbito más interno.
+        let pc = self.pc;
         self.locals_info
             .unwrap_or_default()
             .iter()
-            .filter_map(|(n, r)| Some((n.as_str(), self.local(*r)?)))
-            .collect()
+            .filter(move |s| (s.start_pc as usize..s.end_pc as usize).contains(&pc))
     }
 
     /// Línea y columna de la sentencia, si el productor conservó la sección DEBUG.

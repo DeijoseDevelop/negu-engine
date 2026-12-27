@@ -174,3 +174,4 @@ ADRs existentes:
 - [ADR-0057](adr/0057-blindaje-raices-gc-y-auditoria-gc-zeal.md) — blindaje integral de raíces GC (`CombinedRoots`, `AllocRoots`, `ContextRoots`/`VmRoots` completos) y auditoría determinista `gc_zeal` con cuarentena anti-ABA.
 - [ADR-0058](adr/0058-conformidad-fase5-objetos-destructuring-promise-regexp-set.md) — métodos de objeto, patrones, Promise, RegExp, Set y cobertura por perfil.
 - [ADR-0059](adr/0059-superinstrucciones-t1-y-laboratorio-completo-s21.md) — inmediatos, saltos fusionados y [laboratorio](laboratorio-0059.md).
+- [ADR-0060](adr/0060-contrato-desoptimizacion-safepoints-y-puerta-fase-7.md) — ámbitos por PC, memoria indirecta y reanudación T0 con GC.

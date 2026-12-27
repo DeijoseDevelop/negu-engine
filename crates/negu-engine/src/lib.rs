@@ -18,7 +18,9 @@ pub use negu_bytecode::{
 pub use negu_gc::{GcCycleStats, HeapConfig, HeapDiagnostics, HeapStats};
 pub use negu_runtime::Value;
 #[cfg(feature = "debug")]
-pub use negu_vm::debug::{DebugFrame, DebugLocalInfo, OriginalLocation, SourceMap};
+pub use negu_vm::debug::{DebugFrame, DebugLocalInfo, LocalVarSpan, OriginalLocation, SourceMap};
+#[cfg(feature = "debug")]
+pub use negu_vm::deopt;
 pub use negu_vm::{
     DEFAULT_IC_BUDGET_BYTES, ExecutionTier, HostCallback, InterruptHandle, Job, Observer,
     VmContext, VmError,
@@ -570,6 +572,13 @@ impl Nano {
             ctx: VmContext::nano_with_heap(heap)?,
             budget,
         })
+    }
+    #[cfg(feature = "fixed-handles")]
+    pub fn memory_breakdown(&self) -> (usize, usize) {
+        (
+            self.fixed_storage_bytes(),
+            self.ctx.heap.indirect_storage_bytes(),
+        )
     }
     #[cfg(feature = "fixed-handles")]
     pub fn fixed_storage_bytes(&self) -> usize {

@@ -14,6 +14,15 @@ pub mod verify;
 use alloc::boxed::Box;
 
 pub use disasm::disassemble;
+
+/// Intervalo léxico externo al formato NBC, con extremo final exclusivo.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalVarSpan {
+    pub name: alloc::string::String,
+    pub reg: u16,
+    pub start_pc: u32,
+    pub end_pc: u32,
+}
 pub use format::{
     AtomEntry, CHECKSUM_END, CHECKSUM_OFFSET, Constant, DebugEntry, EncodeError, ExceptionHandler,
     FunctionDesc, HEADER_SIZE, HandlerKind, MAX_NBC_BYTES, MAX_SECTION_COUNT, Module, ModuleExport,

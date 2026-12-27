@@ -89,3 +89,31 @@ fn mapped_locals() {
     e.eval_in_with_debug(&mut ctx, src, Some(map)).unwrap();
     assert!(seen.get());
 }
+
+#[test]
+fn shadowing_ends_with_the_block() {
+    let e = Engine::new(10000);
+    let mut ctx = e.create_context().unwrap();
+    let values = Rc::new(RefCell::new(Vec::new()));
+    let seen = values.clone();
+    ctx.set_debug_hook(move |f| {
+        let names = f.locals();
+        assert!(names.iter().filter(|(n, _)| *n == "x").count() <= 1);
+        if let Some(x) = f.local_by_name("x").and_then(|v| v.as_int32()) {
+            assert_eq!(
+                names.iter().find(|(n, _)| *n == "x").unwrap().1.as_int32(),
+                Some(x)
+            );
+            seen.borrow_mut().push(x);
+        }
+        ControlFlow::Continue(())
+    });
+    e.eval_in_with_debug(
+        &mut ctx,
+        "function f(){let x=1;let y=x; {let x=2;y+=x;}return x+y;}f();",
+        None,
+    )
+    .unwrap();
+    values.borrow_mut().dedup();
+    assert_eq!(&*values.borrow(), &[1, 2, 1]);
+}

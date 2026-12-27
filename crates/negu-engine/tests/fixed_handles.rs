@@ -61,3 +61,20 @@ fn fixed_tables() {
     nano.collect_garbage();
     assert_eq!(nano.fixed_storage_bytes(), bytes);
 }
+
+#[cfg(feature = "compiler")]
+#[test]
+fn indirect_storage_grows_independently_of_fixed_tables() {
+    let e = negu_engine::Engine::new(10000);
+    let bytes = e
+        .compile_to_nbc_compact("var a=[1,2,3,4]; var o={a:1,b:2,c:3,d:4,e:5,f:6};")
+        .unwrap();
+    let mut n = Nano::with_fixed_budget(10000, Default::default(), 512, 512, 1024).unwrap();
+    let before = n.memory_breakdown();
+    n.run(bytes.into()).unwrap();
+    let (fixed, indirect) = n.memory_breakdown();
+    eprintln!("Tablas {fixed} B, indirecta {} -> {indirect} B", before.1);
+    assert_eq!(fixed, before.0);
+    assert!(indirect > before.1);
+    assert_eq!(indirect, n.heap_diagnostics().indirect_storage_bytes);
+}

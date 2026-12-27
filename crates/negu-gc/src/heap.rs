@@ -157,6 +157,7 @@ pub struct GcCycleStats {
 /// Instantánea estructurada de diagnóstico del heap (`ADR-0030`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HeapDiagnostics {
+    pub indirect_storage_bytes: usize,
     pub last_cycle: Option<GcCycleStats>,
     pub total_collections: u64,
     pub total_reclaimed_bytes: u64,
@@ -1086,6 +1087,42 @@ impl Heap {
         self.gc_hook = hook.map(GcHook);
     }
 
+    /// Subconjunto auditable de reservas indirectas de Nano.
+    pub fn indirect_storage_bytes(&self) -> usize {
+        let strings = self
+            .strings
+            .iter()
+            .map(|s| match s {
+                HandleSlot::Occupied(StringEntry::Flat(JsString::Latin1(v))) => v.capacity(),
+                HandleSlot::Occupied(StringEntry::Flat(JsString::Utf16(v))) => {
+                    v.capacity() * size_of::<u16>()
+                }
+                _ => 0,
+            })
+            .sum::<usize>();
+        let objects = self
+            .objects
+            .iter()
+            .map(|s| {
+                let HandleSlot::Occupied(o) = s else { return 0 };
+                let overflow = o.overflow.as_deref().map_or(0, core::mem::size_of_val);
+                let ObjectKind::Array(a) = &o.kind else {
+                    return overflow;
+                };
+                overflow
+                    + size_of::<ArrayStorage>()
+                    + match &**a {
+                        ArrayStorage::UnboxedI32(v) => v.capacity() * size_of::<i32>(),
+                        ArrayStorage::Compact64(v) => v.capacity() * size_of::<Value>(),
+                        ArrayStorage::Sparse { entries, .. } => {
+                            entries.len() * size_of::<(u32, Value)>()
+                        }
+                    }
+            })
+            .sum::<usize>();
+        strings + objects + self.shapes.indirect_storage_bytes()
+    }
+
     pub fn diagnostics(&self) -> HeapDiagnostics {
         let free_handles = self
             .objects
@@ -1093,6 +1130,7 @@ impl Heap {
             .filter(|s| matches!(s, HandleSlot::Free(_)))
             .count();
         HeapDiagnostics {
+            indirect_storage_bytes: self.indirect_storage_bytes(),
             last_cycle: self.last_cycle,
             total_collections: self.collections,
             total_reclaimed_bytes: self.bytes_reclaimed,

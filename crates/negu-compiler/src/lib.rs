@@ -22,7 +22,7 @@ pub fn compile_to_nbc(source: &str, opts: CompileOptions) -> Result<Vec<u8>, Com
     codegen::compile_script_to_nbc(source, &script, analysis, opts)
 }
 
-pub type LocalNames = Vec<Vec<(String, u16)>>;
+pub type LocalNames = Vec<Vec<negu_bytecode::LocalVarSpan>>;
 pub fn compile_to_nbc_with_locals(
     source: &str,
     opts: CompileOptions,
