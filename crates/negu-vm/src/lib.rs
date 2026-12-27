@@ -1678,11 +1678,18 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             .alloc_array(Some(self.ctx.intrinsics.array_proto), &vm_roots!(self))?;
         self.ctx.roots.push(Value::from_object(out));
         if let Some(sh) = src.as_string() {
-            let text = self.ctx.heap.flatten_string(sh)?.to_utf8_lossy();
-            for ch in text.chars() {
-                let v =
-                    Value::from_string(self.ctx.heap.alloc_str(&ch.to_string(), &vm_roots!(self))?);
+            let units = self.ctx.heap.flatten_string(sh)?.to_utf16_vec();
+            let mut pos = 0usize;
+            while let Some((chunk, next_pos)) =
+                negu_builtins::string::next_utf16_codepoint(&units, pos)
+            {
+                let v = Value::from_string(
+                    self.ctx
+                        .heap
+                        .alloc_string(JsString::from_utf16(chunk), &vm_roots!(self))?,
+                );
                 self.ctx.heap.array_push(out, v, &vm_roots!(self))?;
+                pos = next_pos;
             }
         } else {
             self.spread_iterable_into(out, src, depth)?
@@ -1705,6 +1712,8 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     | native::STRING_SEARCH
                     | native::STRING_LOCALE_COMPARE
                     | native::STRING_MATCH_ALL
+                    | native::STRING_SUBSTR
+                    | native::STRING_NORMALIZE
             )
         {
             if this_val.is_null() || this_val.is_undefined() {
@@ -2156,16 +2165,37 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             native::STRING_REPEAT => {
                 self.check_interrupt()?;
                 let sh = this_val.as_string().ok_or(VmError::TypeError)?;
-                let count = ops::to_number(&self.ctx.heap, arg0) as usize;
+                let n = ops::to_number(&self.ctx.heap, arg0);
+                let count = if n.is_nan() || n == 0.0 {
+                    0usize
+                } else {
+                    let t = negu_builtins::math::trunc(n);
+                    if n.is_infinite() || t < 0.0 {
+                        self.throw_new_error(
+                            JsErrorKind::RangeError,
+                            "Invalid count value",
+                            _stop_depth,
+                        )?;
+                        return Ok(Value::UNDEFINED);
+                    }
+                    t as usize
+                };
                 let mut budget = self.budget;
-                let res = negu_builtins::string::repeat(
+                let res = match negu_builtins::string::repeat(
                     &mut self.ctx.heap,
                     sh,
                     count,
                     &mut budget,
                     &vm_roots!(self),
-                )
-                .map_err(map_builtin_err)?;
+                ) {
+                    Ok(r) => r,
+                    Err(BuiltinError::Throw(kind, msg)) => {
+                        self.budget = budget;
+                        self.throw_new_error(kind, msg, _stop_depth)?;
+                        return Ok(Value::UNDEFINED);
+                    }
+                    Err(e) => return Err(map_builtin_err(e)),
+                };
                 self.budget = budget;
                 self.check_interrupt()?;
                 Ok(Value::from_string(res))
@@ -2329,17 +2359,28 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             }
             native::JSON_PARSE => {
                 self.check_interrupt()?;
-                let text = ops::to_string_lossy(&self.ctx.heap, arg0);
+                let saved = (self.frames.len(), self.frames.last().map(|f| f.pc));
+                let text = self.string_argument(arg0, _stop_depth)?;
+                if (self.frames.len(), self.frames.last().map(|f| f.pc)) != saved {
+                    return Ok(Value::UNDEFINED);
+                }
                 let mut budget = self.budget;
-                let res = negu_builtins::json::parse(
+                let res = match negu_builtins::json::parse(
                     &mut self.ctx.heap,
                     &mut self.ctx.atoms,
                     &self.ctx.intrinsics,
                     &text,
                     &mut budget,
                     &vm_roots!(self),
-                )
-                .map_err(map_builtin_err)?;
+                ) {
+                    Ok(v) => v,
+                    Err(BuiltinError::Throw(kind, msg)) => {
+                        self.budget = budget;
+                        self.throw_new_error(kind, msg, _stop_depth)?;
+                        return Ok(Value::UNDEFINED);
+                    }
+                    Err(e) => return Err(map_builtin_err(e)),
+                };
                 self.budget = budget;
                 self.check_interrupt()?;
                 if !NANO && let Some(roh) = arg1.as_object() {
@@ -2358,13 +2399,20 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 self.check_interrupt()?;
                 if NANO {
                     let mut budget = self.budget;
-                    let res = negu_builtins::json::stringify(
+                    let res = match negu_builtins::json::stringify(
                         &self.ctx.heap,
                         &self.ctx.atoms,
                         arg0,
                         &mut budget,
-                    )
-                    .map_err(map_builtin_err)?;
+                    ) {
+                        Ok(s) => s,
+                        Err(BuiltinError::Throw(kind, msg)) => {
+                            self.budget = budget;
+                            self.throw_new_error(kind, msg, _stop_depth)?;
+                            return Ok(Value::UNDEFINED);
+                        }
+                        Err(e) => return Err(map_builtin_err(e)),
+                    };
                     self.budget = budget;
                     self.check_interrupt()?;
                     Ok(Value::from_string(
@@ -4900,19 +4948,19 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                         self.ctx.heap.array_push(dst, v, &vm_roots!(self))?;
                     }
                 } else if let Some(sh) = self.acc.as_string() {
-                    let units_len = self.ctx.heap.flatten_string(sh)?.len();
-                    for i in 0..units_len {
-                        if let Some(u) = self.ctx.heap.get_string(sh)?.char_code_at(i) {
-                            let cs = self
-                                .ctx
-                                .heap
-                                .alloc_string(JsString::from_utf16(&[u]), &vm_roots!(self))?;
-                            self.ctx.heap.array_push(
-                                dst,
-                                Value::from_string(cs),
-                                &vm_roots!(self),
-                            )?;
-                        }
+                    let units = self.ctx.heap.flatten_string(sh)?.to_utf16_vec();
+                    let mut pos = 0usize;
+                    while let Some((chunk, next_pos)) =
+                        negu_builtins::string::next_utf16_codepoint(&units, pos)
+                    {
+                        let cs = self
+                            .ctx
+                            .heap
+                            .alloc_string(JsString::from_utf16(chunk), &vm_roots!(self))?;
+                        self.ctx
+                            .heap
+                            .array_push(dst, Value::from_string(cs), &vm_roots!(self))?;
+                        pos = next_pos;
                     }
                 } else if !NANO {
                     self.frames[s.top].pc = *pc;
@@ -5156,24 +5204,19 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             }
             op::FOR_IN_INIT => {
                 let r_iter = read_reg(self.ctx, pc)?;
-                let mut keys = Vec::new();
-                if let Some(oh) = self.acc.as_object() {
-                    for atom in self.ctx.heap.own_enumerable_keys(oh, &self.ctx.atoms)? {
-                        if self.ctx.atoms.is_symbol_atom(atom)
-                            || self.ctx.atoms.is_private_atom(atom)
-                        {
-                            continue;
+                self.frames[s.top].pc = *pc;
+                let keys = match self.collect_for_in_keys(self.acc, s.stop_depth) {
+                    Ok(k) => {
+                        if self.did_unwind(s.top, *pc) {
+                            return Ok(ColdOutcome::Reload);
                         }
-                        let st = self
-                            .ctx
-                            .atoms
-                            .get(atom)
-                            .cloned()
-                            .unwrap_or_else(|| JsString::from_utf8(""));
-                        let h = self.ctx.heap.alloc_string(st, &vm_roots!(self))?;
-                        keys.push(Value::from_string(h));
+                        k
                     }
-                }
+                    Err(e) => {
+                        let _ = self.handle_callback_err(Err(e), s.stop_depth)?;
+                        return Ok(ColdOutcome::Reload);
+                    }
+                };
                 let id = self.iter_stack.len();
                 self.iter_stack.push(IterState::Keys { keys, idx: 0 });
                 self.regs[r_iter] = Value::from_int32(id as i32);
@@ -5286,17 +5329,19 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                         }
                     }
                     Some(IterState::String { str_h, idx }) => {
-                        let ch = self.ctx.heap.flatten_string(str_h)?.char_code_at(idx);
-                        if let Some(u) = ch {
+                        let units = self.ctx.heap.flatten_string(str_h)?.to_utf16_vec();
+                        if let Some((chunk, next_idx)) =
+                            negu_builtins::string::next_utf16_codepoint(&units, idx)
+                        {
                             if let Some(IterState::String { idx: i, .. }) =
                                 self.iter_stack.get_mut(id)
                             {
-                                *i += 1;
+                                *i = next_idx;
                             }
                             let st = self
                                 .ctx
                                 .heap
-                                .alloc_string(JsString::from_utf16(&[u]), &vm_roots!(self))?;
+                                .alloc_string(JsString::from_utf16(chunk), &vm_roots!(self))?;
                             Some(Value::from_string(st))
                         } else {
                             None
@@ -5708,6 +5753,173 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             )?;
             Ok(false)
         }
+    }
+
+    #[inline(never)]
+    fn collect_for_in_keys(
+        &mut self,
+        val: Value,
+        stop_depth: usize,
+    ) -> Result<Vec<Value>, VmError> {
+        let mut keys = Vec::new();
+        if val.is_null() || val.is_undefined() {
+            return Ok(keys);
+        }
+        let scope = self.ctx.roots.open_scope();
+        self.ctx.roots.push(val);
+        let saved = (self.frames.len(), self.frames.last().map(|f| f.pc));
+        let res = (|| -> Result<Vec<Value>, VmError> {
+            let mut seen = alloc::collections::BTreeSet::new();
+            let mut cur = if let Some(sh) = val.as_string() {
+                let len = self.ctx.heap.flatten_string(sh)?.len();
+                for i in 0..len {
+                    let s = i.to_string();
+                    let atom = self.ctx.atoms.intern_str(&s);
+                    if seen.insert(atom) {
+                        let h = self.ctx.heap.alloc_str(&s, &vm_roots!(self))?;
+                        let v = Value::from_string(h);
+                        self.ctx.roots.push(v);
+                        keys.push(v);
+                    }
+                }
+                Some(self.ctx.intrinsics.string_proto)
+            } else if val.is_number() {
+                Some(self.ctx.intrinsics.number_proto)
+            } else if val.is_bool() {
+                Some(self.ctx.intrinsics.boolean_proto)
+            } else {
+                val.as_object()
+            };
+            let a_gopd = self.ctx.atoms.intern_str("getOwnPropertyDescriptor");
+            let a_enum = self.ctx.atoms.intern_str("enumerable");
+            let mut hops = 0usize;
+            while let Some(oh) = cur {
+                if hops >= 256 {
+                    break;
+                }
+                hops += 1;
+                self.ctx.roots.push(Value::from_object(oh));
+                if !NANO && self.is_proxy(oh) {
+                    let owned = self.proxy_own_keys(oh, stop_depth)?;
+                    if (self.frames.len(), self.frames.last().map(|f| f.pc)) != saved {
+                        return Ok(Vec::new());
+                    }
+                    self.ctx.roots.push(owned);
+                    let len_v = self.read_prop_value(owned, well_known::LENGTH, stop_depth)?;
+                    if (self.frames.len(), self.frames.last().map(|f| f.pc)) != saved {
+                        return Ok(Vec::new());
+                    }
+                    let len_n = ops::to_number(&self.ctx.heap, len_v);
+                    let len = if len_n.is_nan() || len_n <= 0.0 {
+                        0
+                    } else {
+                        (len_n as usize).min(1_000_000)
+                    };
+                    let Some((target, handler)) = self.proxy_parts(oh, stop_depth)? else {
+                        return Ok(Vec::new());
+                    };
+                    let trap = self.ctx.heap.get_property(handler, a_gopd)?;
+                    self.ctx.roots.push(trap);
+                    let has_trap = !trap.is_undefined() && !trap.is_null();
+                    let target_enum = if !has_trap {
+                        Some(
+                            self.object_keys_sorted(target, true)?
+                                .into_iter()
+                                .collect::<alloc::collections::BTreeSet<_>>(),
+                        )
+                    } else {
+                        None
+                    };
+                    for i in 0..len {
+                        let ia = self.ctx.atoms.intern_str(&i.to_string());
+                        let kv = self.read_prop_value(owned, ia, stop_depth)?;
+                        if (self.frames.len(), self.frames.last().map(|f| f.pc)) != saved {
+                            return Ok(Vec::new());
+                        }
+                        if kv.is_symbol() {
+                            continue;
+                        }
+                        self.ctx.roots.push(kv);
+                        let ks = self.string_argument(kv, stop_depth)?;
+                        if (self.frames.len(), self.frames.last().map(|f| f.pc)) != saved {
+                            return Ok(Vec::new());
+                        }
+                        let atom = self.ctx.atoms.intern_str(&ks);
+                        if self.ctx.atoms.is_symbol_atom(atom)
+                            || self.ctx.atoms.is_private_atom(atom)
+                        {
+                            continue;
+                        }
+                        let (exists, is_enum) = if has_trap {
+                            let kv_str =
+                                Value::from_string(self.ctx.heap.alloc_str(&ks, &vm_roots!(self))?);
+                            self.ctx.roots.push(kv_str);
+                            let desc = self.invoke_callback(
+                                trap,
+                                Value::from_object(handler),
+                                &[Value::from_object(target), kv_str],
+                            )?;
+                            if (self.frames.len(), self.frames.last().map(|f| f.pc)) != saved {
+                                return Ok(Vec::new());
+                            }
+                            if desc.is_undefined() || desc.is_null() {
+                                (false, false)
+                            } else {
+                                self.ctx.roots.push(desc);
+                                let ev = self.read_prop_value(desc, a_enum, stop_depth)?;
+                                if (self.frames.len(), self.frames.last().map(|f| f.pc)) != saved {
+                                    return Ok(Vec::new());
+                                }
+                                (true, ops::to_boolean(&self.ctx.heap, ev))
+                            }
+                        } else {
+                            let ex = self.ctx.heap.has_own_property(target, atom)?
+                                || target_enum.as_ref().is_some_and(|s| s.contains(&atom));
+                            let en = target_enum.as_ref().is_some_and(|s| s.contains(&atom));
+                            (ex, en)
+                        };
+                        if exists && seen.insert(atom) && is_enum {
+                            let h = self.ctx.heap.alloc_str(&ks, &vm_roots!(self))?;
+                            let v = Value::from_string(h);
+                            self.ctx.roots.push(v);
+                            keys.push(v);
+                        }
+                    }
+                    let next_proto = self.proxy_get_proto(oh, stop_depth)?;
+                    if (self.frames.len(), self.frames.last().map(|f| f.pc)) != saved {
+                        return Ok(Vec::new());
+                    }
+                    cur = next_proto.as_object();
+                } else {
+                    let all_keys = self.object_keys_sorted(oh, false)?;
+                    let enum_set: alloc::collections::BTreeSet<AtomId> =
+                        self.object_keys_sorted(oh, true)?.into_iter().collect();
+                    for atom in all_keys {
+                        if self.ctx.atoms.is_symbol_atom(atom)
+                            || self.ctx.atoms.is_private_atom(atom)
+                        {
+                            continue;
+                        }
+                        if seen.insert(atom) && enum_set.contains(&atom) {
+                            let st = self
+                                .ctx
+                                .atoms
+                                .get(atom)
+                                .cloned()
+                                .unwrap_or_else(|| JsString::from_utf8(""));
+                            let h = self.ctx.heap.alloc_string(st, &vm_roots!(self))?;
+                            let v = Value::from_string(h);
+                            self.ctx.roots.push(v);
+                            keys.push(v);
+                        }
+                    }
+                    cur = self.ctx.heap.get_prototype(oh)?;
+                }
+            }
+            Ok(keys)
+        })();
+        self.ctx.roots.close_scope(scope);
+        res
     }
 
     #[inline(never)]

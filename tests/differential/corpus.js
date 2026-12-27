@@ -633,3 +633,47 @@ emit("au3b_core", [
     au3bMs instanceof Au3bSet,
     au3bMs.size,
 ].join("|"));
+
+// 31. AU3-C: Math.random, substr, normalize, for..in, JSON.parse y Unicode
+var au3cRand = Math.random();
+var au3cProto = { p1: 1, shadowed: 2, p2: 3 };
+var au3cObj = { 2: "b", 0: "a", own: 4 };
+Object.setPrototypeOf(au3cObj, au3cProto);
+Object.defineProperty(au3cObj, "shadowed", { value: 99, enumerable: false });
+Object.defineProperty(au3cObj, "hidden", { value: 100, enumerable: false });
+var au3cKeys = [];
+for (var au3cK in au3cObj) au3cKeys.push(au3cK);
+var au3cSKeys = [];
+for (var au3cSK in "hi") au3cSKeys.push(au3cSK);
+var au3cPx = new Proxy({ a: 1, b: 2 }, {
+    ownKeys: function() { return ["b", "a"]; },
+    getOwnPropertyDescriptor: function(t, k) {
+        return { value: t[k], enumerable: k === "b", configurable: true };
+    }
+});
+var au3cPKeys = [];
+for (var au3cPK in au3cPx) au3cPKeys.push(au3cPK);
+var au3cJsonErr = "";
+try { JSON.parse("{bad"); } catch (e) { au3cJsonErr = e.name; }
+var au3cEmoji = "A😀B";
+var au3cFo = [];
+for (var au3cCh of au3cEmoji) au3cFo.push(au3cCh.codePointAt(0));
+var au3cLone = "X\ud800Y";
+emit("au3c_compat", [
+    typeof au3cRand === "number" && au3cRand >= 0 && au3cRand < 1,
+    "abcdef".substr(1, 2),
+    "abcdef".substr(-3, 2),
+    "abcdef".substr(2, 0),
+    "e\u0301".normalize() === "\u00e9",
+    "\ufb01".normalize("NFKC") === "fi",
+    "\u0385".normalize("NFKD") === " \u0308\u0301",
+    au3cKeys.join(","),
+    au3cSKeys.join(","),
+    au3cPKeys.join(","),
+    au3cJsonErr,
+    au3cEmoji.length,
+    au3cFo.join(","),
+    [...au3cEmoji].length,
+    Array.from(au3cEmoji).length,
+    [...au3cLone].map(function(c) { return c.charCodeAt(0); }).join(","),
+].join("|"));

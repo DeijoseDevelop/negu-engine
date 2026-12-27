@@ -205,6 +205,7 @@ pub struct VmContext {
     pub observer: Option<Rc<RefCell<Box<dyn Observer>>>>,
     pub sample_interval: u64,
     pub(crate) clock: Option<Rc<dyn Fn() -> f64>>,
+    pub(crate) rng: Option<Rc<dyn Fn() -> f64>>,
     #[cfg(feature = "debug")]
     pub(crate) debug_hook: Option<Box<crate::debug::DebugHook>>,
     #[cfg(feature = "aot-hooks")]
@@ -315,6 +316,7 @@ impl VmContext {
             observer: None,
             sample_interval: 0,
             clock: None,
+            rng: None,
             #[cfg(feature = "debug")]
             debug_hook: None,
             #[cfg(feature = "debug")]
@@ -361,6 +363,16 @@ impl VmContext {
 
     pub fn now_ms(&self) -> f64 {
         self.clock.as_ref().map_or(0.0, |c| c())
+    }
+
+    pub fn set_random(&mut self, rng: Rc<dyn Fn() -> f64>) {
+        self.rng = Some(rng);
+    }
+
+    pub fn next_random(&self) -> Option<f64> {
+        self.rng
+            .as_ref()
+            .map(|r| negu_builtins::math::normalize_random(r()))
     }
 
     pub fn heap_diagnostics(&self) -> HeapDiagnostics {

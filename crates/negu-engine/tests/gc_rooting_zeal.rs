@@ -3,6 +3,7 @@ use negu_engine::Engine;
 fn eval_with_zeal(src: &str, zeal: u32) -> (String, u64) {
     let engine = Engine::new(50_000_000);
     let mut ctx = engine.create_context().expect("context");
+    ctx.set_random(alloc::rc::Rc::new(|| 0.5));
     let mut printed = String::new();
     let buf = alloc::rc::Rc::new(core::cell::RefCell::new(Vec::<String>::new()));
     let buf_cb = alloc::rc::Rc::clone(&buf);
@@ -233,6 +234,7 @@ impl negu_engine::ModuleLoader for MemoryLoader {
 fn module_exports_survive_explicit_gc() {
     let engine = Engine::new(50_000_000);
     let mut ctx = engine.create_context().expect("context");
+    ctx.set_random(alloc::rc::Rc::new(|| 0.5));
     let mut loader = MemoryLoader {
         modules: std::collections::BTreeMap::new(),
     };

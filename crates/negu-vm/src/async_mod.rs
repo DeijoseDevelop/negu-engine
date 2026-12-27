@@ -2514,23 +2514,28 @@ impl<const NANO: bool> Runner<'_, NANO> {
                             .ctx
                             .heap
                             .flatten_string(str_h)
-                            .map(|s| s.char_code_at(i))
+                            .map(|s| s.to_utf16_vec())
                         {
-                            Ok(Some(u)) => {
-                                if let Some(IterState::String { idx: p, .. }) =
-                                    self.iter_stack.get_mut(iter_id)
+                            Ok(units) => {
+                                if let Some((chunk, next_idx)) =
+                                    negu_builtins::string::next_utf16_codepoint(&units, i)
                                 {
-                                    *p += 1;
-                                }
-                                match self.ctx.heap.alloc_string(
-                                    negu_runtime::JsString::from_utf16(&[u]),
-                                    &roots!(self),
-                                ) {
-                                    Ok(st) => Ok(Some(Value::from_string(st))),
-                                    Err(e) => Err(VmError::from(e)),
+                                    if let Some(IterState::String { idx: p, .. }) =
+                                        self.iter_stack.get_mut(iter_id)
+                                    {
+                                        *p = next_idx;
+                                    }
+                                    match self.ctx.heap.alloc_string(
+                                        negu_runtime::JsString::from_utf16(chunk),
+                                        &roots!(self),
+                                    ) {
+                                        Ok(st) => Ok(Some(Value::from_string(st))),
+                                        Err(e) => Err(VmError::from(e)),
+                                    }
+                                } else {
+                                    Ok(None)
                                 }
                             }
-                            Ok(None) => Ok(None),
                             Err(e) => Err(VmError::from(e)),
                         }
                     }

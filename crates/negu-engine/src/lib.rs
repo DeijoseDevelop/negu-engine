@@ -649,6 +649,10 @@ impl Nano {
         self.ctx.set_clock(clock);
     }
 
+    pub fn set_random(&mut self, rng: Rc<dyn Fn() -> f64>) {
+        self.ctx.set_random(rng);
+    }
+
     pub fn format_value(&self, value: Value) -> String {
         self.ctx.format_value(value)
     }

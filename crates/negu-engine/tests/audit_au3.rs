@@ -490,3 +490,194 @@ fn au3_7_extends_array_map_set() {
         "true,true,true,4,10,arr,true,true,true,3,2,true,map,true,true,true,3,true,set,true,true,true,MyErr:boom,TypeError,TypeError,ReferenceError"
     );
 }
+
+#[test]
+fn au3_2_math_random_capability() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    // Sin capacidad RNG inyectada -> TypeError limpio.
+    let engine = Engine::new(200_000);
+    let mut ctx_no_rng = engine.create_context().unwrap();
+    let err = engine.eval_in(&mut ctx_no_rng, "Math.random()");
+    assert!(
+        matches!(err, Err(Error::UncaughtException { ref name, .. }) if name == "TypeError"),
+        "se esperaba TypeError sin RNG, se obtuvo: {err:?}"
+    );
+
+    // Con RNG inyectado: determinismo + normalización de valores fuera de rango.
+    let seq = [0.25, -5.0, 1.0, 2.5, f64::NAN, f64::INFINITY, 0.75];
+    let idx = Rc::new(Cell::new(0usize));
+    let idx_cb = Rc::clone(&idx);
+    let mut ctx = engine.create_context().unwrap();
+    ctx.set_random(Rc::new(move || {
+        let i = idx_cb.get();
+        idx_cb.set((i + 1) % seq.len());
+        seq[i]
+    }));
+    let out = engine
+        .eval_in(
+            &mut ctx,
+            "var r=[]; for (var i=0;i<7;i++) r.push(Math.random()); r.map(x => x >= 0 && x < 1).join(',') + '|' + r[0] + '|' + r[6];",
+        )
+        .unwrap();
+    assert_eq!(
+        ctx.format_value(out),
+        "true,true,true,true,true,true,true|0.25|0.75"
+    );
+}
+
+#[test]
+fn au3_4_string_substr() {
+    let engine = Engine::new(200_000);
+    let mut ctx = engine.create_context().unwrap();
+    let out = engine
+        .eval_in(
+            &mut ctx,
+            r#"
+            [
+                "abcdef".substr(1, 2),
+                "abcdef".substr(2),
+                "abcdef".substr(-3, 2),
+                "abcdef".substr(-20, 2),
+                "abcdef".substr(2, 0),
+                "abcdef".substr(2, -1),
+                "abcdef".substr(10, 5),
+                "abcdef".substr(NaN, 2),
+                "abcdef".substr(1, Infinity),
+            ].join("|");
+            "#,
+        )
+        .unwrap();
+    assert_eq!(ctx.format_value(out), "bc|cdef|de|ab||||ab|bcdef");
+}
+
+#[test]
+fn au3_5_string_normalize() {
+    let engine = Engine::new(500_000);
+    let mut ctx = engine.create_context().unwrap();
+    let out = engine
+        .eval_in(
+            &mut ctx,
+            r#"
+            const eAcute = "e\u0301";
+            const comp = "\u00e9";
+            const fi = "\ufb01";
+            const hangul = "\u1112\u1161\u11ab";
+            const hangulC = "\ud55c";
+            const cccMix = "a\u0323\u0302";
+            const cccRef = "a\u0302\u0323";
+            const lone = "\ud800e\u0301\udc00";
+            [
+                eAcute.normalize() === comp,
+                eAcute.normalize("NFC") === comp,
+                comp.normalize("NFD") === eAcute,
+                fi.normalize("NFKC") === "fi",
+                fi.normalize("NFKD") === "fi",
+                hangul.normalize("NFC") === hangulC,
+                hangulC.normalize("NFD") === hangul,
+                cccRef.normalize("NFD") === cccMix,
+                lone.normalize("NFC") === "\ud800\u00e9\udc00",
+                "\u0385".normalize("NFKD") === " \u0308\u0301",
+            ].join(",");
+            "#,
+        )
+        .unwrap();
+    assert_eq!(
+        ctx.format_value(out),
+        "true,true,true,true,true,true,true,true,true,true"
+    );
+
+    for bad in ["'BAD'", "''", "'nfc'"] {
+        let src = format!("'a'.normalize({bad})");
+        let err = engine.eval(&src);
+        assert!(
+            matches!(err, Err(Error::UncaughtException { ref name, .. }) if name == "RangeError"),
+            "se esperaba RangeError para `{src}`, se obtuvo: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn au3_8_for_in_prototype_and_shadowing() {
+    let engine = Engine::new(300_000);
+    let mut ctx = engine.create_context().unwrap();
+    let out = engine
+        .eval_in(
+            &mut ctx,
+            r#"
+            const proto = { p1: 1, shadowed: 2, p2: 3 };
+            const obj = { 2: "b", 0: "a", own: 4 };
+            Object.setPrototypeOf(obj, proto);
+            Object.defineProperty(obj, "shadowed", { value: 99, enumerable: false });
+            Object.defineProperty(obj, "hidden", { value: 100, enumerable: false });
+            const keys = [];
+            for (const k in obj) keys.push(k);
+
+            const sKeys = [];
+            for (const k in "hi") sKeys.push(k);
+
+            const px = new Proxy({ a: 1, b: 2 }, {
+                ownKeys() { return ["b", "a"]; },
+                getOwnPropertyDescriptor(t, k) {
+                    return { value: t[k], enumerable: k === "b", configurable: true };
+                }
+            });
+            const pKeys = [];
+            for (const k in px) pKeys.push(k);
+
+            keys.join(",") + "|" + sKeys.join(",") + "|" + pKeys.join(",");
+            "#,
+        )
+        .unwrap();
+    assert_eq!(ctx.format_value(out), "0,2,own,p1,p2|0,1|b");
+}
+
+#[test]
+fn au3_10_json_parse_syntax_error() {
+    let engine = Engine::new(200_000);
+    let mut ctx = engine.create_context().unwrap();
+    let out = engine
+        .eval_in(
+            &mut ctx,
+            r#"
+            let e1 = "";
+            try { JSON.parse("{bad"); } catch (e) { e1 = e.name; }
+            let e2 = "";
+            try { JSON.parse({ toString() { throw new RangeError("ts"); } }); } catch (e) { e2 = e.name + ":" + e.message; }
+            let e3 = "";
+            try { JSON.parse('{"a":1}', function() { throw new TypeError("rev"); }); } catch (e) { e3 = e.name + ":" + e.message; }
+            [e1, e2, e3].join("|");
+            "#,
+        )
+        .unwrap();
+    assert_eq!(
+        ctx.format_value(out),
+        "SyntaxError|RangeError:ts|TypeError:rev"
+    );
+}
+
+#[test]
+fn au3_11_unicode_string_iteration() {
+    let engine = Engine::new(200_000);
+    let mut ctx = engine.create_context().unwrap();
+    let out = engine
+        .eval_in(
+            &mut ctx,
+            r#"
+            const s = "A😀B";
+            const fo = [];
+            for (const c of s) fo.push(c.codePointAt(0));
+            const sp = [...s].map(c => c.codePointAt(0));
+            const af = Array.from(s).map(c => c.codePointAt(0));
+            const lone = "X\ud800Y";
+            const loneArr = [...lone].map(c => c.charCodeAt(0));
+            [s.length, fo.length, fo.join(","), sp.join(","), af.join(","), loneArr.join(",")].join("|");
+            "#,
+        )
+        .unwrap();
+    assert_eq!(
+        ctx.format_value(out),
+        "4|3|65,128512,66|65,128512,66|65,128512,66|88,55296,89"
+    );
+}

@@ -460,3 +460,21 @@ pub fn tanh(x: f64) -> f64 {
     let e2 = exp(2.0 * x);
     (e2 - 1.0) / (e2 + 1.0)
 }
+
+/// Normaliza un número de entropía aportado por el host al rango `[0, 1)`.
+#[inline]
+pub fn normalize_random(v: f64) -> f64 {
+    if !v.is_finite() || v < 0.0 {
+        return 0.0;
+    }
+    if v >= 1.0 {
+        let frac = v - floor(v);
+        if !(0.0..1.0).contains(&frac) {
+            0.0
+        } else {
+            frac
+        }
+    } else {
+        v
+    }
+}

@@ -174,6 +174,18 @@ fn match_negative(fm: &Frontmatter, err: Error) -> bool {
     }
 }
 
+fn make_test_rng() -> Rc<dyn Fn() -> f64> {
+    let state = std::cell::Cell::new(0x1234_5678_9abc_def0u64);
+    Rc::new(move || {
+        let mut z = state.get().wrapping_add(0x9e37_79b9_7f4a_7c15);
+        state.set(z);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        ((z >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_single_test(
     engine: &Engine,
@@ -195,6 +207,7 @@ fn run_single_test(
                     .map(|d| d.as_secs_f64() * 1000.0)
                     .unwrap_or(0.0)
             }));
+            ctx.set_random(make_test_rng());
             let done_state: Rc<RefCell<Option<Option<String>>>> = Rc::new(RefCell::new(None));
             if is_async {
                 let done_flag = Rc::clone(&done_state);
@@ -263,6 +276,7 @@ fn run_single_test(
                     .map(|d| d.as_secs_f64() * 1000.0)
                     .unwrap_or(0.0)
             }));
+            ctx.set_random(make_test_rng());
             let done_state: Rc<RefCell<Option<Option<String>>>> = Rc::new(RefCell::new(None));
             let done_flag = Rc::clone(&done_state);
             Engine::register_native(
@@ -308,6 +322,7 @@ fn run_single_test(
                 .map(|d| d.as_secs_f64() * 1000.0)
                 .unwrap_or(0.0)
         }));
+        ctx.set_random(make_test_rng());
         engine.eval_in(&mut ctx, &full)
     }));
     let Ok(res) = outcome else {

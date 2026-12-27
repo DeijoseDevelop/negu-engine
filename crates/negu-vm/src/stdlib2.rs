@@ -1414,6 +1414,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
             native::STRING_MATCH_ALL => self.match_all(this_val, arg0, stop_depth),
             native::STRING_MATCH => self.str_match(this_val, arg0, stop_depth),
             native::STRING_SEARCH => self.str_search(this_val, arg0, stop_depth),
+            native::STRING_NORMALIZE => self.str_normalize(this_val, arg0, stop_depth),
 
             // --- Symbol ---
             native::SYMBOL_CTOR => {
@@ -2261,18 +2262,10 @@ impl<const NANO: bool> Runner<'_, NANO> {
                         }
                     }
                     Some(IterState::String { str_h, idx }) => {
-                        let s = self.ctx.heap.get_string(str_h)?.clone();
-                        let units = s.to_utf16_vec();
-                        if idx < units.len() {
-                            let u = units[idx];
-                            let (next_idx, chunk) = if (0xD800..=0xDBFF).contains(&u)
-                                && idx + 1 < units.len()
-                                && (0xDC00..=0xDFFF).contains(&units[idx + 1])
-                            {
-                                (idx + 2, &units[idx..idx + 2])
-                            } else {
-                                (idx + 1, &units[idx..idx + 1])
-                            };
+                        let units = self.ctx.heap.flatten_string(str_h)?.to_utf16_vec();
+                        if let Some((chunk, next_idx)) =
+                            negu_builtins::string::next_utf16_codepoint(&units, idx)
+                        {
                             let h = self
                                 .ctx
                                 .heap
@@ -2727,6 +2720,51 @@ impl<const NANO: bool> Runner<'_, NANO> {
         res
     }
 
+    fn str_normalize(
+        &mut self,
+        this_val: Value,
+        form_val: Value,
+        stop_depth: usize,
+    ) -> Result<Value, VmError> {
+        let scope = self.ctx.roots.open_scope();
+        let saved = (self.frames.len(), self.frames.last().map(|f| f.pc));
+        let res = (|| -> Result<Value, VmError> {
+            let sh = ops::to_js_string(&mut self.ctx.heap, this_val, &roots!(self))?;
+            self.ctx.roots.push(Value::from_string(sh));
+            let form = if form_val.is_undefined() {
+                negu_builtins::unicode_norm::NormForm::Nfc
+            } else {
+                let s = self.string_argument(form_val, stop_depth)?;
+                if (self.frames.len(), self.frames.last().map(|f| f.pc)) != saved {
+                    return Ok(Value::UNDEFINED);
+                }
+                match s.as_str() {
+                    "NFC" => negu_builtins::unicode_norm::NormForm::Nfc,
+                    "NFD" => negu_builtins::unicode_norm::NormForm::Nfd,
+                    "NFKC" => negu_builtins::unicode_norm::NormForm::Nfkc,
+                    "NFKD" => negu_builtins::unicode_norm::NormForm::Nfkd,
+                    _ => {
+                        self.throw_new_error(
+                            JsErrorKind::RangeError,
+                            "The normalization form should be one of NFC, NFD, NFKC, NFKD.",
+                            stop_depth,
+                        )?;
+                        return Ok(Value::UNDEFINED);
+                    }
+                }
+            };
+            let units = self.ctx.heap.flatten_string(sh)?.to_utf16_vec();
+            let norm = negu_builtins::unicode_norm::normalize_utf16(&units, form);
+            let out = self
+                .ctx
+                .heap
+                .alloc_string(JsString::from_utf16(&norm), &roots!(self))?;
+            Ok(Value::from_string(out))
+        })();
+        self.ctx.roots.close_scope(scope);
+        res
+    }
+
     fn string_iter_next(&mut self, this_val: Value) -> Result<Value, VmError> {
         let Some(ih) = this_val.as_object() else {
             return Err(VmError::TypeError);
@@ -2766,16 +2804,15 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 .set_property(ih, a_str, Value::UNDEFINED, &roots!(self))?;
             return make_res(self, Value::UNDEFINED, true);
         }
-        let first = flat.char_code_at(idx).unwrap_or(0);
-        let (unit_slice, next_idx) = if (0xD800..=0xDBFF).contains(&first)
-            && idx + 1 < len
-            && let Some(second) = flat.char_code_at(idx + 1)
-            && (0xDC00..=0xDFFF).contains(&second)
-        {
-            (alloc::vec![first, second], idx + 2)
-        } else {
-            (alloc::vec![first], idx + 1)
+        let units = flat.to_utf16_vec();
+        let Some((chunk, next_idx)) = negu_builtins::string::next_utf16_codepoint(&units, idx)
+        else {
+            self.ctx
+                .heap
+                .set_property(ih, a_str, Value::UNDEFINED, &roots!(self))?;
+            return make_res(self, Value::UNDEFINED, true);
         };
+        let unit_slice = chunk.to_vec();
         let scope = self.ctx.roots.open_scope();
         self.ctx.roots.push(Value::from_object(ih));
         let out = (|| -> Result<Value, VmError> {

@@ -118,6 +118,47 @@ pub fn encode_uri(input: &str, component: bool) -> alloc::string::String {
     out
 }
 
+/// Avanza un punto de código Unicode sobre UTF-16 preservando sustitutos aislados.
+#[inline]
+pub fn next_utf16_codepoint(units: &[u16], idx: usize) -> Option<(&[u16], usize)> {
+    let first = *units.get(idx)?;
+    if (0xD800..=0xDBFF).contains(&first)
+        && let Some(&second) = units.get(idx + 1)
+        && (0xDC00..=0xDFFF).contains(&second)
+    {
+        Some((&units[idx..idx + 2], idx + 2))
+    } else {
+        Some((&units[idx..idx + 1], idx + 1))
+    }
+}
+
+/// Calcula el rango `(start, end)` de `String.prototype.substr` (ECMA-262 Annex B §B.2.2.1).
+pub fn substr_range(len: usize, start: f64, length: Option<f64>) -> (usize, usize) {
+    let size = len as f64;
+    let mut s = if start.is_nan() || start == 0.0 {
+        0.0
+    } else if start == f64::INFINITY {
+        size
+    } else if start == f64::NEG_INFINITY {
+        0.0
+    } else {
+        crate::math::trunc(start)
+    };
+    if s < 0.0 {
+        s = (size + s).max(0.0);
+    }
+    let s_usize = s.min(size) as usize;
+    let int_len = match length {
+        None => size,
+        Some(l) if l.is_nan() || l <= 0.0 => 0.0,
+        Some(l) if l == f64::INFINITY => size,
+        Some(l) => crate::math::trunc(l),
+    };
+    let rem = len.saturating_sub(s_usize);
+    let take = (int_len.min(rem as f64)) as usize;
+    (s_usize, s_usize + take)
+}
+
 /// Decodificación porcentual `decodeURI` / `decodeURIComponent` (`#![no_std]`).
 pub fn decode_uri(input: &str, component: bool) -> Result<alloc::string::String, BuiltinError> {
     let bytes = input.as_bytes();

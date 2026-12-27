@@ -280,6 +280,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
             native::STRING_STARTS_WITH => self.str_search_bool(this_val, arg0, arg1, 1),
             native::STRING_ENDS_WITH => self.str_search_bool(this_val, arg0, arg1, 2),
             native::STRING_SUBSTRING => self.str_substring(this_val, arg0, arg1),
+            native::STRING_SUBSTR => self.str_substr(this_val, arg0, arg1),
             native::STRING_PAD_START => self.str_pad(this_val, arg0, arg1, true),
             native::STRING_PAD_END => self.str_pad(this_val, arg0, arg1, false),
             native::STRING_TRIM_START => self.str_trim_side(this_val, true),
@@ -371,6 +372,18 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 &self.ctx.heap,
                 arg0,
             )))),
+            native::MATH_RANDOM => {
+                if let Some(v) = self.ctx.next_random() {
+                    Ok(Value::from_f64(v))
+                } else {
+                    self.throw_new_error(
+                        JsErrorKind::TypeError,
+                        "Math.random requiere una fuente RNG inyectada por el host",
+                        stop_depth,
+                    )
+                    .map(|_| Value::UNDEFINED)
+                }
+            }
             _ => return None,
         };
         Some(res)
@@ -2165,6 +2178,21 @@ impl<const NANO: bool> Runner<'_, NANO> {
         if s > e {
             core::mem::swap(&mut s, &mut e);
         }
+        let res = negu_builtins::string::slice(&mut self.ctx.heap, sh, s, e, &roots!(self))
+            .map_err(|_| VmError::OutOfMemory)?;
+        Ok(Value::from_string(res))
+    }
+
+    fn str_substr(&mut self, this_val: Value, a0: Value, a1: Value) -> Result<Value, VmError> {
+        let sh = ops::to_js_string(&mut self.ctx.heap, this_val, &roots!(self))?;
+        let len = self.ctx.heap.string_len(sh)?;
+        let start = ops::to_number(&self.ctx.heap, a0);
+        let length = if a1.is_undefined() {
+            None
+        } else {
+            Some(ops::to_number(&self.ctx.heap, a1))
+        };
+        let (s, e) = negu_builtins::string::substr_range(len, start, length);
         let res = negu_builtins::string::slice(&mut self.ctx.heap, sh, s, e, &roots!(self))
             .map_err(|_| VmError::OutOfMemory)?;
         Ok(Value::from_string(res))

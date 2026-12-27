@@ -19,6 +19,7 @@ pub mod number;
 pub mod object;
 pub mod regexp;
 pub mod string;
+pub mod unicode_norm;
 
 use alloc::vec::Vec;
 use negu_gc::{FunctionTarget, GcError, Heap, NativeFnId, TraceRoots, Tracer};
@@ -456,6 +457,9 @@ pub mod native {
     pub const PROMISE_COMB_OK: NativeFnId = NativeFnId(565);
     pub const PROMISE_COMB_ERR: NativeFnId = NativeFnId(566);
     pub const PROXY_REVOKE: NativeFnId = NativeFnId(567);
+    pub const MATH_RANDOM: NativeFnId = NativeFnId(568);
+    pub const STRING_SUBSTR: NativeFnId = NativeFnId(569);
+    pub const STRING_NORMALIZE: NativeFnId = NativeFnId(570);
     pub const FUNCTION_TO_STRING: NativeFnId = NativeFnId(477);
 }
 
@@ -680,7 +684,7 @@ fn def_native(
         target,
         atom,
         Value::from_object(func),
-        PropertyAttrs::DATA_DEFAULT,
+        PropertyAttrs::NON_ENUM,
         &roots,
     )
 }
@@ -932,10 +936,11 @@ pub fn bootstrap_with_library<const MODERN: bool>(
         Value::from_object(object_proto),
         &intrinsics,
     )?;
-    heap.set_property(
+    heap.set_property_attrs(
         object_proto,
         a_ctor,
         Value::from_object(object_ctor),
+        PropertyAttrs::NON_ENUM,
         &intrinsics,
     )?;
     for (name, id, arity) in [
@@ -1003,10 +1008,11 @@ pub fn bootstrap_with_library<const MODERN: bool>(
         Value::from_object(function_proto),
         &intrinsics,
     )?;
-    heap.set_property(
+    heap.set_property_attrs(
         function_proto,
         a_ctor,
         Value::from_object(fn_ctor),
+        PropertyAttrs::NON_ENUM,
         &intrinsics,
     )?;
     heap.set_property(global_obj, a_fn, Value::from_object(fn_ctor), &intrinsics)?;
@@ -1056,10 +1062,11 @@ pub fn bootstrap_with_library<const MODERN: bool>(
         Value::from_object(boolean_proto),
         &intrinsics,
     )?;
-    heap.set_property(
+    heap.set_property_attrs(
         boolean_proto,
         a_ctor,
         Value::from_object(bool_ctor),
+        PropertyAttrs::NON_ENUM,
         &intrinsics,
     )?;
     def_native(
@@ -1096,10 +1103,11 @@ pub fn bootstrap_with_library<const MODERN: bool>(
         Value::from_object(array_proto),
         &intrinsics,
     )?;
-    heap.set_property(
+    heap.set_property_attrs(
         array_proto,
         a_ctor,
         Value::from_object(array_ctor),
+        PropertyAttrs::NON_ENUM,
         &intrinsics,
     )?;
     for (name, id, arity) in [
@@ -1163,10 +1171,11 @@ pub fn bootstrap_with_library<const MODERN: bool>(
         Value::from_object(string_proto),
         &intrinsics,
     )?;
-    heap.set_property(
+    heap.set_property_attrs(
         string_proto,
         a_ctor,
         Value::from_object(string_ctor),
+        PropertyAttrs::NON_ENUM,
         &intrinsics,
     )?;
     def_native(
@@ -1194,6 +1203,7 @@ pub fn bootstrap_with_library<const MODERN: bool>(
         ("at", native::STRING_AT, 1),
         ("slice", native::STRING_SLICE, 2),
         ("substring", native::STRING_SUBSTRING, 2),
+        ("substr", native::STRING_SUBSTR, 2),
         ("indexOf", native::STRING_INDEX_OF, 1),
         ("lastIndexOf", native::STRING_LAST_INDEX_OF, 1),
         ("includes", native::STRING_INCLUDES, 1),
@@ -1243,10 +1253,11 @@ pub fn bootstrap_with_library<const MODERN: bool>(
         Value::from_object(number_proto),
         &intrinsics,
     )?;
-    heap.set_property(
+    heap.set_property_attrs(
         number_proto,
         a_ctor,
         Value::from_object(number_ctor),
+        PropertyAttrs::NON_ENUM,
         &intrinsics,
     )?;
     for (name, id, arity) in [
@@ -1392,6 +1403,7 @@ pub fn bootstrap_with_library<const MODERN: bool>(
         ("imul", native::MATH_IMUL, 2),
         ("clz32", native::MATH_CLZ32, 1),
         ("pow", native::MATH_POW, 2),
+        ("random", native::MATH_RANDOM, 0),
     ] {
         def_native(heap, atoms, &intrinsics, math_obj, name, id, arity)?;
     }
@@ -1524,4 +1536,91 @@ pub fn bootstrap_with_library<const MODERN: bool>(
     }
 
     Ok(intrinsics)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unicode_norm::{NormForm, UNICODE_VERSION, normalize_utf16};
+    use alloc::vec;
+
+    #[test]
+    fn unicode_norm_covers_forms_overrides_hangul_and_surrogates() {
+        assert!(!UNICODE_VERSION.is_empty());
+        assert_eq!(
+            normalize_utf16(&[b'e' as u16, 0x0301], NormForm::Nfc),
+            vec![0x00E9]
+        );
+        assert_eq!(
+            normalize_utf16(&[0x00E9], NormForm::Nfd),
+            vec![b'e' as u16, 0x0301]
+        );
+        assert_eq!(
+            normalize_utf16(&[0xFB01], NormForm::Nfkc),
+            vec![b'f' as u16, b'i' as u16]
+        );
+        assert_eq!(
+            normalize_utf16(&[0xFB01], NormForm::Nfkd),
+            vec![b'f' as u16, b'i' as u16]
+        );
+        assert_eq!(
+            normalize_utf16(&[0x0385], NormForm::Nfd),
+            vec![0x00A8, 0x0301]
+        );
+        assert_eq!(
+            normalize_utf16(&[0x0385], NormForm::Nfkd),
+            vec![0x0020, 0x0308, 0x0301]
+        );
+        assert_eq!(
+            normalize_utf16(&[0x03D3], NormForm::Nfkd),
+            vec![0x03A5, 0x0301]
+        );
+        assert_eq!(
+            normalize_utf16(&[0x03D4], NormForm::Nfkd),
+            vec![0x03A5, 0x0308]
+        );
+        assert_eq!(normalize_utf16(&[0x2000], NormForm::Nfkd), vec![0x0020]);
+        assert_eq!(normalize_utf16(&[0x2001], NormForm::Nfkd), vec![0x0020]);
+        assert_eq!(
+            normalize_utf16(&[0x1112, 0x1161, 0x11AB], NormForm::Nfc),
+            vec![0xD55C]
+        );
+        assert_eq!(
+            normalize_utf16(&[0xD55C], NormForm::Nfd),
+            vec![0x1112, 0x1161, 0x11AB]
+        );
+        assert_eq!(
+            normalize_utf16(&[0xD800, b'e' as u16, 0x0301, 0xDC00], NormForm::Nfc),
+            vec![0xD800, 0x00E9, 0xDC00]
+        );
+    }
+
+    #[test]
+    fn math_random_and_string_helpers() {
+        assert_eq!(super::math::normalize_random(-1.0), 0.0);
+        assert_eq!(super::math::normalize_random(f64::NAN), 0.0);
+        assert_eq!(super::math::normalize_random(f64::INFINITY), 0.0);
+        assert_eq!(super::math::normalize_random(1.0), 0.0);
+        assert_eq!(super::math::normalize_random(2.25), 0.25);
+        assert_eq!(super::string::substr_range(6, -3.0, Some(2.0)), (3, 5));
+        assert_eq!(super::string::substr_range(6, 2.0, None), (2, 6));
+        assert_eq!(super::string::substr_range(6, 2.0, Some(-1.0)), (2, 2));
+        let units = [b'A' as u16, 0xD83D, 0xDE00, 0xD800, b'B' as u16];
+        assert_eq!(
+            super::string::next_utf16_codepoint(&units, 0),
+            Some((&units[0..1], 1))
+        );
+        assert_eq!(
+            super::string::next_utf16_codepoint(&units, 1),
+            Some((&units[1..3], 3))
+        );
+        assert_eq!(
+            super::string::next_utf16_codepoint(&units, 3),
+            Some((&units[3..4], 4))
+        );
+        assert_eq!(
+            super::string::next_utf16_codepoint(&units, 4),
+            Some((&units[4..5], 5))
+        );
+        assert_eq!(super::string::next_utf16_codepoint(&units, 5), None);
+    }
 }

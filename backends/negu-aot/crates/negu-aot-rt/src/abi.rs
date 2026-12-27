@@ -390,6 +390,31 @@ fn run_main_inner(
             .map(|d| d.as_secs_f64() * 1000.0)
             .unwrap_or(0.0)
     }));
+    let mut seed = 0u64;
+    #[cfg(unix)]
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read;
+        let mut buf = [0u8; 8];
+        if f.read_exact(&mut buf).is_ok() {
+            seed = u64::from_le_bytes(buf);
+        }
+    }
+    if seed == 0 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9e37_79b9_7f4a_7c15);
+        seed = nanos ^ (std::process::id() as u64).rotate_left(32);
+    }
+    let rng_state = Cell::new(seed);
+    ctx.set_random(Rc::new(move || {
+        let mut z = rng_state.get().wrapping_add(0x9e37_79b9_7f4a_7c15);
+        rng_state.set(z);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        ((z >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+    }));
 
     let printed = Rc::new(Cell::new(false));
     let printed_flag = Rc::clone(&printed);

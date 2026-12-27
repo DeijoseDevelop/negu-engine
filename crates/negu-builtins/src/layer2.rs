@@ -132,6 +132,15 @@ pub fn bootstrap_layer2(
         native::STRING_SEARCH,
         1,
     )?;
+    def_native(
+        heap,
+        atoms,
+        intrinsics,
+        intrinsics.string_proto,
+        "normalize",
+        native::STRING_NORMALIZE,
+        0,
+    )?;
 
     // Símbolos conocidos registrados en `AtomTable`.
     let _ = atoms.intern_symbol(sym::ITERATOR);
@@ -156,10 +165,11 @@ pub fn bootstrap_layer2(
         Value::from_object(modern.symbol_proto),
         intrinsics,
     )?;
-    heap.set_property(
+    heap.set_property_attrs(
         modern.symbol_proto,
         a_ctor,
         Value::from_object(sym_ctor),
+        PropertyAttrs::NON_ENUM,
         intrinsics,
     )?;
     def_native(
@@ -232,10 +242,11 @@ pub fn bootstrap_layer2(
         Value::from_object(modern.map_proto),
         intrinsics,
     )?;
-    heap.set_property(
+    heap.set_property_attrs(
         modern.map_proto,
         a_ctor,
         Value::from_object(map_ctor),
+        PropertyAttrs::NON_ENUM,
         intrinsics,
     )?;
     def_getter(
@@ -287,10 +298,11 @@ pub fn bootstrap_layer2(
         Value::from_object(modern.set_proto),
         intrinsics,
     )?;
-    heap.set_property(
+    heap.set_property_attrs(
         modern.set_proto,
         a_ctor,
         Value::from_object(set_ctor),
+        PropertyAttrs::NON_ENUM,
         intrinsics,
     )?;
     def_getter(
@@ -353,10 +365,11 @@ pub fn bootstrap_layer2(
         Value::from_object(modern.weak_map_proto),
         intrinsics,
     )?;
-    heap.set_property(
+    heap.set_property_attrs(
         modern.weak_map_proto,
         a_ctor,
         Value::from_object(wm_ctor),
+        PropertyAttrs::NON_ENUM,
         intrinsics,
     )?;
     for (name, id, arity) in [
@@ -386,10 +399,11 @@ pub fn bootstrap_layer2(
         Value::from_object(modern.weak_set_proto),
         intrinsics,
     )?;
-    heap.set_property(
+    heap.set_property_attrs(
         modern.weak_set_proto,
         a_ctor,
         Value::from_object(ws_ctor),
+        PropertyAttrs::NON_ENUM,
         intrinsics,
     )?;
     for (name, id, arity) in [
@@ -418,10 +432,11 @@ pub fn bootstrap_layer2(
         Value::from_object(modern.bigint_proto),
         intrinsics,
     )?;
-    heap.set_property(
+    heap.set_property_attrs(
         modern.bigint_proto,
         a_ctor,
         Value::from_object(bi_ctor),
+        PropertyAttrs::NON_ENUM,
         intrinsics,
     )?;
     def_native(
@@ -478,10 +493,11 @@ pub fn bootstrap_layer2(
         Value::from_object(modern.array_buffer_proto),
         intrinsics,
     )?;
-    heap.set_property(
+    heap.set_property_attrs(
         modern.array_buffer_proto,
         a_ctor,
         Value::from_object(ab_ctor),
+        PropertyAttrs::NON_ENUM,
         intrinsics,
     )?;
     def_native(
@@ -528,10 +544,11 @@ pub fn bootstrap_layer2(
         Value::from_object(modern.data_view_proto),
         intrinsics,
     )?;
-    heap.set_property(
+    heap.set_property_attrs(
         modern.data_view_proto,
         a_ctor,
         Value::from_object(dv_ctor),
+        PropertyAttrs::NON_ENUM,
         intrinsics,
     )?;
     def_getter(
@@ -720,7 +737,13 @@ pub fn bootstrap_layer2(
             3,
         )?;
         heap.set_property(ctor, a_proto, Value::from_object(proto), intrinsics)?;
-        heap.set_property(proto, a_ctor, Value::from_object(ctor), intrinsics)?;
+        heap.set_property_attrs(
+            proto,
+            a_ctor,
+            Value::from_object(ctor),
+            PropertyAttrs::NON_ENUM,
+            intrinsics,
+        )?;
         heap.set_prototype(ctor, Some(ta_ctor))?;
         let bpe = Value::from_int32(kind.byte_width() as i32);
         heap.set_property_attrs(ctor, a_bpe, bpe, PropertyAttrs::READONLY, intrinsics)?;
@@ -787,10 +810,11 @@ pub fn bootstrap_layer2(
         Value::from_object(modern.regexp_proto),
         intrinsics,
     )?;
-    heap.set_property(
+    heap.set_property_attrs(
         modern.regexp_proto,
         a_ctor,
         Value::from_object(re_ctor),
+        PropertyAttrs::NON_ENUM,
         intrinsics,
     )?;
     def_getter(
@@ -876,10 +900,11 @@ pub fn bootstrap_layer2(
         Value::from_object(modern.promise_proto),
         intrinsics,
     )?;
-    heap.set_property(
+    heap.set_property_attrs(
         modern.promise_proto,
         a_ctor,
         Value::from_object(prom_ctor),
+        PropertyAttrs::NON_ENUM,
         intrinsics,
     )?;
     for (name, id, arity) in [
@@ -972,10 +997,11 @@ pub fn bootstrap_layer2(
         Value::from_object(modern.weak_ref_proto),
         intrinsics,
     )?;
-    heap.set_property(
+    heap.set_property_attrs(
         modern.weak_ref_proto,
         a_ctor,
         Value::from_object(wr_ctor),
+        PropertyAttrs::NON_ENUM,
         intrinsics,
     )?;
     def_native(
@@ -1005,10 +1031,11 @@ pub fn bootstrap_layer2(
         Value::from_object(modern.finalization_registry_proto),
         intrinsics,
     )?;
-    heap.set_property(
+    heap.set_property_attrs(
         modern.finalization_registry_proto,
         a_ctor,
         Value::from_object(fr_ctor),
+        PropertyAttrs::NON_ENUM,
         intrinsics,
     )?;
     for (name, id, arity) in [
@@ -1043,10 +1070,11 @@ pub fn bootstrap_layer2(
         Value::from_object(modern.shared_array_buffer_proto),
         intrinsics,
     )?;
-    heap.set_property(
+    heap.set_property_attrs(
         modern.shared_array_buffer_proto,
         a_ctor,
         Value::from_object(sab_ctor),
+        PropertyAttrs::NON_ENUM,
         intrinsics,
     )?;
     def_getter(
@@ -1102,10 +1130,11 @@ pub fn bootstrap_layer2(
         Value::from_object(modern.date_proto),
         intrinsics,
     )?;
-    heap.set_property(
+    heap.set_property_attrs(
         modern.date_proto,
         a_ctor,
         Value::from_object(date_ctor),
+        PropertyAttrs::NON_ENUM,
         intrinsics,
     )?;
     for (name, id, arity) in [
