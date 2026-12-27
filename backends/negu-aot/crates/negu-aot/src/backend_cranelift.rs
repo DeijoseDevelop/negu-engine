@@ -716,9 +716,18 @@ impl<'a, 'b> ClEmitter<'a, 'b> {
                 }
             }
             op::ADD | op::SUB | op::MUL => {
-                if let MirOperands::Reg(r) = inst.operands {
-                    let lhs = self.load_reg(r);
-                    let rhs = self.load_acc();
+                if let MirOperands::Reg(_) | MirOperands::ImmI8(_) = inst.operands {
+                    let (lhs, rhs) = match inst.operands {
+                        MirOperands::Reg(r) => (self.load_reg(r), self.load_acc()),
+                        MirOperands::ImmI8(n) => {
+                            let bits = TAG_INT32 | (n as i32 as u32 as u64);
+                            (
+                                self.load_acc(),
+                                self.b.ins().iconst(types::I64, bits as i64),
+                            )
+                        }
+                        _ => unreachable!(),
+                    };
                     let bi = self.both_i32(lhs, rhs);
                     let fast = self.b.create_block();
                     let slow = self.b.create_block();
@@ -822,9 +831,18 @@ impl<'a, 'b> ClEmitter<'a, 'b> {
                 }
             }
             op::REM => {
-                if let MirOperands::Reg(r) = inst.operands {
-                    let lhs = self.load_reg(r);
-                    let rhs = self.load_acc();
+                if let MirOperands::Reg(_) | MirOperands::ImmI8(_) = inst.operands {
+                    let (lhs, rhs) = match inst.operands {
+                        MirOperands::Reg(r) => (self.load_reg(r), self.load_acc()),
+                        MirOperands::ImmI8(n) => {
+                            let bits = TAG_INT32 | (n as i32 as u32 as u64);
+                            (
+                                self.load_acc(),
+                                self.b.ins().iconst(types::I64, bits as i64),
+                            )
+                        }
+                        _ => unreachable!(),
+                    };
                     let bi = self.both_i32(lhs, rhs);
                     let fast = self.b.create_block();
                     let slow = self.b.create_block();

@@ -329,6 +329,18 @@ pub fn build_engine(
     let sha = clone_or_verify(name, engine, vendor)?;
     let src = vendor.join(name).join("src");
     match engine.build.as_str() {
+        "cargo-ext" => run(
+            &["cargo", "build", "--locked", "--release", "-p", "boa_cli"],
+            Some(&src),
+        )?,
+        "make-xs" => {
+            let root = src.canonicalize()?;
+            let env = format!("MODDABLE={}", root.display());
+            run(
+                &["make", "-f", "xst.mk", "GOAL=release", &env, "-j", &jobs()],
+                Some(&root.join("xs/makefiles/lin")),
+            )?;
+        }
         "cmake" => {
             let cmake = bootstrap_cmake(vendor)?;
             build_cmake(name, &src, &cmake)?;

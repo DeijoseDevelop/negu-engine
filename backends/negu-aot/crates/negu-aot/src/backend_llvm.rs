@@ -520,9 +520,15 @@ impl<'a> FnEmitter<'a> {
                 }
             }
             op::ADD | op::SUB | op::MUL => {
-                if let MirOperands::Reg(r) = inst.operands {
-                    let lhs = self.emit_load_reg(r);
-                    let rhs = self.emit_load_acc();
+                if let MirOperands::Reg(_) | MirOperands::ImmI8(_) = inst.operands {
+                    let (lhs, rhs) = match inst.operands {
+                        MirOperands::Reg(r) => (self.emit_load_reg(r), self.emit_load_acc()),
+                        MirOperands::ImmI8(n) => {
+                            let bits = TAG_INT32 | (n as i32 as u32 as u64);
+                            (self.emit_load_acc(), bits.to_string())
+                        }
+                        _ => unreachable!(),
+                    };
                     let both = self.emit_i32_check(&lhs, &rhs);
                     let fast = self.tmp("fast");
                     let slow = self.tmp("slow");
@@ -705,9 +711,15 @@ impl<'a> FnEmitter<'a> {
                 }
             }
             op::REM => {
-                if let MirOperands::Reg(r) = inst.operands {
-                    let lhs = self.emit_load_reg(r);
-                    let rhs = self.emit_load_acc();
+                if let MirOperands::Reg(_) | MirOperands::ImmI8(_) = inst.operands {
+                    let (lhs, rhs) = match inst.operands {
+                        MirOperands::Reg(r) => (self.emit_load_reg(r), self.emit_load_acc()),
+                        MirOperands::ImmI8(n) => {
+                            let bits = TAG_INT32 | (n as i32 as u32 as u64);
+                            (self.emit_load_acc(), bits.to_string())
+                        }
+                        _ => unreachable!(),
+                    };
                     let both = self.emit_i32_check(&lhs, &rhs);
                     let fast = self.tmp("fast");
                     let slow = self.tmp("slow");

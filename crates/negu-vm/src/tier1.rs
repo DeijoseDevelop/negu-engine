@@ -35,10 +35,8 @@ pub enum PropIcKind {
         len: u8,
     },
     GetProto {
-        recv_shape: u32,
-        holder: u32,
-        holder_shape: u32,
-        slot: u16,
+        entries: [(u32, u32, u32, u16); 2],
+        len: u8,
         epoch: u64,
     },
     SetOwn {
@@ -197,16 +195,20 @@ impl Tier1State {
                 None
             }
             PropIcKind::GetProto {
-                recv_shape: rs,
-                holder,
-                holder_shape,
-                slot,
+                entries,
+                len,
                 epoch,
-            } if rs == recv_shape.0 && epoch == proto_epoch => Some(GetIcHit::Proto {
-                holder: ObjectHandle(holder),
-                holder_shape: ShapeId(holder_shape),
-                slot: slot as usize,
-            }),
+            } if epoch == proto_epoch => {
+                entries[..len as usize]
+                    .iter()
+                    .find_map(|&(shape, holder, holder_shape, slot)| {
+                        (shape == recv_shape.0).then_some(GetIcHit::Proto {
+                            holder: ObjectHandle(holder),
+                            holder_shape: ShapeId(holder_shape),
+                            slot: slot as usize,
+                        })
+                    })
+            }
             _ => None,
         }
     }
@@ -274,13 +276,27 @@ impl Tier1State {
             return;
         }
         let (h, tag) = Self::site_key(mod_id, fn_idx, pc);
-        self.slots[h & self.mask] = PropIcSlot {
+        let site = &mut self.slots[h & self.mask];
+        let entry = (recv_shape.0, holder.0, holder_shape.0, slot);
+        let mut entries = [entry; 2];
+        let mut len = 1;
+        if site.tag == tag
+            && let PropIcKind::GetProto {
+                entries: old,
+                len: count,
+                epoch: prev,
+            } = site.kind
+            && prev == epoch
+            && let Some(other) = old[..count as usize].iter().find(|e| e.0 != recv_shape.0)
+        {
+            entries[1] = *other;
+            len = 2;
+        }
+        *site = PropIcSlot {
             tag,
             kind: PropIcKind::GetProto {
-                recv_shape: recv_shape.0,
-                holder: holder.0,
-                holder_shape: holder_shape.0,
-                slot,
+                entries,
+                len,
                 epoch,
             },
         };
@@ -417,4 +433,23 @@ pub enum GetIcHit {
 pub enum SetIcHit {
     Own(usize),
     Transition { to_shape: ShapeId, slot: usize },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_prototype_receivers_share_a_site_until_epoch_changes() {
+        let mut state = Tier1State::new(ExecutionTier::T1, DEFAULT_IC_BUDGET_BYTES);
+        for id in [2, 4, 2] {
+            state.record_get_proto(0, 0, 5, ShapeId(id), ObjectHandle(id + 1), ShapeId(8), 1, 7);
+        }
+        for id in [2, 4] {
+            assert!(
+                matches!(state.lookup_get(0,0,5,ShapeId(id),7),Some(GetIcHit::Proto{holder,..}) if holder.0==id+1)
+            );
+            assert!(state.lookup_get(0, 0, 5, ShapeId(id), 8).is_none());
+        }
+    }
 }

@@ -70,3 +70,23 @@ compile_args = ["build", "{src}", "--target", "bytecode", "-o", "{out}"]
 run_bc_args = ["run"]
 bc_ext = "nbc"
 # Negu ejecuta la suite completa de cargas en T1 por defecto, configurable con measure --tier t0 (fuente y .nbc verificado).
+
+[engines.boa]
+family = "rust"
+repo = "https://github.com/boa-dev/boa.git"
+ref = "v0.22"
+ref_type = "tag"
+build = "cargo-ext"
+binary = "src/target/release/boa"
+capabilities = ["print", "json", "es6"]
+run_args = ["--test262-object"]
+
+[engines.xs]
+family = "compactos"
+repo = "https://github.com/Moddable-OpenSource/moddable.git"
+ref = "5ecb509b60e88d3313044f8f2c725e4d14c06b88"
+ref_type = "commit"
+build = "make-xs"
+binary = "src/build/bin/lin/release/xst"
+capabilities = ["print", "json", "es6"]
+run_args = ["-s"]

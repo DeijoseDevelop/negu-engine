@@ -3196,6 +3196,69 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                         }
                     }
                 }
+                op::ADD_I8..=op::REM_I8 => {
+                    let rhs = Value::from_int32(code[pc] as i8 as i32);
+                    pc += 1;
+                    let lhs = self.acc;
+                    if tier1_on
+                        && let (Some(a), Some(b)) = (lhs.as_int32(), rhs.as_int32())
+                        && let Some(result) = match opcode {
+                            op::ADD_I8 => a.checked_add(b),
+                            op::SUB_I8 => a.checked_sub(b),
+                            op::MUL_I8 if !(a == 0 && b < 0 || b == 0 && a < 0) => a.checked_mul(b),
+                            op::REM_I8 => a.checked_rem(b).filter(|&r| a >= 0 || r != 0),
+                            _ => None,
+                        }
+                    {
+                        self.acc = Value::from_int32(result);
+                    } else {
+                        self.frames[top].pc = pc;
+                        if opcode == op::ADD_I8 {
+                            self.slow_add(lhs, rhs, stop_depth)?;
+                        } else {
+                            let op = match opcode {
+                                op::SUB_I8 => op::SUB,
+                                op::MUL_I8 => op::MUL,
+                                _ => op::REM,
+                            };
+                            self.slow_num_binop(op, lhs, rhs, stop_depth)?;
+                        }
+                        if self.frames.len() - 1 != top || self.frames[top].pc != pc {
+                            reload_frame = true;
+                        }
+                    }
+                }
+                op::LT_JMP_FALSE..=op::GE_JMP_FALSE => {
+                    let r = reg_base + read_u16_w(code, &mut pc, wide)? as usize;
+                    let target = read_u32(code, &mut pc)? as usize;
+                    let lhs = self.regs[r];
+                    let cmp = match opcode {
+                        op::LT_JMP_FALSE => op::LT,
+                        op::LE_JMP_FALSE => op::LE,
+                        op::GT_JMP_FALSE => op::GT,
+                        _ => op::GE,
+                    };
+                    if tier1_on && let (Some(a), Some(b)) = (lhs.as_int32(), self.acc.as_int32()) {
+                        self.acc = Value::from_bool(match cmp {
+                            op::LT => a < b,
+                            op::LE => a <= b,
+                            op::GT => a > b,
+                            _ => a >= b,
+                        });
+                    } else {
+                        self.frames[top].pc = pc;
+                        self.slow_cmp(cmp, lhs, self.acc, stop_depth)?;
+                        if self.frames.len() - 1 != top || self.frames[top].pc != pc {
+                            reload_frame = true;
+                        }
+                    }
+                    if !reload_frame && !ops::to_boolean(&self.ctx.heap, self.acc) {
+                        if !NANO && target < pc {
+                            self.ctx.tier1.record_back_edge();
+                        }
+                        pc = target;
+                    }
+                }
                 op::ADD => {
                     let r = reg_base + read_u16_w(code, &mut pc, wide)? as usize;
                     let lhs = self.regs[r];

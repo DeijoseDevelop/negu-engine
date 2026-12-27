@@ -8,6 +8,7 @@ publish.workspace = true
 workspace = true
 
 [features]
+gc-timing = ["negu-gc/gc-timing"]
 nano = ["negu-vm/nano"]
 fixed-handles = ["nano", "negu-gc/fixed-handles"]
 aot-hooks = ["negu-vm/aot-hooks"]
@@ -33,3 +34,7 @@ required-features = ["compiler"]
 [[example]]
 name = "nano"
 required-features = ["nano"]
+
+[[example]]
+name = "memory_gc"
+required-features = ["compiler", "nano", "gc-timing"]

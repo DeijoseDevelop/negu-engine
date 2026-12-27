@@ -219,3 +219,13 @@ fn builtins_json_object_array_string_math_and_error_work_together() {
         .unwrap();
     assert!(ctx.heap.get_string(name_sh).unwrap().eq_str("TypeError"));
 }
+
+#[test]
+fn fused_comparisons_verify_registers_and_instruction_boundaries() {
+    for code in op::LT_JMP_FALSE..=op::GE_JMP_FALSE {
+        for (r, pc) in [(1, 6), (0, 2)] {
+            let invalid = wrap_nbc(vec![code, r, pc, 0, 0, 0, op::RET], vec![], 1);
+            assert!(Engine::new(100).load_nbc(&invalid).is_err());
+        }
+    }
+}

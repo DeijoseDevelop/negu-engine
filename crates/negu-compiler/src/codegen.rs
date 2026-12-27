@@ -1829,8 +1829,7 @@ impl Compiler {
                 then_branch,
                 else_branch,
             } => {
-                self.emit_expr(fn_idx, cond)?;
-                let jmp_else = self.fns[fn_idx].emit_jump(op::JMP_FALSE);
+                let jmp_else = self.emit_false_branch(fn_idx, cond)?;
                 self.emit_stmt(fn_idx, then_branch, is_script)?;
                 if let Some(else_b) = else_branch {
                     let jmp_end = self.fns[fn_idx].emit_jump(op::JMP);
@@ -1854,8 +1853,7 @@ impl Compiler {
                     is_switch: false,
                     is_block: false,
                 });
-                self.emit_expr(fn_idx, cond)?;
-                let exit = self.fns[fn_idx].emit_jump(op::JMP_FALSE);
+                let exit = self.emit_false_branch(fn_idx, cond)?;
                 self.emit_stmt(fn_idx, body, false)?;
                 let ctx = self.fns[fn_idx].loops.pop();
                 if let Some(c) = &ctx {
@@ -1962,8 +1960,7 @@ impl Compiler {
                     is_block: false,
                 });
                 let exit = if let Some(c) = cond {
-                    self.emit_expr(fn_idx, c)?;
-                    Some(self.fns[fn_idx].emit_jump(op::JMP_FALSE))
+                    Some(self.emit_false_branch(fn_idx, c)?)
                 } else {
                     None
                 };
@@ -2746,6 +2743,60 @@ impl Compiler {
         }
         self.emit_expr(fn_idx, expr)
     }
+    fn stable_lhs(&self, idx: usize, left: &Expr, right: &Expr) -> Option<u16> {
+        let ExprKind::Ident(name) = &left.kind else {
+            return None;
+        };
+        let (Binding::Local(reg), false, _) = self.fns[idx].lookup_local(name)? else {
+            return None;
+        };
+        match &right.kind {
+            ExprKind::Number(_) | ExprKind::Null | ExprKind::Undefined | ExprKind::Bool(_) => {
+                Some(reg)
+            }
+            ExprKind::Ident(rhs)
+                if matches!(
+                    self.fns[idx].lookup_local(rhs),
+                    Some((Binding::Local(_), false, _))
+                ) =>
+            {
+                Some(reg)
+            }
+            _ => None,
+        }
+    }
+
+    fn emit_false_branch(&mut self, idx: usize, expr: &Expr) -> Result<usize, CompileError> {
+        if let ExprKind::Binary { op, left, right } = &expr.kind
+            && let Some(code) = match op {
+                BinaryOp::Lt => Some(op::LT_JMP_FALSE),
+                BinaryOp::Le => Some(op::LE_JMP_FALSE),
+                BinaryOp::Gt => Some(op::GT_JMP_FALSE),
+                BinaryOp::Ge => Some(op::GE_JMP_FALSE),
+                _ => None,
+            }
+        {
+            let mark = self.fns[idx].next_reg;
+            let tmp = if let Some(r) = self.stable_lhs(idx, left, right) {
+                r
+            } else {
+                self.emit_expr(idx, left)?;
+                let r = self.fns[idx].alloc_reg()?;
+                self.fns[idx].emit_reg_op(op::STA, r);
+                r
+            };
+            self.emit_expr(idx, right)?;
+            let f = &mut self.fns[idx];
+            f.emit_reg_op(code, tmp);
+            f.free_to(mark);
+            let patch = f.code.len();
+            f.code.extend_from_slice(&[0; 4]);
+            return Ok(patch);
+        }
+        self.emit_expr(idx, expr)?;
+        Ok(self.fns[idx].emit_jump(op::JMP_FALSE))
+    }
+
     fn emit_expr(&mut self, fn_idx: usize, expr: &Expr) -> Result<(), CompileError> {
         const MAX_CODEGEN_DEPTH: usize = 256;
         if self.expr_depth >= MAX_CODEGEN_DEPTH {
@@ -3736,10 +3787,54 @@ impl Compiler {
                     chain.push((*op, right));
                     cur = left;
                 }
-                self.emit_expr(fn_idx, cur)?;
+                let mut direct = chain.last().and_then(|(bop, right)| {
+                    if matches!(
+                        bop,
+                        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Rem
+                    ) && matches!(right.kind, ExprKind::Number(_))
+                    {
+                        None
+                    } else {
+                        self.stable_lhs(fn_idx, cur, right)
+                    }
+                });
+                if direct.is_none() {
+                    self.emit_expr(fn_idx, cur)?;
+                }
                 let lhs_reg = self.fns[fn_idx].alloc_reg()?;
                 for (bop, right) in chain.into_iter().rev() {
-                    self.fns[fn_idx].emit_reg_op(op::STA, lhs_reg);
+                    let literal = match &right.kind {
+                        ExprKind::Number(n) => Some(*n),
+                        ExprKind::Unary {
+                            op: UnaryOp::Neg,
+                            arg,
+                        } => {
+                            if let ExprKind::Number(n) = arg.kind {
+                                Some(-n)
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some(n) = literal
+                        && n.to_bits() == (n as i8 as f64).to_bits()
+                        && let Some(code) = match bop {
+                            BinaryOp::Add => Some(op::ADD_I8),
+                            BinaryOp::Sub => Some(op::SUB_I8),
+                            BinaryOp::Mul => Some(op::MUL_I8),
+                            BinaryOp::Rem => Some(op::REM_I8),
+                            _ => None,
+                        }
+                    {
+                        self.fns[fn_idx].emit_op(code);
+                        self.fns[fn_idx].emit_u8(n as i8 as u8);
+                        continue;
+                    }
+                    let lhs_reg = direct.take().unwrap_or_else(|| {
+                        self.fns[fn_idx].emit_reg_op(op::STA, lhs_reg);
+                        lhs_reg
+                    });
                     self.emit_expr(fn_idx, right)?;
                     let code = match bop {
                         BinaryOp::Add => op::ADD,
@@ -3793,8 +3888,7 @@ impl Compiler {
                 then_expr,
                 else_expr,
             } => {
-                self.emit_expr(fn_idx, cond)?;
-                let jmp_else = self.fns[fn_idx].emit_jump(op::JMP_FALSE);
+                let jmp_else = self.emit_false_branch(fn_idx, cond)?;
                 self.emit_expr(fn_idx, then_expr)?;
                 let jmp_end = self.fns[fn_idx].emit_jump(op::JMP);
                 let else_pc = self.fns[fn_idx].pc();

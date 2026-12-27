@@ -33,6 +33,20 @@ monitor_load() {
 }
 memory_available ||
     { echo 'Memoria disponible insuficiente.' >&2; exit 1; }
+# Evita arrancar durante otra compilación. Dos ventanas con margen.
+ready=0
+read -r prev rest < <(cpu_sample)
+while (( ready < 2 )); do
+    sleep 3
+    read -r total idle < <(cpu_sample)
+    if memory_available && (( total > prev && (idle-rest)*100 >= (total-prev)*30 )); then
+        ready=$((ready+1))
+    else
+        ready=0
+    fi
+    prev=$total
+    rest=$idle
+done
 monitor_load &
 monitor=$!
 trap 'kill "$monitor" 2>/dev/null || true' EXIT

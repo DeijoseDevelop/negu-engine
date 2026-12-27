@@ -108,7 +108,7 @@ opcional aislado `backends/negu-aot/` únicamente en
 `crates/negu-aot-rt/src/abi.rs`), medición de RSS vía `rss-run` (incluyendo
 estudio multi-instancia en `ADR-0018`, comparativa AOT en `ADR-0034` y
 re-medición `20261226T142608Z` en `ADR-0051` y ampliación `20261226T145700Z` en `ADR-0052`), y decisiones
-`ADR-0001`..`ADR-0058`.
+`ADR-0001`..`ADR-0059`.
 
 [Perfiles](docs/perfiles.md) formalizados en ADR-0054. Core predeterminado,
 Nano T0 con estado moderno ausente y presupuesto opcional para handles, shapes
@@ -117,7 +117,8 @@ reservado para Fase 7. El heap aún utiliza memoria dinámica indirecta.
 T1 valida escrituras por época (ADR-0055). La capa esencial amplía Object, Error,
 Array y String. Core y Full incluyen AggregateError, Promise.any y la jerarquía
 TypedArray (ADR-0056). El runtime nativo activa `aot-hooks` de forma explícita. El laboratorio admite
-`negu-nano`, `negu` y `negu-full`.
+`negu-nano`, `negu`, `negu-full`, Boa y XS. ADR-0059 incorpora inmediatos,
+saltos fusionados, dos receptores por IC heredada y `memory-gc`.
 
 **No existe todavía** (no fingir que existe):
 
@@ -239,7 +240,8 @@ es la semántica de referencia y oráculo de todas las pruebas diferenciales.
   Aplica a todo el grupo una cuota del 75 % de **un núcleo**, prioridad
   nice 15, presión de memoria a 2 GiB, máximo 3 GiB, sin swap y un trabajador.
   Respetar estos límites también en comandos que especifican sus propios jobs.
-- Comprobar CPU y RAM antes y durante la ejecución con `free -h`,
+- Esperar seis segundos con CPU global al 70 % o menos antes de arrancar.
+  Comprobar CPU y RAM antes y durante la ejecución con `free -h`,
   `systemctl --user show negu-load.scope -p MemoryCurrent -p CPUUsageNSec`
   y la carga del sistema. Con menos del 20 % de RAM disponible o menos de
   4 GiB, o si la CPU global se mantiene sobre el 85 %, detener la carga

@@ -112,7 +112,14 @@ pub mod op {
     pub const TO_PROP_KEY: u8 = 0x6F;
     pub const INC: u8 = 0x70;
     pub const DEC: u8 = 0x71;
-    // 0x72..=0x79 reserved for Phase C superinstructions.
+    pub const ADD_I8: u8 = 0x72;
+    pub const SUB_I8: u8 = 0x73;
+    pub const MUL_I8: u8 = 0x74;
+    pub const REM_I8: u8 = 0x75;
+    pub const LT_JMP_FALSE: u8 = 0x76;
+    pub const LE_JMP_FALSE: u8 = 0x77;
+    pub const GT_JMP_FALSE: u8 = 0x78;
+    pub const GE_JMP_FALSE: u8 = 0x79;
     pub const FOR_OF_CLOSE: u8 = 0x7A;
 
     /// Prefijo que ensancha operandos `r8 -> r16` y `u16 -> u32` en la
@@ -185,6 +192,7 @@ pub struct OpSpec {
 use OperandKind::*;
 
 const NONE: &[OperandKind] = &[];
+const REG_JUMP: &[OperandKind] = &[Reg, JumpTarget];
 const IMM8: &[OperandKind] = &[ImmI8];
 const REG: &[OperandKind] = &[Reg];
 const REG_REG: &[OperandKind] = &[Reg, Reg];
@@ -301,6 +309,14 @@ pub const fn spec(opcode: u8) -> Option<OpSpec> {
         op::TO_PROP_KEY => ("TO_PROP_KEY", NONE),
         op::INC => ("INC", REG),
         op::DEC => ("DEC", REG),
+        op::ADD_I8 => ("ADD_I8", IMM8),
+        op::SUB_I8 => ("SUB_I8", IMM8),
+        op::MUL_I8 => ("MUL_I8", IMM8),
+        op::REM_I8 => ("REM_I8", IMM8),
+        op::LT_JMP_FALSE => ("LT_JMP_FALSE", REG_JUMP),
+        op::LE_JMP_FALSE => ("LE_JMP_FALSE", REG_JUMP),
+        op::GT_JMP_FALSE => ("GT_JMP_FALSE", REG_JUMP),
+        op::GE_JMP_FALSE => ("GE_JMP_FALSE", REG_JUMP),
         op::FOR_OF_CLOSE => ("FOR_OF_CLOSE", REG),
 
         _ => return None,

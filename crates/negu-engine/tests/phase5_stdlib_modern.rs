@@ -467,3 +467,35 @@ fn concat_checks_safe_length_before_accessing_indices() {
         "TypeError"
     );
 }
+
+#[test]
+fn immediate_and_fused_ops_preserve_coercion_and_signed_zero() {
+    let src = r#"
+        let n=2147483647, z=0, m=-4, s="x", t=2, a=[];
+        if (t<3) a.push(n+1);
+        if (t<=2) a.push(s+7);
+        if (t>1) a.push(1/(z * -3));
+        a.push(t>=2 ? 1/(m%2) : 1);
+        a.push(t-127, t%0, m * -128);
+        try { a.push(1n+1); } catch(e) { a.push(e.name); }
+        a.join(",");
+    "#;
+    let e = Engine::new(10000);
+    let code = negu_engine::disassemble(&e.load_nbc(&e.compile_to_nbc(src).unwrap()).unwrap());
+    for name in [
+        "ADD_I8",
+        "SUB_I8",
+        "MUL_I8",
+        "REM_I8",
+        "LT_JMP_FALSE",
+        "LE_JMP_FALSE",
+        "GT_JMP_FALSE",
+        "GE_JMP_FALSE",
+    ] {
+        assert!(code.contains(name), "{name}");
+    }
+    assert_eq!(
+        eval_both_tiers(src),
+        "2147483648,x7,-Infinity,-Infinity,-125,NaN,512,TypeError"
+    );
+}

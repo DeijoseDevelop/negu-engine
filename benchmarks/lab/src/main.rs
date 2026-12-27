@@ -186,6 +186,11 @@ fn engine_compiler_and_flags(
     host_rustc: &str,
 ) -> (String, String) {
     match engine.build.as_str() {
+        "cargo-ext" => (
+            host_rustc.to_string(),
+            "cargo build --release --locked -p boa_cli (LTO fat)".into(),
+        ),
+        "make-xs" => (host_gcc.to_string(), "xst.mk GOAL=release -O3".into()),
         "cargo" => (host_rustc.to_string(), "cargo --release".to_string()),
         "prebuilt" => {
             let prov =
@@ -993,12 +998,47 @@ fn cmd_measure(engines: &BTreeMap<String, Engine>, args: &[String]) -> io::Resul
     Ok(())
 }
 
+fn memory_gc() -> io::Result<()> {
+    let root = workspace_root();
+    let dir = bench_dir()
+        .join("results")
+        .join(format!("memory-gc-{}", utc_timestamp().replace(':', "")));
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join("commit"), git_head(&root))?;
+    for (profile, features) in [
+        ("core-nano", "nano,gc-timing"),
+        ("full", "full,nano,gc-timing"),
+    ] {
+        let file = fs::File::create(dir.join(format!("{profile}.csv")))?;
+        let status = Command::new("cargo")
+            .args([
+                "run",
+                "--release",
+                "--locked",
+                "-p",
+                "negu-engine",
+                "--features",
+                features,
+                "--example",
+                "memory_gc",
+            ])
+            .current_dir(&root)
+            .stdout(file)
+            .status()?;
+        if !status.success() {
+            return Err(io::Error::other(format!("falló la medición de {profile}")));
+        }
+    }
+    println!("Resultados en {}", dir.display());
+    Ok(())
+}
+
 fn main() -> io::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(command) = args.first() else {
         eprintln!(
             "negu-lab — laboratorio comparativo (Fase 0)\n\
-             uso: negu-lab setup [motores...] | measure [--tier t0|t1] [negu|negu-nano|negu-full|otros...]\n\
+             uso: negu-lab memory-gc | setup [motores...] | measure [--tier t0|t1] [negu|negu-nano|negu-full|otros...]\n\
              sin motores: todos los del manifiesto"
         );
         return Ok(());
@@ -1016,6 +1056,7 @@ fn main() -> io::Result<()> {
         }
     }
     match command.as_str() {
+        "memory-gc" => memory_gc(),
         "setup" => cmd_setup(&engines, &args[1..]),
         "measure" => cmd_measure(&engines, &args[1..]),
         "report" => Err(io::Error::new(

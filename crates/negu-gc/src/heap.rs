@@ -762,6 +762,8 @@ pub struct Heap {
     proto_epoch: u64,
     pending_finalizers: Vec<(Value, Value)>,
     last_cycle: Option<GcCycleStats>,
+    #[cfg(feature = "gc-timing")]
+    gc_start_hook: Option<fn()>,
     gc_hook: Option<GcHook>,
     gc_zeal: u32,
     gc_zeal_counter: u32,
@@ -937,6 +939,8 @@ impl Heap {
             proto_epoch: 1,
             pending_finalizers: Vec::new(),
             last_cycle: None,
+            #[cfg(feature = "gc-timing")]
+            gc_start_hook: None,
             gc_hook: None,
             gc_zeal: 0,
             gc_zeal_counter: 0,
@@ -1073,6 +1077,10 @@ impl Heap {
                     + buffers.gc_bigint_marks.capacity() * size_of::<bool>()
                     + buffers.gc_live_weak_maps.capacity() * size_of::<ObjectHandle>()
             })
+    }
+    #[cfg(feature = "gc-timing")]
+    pub fn set_gc_start_hook(&mut self, hook: fn()) {
+        self.gc_start_hook = Some(hook);
     }
     pub fn set_gc_hook(&mut self, hook: Option<Box<dyn FnMut(GcCycleStats)>>) {
         self.gc_hook = hook.map(GcHook);
@@ -2421,6 +2429,10 @@ impl Heap {
     /// Ejecuta un ciclo completo de Mark-and-Sweep preciso, iterativo y con
     /// punto fijo de ephemerons para `WeakMap`/`WeakSet` (`ADR-0009`, `ADR-0022`).
     pub fn collect(&mut self, roots: &dyn TraceRoots) -> usize {
+        #[cfg(feature = "gc-timing")]
+        if let Some(start) = self.gc_start_hook {
+            start();
+        }
         let before_bytes = self.allocated_bytes;
         let mut scratch = self.scratch.take().unwrap_or_default();
         let mut worklist = core::mem::take(&mut scratch.gc_worklist);

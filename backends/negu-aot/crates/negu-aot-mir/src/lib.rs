@@ -273,7 +273,44 @@ fn lower_function(verified: &VerifiedModule, fn_idx: u32, fd: &FunctionDesc) -> 
                 ..base
             };
         };
+        // Un solo cargo de presupuesto por PC aunque el salto genere dos operaciones MIR.
+        let mut opcode = match opcode {
+            op::ADD_I8 => op::ADD,
+            op::SUB_I8 => op::SUB,
+            op::MUL_I8 => op::MUL,
+            op::REM_I8 => op::REM,
+            other => other,
+        };
         let operands = match op_spec.operands {
+            [OperandKind::Reg, OperandKind::JumpTarget] => {
+                let (Some(r), Some(target_pc)) =
+                    (read_u16_w(code, &mut pc, wide), read_u32(code, &mut pc))
+                else {
+                    return MirFunction {
+                        eligibility: AotEligibility::Fallback(FallbackReason::InvalidBytecode),
+                        ..base
+                    };
+                };
+                let cmp = match opcode {
+                    op::LT_JMP_FALSE => op::LT,
+                    op::LE_JMP_FALSE => op::LE,
+                    op::GT_JMP_FALSE => op::GT,
+                    _ => op::GE,
+                };
+                raw_insts.push(MirInst {
+                    pc: inst_pc,
+                    opcode: cmp,
+                    wide,
+                    operands: MirOperands::Reg(r),
+                });
+                leaders.insert(target_pc);
+                opcode = op::JMP_FALSE;
+                MirOperands::Jump {
+                    target_pc,
+                    target_block: 0,
+                    is_back_edge: target_pc <= inst_pc,
+                }
+            }
             [] => MirOperands::None,
             [OperandKind::ImmI8] => match read_u8(code, &mut pc) {
                 Some(b) => MirOperands::ImmI8(b as i8),
@@ -495,7 +532,13 @@ fn lower_function(verified: &VerifiedModule, fn_idx: u32, fd: &FunctionDesc) -> 
                 };
             }
         }
-        blocks[cur_blk].budget_cost = blocks[cur_blk].budget_cost.saturating_add(1);
+        if blocks[cur_blk]
+            .insts
+            .last()
+            .is_none_or(|prev| prev.pc != inst.pc)
+        {
+            blocks[cur_blk].budget_cost = blocks[cur_blk].budget_cost.saturating_add(1);
+        }
         blocks[cur_blk].insts.push(inst);
     }
 

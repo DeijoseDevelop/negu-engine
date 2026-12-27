@@ -46,7 +46,9 @@ Core conserva T0/T1. Nano ejecuta bytecode externo con despacho T0 especializado
 Con `fixed-handles`, Nano permite limitar y preasignar las tablas de objetos, cadenas y shapes y los vectores de marcado. El resto del heap sigue siendo dinámico.
 Full incorpora depuración síncrona, Source Map v3 y locales por nombre. `negu --profiles` muestra los contratos, incluido Performance reservado sin JIT.
 
-**Versión `0.1.0` — Infraestructura de Fases 0 a 6 completa** hasta [`ADR-0058`](docs/adr/0058-conformidad-fase5-objetos-destructuring-promise-regexp-set.md). La conformidad ECMAScript sigue en desarrollo. Core aprueba el 66.8% de las pruebas ejecutadas en la base y el 62.0% en la ampliada. Core y Full comparten una lista de 23 048 aprobadas en la suite ampliada. El [corpus diferencial](tests/differential/corpus.js) produjo 68 líneas idénticas en QuickJS-ng, Negu, LLVM y Cranelift.
+**Versión `0.1.0` — Infraestructura de Fases 0 a 6 completa** hasta [`ADR-0059`](docs/adr/0059-superinstrucciones-t1-y-laboratorio-completo-s21.md). La conformidad ECMAScript sigue en desarrollo. Core aprueba el 66.8% de las pruebas ejecutadas en la base y el 62.0% en la ampliada. Core y Full comparten una lista de 23 048 aprobadas en la suite ampliada. El [corpus diferencial](tests/differential/corpus.js) produjo 68 líneas idénticas en QuickJS-ng, Negu, LLVM y Cranelift.
+
+La [comparativa de ADR-0059](docs/laboratorio-0059.md) incluye Boa y Moddable XS, T0 y T1, con resultados separados por perfil y formato. El laboratorio admite `negu-lab setup boa xs` y `negu-lab memory-gc`. En Linux utiliza `scripts/limit-load.sh` antes del comando para respetar los límites de carga.
 
 [ADR-0054](docs/adr/0054-consolidacion-y-formalizacion-de-perfiles.md) documenta `negu --profiles` y la depuración de Full. [ADR-0055](docs/adr/0055-optimizacion-bucle-caliente-t1-e-ics-inline.md) compara T1 en diez cargas. La biblioteca incorpora orden de claves por índice, descriptores, `Error.cause` y métodos genéricos de Array. Core y Full añaden `AggregateError`, la jerarquía de TypedArray y `String.prototype.matchAll`.
 
