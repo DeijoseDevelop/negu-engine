@@ -11,6 +11,7 @@ use negu_bytecode::{FunctionDesc, HandlerKind, OperandKind, VerifiedModule, fn_f
 pub enum FallbackReason {
     Generator,
     Async,
+    DerivedCtor,
     UnsupportedOp(u8),
     InvalidBytecode,
 }
@@ -129,6 +130,9 @@ fn is_fallback_op(opcode: u8) -> bool {
             | op::FOR_OF_INIT
             | op::FOR_OF_NEXT
             | op::FOR_OF_CLOSE
+            | op::LD_NEW_TARGET
+            | op::SUPER_CALL
+            | op::SUPER_CALL_SPREAD
             | op::YIELD
             | op::AWAIT
             | op::EXPORT_BINDING
@@ -208,6 +212,12 @@ fn lower_function(verified: &VerifiedModule, fn_idx: u32, fd: &FunctionDesc) -> 
     if (fd.flags & fn_flags::ASYNC) != 0 {
         return MirFunction {
             eligibility: AotEligibility::Fallback(FallbackReason::Async),
+            ..base
+        };
+    }
+    if (fd.flags & fn_flags::DERIVED_CTOR) != 0 {
+        return MirFunction {
+            eligibility: AotEligibility::Fallback(FallbackReason::DerivedCtor),
             ..base
         };
     }

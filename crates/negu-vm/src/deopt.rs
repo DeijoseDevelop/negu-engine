@@ -145,6 +145,7 @@ pub fn execute_from_deopt(state: DeoptState<'_>) -> Result<(Value, usize), VmErr
         last_thrown: state.last_thrown,
         active_joins: state.active_joins,
         skip_root_handlers: false,
+        native_new_target: Value::UNDEFINED,
     };
     let result = runner
         .check_interrupt()

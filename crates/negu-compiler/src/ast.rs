@@ -348,6 +348,7 @@ pub enum ExprKind {
         flags: String,
     },
     This,
+    NewTarget,
     SuperCall {
         args: Vec<CallArg>,
     },
@@ -519,6 +520,7 @@ fn drain_expr_children(kind: ExprKind, exprs: &mut Vec<Expr>, stmts: &mut Vec<St
         | ExprKind::String(_)
         | ExprKind::RegExp { .. }
         | ExprKind::This
+        | ExprKind::NewTarget
         | ExprKind::SuperMember { .. }
         | ExprKind::Ident(_) => {}
         ExprKind::SuperCall { args } => {
@@ -758,6 +760,7 @@ impl Drop for Expr {
                 | ExprKind::String(_)
                 | ExprKind::RegExp { .. }
                 | ExprKind::This
+                | ExprKind::NewTarget
                 | ExprKind::SuperMember { .. }
                 | ExprKind::Ident(_)
         ) {

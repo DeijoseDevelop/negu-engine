@@ -324,3 +324,169 @@ fn au3_13_deep_destructuring_subprocess_never_aborts() {
         }
     }
 }
+
+#[test]
+fn au3_3_new_target() {
+    let engine = Engine::new(500_000);
+    let mut ctx = engine.create_context().unwrap();
+    let out = engine
+        .eval_in(
+            &mut ctx,
+            r#"
+            function F() { return new.target; }
+            function FArrow() { return (() => new.target)(); }
+            class A {
+                constructor() {
+                    this.nt = new.target;
+                    this.ntArrow = (() => new.target)();
+                }
+            }
+            class B extends A {}
+            const a = new A();
+            const b = new B();
+            const rc = Reflect.construct(A, [], B);
+            [
+                F() === undefined,
+                new F() === F,
+                FArrow() === undefined,
+                new FArrow() === FArrow,
+                a.nt === A,
+                a.ntArrow === A,
+                b.nt === B,
+                b.ntArrow === B,
+                rc.nt === B,
+                rc instanceof B,
+                Object.getPrototypeOf(rc) === B.prototype,
+            ].join(",");
+            "#,
+        )
+        .unwrap();
+    assert_eq!(
+        ctx.format_value(out),
+        "true,true,true,true,true,true,true,true,true,true,true"
+    );
+
+    for bad in [
+        "new.target",
+        "var x = new.target;",
+        "eval('new.target')",
+        "(() => new.target)()",
+    ] {
+        // Nota: `(() => new.target)()` fuera de función regular debe ser SyntaxError.
+        if bad.starts_with("eval") {
+            let err = engine.eval(bad);
+            assert!(
+                matches!(err, Err(Error::UncaughtException { ref name, .. }) if name == "SyntaxError"),
+                "se esperaba SyntaxError para `{bad}`, se obtuvo: {err:?}"
+            );
+        } else {
+            let err = engine.eval(bad);
+            assert!(
+                matches!(err, Err(Error::SyntaxError(_))),
+                "se esperaba SyntaxError para `{bad}`, se obtuvo: {err:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn au3_7_extends_array_map_set() {
+    let engine = Engine::new(500_000);
+    let mut ctx = engine.create_context().unwrap();
+    let out = engine
+        .eval_in(
+            &mut ctx,
+            r#"
+            class MyArr extends Array {
+                constructor(...xs) {
+                    super(...xs);
+                    this.tag = "arr";
+                }
+                sum() {
+                    let s = 0;
+                    for (let i = 0; i < this.length; i++) s += this[i];
+                    return s;
+                }
+            }
+            const ma = new MyArr(1, 2, 3);
+            ma.push(4);
+
+            class MyMap extends Map {
+                constructor(entries) {
+                    super(entries);
+                    this.tag = "map";
+                }
+                hasKey(k) { return this.has(k); }
+            }
+            const mm = new MyMap(new Set([["a", 1], ["b", 2]]));
+            mm.set("c", 3);
+
+            class MySet extends Set {
+                constructor(vals) {
+                    super(vals);
+                    this.tag = "set";
+                }
+            }
+            const ms = new MySet("aba");
+            ms.add("c");
+
+            class MyErr extends Error {
+                constructor(m) {
+                    super(m);
+                    this.name = "MyErr";
+                }
+            }
+            const me = new MyErr("boom");
+
+            let mapCallErr = "";
+            try { Map(); } catch (e) { mapCallErr = e.name; }
+            let setCallErr = "";
+            try { Set(); } catch (e) { setCallErr = e.name; }
+
+            class BadThis extends ABase {}
+            function ABase() {}
+            class BadDerived extends ABase {
+                constructor() {
+                    this.x = 1;
+                    super();
+                }
+            }
+            let tdzErr = "";
+            try { new BadDerived(); } catch (e) { tdzErr = e.name; }
+
+            [
+                ma instanceof MyArr,
+                ma instanceof Array,
+                Object.getPrototypeOf(ma) === MyArr.prototype,
+                ma.length,
+                ma.sum(),
+                ma.tag,
+                mm instanceof MyMap,
+                mm instanceof Map,
+                Object.getPrototypeOf(mm) === MyMap.prototype,
+                mm.size,
+                mm.get("b"),
+                mm.hasKey("c"),
+                mm.tag,
+                ms instanceof MySet,
+                ms instanceof Set,
+                Object.getPrototypeOf(ms) === MySet.prototype,
+                ms.size,
+                ms.has("b"),
+                ms.tag,
+                me instanceof MyErr,
+                me instanceof Error,
+                Object.getPrototypeOf(me) === MyErr.prototype,
+                me.name + ":" + me.message,
+                mapCallErr,
+                setCallErr,
+                tdzErr,
+            ].join(",");
+            "#,
+        )
+        .unwrap();
+    assert_eq!(
+        ctx.format_value(out),
+        "true,true,true,4,10,arr,true,true,true,3,2,true,map,true,true,true,3,true,set,true,true,true,MyErr:boom,TypeError,TypeError,ReferenceError"
+    );
+}

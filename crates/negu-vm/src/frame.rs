@@ -31,6 +31,9 @@ pub struct CallFrame {
     pub closure: Option<ObjectHandle>,
     pub this_val: Value,
     pub construct_obj: Option<ObjectHandle>,
+    pub new_target: Value,
+    pub is_derived_ctor: bool,
+    pub super_pending: bool,
     pub generator_obj: Option<ObjectHandle>,
     pub pending: Option<PendingCompletion>,
     pub args: Option<Vec<Value>>,
@@ -130,6 +133,7 @@ impl<'a> TraceRoots for VmRoots<'a> {
             if let Some(co) = f.construct_obj {
                 tracer.mark_object(co);
             }
+            tracer.mark_value(f.new_target);
             if let Some(go) = f.generator_obj {
                 tracer.mark_object(go);
             }

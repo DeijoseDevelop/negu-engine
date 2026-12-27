@@ -20,6 +20,8 @@ pub struct FnAnalysis {
     pub uses_args: bool,
     /// `true` si una arrow anidada referencia el `this` léxico de este frame.
     pub captures_this: bool,
+    /// `true` si una arrow anidada referencia `new.target` de este frame.
+    pub captures_new_target: bool,
 }
 
 /// Mapa de análisis por función indexado por `(span.start, span.end)`.
@@ -233,6 +235,7 @@ struct FnFrame {
     is_arrow: bool,
     uses_args: bool,
     captures_this: bool,
+    captures_new_target: bool,
 }
 
 impl FnFrame {
@@ -264,6 +267,7 @@ impl Analyzer {
             is_arrow,
             uses_args: false,
             captures_this: false,
+            captures_new_target: false,
         });
     }
 
@@ -274,6 +278,7 @@ impl Analyzer {
                 captured: f.captured,
                 uses_args: f.uses_args,
                 captures_this: f.captures_this,
+                captures_new_target: f.captures_new_target,
             })
             .unwrap_or_default()
     }
@@ -326,6 +331,19 @@ impl Analyzer {
             }
             if i < top {
                 self.stack[i].captures_this = true;
+            }
+            return;
+        }
+    }
+
+    fn reference_new_target(&mut self) {
+        let top = self.stack.len().saturating_sub(1);
+        for i in (0..self.stack.len()).rev() {
+            if self.stack[i].is_arrow && i > 0 {
+                continue;
+            }
+            if i < top {
+                self.stack[i].captures_new_target = true;
             }
             return;
         }
@@ -699,9 +717,11 @@ impl Analyzer {
                 | ExprKind::String(_)
                 | ExprKind::RegExp { .. } => {}
                 ExprKind::This => self.reference_this(),
+                ExprKind::NewTarget => self.reference_new_target(),
                 ExprKind::SuperCall { args } => {
                     self.reference("\0super");
                     self.reference_this();
+                    self.reference_new_target();
                     for a in args.iter().rev() {
                         stack.push(&a.expr);
                     }

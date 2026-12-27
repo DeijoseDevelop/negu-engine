@@ -955,6 +955,9 @@ impl<const NANO: bool> Runner<'_, NANO> {
             closure,
             this_val,
             construct_obj: None,
+            new_target: Value::UNDEFINED,
+            is_derived_ctor: false,
+            super_pending: false,
             generator_obj: Some(gen_h),
             pending: None,
             args: gen_args,
@@ -1537,6 +1540,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
                     last_thrown: None,
                     skip_root_handlers: false,
                     active_joins: Vec::new(),
+                    native_new_target: Value::UNDEFINED,
                 };
                 let r = runner.drive_async_gen(gen_h, promise_h, arg0, is_throw);
                 self.budget = runner.budget;
@@ -1562,6 +1566,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
                     last_thrown: None,
                     skip_root_handlers: false,
                     active_joins: Vec::new(),
+                    native_new_target: Value::UNDEFINED,
                 };
                 let r = runner.drive_async(gen_h, arg0, is_throw);
                 self.budget = runner.budget;
@@ -2103,10 +2108,11 @@ impl<const NANO: bool> Runner<'_, NANO> {
         }
         let scope = self.ctx.roots.open_scope();
         let res = (|| {
-            let promise = self.ctx.heap.alloc_promise(
-                Some(self.ctx.intrinsics.modern()?.promise_proto),
-                &roots!(self),
+            let proto = self.get_proto_from_new_target(
+                self.native_new_target,
+                self.ctx.intrinsics.modern()?.promise_proto,
             )?;
+            let promise = self.ctx.heap.alloc_promise(Some(proto), &roots!(self))?;
             self.ctx.roots.push(Value::from_object(promise));
             let s = snap!(self);
             let (resolve_fn, reject_fn) = make_resolve_reject(self.ctx, promise, Some(&s))?;

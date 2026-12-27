@@ -805,12 +805,14 @@ impl<const NANO: bool> Runner<'_, NANO> {
             self.ctx.roots.push(Value::from_string(ph));
             let fh = self.ctx.heap.alloc_str(flags, &roots!(self))?;
             self.ctx.roots.push(Value::from_string(fh));
-            let re = self.ctx.heap.alloc_regexp(
-                Some(self.ctx.intrinsics.modern()?.regexp_proto),
-                ph,
-                fh,
-                &roots!(self),
+            let proto = self.get_proto_from_new_target(
+                self.native_new_target,
+                self.ctx.intrinsics.modern()?.regexp_proto,
             )?;
+            let re = self
+                .ctx
+                .heap
+                .alloc_regexp(Some(proto), ph, fh, &roots!(self))?;
             self.ctx.roots.push(Value::from_object(re));
             let a_li = self.ctx.atoms.intern_str("lastIndex");
             self.ctx
@@ -1483,7 +1485,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
             native::SYMBOL_VALUE_OF => Ok(this_val),
 
             // --- Map ---
-            native::MAP_CTOR => self.map_ctor(arg0, stop_depth),
+            native::MAP_CTOR => self.map_ctor(arg0, is_construct, stop_depth),
             native::MAP_SIZE => Ok(this_val
                 .as_object()
                 .and_then(|o| self.ctx.heap.get_object(o).ok())
@@ -1504,7 +1506,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
             native::MAP_ITER_NEXT => self.collection_iter_next(this_val, true),
 
             // --- Set ---
-            native::SET_CTOR => self.set_ctor(arg0, stop_depth),
+            native::SET_CTOR => self.set_ctor(arg0, is_construct, stop_depth),
             native::SET_SIZE => Ok(this_val
                 .as_object()
                 .and_then(|o| self.ctx.heap.get_object(o).ok())
@@ -1532,28 +1534,30 @@ impl<const NANO: bool> Runner<'_, NANO> {
             native::SET_IS_DISJOINT_FROM => self.set_es2025_op(this_val, arg0, 6, stop_depth),
 
             // --- WeakMap / WeakSet ---
-            native::WEAK_MAP_CTOR => self
-                .ctx
-                .heap
-                .alloc_weak_map(
-                    Some(self.ctx.intrinsics.modern().ok()?.weak_map_proto),
-                    &roots!(self),
-                )
-                .map(Value::from_object)
-                .map_err(VmError::from),
+            native::WEAK_MAP_CTOR => (|| {
+                let default_proto = self.ctx.intrinsics.modern()?.weak_map_proto;
+                let proto =
+                    self.get_proto_from_new_target(self.native_new_target, default_proto)?;
+                self.ctx
+                    .heap
+                    .alloc_weak_map(Some(proto), &roots!(self))
+                    .map(Value::from_object)
+                    .map_err(VmError::from)
+            })(),
             native::WEAK_MAP_GET => self.wm_get(this_val, arg0),
             native::WEAK_MAP_SET => self.wm_set(this_val, arg0, arg1, stop_depth),
             native::WEAK_MAP_HAS => self.wm_has(this_val, arg0),
             native::WEAK_MAP_DELETE => self.wm_delete(this_val, arg0),
-            native::WEAK_SET_CTOR => self
-                .ctx
-                .heap
-                .alloc_weak_set(
-                    Some(self.ctx.intrinsics.modern().ok()?.weak_set_proto),
-                    &roots!(self),
-                )
-                .map(Value::from_object)
-                .map_err(VmError::from),
+            native::WEAK_SET_CTOR => (|| {
+                let default_proto = self.ctx.intrinsics.modern()?.weak_set_proto;
+                let proto =
+                    self.get_proto_from_new_target(self.native_new_target, default_proto)?;
+                self.ctx
+                    .heap
+                    .alloc_weak_set(Some(proto), &roots!(self))
+                    .map(Value::from_object)
+                    .map_err(VmError::from)
+            })(),
             native::WEAK_SET_ADD => self.ws_add(this_val, arg0, stop_depth),
             native::WEAK_SET_HAS => self.ws_has(this_val, arg0),
             native::WEAK_SET_DELETE => self.ws_delete(this_val, arg0),
@@ -1789,6 +1793,15 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 self.invoke_callback(arg0, arg1, &call_args)
             })(),
             native::REFLECT_CONSTRUCT => (|| {
+                let nt = if args.len() >= 3 { arg2 } else { arg0 };
+                if !arg0.is_object() || !nt.is_object() {
+                    self.throw_new_error(
+                        JsErrorKind::TypeError,
+                        "Reflect.construct target and newTarget must be constructors",
+                        stop_depth,
+                    )?;
+                    return Ok(Value::UNDEFINED);
+                }
                 let mut call_args = Vec::new();
                 if let Some(arr) = arg1.as_object()
                     && let Ok(len) = self.ctx.heap.array_len(arr)
@@ -1798,7 +1811,14 @@ impl<const NANO: bool> Runner<'_, NANO> {
                     }
                 }
                 let depth = self.frames.len();
-                self.push_call(arg0, Value::UNDEFINED, &call_args, true, depth)?;
+                self.push_call_with_new_target(
+                    arg0,
+                    Value::UNDEFINED,
+                    &call_args,
+                    true,
+                    nt,
+                    depth,
+                )?;
                 if self.frames.len() > depth {
                     self.run_until_depth(depth)
                 } else {
@@ -1871,15 +1891,16 @@ impl<const NANO: bool> Runner<'_, NANO> {
                         .map(|_| Value::UNDEFINED),
                     );
                 };
-                self.ctx
-                    .heap
-                    .alloc_weak_ref(
-                        Some(self.ctx.intrinsics.modern().ok()?.weak_ref_proto),
-                        target,
-                        &roots!(self),
-                    )
-                    .map(Value::from_object)
-                    .map_err(VmError::from)
+                (|| {
+                    let default_proto = self.ctx.intrinsics.modern()?.weak_ref_proto;
+                    let proto =
+                        self.get_proto_from_new_target(self.native_new_target, default_proto)?;
+                    self.ctx
+                        .heap
+                        .alloc_weak_ref(Some(proto), target, &roots!(self))
+                        .map(Value::from_object)
+                        .map_err(VmError::from)
+                })()
             }
             native::WEAK_REF_DEREF => {
                 let Some(oh) = this_val.as_object() else {
@@ -2186,25 +2207,145 @@ impl<const NANO: bool> Runner<'_, NANO> {
         res
     }
 
-    fn map_ctor(&mut self, iter: Value, _stop_depth: usize) -> Result<Value, VmError> {
+    fn collect_iterable_for_ctor(
+        &mut self,
+        iter: Value,
+        stop_depth: usize,
+    ) -> Result<Vec<Value>, VmError> {
+        if iter.is_null() || iter.is_undefined() {
+            return Ok(Vec::new());
+        }
+        let state = self.for_of_init(iter)?;
+        let id = self.iter_stack.len();
+        self.iter_stack.push(state);
+        let mut out = Vec::new();
+        let res = (|| -> Result<(), VmError> {
+            loop {
+                let step = match self.iter_stack.get(id).cloned() {
+                    Some(IterState::Custom {
+                        iter_obj,
+                        next_fn,
+                        done,
+                    }) => {
+                        if done {
+                            None
+                        } else {
+                            self.step_custom_iter(Some(id), iter_obj, next_fn)?
+                        }
+                    }
+                    Some(IterState::Array { obj, idx }) => {
+                        let len = self.ctx.heap.array_len(obj)?;
+                        if idx < len {
+                            let v = self.ctx.heap.array_get(obj, idx)?;
+                            if let Some(IterState::Array { idx: i, .. }) =
+                                self.iter_stack.get_mut(id)
+                            {
+                                *i = idx + 1;
+                            }
+                            Some(v)
+                        } else {
+                            None
+                        }
+                    }
+                    Some(IterState::Values { items, idx }) => {
+                        if idx < items.len() {
+                            let v = items[idx];
+                            if let Some(IterState::Values { idx: i, .. }) =
+                                self.iter_stack.get_mut(id)
+                            {
+                                *i = idx + 1;
+                            }
+                            Some(v)
+                        } else {
+                            None
+                        }
+                    }
+                    Some(IterState::String { str_h, idx }) => {
+                        let s = self.ctx.heap.get_string(str_h)?.clone();
+                        let units = s.to_utf16_vec();
+                        if idx < units.len() {
+                            let u = units[idx];
+                            let (next_idx, chunk) = if (0xD800..=0xDBFF).contains(&u)
+                                && idx + 1 < units.len()
+                                && (0xDC00..=0xDFFF).contains(&units[idx + 1])
+                            {
+                                (idx + 2, &units[idx..idx + 2])
+                            } else {
+                                (idx + 1, &units[idx..idx + 1])
+                            };
+                            let h = self
+                                .ctx
+                                .heap
+                                .alloc_string(JsString::from_utf16(chunk), &roots!(self))?;
+                            if let Some(IterState::String { idx: i, .. }) =
+                                self.iter_stack.get_mut(id)
+                            {
+                                *i = next_idx;
+                            }
+                            Some(Value::from_string(h))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                match step {
+                    Some(v) => {
+                        self.ctx.roots.push(v);
+                        out.push(v);
+                    }
+                    None => break,
+                }
+            }
+            let _ = stop_depth;
+            Ok(())
+        })();
+        if res.is_err() {
+            let _ = self.close_iter(id, true);
+        }
+        if self.iter_stack.len() > id {
+            self.iter_stack.truncate(id);
+        }
+        res.map(|()| out)
+    }
+
+    fn map_ctor(
+        &mut self,
+        iter: Value,
+        is_construct: bool,
+        stop_depth: usize,
+    ) -> Result<Value, VmError> {
+        if !is_construct {
+            self.throw_new_error(
+                JsErrorKind::TypeError,
+                "Constructor Map requires 'new'",
+                stop_depth,
+            )?;
+            return Ok(Value::UNDEFINED);
+        }
         let scope = self.ctx.roots.open_scope();
         let res = (|| {
-            let m = self
-                .ctx
-                .heap
-                .alloc_map(Some(self.ctx.intrinsics.modern()?.map_proto), &roots!(self))?;
+            let proto = self.get_proto_from_new_target(
+                self.native_new_target,
+                self.ctx.intrinsics.modern()?.map_proto,
+            )?;
+            let m = self.ctx.heap.alloc_map(Some(proto), &roots!(self))?;
             self.ctx.roots.push(Value::from_object(m));
-            if let Some(oh) = iter.as_object()
-                && let Ok(len) = self.ctx.heap.array_len(oh)
-            {
-                for i in 0..len {
-                    let entry = self.ctx.heap.array_get(oh, i)?;
-                    if let Some(eh) = entry.as_object() {
-                        let k = self.ctx.heap.array_get(eh, 0).unwrap_or(Value::UNDEFINED);
-                        let v = self.ctx.heap.array_get(eh, 1).unwrap_or(Value::UNDEFINED);
-                        let _ = self.map_set(Value::from_object(m), k, v)?;
-                    }
+            let entries = self.collect_iterable_for_ctor(iter, stop_depth)?;
+            let a0 = self.ctx.atoms.intern_str("0");
+            let a1 = self.ctx.atoms.intern_str("1");
+            for entry in entries {
+                if !entry.is_object() {
+                    self.throw_new_error(
+                        JsErrorKind::TypeError,
+                        "Iterator value is not an entry object",
+                        stop_depth,
+                    )?;
+                    return Ok(Value::UNDEFINED);
                 }
+                let k = self.read_prop_value(entry, a0, stop_depth)?;
+                let v = self.read_prop_value(entry, a1, stop_depth)?;
+                let _ = self.map_set(Value::from_object(m), k, v)?;
             }
             Ok(Value::from_object(m))
         })();
@@ -2700,21 +2841,31 @@ impl<const NANO: bool> Runner<'_, NANO> {
         res
     }
 
-    fn set_ctor(&mut self, iter: Value, _stop_depth: usize) -> Result<Value, VmError> {
+    fn set_ctor(
+        &mut self,
+        iter: Value,
+        is_construct: bool,
+        stop_depth: usize,
+    ) -> Result<Value, VmError> {
+        if !is_construct {
+            self.throw_new_error(
+                JsErrorKind::TypeError,
+                "Constructor Set requires 'new'",
+                stop_depth,
+            )?;
+            return Ok(Value::UNDEFINED);
+        }
         let scope = self.ctx.roots.open_scope();
         let res = (|| {
-            let s = self
-                .ctx
-                .heap
-                .alloc_set(Some(self.ctx.intrinsics.modern()?.set_proto), &roots!(self))?;
+            let proto = self.get_proto_from_new_target(
+                self.native_new_target,
+                self.ctx.intrinsics.modern()?.set_proto,
+            )?;
+            let s = self.ctx.heap.alloc_set(Some(proto), &roots!(self))?;
             self.ctx.roots.push(Value::from_object(s));
-            if let Some(oh) = iter.as_object()
-                && let Ok(len) = self.ctx.heap.array_len(oh)
-            {
-                for i in 0..len {
-                    let v = self.ctx.heap.array_get(oh, i)?;
-                    let _ = self.set_add(Value::from_object(s), v)?;
-                }
+            let vals = self.collect_iterable_for_ctor(iter, stop_depth)?;
+            for v in vals {
+                let _ = self.set_add(Value::from_object(s), v)?;
             }
             Ok(Value::from_object(s))
         })();
@@ -3409,11 +3560,14 @@ impl<const NANO: bool> Runner<'_, NANO> {
             return Ok(Value::UNDEFINED);
         }
         let len = if n.is_nan() { 0 } else { n as usize };
-        let ab = self.ctx.heap.alloc_array_buffer(
-            Some(self.ctx.intrinsics.modern()?.array_buffer_proto),
-            len,
-            &roots!(self),
+        let proto = self.get_proto_from_new_target(
+            self.native_new_target,
+            self.ctx.intrinsics.modern()?.array_buffer_proto,
         )?;
+        let ab = self
+            .ctx
+            .heap
+            .alloc_array_buffer(Some(proto), len, &roots!(self))?;
         Ok(Value::from_object(ab))
     }
 
@@ -3508,8 +3662,12 @@ impl<const NANO: bool> Runner<'_, NANO> {
             )?;
             return Ok(Value::UNDEFINED);
         }
+        let proto = self.get_proto_from_new_target(
+            self.native_new_target,
+            self.ctx.intrinsics.modern()?.data_view_proto,
+        )?;
         let dv = self.ctx.heap.alloc_data_view(
-            Some(self.ctx.intrinsics.modern()?.data_view_proto),
+            Some(proto),
             buf_h,
             offset,
             byte_length,
@@ -3648,7 +3806,8 @@ impl<const NANO: bool> Runner<'_, NANO> {
         stop_depth: usize,
     ) -> Result<Value, VmError> {
         let kind = TYPED_ARRAY_KINDS[kind_idx];
-        let proto = self.ctx.intrinsics.modern()?.typed_array_protos[kind_idx];
+        let default_proto = self.ctx.intrinsics.modern()?.typed_array_protos[kind_idx];
+        let proto = self.get_proto_from_new_target(self.native_new_target, default_proto)?;
         let w = kind.byte_width();
         let scope = self.ctx.roots.open_scope();
         let res = (|| -> Result<Value, VmError> {
@@ -4874,7 +5033,15 @@ impl<const NANO: bool> Runner<'_, NANO> {
             src.push_str(&ops::to_string_lossy(&self.ctx.heap, body));
         }
         src.push_str("\n});");
-        self.eval_source(&src, stop_depth)
+        let fn_val = self.eval_source(&src, stop_depth)?;
+        if let Some(fh) = fn_val.as_object() {
+            let default_proto = self.ctx.intrinsics.function_proto;
+            let proto = self.get_proto_from_new_target(self.native_new_target, default_proto)?;
+            if proto != default_proto {
+                self.ctx.heap.set_prototype(fh, Some(proto))?;
+            }
+        }
+        Ok(fn_val)
     }
 
     fn final_reg_register(
@@ -4961,11 +5128,14 @@ impl<const NANO: bool> Runner<'_, NANO> {
             return Ok(Value::UNDEFINED);
         }
         let len = if n.is_nan() { 0 } else { n as usize };
-        let sab = self.ctx.heap.alloc_shared_array_buffer(
-            Some(self.ctx.intrinsics.modern()?.shared_array_buffer_proto),
-            len,
-            &roots!(self),
+        let proto = self.get_proto_from_new_target(
+            self.native_new_target,
+            self.ctx.intrinsics.modern()?.shared_array_buffer_proto,
         )?;
+        let sab = self
+            .ctx
+            .heap
+            .alloc_shared_array_buffer(Some(proto), len, &roots!(self))?;
         Ok(Value::from_object(sab))
     }
 
@@ -5763,7 +5933,10 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             }
             _ => self.date_from_fields(args),
         };
-        let date_proto = self.ctx.intrinsics.modern()?.date_proto;
+        let date_proto = self.get_proto_from_new_target(
+            self.native_new_target,
+            self.ctx.intrinsics.modern()?.date_proto,
+        )?;
         let obj = self.ctx.heap.alloc_primitive_wrapper(
             Some(date_proto),
             Value::from_f64(ms),

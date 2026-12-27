@@ -182,6 +182,9 @@ fn entry_runner<const NANO: bool>(
                 closure: None,
                 this_val,
                 construct_obj: None,
+                new_target: Value::UNDEFINED,
+                is_derived_ctor: false,
+                super_pending: false,
                 generator_obj: None,
                 pending: None,
                 args: None,
@@ -194,6 +197,7 @@ fn entry_runner<const NANO: bool>(
         last_thrown: None,
         skip_root_handlers: false,
         active_joins: Vec::new(),
+        native_new_target: Value::UNDEFINED,
     })
 }
 fn run_loaded<const NANO: bool>(
@@ -240,6 +244,7 @@ pub fn call_function(
         last_thrown: None,
         skip_root_handlers: false,
         active_joins: Vec::new(),
+        native_new_target: Value::UNDEFINED,
     };
     let result = runner.invoke_callback(callee, this_val, args);
     let remaining = runner.budget;
@@ -302,6 +307,7 @@ struct Runner<'a, const NANO: bool = false> {
     last_thrown: Option<Value>,
     skip_root_handlers: bool,
     active_joins: Vec<ObjectHandle>,
+    native_new_target: Value,
 }
 
 /// Restaura presupuesto, profundidad de llamada y raíces del marco externo incluso
@@ -882,6 +888,24 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
     }
 
     #[inline]
+    pub(crate) fn get_proto_from_new_target(
+        &mut self,
+        new_target: Value,
+        default_proto: ObjectHandle,
+    ) -> Result<ObjectHandle, VmError> {
+        if let Some(nt_oh) = new_target.as_object()
+            && let Some(p) = self
+                .ctx
+                .heap
+                .get_property(nt_oh, well_known::PROTOTYPE)?
+                .as_object()
+        {
+            return Ok(p);
+        }
+        Ok(default_proto)
+    }
+
+    #[inline]
     fn push_call_from_regs(
         &mut self,
         callee: Value,
@@ -889,6 +913,34 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
         args_start: usize,
         argc: usize,
         is_construct: bool,
+        stop_depth: usize,
+    ) -> Result<(), VmError> {
+        let nt = if is_construct {
+            callee
+        } else {
+            Value::UNDEFINED
+        };
+        self.push_call_from_regs_with_nt(
+            callee,
+            this_val,
+            args_start,
+            argc,
+            is_construct,
+            nt,
+            stop_depth,
+        )
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn push_call_from_regs_with_nt(
+        &mut self,
+        callee: Value,
+        this_val: Value,
+        args_start: usize,
+        argc: usize,
+        is_construct: bool,
+        new_target: Value,
         stop_depth: usize,
     ) -> Result<(), VmError> {
         self.check_interrupt()?;
@@ -940,6 +992,9 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     closure: Some(oh),
                     this_val: effective_this,
                     construct_obj: None,
+                    new_target,
+                    is_derived_ctor: false,
+                    super_pending: false,
                     generator_obj: None,
                     pending: None,
                     args: captured_args,
@@ -947,9 +1002,18 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 return Ok(());
             }
         }
-        self.push_call_from_regs_slow(callee, this_val, args_start, argc, is_construct, stop_depth)
+        self.push_call_from_regs_slow(
+            callee,
+            this_val,
+            args_start,
+            argc,
+            is_construct,
+            new_target,
+            stop_depth,
+        )
     }
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn push_call_from_regs_slow(
         &mut self,
         callee: Value,
@@ -957,6 +1021,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
         args_start: usize,
         argc: usize,
         is_construct: bool,
+        new_target: Value,
         stop_depth: usize,
     ) -> Result<(), VmError> {
         let Some(oh) = callee.as_object() else {
@@ -973,6 +1038,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
         ) {
             let mut cur_oh = oh;
             let mut cur_this = this_val;
+            let mut cur_nt = new_target;
             let mut chunks: Vec<Vec<Value>> = Vec::new();
             let mut unwrap_steps = 0usize;
             while let ObjectKind::BoundFunction(bf) = &self.ctx.heap.get_object(cur_oh)?.kind {
@@ -987,6 +1053,9 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 unwrap_steps += 1;
                 cur_this = if is_construct { cur_this } else { bf.this_arg };
                 let next_target = bf.target;
+                if is_construct && cur_nt.as_object() == Some(cur_oh) {
+                    cur_nt = Value::from_object(next_target);
+                }
                 if !bf.bound_args.is_empty() {
                     chunks.push(bf.bound_args.clone());
                 }
@@ -1004,11 +1073,12 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 combined.extend_from_slice(chunk);
             }
             combined.extend_from_slice(slice);
-            return self.push_call(
+            return self.push_call_with_new_target(
                 Value::from_object(cur_oh),
                 cur_this,
                 &combined,
                 is_construct,
+                cur_nt,
                 stop_depth,
             );
         }
@@ -1084,7 +1154,9 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 }
                 #[cfg(feature = "aot-hooks")]
                 if !NANO
-                    && (flags & (fn_flags::GENERATOR | fn_flags::ASYNC)) == 0
+                    && (flags & (fn_flags::GENERATOR | fn_flags::ASYNC | fn_flags::DERIVED_CTOR))
+                        == 0
+                    && new_target.is_undefined()
                     && self.ctx.aot_dispatcher.is_some()
                 {
                     let call_args = self.regs[args_start..end].to_vec();
@@ -1111,13 +1183,17 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     .extend_from_within(args_start..args_start + copy_n);
                 self.regs
                     .extend(core::iter::repeat_n(Value::UNDEFINED, frame_size - copy_n));
-                let (effective_this, construct_obj) = if is_construct {
-                    let proto = self
+                let is_derived = is_construct && (flags & fn_flags::DERIVED_CTOR) != 0;
+                let (effective_this, construct_obj) = if is_derived {
+                    (Value::HOLE, None)
+                } else if is_construct {
+                    let default_proto = self
                         .ctx
                         .heap
                         .get_property(oh, well_known::PROTOTYPE)?
                         .as_object()
                         .unwrap_or(self.ctx.intrinsics.object_proto);
+                    let proto = self.get_proto_from_new_target(new_target, default_proto)?;
                     let inst = self
                         .ctx
                         .heap
@@ -1142,6 +1218,9 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     closure: Some(oh),
                     this_val: effective_this,
                     construct_obj,
+                    new_target,
+                    is_derived_ctor: is_derived,
+                    super_pending: false,
                     generator_obj: None,
                     pending: None,
                     args: captured_args,
@@ -1157,7 +1236,14 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     .get(args_start..end)
                     .ok_or(VmError::InvalidBytecode)?
                     .to_vec();
-                self.push_call(callee, this_val, &args, is_construct, stop_depth)
+                self.push_call_with_new_target(
+                    callee,
+                    this_val,
+                    &args,
+                    is_construct,
+                    new_target,
+                    stop_depth,
+                )
             }
         }
     }
@@ -1202,6 +1288,24 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
         is_construct: bool,
         stop_depth: usize,
     ) -> Result<(), VmError> {
+        let nt = if is_construct {
+            callee
+        } else {
+            Value::UNDEFINED
+        };
+        self.push_call_with_new_target(callee, this_val, args, is_construct, nt, stop_depth)
+    }
+
+    #[inline(never)]
+    fn push_call_with_new_target(
+        &mut self,
+        callee: Value,
+        this_val: Value,
+        args: &[Value],
+        is_construct: bool,
+        new_target: Value,
+        stop_depth: usize,
+    ) -> Result<(), VmError> {
         self.check_interrupt()?;
         let Some(oh) = callee.as_object() else {
             self.throw_new_error(
@@ -1213,6 +1317,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
         };
         let mut oh = oh;
         let mut this_val = this_val;
+        let mut cur_nt = new_target;
         let mut owned_args: Option<Vec<Value>> = None;
         if matches!(
             self.ctx.heap.get_object(oh)?.kind,
@@ -1232,6 +1337,9 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 unwrap_steps += 1;
                 this_val = if is_construct { this_val } else { bf.this_arg };
                 let next_target = bf.target;
+                if is_construct && cur_nt.as_object() == Some(oh) {
+                    cur_nt = Value::from_object(next_target);
+                }
                 if !bf.bound_args.is_empty() {
                     chunks.push(bf.bound_args.clone());
                 }
@@ -1296,7 +1404,9 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 }
                 #[cfg(feature = "aot-hooks")]
                 if !NANO
-                    && (flags & (fn_flags::GENERATOR | fn_flags::ASYNC)) == 0
+                    && (flags & (fn_flags::GENERATOR | fn_flags::ASYNC | fn_flags::DERIVED_CTOR))
+                        == 0
+                    && cur_nt.is_undefined()
                     && self.try_dispatch_aot(
                         oh,
                         module_id,
@@ -1321,13 +1431,17 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                         self.regs[reg_base + i] = arg;
                     }
                 }
-                let (effective_this, construct_obj) = if is_construct {
-                    let proto = self
+                let is_derived = is_construct && (flags & fn_flags::DERIVED_CTOR) != 0;
+                let (effective_this, construct_obj) = if is_derived {
+                    (Value::HOLE, None)
+                } else if is_construct {
+                    let default_proto = self
                         .ctx
                         .heap
                         .get_property(oh, well_known::PROTOTYPE)?
                         .as_object()
                         .unwrap_or(self.ctx.intrinsics.object_proto);
+                    let proto = self.get_proto_from_new_target(cur_nt, default_proto)?;
                     let inst = self
                         .ctx
                         .heap
@@ -1352,6 +1466,9 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     closure: Some(oh),
                     this_val: effective_this,
                     construct_obj,
+                    new_target: cur_nt,
+                    is_derived_ctor: is_derived,
+                    super_pending: false,
                     generator_obj: None,
                     pending: None,
                     args: captured_args,
@@ -1373,10 +1490,13 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             FunctionTarget::Native(native_id) => {
                 let scope = self.ctx.roots.open_scope();
                 self.ctx.roots.push(this_val);
+                self.ctx.roots.push(cur_nt);
                 for v in args {
                     self.ctx.roots.push(*v);
                 }
+                let prev_nt = core::mem::replace(&mut self.native_new_target, cur_nt);
                 let res = self.call_native(native_id, oh, this_val, args, is_construct, stop_depth);
+                self.native_new_target = prev_nt;
                 self.ctx.roots.close_scope(scope);
                 match res {
                     Ok(v) => {
@@ -1459,7 +1579,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 th
             } else {
                 let intr = &self.ctx.intrinsics;
-                let proto = if aggregate {
+                let default_proto = if aggregate {
                     intr.modern()?.aggregate_error_proto
                 } else {
                     match kind {
@@ -1472,6 +1592,8 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                         JsErrorKind::Error => intr.error_proto,
                     }
                 };
+                let proto =
+                    self.get_proto_from_new_target(self.native_new_target, default_proto)?;
                 self.ctx
                     .heap
                     .alloc_error(Some(proto), kind, mh, &vm_roots!(self))?
@@ -3268,7 +3390,21 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 op::LD_FALSE => self.acc = Value::FALSE,
                 op::LD_UNINIT => self.acc = Value::UNINITIALIZED,
                 op::LD_HOLE => self.acc = Value::HOLE,
-                op::LD_THIS => self.acc = self.frames[top].this_val,
+                op::LD_THIS => {
+                    let tv = self.frames[top].this_val;
+                    if tv.is_hole() {
+                        self.frames[top].pc = pc;
+                        self.throw_new_error(
+                            JsErrorKind::ReferenceError,
+                            "Must call super constructor in derived class before accessing 'this'",
+                            stop_depth,
+                        )?;
+                        reload_frame = true;
+                    } else {
+                        self.acc = tv;
+                    }
+                }
+                op::LD_NEW_TARGET => self.acc = self.frames[top].new_target,
                 op::LD_ARGS => self.load_arguments(top)?,
                 op::LDI8 => {
                     let c = code;
@@ -4019,13 +4155,42 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     {
                         gd.state = negu_gc::GeneratorState::Completed;
                     }
-                    if let Some(co) = popped.construct_obj
+                    if popped.is_derived_ctor {
+                        if !self.acc.is_object() {
+                            if self.acc.is_hole()
+                                || (self.acc.is_undefined() && popped.this_val.is_hole())
+                            {
+                                self.throw_new_error(
+                                    JsErrorKind::ReferenceError,
+                                    "Must call super constructor in derived class before returning",
+                                    stop_depth,
+                                )?;
+                            } else if !self.acc.is_undefined() {
+                                self.throw_new_error(
+                                    JsErrorKind::TypeError,
+                                    "Derived constructors may only return object or undefined",
+                                    stop_depth,
+                                )?;
+                            } else {
+                                self.acc = popped.this_val;
+                            }
+                        }
+                    } else if let Some(co) = popped.construct_obj
                         && !self.acc.is_object()
                     {
                         self.acc = Value::from_object(co);
                     }
                     if self.frames.len() == stop_depth {
                         return Ok(self.acc);
+                    }
+                    if let Some(caller) = self.frames.last_mut()
+                        && caller.super_pending
+                    {
+                        caller.super_pending = false;
+                        if self.acc.is_object() {
+                            caller.this_val = self.acc;
+                            caller.construct_obj = self.acc.as_object();
+                        }
                     }
                     reload_frame = true;
                 }
@@ -5247,12 +5412,13 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 self.acc = self.new_regexp_val(&pat_units, &flags_s, s.stop_depth)?;
                 reload_frame = true;
             }
-            op::CALL_SPREAD | op::CONSTRUCT_SPREAD => {
-                let is_construct = s.opcode == op::CONSTRUCT_SPREAD;
+            op::CALL_SPREAD | op::CONSTRUCT_SPREAD | op::SUPER_CALL_SPREAD => {
+                let is_super = s.opcode == op::SUPER_CALL_SPREAD;
+                let is_construct = s.opcode == op::CONSTRUCT_SPREAD || is_super;
                 let r_callee = read_reg(self.ctx, pc)?;
                 let r_arr = read_reg(self.ctx, pc)?;
                 let callee = self.regs[r_callee];
-                let recv = self.acc;
+                let recv = if is_super { Value::UNDEFINED } else { self.acc };
                 let mut args = Vec::new();
                 if let Some(arr) = self.regs[r_arr].as_object() {
                     let len = self.ctx.heap.array_len(arr)?;
@@ -5260,8 +5426,63 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                         args.push(self.ctx.heap.array_get(arr, i)?);
                     }
                 }
+                let nt = if is_super {
+                    self.frames[s.top].super_pending = true;
+                    self.acc
+                } else if is_construct {
+                    callee
+                } else {
+                    Value::UNDEFINED
+                };
                 self.frames[s.top].pc = *pc;
-                self.push_call(callee, recv, &args, is_construct, s.stop_depth)?;
+                self.push_call_with_new_target(
+                    callee,
+                    recv,
+                    &args,
+                    is_construct,
+                    nt,
+                    s.stop_depth,
+                )?;
+                if is_super && self.frames.len() == s.top + 1 && !self.did_unwind(s.top, *pc) {
+                    self.frames[s.top].super_pending = false;
+                    if self.acc.is_object() {
+                        self.frames[s.top].this_val = self.acc;
+                        self.frames[s.top].construct_obj = self.acc.as_object();
+                    }
+                }
+                reload_frame = true;
+            }
+            op::SUPER_CALL => {
+                let code =
+                    &self.ctx.modules[s.mod_id as usize].module.code()[s.code_start..s.code_end];
+                let r_callee = s.reg_base + read_u16_w(code, pc, s.wide)? as usize;
+                let r_nt = s.reg_base + read_u16_w(code, pc, s.wide)? as usize;
+                let argc = read_u16_w(code, pc, s.wide)? as usize;
+                let base = if r_nt + 1 == r_callee {
+                    r_nt + 2
+                } else {
+                    r_callee + 1
+                };
+                let callee = self.regs[r_callee];
+                let nt = self.regs[r_nt];
+                self.frames[s.top].super_pending = true;
+                self.frames[s.top].pc = *pc;
+                self.push_call_from_regs_with_nt(
+                    callee,
+                    Value::UNDEFINED,
+                    base,
+                    argc,
+                    true,
+                    nt,
+                    s.stop_depth,
+                )?;
+                if self.frames.len() == s.top + 1 && !self.did_unwind(s.top, *pc) {
+                    self.frames[s.top].super_pending = false;
+                    if self.acc.is_object() {
+                        self.frames[s.top].this_val = self.acc;
+                        self.frames[s.top].construct_obj = self.acc.as_object();
+                    }
+                }
                 reload_frame = true;
             }
             op::YIELD | op::AWAIT if !NANO => {

@@ -592,3 +592,44 @@ emit("au3a_core", [
 var au3aPr = Promise.resolve(0);
 for (var au3aI = 0; au3aI < 300; au3aI++) { au3aPr = au3aPr.then(x => x + 1); }
 au3aPr.then(x => emit("au3a_then", x));
+
+// 30. AU3-B: new.target y subclases de Array, Map, Set y Error
+function Au3bF() { return new.target; }
+class Au3bA {
+    constructor() {
+        this.nt = new.target;
+        this.nta = (() => new.target)();
+    }
+}
+class Au3bB extends Au3bA {}
+var au3bA = new Au3bA();
+var au3bB = new Au3bB();
+var au3bRc = Reflect.construct(Au3bA, [], Au3bB);
+class Au3bArr extends Array {
+    constructor(...xs) { super(...xs); this.tag = "a"; }
+    sum() { var s = 0; for (var i = 0; i < this.length; i++) s += this[i]; return s; }
+}
+var au3bMa = new Au3bArr(1, 2, 3);
+au3bMa.push(4);
+class Au3bMap extends Map { constructor(e) { super(e); } }
+var au3bMm = new Au3bMap(new Set([["k", 7]]));
+class Au3bSet extends Set { constructor(v) { super(v); } }
+var au3bMs = new Au3bSet("aba");
+emit("au3b_core", [
+    Au3bF() === undefined,
+    new Au3bF() === Au3bF,
+    au3bA.nt === Au3bA,
+    au3bA.nta === Au3bA,
+    au3bB.nt === Au3bB,
+    au3bRc.nt === Au3bB,
+    au3bRc instanceof Au3bB,
+    au3bMa instanceof Au3bArr,
+    au3bMa instanceof Array,
+    au3bMa.length,
+    au3bMa.sum(),
+    au3bMa.tag,
+    au3bMm instanceof Au3bMap,
+    au3bMm.get("k"),
+    au3bMs instanceof Au3bSet,
+    au3bMs.size,
+].join("|"));

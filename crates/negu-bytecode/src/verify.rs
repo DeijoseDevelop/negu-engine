@@ -801,7 +801,7 @@ fn verify_function_code(
         if let Some(argc) = count_val {
             let args_start = match opcode {
                 op::CALL | op::CONSTRUCT => regs[0],
-                op::CALL_METHOD => {
+                op::CALL_METHOD | op::SUPER_CALL => {
                     let r_callee = regs[0];
                     let r_recv = regs[1];
                     let base = r_recv

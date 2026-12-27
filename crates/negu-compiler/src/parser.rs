@@ -22,6 +22,7 @@ pub struct Parser<'a> {
     cur: Token,
     depth: usize,
     in_function: usize,
+    in_non_arrow_fn: usize,
     in_generator: usize,
     in_async: usize,
     in_loop: usize,
@@ -39,6 +40,7 @@ impl<'a> Parser<'a> {
             cur,
             depth: 0,
             in_function: 0,
+            in_non_arrow_fn: 0,
             in_generator: 0,
             in_async: 0,
             in_loop: 0,
@@ -1212,6 +1214,7 @@ impl<'a> Parser<'a> {
         let bumped_gen = !is_method && is_generator;
         let bumped_async = !is_method && is_async;
         self.in_function += 1;
+        self.in_non_arrow_fn += 1;
         if bumped_gen {
             self.in_generator += 1;
         }
@@ -1229,6 +1232,7 @@ impl<'a> Parser<'a> {
         if bumped_async {
             self.in_async -= 1;
         }
+        self.in_non_arrow_fn -= 1;
         self.in_function -= 1;
         self.in_loop = saved_loop;
         self.in_switch = saved_switch;
@@ -1917,18 +1921,41 @@ impl<'a> Parser<'a> {
     fn parse_lhs_expr(&mut self) -> Result<Expr, CompileError> {
         let start = self.cur.span;
         let mut expr = if self.eat(&TokenKind::New)? {
-            let callee = self.parse_primary_or_member()?;
-            let args = if matches!(self.cur.kind, TokenKind::LParen) {
-                self.parse_call_args()?
+            if self.eat(&TokenKind::Dot)? {
+                if !self.cur.has_escape
+                    && matches!(&self.cur.kind, TokenKind::Ident(s) if s == "target")
+                {
+                    if self.in_non_arrow_fn == 0 {
+                        return Err(CompileError::syntax(
+                            start,
+                            "'new.target' solo es válido dentro de una función",
+                        ));
+                    }
+                    self.bump()?;
+                    Expr {
+                        span: start.merge(self.cur.span),
+                        kind: ExprKind::NewTarget,
+                    }
+                } else {
+                    return Err(CompileError::syntax(
+                        self.cur.span,
+                        "se esperaba 'target' tras 'new.'",
+                    ));
+                }
             } else {
-                Vec::new()
-            };
-            Expr {
-                span: start.merge(self.cur.span),
-                kind: ExprKind::New {
-                    callee: Box::new(callee),
-                    args,
-                },
+                let callee = self.parse_primary_or_member()?;
+                let args = if matches!(self.cur.kind, TokenKind::LParen) {
+                    self.parse_call_args()?
+                } else {
+                    Vec::new()
+                };
+                Expr {
+                    span: start.merge(self.cur.span),
+                    kind: ExprKind::New {
+                        callee: Box::new(callee),
+                        args,
+                    },
+                }
             }
         } else {
             self.parse_primary_expr()?
@@ -2842,6 +2869,7 @@ fn expr_has_direct_super_call_or_arguments(expr: &Expr) -> bool {
         | ExprKind::String(_)
         | ExprKind::RegExp { .. }
         | ExprKind::This
+        | ExprKind::NewTarget
         | ExprKind::SuperMember { .. } => false,
     }
 }

@@ -121,6 +121,9 @@ pub mod op {
     pub const GT_JMP_FALSE: u8 = 0x78;
     pub const GE_JMP_FALSE: u8 = 0x79;
     pub const FOR_OF_CLOSE: u8 = 0x7A;
+    pub const LD_NEW_TARGET: u8 = 0x7B;
+    pub const SUPER_CALL: u8 = 0x7C;
+    pub const SUPER_CALL_SPREAD: u8 = 0x7D;
 
     /// Prefijo que ensancha operandos `r8 -> r16` y `u16 -> u32` en la
     /// instrucción inmediatamente siguiente (estilo V8 Ignition).
@@ -318,6 +321,9 @@ pub const fn spec(opcode: u8) -> Option<OpSpec> {
         op::GT_JMP_FALSE => ("GT_JMP_FALSE", REG_JUMP),
         op::GE_JMP_FALSE => ("GE_JMP_FALSE", REG_JUMP),
         op::FOR_OF_CLOSE => ("FOR_OF_CLOSE", REG),
+        op::LD_NEW_TARGET => ("LD_NEW_TARGET", NONE),
+        op::SUPER_CALL => ("SUPER_CALL", REG_REG_CNT),
+        op::SUPER_CALL_SPREAD => ("SUPER_CALL_SPREAD", REG_REG),
 
         _ => return None,
     };

@@ -493,14 +493,20 @@ impl<const NANO: bool> Runner<'_, NANO> {
     }
 
     fn ctor_object(&mut self, arg0: Value) -> Result<Value, VmError> {
+        let proto = self
+            .get_proto_from_new_target(self.native_new_target, self.ctx.intrinsics.object_proto)?;
+        if !self.native_new_target.is_undefined() && proto != self.ctx.intrinsics.object_proto {
+            return Ok(Value::from_object(
+                self.ctx.heap.alloc_ordinary(Some(proto), &roots!(self))?,
+            ));
+        }
         if arg0.is_object() {
             return Ok(arg0);
         }
         if arg0.is_null() || arg0.is_undefined() {
-            return Ok(Value::from_object(self.ctx.heap.alloc_ordinary(
-                Some(self.ctx.intrinsics.object_proto),
-                &roots!(self),
-            )?));
+            return Ok(Value::from_object(
+                self.ctx.heap.alloc_ordinary(Some(proto), &roots!(self))?,
+            ));
         }
         let proto = if arg0.is_bool() {
             self.ctx.intrinsics.boolean_proto
@@ -519,10 +525,9 @@ impl<const NANO: bool> Runner<'_, NANO> {
     }
 
     fn ctor_array(&mut self, args: &[Value]) -> Result<Value, VmError> {
-        let arr = self
-            .ctx
-            .heap
-            .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?;
+        let proto = self
+            .get_proto_from_new_target(self.native_new_target, self.ctx.intrinsics.array_proto)?;
+        let arr = self.ctx.heap.alloc_array(Some(proto), &roots!(self))?;
         let scope = self.ctx.roots.open_scope();
         self.ctx.roots.push(Value::from_object(arr));
         let res = (|| {
@@ -573,8 +578,12 @@ impl<const NANO: bool> Runner<'_, NANO> {
             }
         };
         if is_construct {
+            let proto = self.get_proto_from_new_target(
+                self.native_new_target,
+                self.ctx.intrinsics.string_proto,
+            )?;
             Ok(Value::from_object(self.ctx.heap.alloc_primitive_wrapper(
-                Some(self.ctx.intrinsics.string_proto),
+                Some(proto),
                 s_val,
                 &roots!(self),
             )?))
@@ -619,8 +628,12 @@ impl<const NANO: bool> Runner<'_, NANO> {
         };
         let v = Value::from_f64(n);
         if is_construct {
+            let proto = self.get_proto_from_new_target(
+                self.native_new_target,
+                self.ctx.intrinsics.number_proto,
+            )?;
             Ok(Value::from_object(self.ctx.heap.alloc_primitive_wrapper(
-                Some(self.ctx.intrinsics.number_proto),
+                Some(proto),
                 v,
                 &roots!(self),
             )?))
@@ -632,8 +645,12 @@ impl<const NANO: bool> Runner<'_, NANO> {
     fn ctor_boolean(&mut self, arg0: Value, is_construct: bool) -> Result<Value, VmError> {
         let b = Value::from_bool(ops::to_boolean(&self.ctx.heap, arg0));
         if is_construct {
+            let proto = self.get_proto_from_new_target(
+                self.native_new_target,
+                self.ctx.intrinsics.boolean_proto,
+            )?;
             Ok(Value::from_object(self.ctx.heap.alloc_primitive_wrapper(
-                Some(self.ctx.intrinsics.boolean_proto),
+                Some(proto),
                 b,
                 &roots!(self),
             )?))

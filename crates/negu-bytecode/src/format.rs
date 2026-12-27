@@ -33,6 +33,7 @@ pub mod fn_flags {
     pub const USES_ARGS: u16 = 1 << 5;
     pub const GENERATOR: u16 = 1 << 6;
     pub const ASYNC: u16 = 1 << 7;
+    pub const DERIVED_CTOR: u16 = 1 << 8;
 }
 
 /// Identificadores de sección del contenedor `.nbc`.

@@ -83,6 +83,9 @@ fn runner_for<'a>(
             closure,
             this_val,
             construct_obj: None,
+            new_target: Value::UNDEFINED,
+            is_derived_ctor: false,
+            super_pending: false,
             generator_obj: None,
             pending: None,
             args: None,
@@ -93,6 +96,7 @@ fn runner_for<'a>(
         last_thrown: None,
         skip_root_handlers: true,
         active_joins: Vec::new(),
+        native_new_target: Value::UNDEFINED,
     }
 }
 
@@ -1515,6 +1519,7 @@ pub fn exec_interpreted_fn(
         last_thrown: None,
         skip_root_handlers: false,
         active_joins: Vec::new(),
+        native_new_target: Value::UNDEFINED,
     };
     let res = (|| -> Result<Value, VmError> {
         if (flags & (negu_bytecode::fn_flags::GENERATOR | negu_bytecode::fn_flags::ASYNC)) != 0
@@ -1541,6 +1546,9 @@ pub fn exec_interpreted_fn(
             closure,
             this_val,
             construct_obj: None,
+            new_target: Value::UNDEFINED,
+            is_derived_ctor: false,
+            super_pending: false,
             generator_obj: None,
             pending: None,
             args: captured_args,
