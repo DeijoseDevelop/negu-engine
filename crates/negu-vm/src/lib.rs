@@ -2560,6 +2560,179 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
         Ok(None)
     }
 
+    #[inline(never)]
+    pub(crate) fn load_global_cached(
+        &mut self,
+        atom: AtomId,
+        mod_id: u32,
+        fn_idx: u32,
+        site_pc: usize,
+        stop_depth: usize,
+    ) -> Result<Value, VmError> {
+        let g_oh = self.ctx.intrinsics.global_obj;
+        let g_val = Value::from_object(g_oh);
+        if self.is_proxy(g_oh) {
+            if !self.proxy_has(g_oh, atom, stop_depth)? {
+                let name = self
+                    .ctx
+                    .atoms
+                    .get_utf8_lossy(atom)
+                    .unwrap_or_else(|| String::from("<global>"));
+                self.throw_new_error(
+                    JsErrorKind::ReferenceError,
+                    &alloc::format!("{name} is not defined"),
+                    stop_depth,
+                )?;
+                return Ok(Value::UNDEFINED);
+            }
+            return self.proxy_get(g_oh, atom, g_val, stop_depth);
+        }
+        let recv_shape = self.ctx.heap.get_object(g_oh)?.shape;
+        let recv_is_dict = self
+            .ctx
+            .heap
+            .shapes
+            .get(recv_shape)
+            .is_some_and(|s| s.is_dictionary);
+        let epoch = self.ctx.heap.proto_epoch();
+        if !NANO
+            && self.ctx.tier1.is_enabled()
+            && let Some(hit) = self
+                .ctx
+                .tier1
+                .lookup_get(mod_id, fn_idx, site_pc, recv_shape, epoch)
+        {
+            match hit {
+                tier1::GetIcHit::Own(slot) => {
+                    return Ok(self.ctx.heap.get_object(g_oh)?.get_slot(slot));
+                }
+                tier1::GetIcHit::Proto {
+                    holder,
+                    holder_shape,
+                    slot,
+                } => {
+                    let hobj = self.ctx.heap.get_object(holder)?;
+                    if hobj.shape == holder_shape {
+                        return Ok(hobj.get_slot(slot));
+                    }
+                }
+            }
+        }
+        let mut cur = Some(g_oh);
+        let mut guard = 0usize;
+        while let Some(h) = cur {
+            if guard > 256 {
+                break;
+            }
+            guard += 1;
+            let cur_obj = self.ctx.heap.get_object(h)?;
+            let shape = self
+                .ctx
+                .heap
+                .shapes
+                .get(cur_obj.shape)
+                .ok_or(VmError::TypeError)?;
+            if let Some(desc) = shape.lookup(atom) {
+                let val = cur_obj.get_slot(desc.slot as usize);
+                if desc.attrs.is_accessor() {
+                    if let Some(ah) = val.as_object()
+                        && let ObjectKind::Accessor(acc) = &self.ctx.heap.get_object(ah)?.kind
+                    {
+                        let g = acc.getter;
+                        return if let Some(g) = g {
+                            let r = self.invoke_callback(g, g_val, &[]);
+                            self.handle_callback_err(r, stop_depth)
+                        } else {
+                            Ok(Value::UNDEFINED)
+                        };
+                    }
+                    return Ok(Value::UNDEFINED);
+                }
+                if !NANO
+                    && self.ctx.tier1.is_enabled()
+                    && let Ok(slot_u16) = u16::try_from(desc.slot)
+                {
+                    if h == g_oh {
+                        self.ctx.tier1.record_get_own(
+                            mod_id,
+                            fn_idx,
+                            site_pc,
+                            recv_shape,
+                            slot_u16,
+                            if recv_is_dict { epoch } else { 0 },
+                        );
+                    } else if !recv_is_dict {
+                        self.ctx.tier1.record_get_proto(
+                            mod_id,
+                            fn_idx,
+                            site_pc,
+                            recv_shape,
+                            h,
+                            cur_obj.shape,
+                            slot_u16,
+                            epoch,
+                        );
+                    }
+                }
+                return Ok(val);
+            }
+            cur = shape.prototype;
+        }
+        let name = self
+            .ctx
+            .atoms
+            .get_utf8_lossy(atom)
+            .unwrap_or_else(|| String::from("<global>"));
+        self.throw_new_error(
+            JsErrorKind::ReferenceError,
+            &alloc::format!("{name} is not defined"),
+            stop_depth,
+        )?;
+        Ok(Value::UNDEFINED)
+    }
+
+    pub(crate) fn set_array_length(
+        &mut self,
+        obj: ObjectHandle,
+        val: Value,
+        is_strict: bool,
+        stop_depth: usize,
+    ) -> Result<bool, VmError> {
+        let saved = (self.frames.len(), self.frames.last().map(|f| f.pc));
+        let number_len = match self.coerce_number(val, stop_depth) {
+            Ok(n) => n,
+            Err(e) => {
+                if self.handle_callback_err(Err(e), stop_depth).is_err() {
+                    return Err(VmError::TypeError);
+                }
+                return Ok(false);
+            }
+        };
+        if (self.frames.len(), self.frames.last().map(|f| f.pc)) != saved {
+            return Ok(false);
+        }
+        let new_len = negu_runtime::to_uint32_bits(number_len);
+        if !number_len.is_finite() || number_len != (new_len as f64) {
+            self.throw_new_error(JsErrorKind::RangeError, "Invalid array length", stop_depth)?;
+            return Ok(false);
+        }
+        let ok = self.ctx.heap.array_set_length(
+            obj,
+            new_len as usize,
+            &self.ctx.atoms,
+            &vm_roots!(self),
+        )?;
+        if !ok && is_strict {
+            self.throw_new_error(
+                JsErrorKind::TypeError,
+                "Cannot assign to read only property 'length' or delete non-configurable element",
+                stop_depth,
+            )?;
+        }
+        Ok(ok)
+    }
+
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn write_prop_cached(
         &mut self,
@@ -2581,6 +2754,12 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     stop_depth,
                 )?;
             }
+            return Ok(());
+        }
+        if atom == well_known::LENGTH
+            && matches!(self.ctx.heap.get_object(obj)?.kind, ObjectKind::Array(_))
+        {
+            let _ = self.set_array_length(obj, val, is_strict, stop_depth)?;
             return Ok(());
         }
         if let Some(brand) = self.private_brand_atom(atom) {
@@ -2634,7 +2813,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     o.kind,
                     ObjectKind::Ordinary | ObjectKind::Array(_) | ObjectKind::Function(_)
                 );
-                (o.shape, fast, o.is_proto, o.extensible)
+                (o.shape, fast, o.is_proto(), o.is_extensible())
             };
             if is_fast_kind && !is_proto {
                 if let Some(hit) = self.ctx.tier1.lookup_set(
@@ -2907,7 +3086,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
         global: bool,
     ) -> Result<bool, VmError> {
         let o = self.ctx.heap.get_object(h)?;
-        if o.is_proto
+        if o.is_proto()
             || !global
                 && !matches!(
                     o.kind,
@@ -2923,7 +3102,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
         let (slot, shape) = match hit {
             Some(tier1::SetIcHit::Own(i)) => (i, None),
             Some(tier1::SetIcHit::Transition { to_shape, slot })
-                if !global && o.extensible && slot < negu_runtime::INLINE_SLOTS =>
+                if !global && o.is_extensible() && slot < negu_runtime::INLINE_SLOTS =>
             {
                 (slot, Some(to_shape))
             }
@@ -3159,13 +3338,8 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                                     self.acc = hobj.get_slot(slot);
                                 } else {
                                     self.frames[top].pc = pc;
-                                    self.acc = self.read_prop_cached(
-                                        Value::from_object(g_oh),
-                                        atom,
-                                        mod_id,
-                                        fn_idx,
-                                        site_pc,
-                                        stop_depth,
+                                    self.acc = self.load_global_cached(
+                                        atom, mod_id, fn_idx, site_pc, stop_depth,
                                     )?;
                                     if self.frames.len() - 1 != top || self.frames[top].pc != pc {
                                         reload_frame = true;
@@ -3175,14 +3349,8 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                         }
                     } else {
                         self.frames[top].pc = pc;
-                        self.acc = self.read_prop_cached(
-                            Value::from_object(g_oh),
-                            atom,
-                            mod_id,
-                            fn_idx,
-                            site_pc,
-                            stop_depth,
-                        )?;
+                        self.acc =
+                            self.load_global_cached(atom, mod_id, fn_idx, site_pc, stop_depth)?;
                         if self.frames.len() - 1 != top || self.frames[top].pc != pc {
                             reload_frame = true;
                         }
@@ -3712,7 +3880,10 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     let a_idx = read_u32_w(code, &mut pc, wide)? as usize;
                     let atom = self.ctx.modules[mod_id as usize].atom_map[a_idx];
                     if let Some(obj) = self.regs[r_obj].as_object() {
-                        if tier1_on && self.inline_store(obj, mod_id, fn_idx, site_pc, false)? {
+                        if tier1_on
+                            && atom != well_known::LENGTH
+                            && self.inline_store(obj, mod_id, fn_idx, site_pc, false)?
+                        {
                             continue;
                         }
                         self.frames[top].pc = pc;
@@ -4228,8 +4399,9 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             let idx = n as usize;
             let frozen = self.ctx.heap.is_frozen(obj)?;
             let ext = self.ctx.heap.is_extensible(obj)?;
+            let len_writable = self.ctx.heap.array_len_writable(obj)?;
             let len = self.ctx.heap.array_len(obj)?;
-            if frozen || (!ext && idx >= len) {
+            if frozen || (!ext && idx >= len) || (!len_writable && idx >= len) {
                 if is_strict {
                     self.throw_new_error(
                         JsErrorKind::TypeError,
@@ -4252,6 +4424,12 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             let _ = self.typed_array_set(obj, n as usize, val)?;
         } else {
             let atom = self.key_to_atom(key);
+            if atom == well_known::LENGTH
+                && matches!(self.ctx.heap.get_object(obj)?.kind, ObjectKind::Array(_))
+            {
+                let _ = self.set_array_length(obj, val, is_strict, stop_depth)?;
+                return Ok(());
+            }
             if let Some(setter) = self.find_accessor_setter(obj, atom)? {
                 if let Some(f) = setter {
                     let r = self.invoke_callback(f, obj_val, &[val]);
@@ -4396,12 +4574,19 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             op::TYPEOF_GLOBAL => {
                 let a_idx = read_u32w(self.ctx, pc)? as usize;
                 let atom = self.ctx.modules[s.mod_id as usize].atom_map[a_idx];
-                let val = self
-                    .ctx
-                    .heap
-                    .get_property(self.ctx.intrinsics.global_obj, atom)?;
-                let t = ops::typeof_str(&self.ctx.heap, val);
-                self.acc = Value::from_string(self.ctx.heap.alloc_str(t, &vm_roots!(self))?);
+                let g_oh = self.ctx.intrinsics.global_obj;
+                if self.ctx.heap.has_property(g_oh, atom)? {
+                    self.frames[s.top].pc = *pc;
+                    let val = self.read_prop_value(Value::from_object(g_oh), atom, s.stop_depth)?;
+                    if self.did_unwind(s.top, *pc) {
+                        return Ok(ColdOutcome::Reload);
+                    }
+                    let t = ops::typeof_str(&self.ctx.heap, val);
+                    self.acc = Value::from_string(self.ctx.heap.alloc_str(t, &vm_roots!(self))?);
+                } else {
+                    self.acc =
+                        Value::from_string(self.ctx.heap.alloc_str("undefined", &vm_roots!(self))?);
+                }
             }
             op::MAKE_CELL => {
                 let r = read_reg(self.ctx, pc)?;

@@ -706,10 +706,12 @@ impl Analyzer {
                 ExprKind::SuperMember { .. } => {
                     self.reference("\0super");
                     self.reference("\0super_proto");
+                    self.reference_this();
                 }
                 ExprKind::SuperIndex { index } => {
                     self.reference("\0super");
                     self.reference("\0super_proto");
+                    self.reference_this();
                     stack.push(index);
                 }
                 ExprKind::Ident(n) => self.reference(n),

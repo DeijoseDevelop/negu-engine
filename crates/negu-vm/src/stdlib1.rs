@@ -761,6 +761,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
             let len = self.ctx.heap.array_len(obj)?;
             let new_len = requested.unwrap_or(len);
             let writable = existing.is_none_or(|(_, attrs)| attrs.is_writable())
+                && self.ctx.heap.array_len_writable(obj)?
                 && !self.ctx.heap.is_frozen(obj)?;
             if d.get.is_some()
                 || d.set.is_some()
@@ -770,43 +771,23 @@ impl<const NANO: bool> Runner<'_, NANO> {
             {
                 return Err(VmError::TypeError);
             }
-            if new_len < len {
-                if self.ctx.heap.is_sealed(obj)? {
-                    return Err(VmError::TypeError);
-                }
-                // Los índices con descriptor se almacenan en la shape, fuera del vector.
-                for atom in self
+            if new_len != len
+                && !self
                     .ctx
                     .heap
-                    .own_property_names(obj, &self.ctx.atoms)?
-                    .into_iter()
-                    .rev()
-                {
-                    if let Some(i) = crate::parse_canonical_index(&self.ctx.atoms, atom)
-                        && i >= new_len
-                        && !self.ctx.heap.delete_property(obj, atom)?
-                    {
-                        self.ctx.heap.array_set_len(obj, i + 1)?;
-                        return Err(VmError::TypeError);
-                    }
-                }
-                self.ctx.heap.array_set_len(obj, new_len)?;
-            } else if new_len > len {
-                self.ctx
-                    .heap
-                    .array_set(obj, new_len - 1, Value::HOLE, &roots!(self))?;
+                    .array_set_length(obj, new_len, &self.ctx.atoms, &roots!(self))?
+            {
+                return Err(VmError::TypeError);
             }
-            if writable
-                && d.writable == Some(false)
-                && !self.ctx.heap.define_property(
+            if writable && d.writable == Some(false) {
+                self.ctx.heap.set_array_len_readonly(obj)?;
+                let _ = self.ctx.heap.define_property(
                     obj,
                     key,
                     Value::from_f64(new_len as f64),
                     PropertyAttrs(0),
                     &roots!(self),
-                )?
-            {
-                return Err(VmError::TypeError);
+                )?;
             }
             return Ok(());
         }
@@ -1140,10 +1121,13 @@ impl<const NANO: bool> Runner<'_, NANO> {
                     pair
                 } else {
                     match &self.ctx.heap.get_object(obj)?.kind {
-                        ObjectKind::Array(a) if atom == well_known::LENGTH => (
-                            Value::from_f64(a.len() as f64),
-                            PropertyAttrs(PropertyAttrs::WRITABLE),
-                        ),
+                        ObjectKind::Array(a) if atom == well_known::LENGTH => {
+                            let w = self.ctx.heap.array_len_writable(obj)?;
+                            (
+                                Value::from_f64(a.len() as f64),
+                                PropertyAttrs(if w { PropertyAttrs::WRITABLE } else { 0 }),
+                            )
+                        }
                         ObjectKind::Array(a) if index.is_some_and(|i| a.has(i)) => (
                             a.get(index.unwrap_or_default()),
                             PropertyAttrs::DATA_DEFAULT,
@@ -1812,7 +1796,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
                     Ok((oh, true))
                 }
             };
-            if !NANO && src.is_object() {
+            if !NANO && !src.is_null() && !src.is_undefined() {
                 let iter_opt = match self.try_custom_iter(src) {
                     Ok(opt) => opt,
                     Err(e) => {
@@ -1899,15 +1883,29 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 let units: Vec<u16> = (0..flat.len())
                     .filter_map(|i| flat.char_code_at(i))
                     .collect();
-                let (out, out_is_arr) = alloc_out(self, Some(units.len()))?;
+                let mut cps: Vec<&[u16]> = Vec::new();
+                let mut pos = 0usize;
+                while pos < units.len() {
+                    let step = if pos + 1 < units.len()
+                        && (0xD800..=0xDBFF).contains(&units[pos])
+                        && (0xDC00..=0xDFFF).contains(&units[pos + 1])
+                    {
+                        2
+                    } else {
+                        1
+                    };
+                    cps.push(&units[pos..pos + step]);
+                    pos += step;
+                }
+                let (out, out_is_arr) = alloc_out(self, Some(cps.len()))?;
                 self.ctx.roots.push(Value::from_object(out));
-                for (i, u) in units.into_iter().enumerate() {
+                for (i, slice) in cps.into_iter().enumerate() {
                     let iter_scope = self.ctx.roots.open_scope();
                     let r = (|| {
                         let cs = Value::from_string(
                             self.ctx
                                 .heap
-                                .alloc_string(JsString::from_utf16(&[u]), &roots!(self))?,
+                                .alloc_string(JsString::from_utf16(slice), &roots!(self))?,
                         );
                         self.ctx.roots.push(cs);
                         let val = if has_map {

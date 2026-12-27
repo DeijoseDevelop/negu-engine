@@ -783,6 +783,17 @@ impl Compiler {
         }
     }
 
+    fn emit_load_super_target(&mut self, fn_idx: usize) -> Result<(), CompileError> {
+        let target_name = self.super_binding;
+        let (b, _, _) = self.resolve_binding(fn_idx, target_name)?;
+        if matches!(b, Binding::Global(_)) {
+            self.fns[fn_idx].emit_op(op::LD_UNDEF);
+            Ok(())
+        } else {
+            self.emit_load_binding(fn_idx, target_name)
+        }
+    }
+
     fn emit_load_binding(&mut self, fn_idx: usize, name: &str) -> Result<(), CompileError> {
         let (b, is_tdz, _) = self.resolve_binding(fn_idx, name)?;
         match b {
@@ -2868,15 +2879,13 @@ impl Compiler {
                 self.fns[fn_idx].free_to(recv_reg);
             }
             ExprKind::SuperMember { property } => {
-                let target_name = self.super_binding;
-                self.emit_load_binding(fn_idx, target_name)?;
+                self.emit_load_super_target(fn_idx)?;
                 let atom = self.atoms.intern_str(property)?;
                 self.fns[fn_idx].emit_u16_idx_op(op::GET_PROP, atom);
             }
             ExprKind::SuperIndex { index } => {
-                let target_name = self.super_binding;
                 let obj_reg = self.fns[fn_idx].alloc_reg()?;
-                self.emit_load_binding(fn_idx, target_name)?;
+                self.emit_load_super_target(fn_idx)?;
                 self.fns[fn_idx].emit_reg_op(op::STA, obj_reg);
                 self.emit_expr(fn_idx, index)?;
                 self.fns[fn_idx].emit_reg_op(op::GET_ELEM, obj_reg);
@@ -3430,9 +3439,8 @@ impl Compiler {
                         self.fns[fn_idx].emit_op(op::LD_THIS);
                     }
                     self.fns[fn_idx].emit_reg_op(op::STA, recv_reg);
-                    let target_name = self.super_binding;
                     let callee_reg = self.fns[fn_idx].alloc_reg()?;
-                    self.emit_load_binding(fn_idx, target_name)?;
+                    self.emit_load_super_target(fn_idx)?;
                     let atom = self.atoms.intern_str(property)?;
                     self.fns[fn_idx].emit_u16_idx_op(op::GET_PROP, atom);
                     self.fns[fn_idx].emit_reg_op(op::STA, callee_reg);
@@ -3467,9 +3475,8 @@ impl Compiler {
                         self.fns[fn_idx].emit_op(op::LD_THIS);
                     }
                     self.fns[fn_idx].emit_reg_op(op::STA, recv_reg);
-                    let target_name = self.super_binding;
                     let base_reg = self.fns[fn_idx].alloc_reg()?;
-                    self.emit_load_binding(fn_idx, target_name)?;
+                    self.emit_load_super_target(fn_idx)?;
                     self.fns[fn_idx].emit_reg_op(op::STA, base_reg);
                     let callee_reg = self.fns[fn_idx].alloc_reg()?;
                     self.emit_expr(fn_idx, index)?;
@@ -3571,6 +3578,9 @@ impl Compiler {
                             arg.span,
                             "delete de identificador no permitido en modo estricto",
                         ));
+                    }
+                    ExprKind::Ident(_) => {
+                        self.fns[fn_idx].emit_op(op::LD_TRUE);
                     }
                     ExprKind::Member { object, property } => {
                         self.emit_expr(fn_idx, object)?;

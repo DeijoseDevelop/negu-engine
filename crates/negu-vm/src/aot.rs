@@ -693,7 +693,7 @@ pub fn load_global(
         closure,
         this_val,
         budget,
-        |r| r.read_prop_cached(Value::from_object(g_oh), atom, mod_id, fn_idx, site_pc, 0),
+        |r| r.load_global_cached(atom, mod_id, fn_idx, site_pc, 0),
     )
 }
 
@@ -712,17 +712,25 @@ fn try_set_prop_ic(
     if !ctx.tier1.is_enabled() || ctx.atoms.is_private_atom(atom) {
         return false;
     }
-    let (recv_shape, is_fast_kind, is_proto, extensible) = match ctx.heap.get_object(obj) {
-        Ok(o) => {
-            let fast = matches!(
-                o.kind,
-                ObjectKind::Ordinary | ObjectKind::Array(_) | ObjectKind::Function(_)
-            );
-            (o.shape, fast, o.is_proto, o.extensible)
-        }
-        Err(_) => return false,
-    };
-    if !is_fast_kind || is_proto {
+    let (recv_shape, is_fast_kind, is_proto, extensible, is_arr_len) =
+        match ctx.heap.get_object(obj) {
+            Ok(o) => {
+                let is_arr = matches!(o.kind, ObjectKind::Array(_));
+                let fast = matches!(
+                    o.kind,
+                    ObjectKind::Ordinary | ObjectKind::Array(_) | ObjectKind::Function(_)
+                );
+                (
+                    o.shape,
+                    fast,
+                    o.is_proto(),
+                    o.is_extensible(),
+                    is_arr && atom == negu_runtime::atom::well_known::LENGTH,
+                )
+            }
+            Err(_) => return false,
+        };
+    if !is_fast_kind || is_proto || is_arr_len {
         return false;
     }
     let Some(hit) =
@@ -1078,7 +1086,8 @@ pub fn set_elem(
         && let ObjectKind::Array(arr) = &obj.kind
         && ((idx as usize) < arr.len()
             || ((idx as usize) == arr.len()
-                && obj.extensible
+                && obj.is_extensible()
+                && !obj.is_array_len_readonly()
                 && ctx.heap.proto_epoch() == ctx.base_proto_epoch))
         && !matches!(arr.as_ref(), ArrayStorage::Sparse { .. })
     {

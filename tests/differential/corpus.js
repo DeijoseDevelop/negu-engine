@@ -550,3 +550,14 @@ emit("phase_b_core", [
     bTa.join(","), new Uint8Array([0, 0, 0, 0]).fill(7, 1, 3).join(","), bTaRange,
 ].join("|"));
 Promise.all(new Set([Promise.resolve(1), 2])).then(v => emit("phase_b_pall", v.join(",")));
+
+// 28. AU1: truncado/ampliación de array.length, ReferenceError en globales y Array.from(Set)
+var au1Arr = [1, 2, 3];
+au1Arr.length = 0;
+var au1After0 = [au1Arr.length, 0 in au1Arr].join(",");
+au1Arr.length = 2;
+var au1After2 = [au1Arr.length, 0 in au1Arr].join(",");
+var au1RefErr = "";
+try { (function () { return au1NoExiste; })(); } catch (e) { au1RefErr = e.name; }
+var au1SetFrom = Array.from(new Set([1, 2, 2]));
+emit("au1_core", [au1After0, au1After2, au1RefErr, typeof au1NoExiste, au1SetFrom.length, au1SetFrom.join(",")].join("|"));

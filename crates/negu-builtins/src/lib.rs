@@ -438,6 +438,10 @@ pub mod native {
     pub const REGEXP_UNICODE_SETS: NativeFnId = NativeFnId(547);
     pub const REGEXP_STICKY: NativeFnId = NativeFnId(548);
     pub const REGEXP_HAS_INDICES: NativeFnId = NativeFnId(549);
+    pub const MAP_ITER_NEXT: NativeFnId = NativeFnId(550);
+    pub const SET_ITER_NEXT: NativeFnId = NativeFnId(551);
+    pub const STRING_ITER: NativeFnId = NativeFnId(552);
+    pub const STRING_ITER_NEXT: NativeFnId = NativeFnId(553);
     pub const FUNCTION_TO_STRING: NativeFnId = NativeFnId(477);
 }
 

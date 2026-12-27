@@ -8,6 +8,7 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 
+use alloc::string::ToString;
 use alloc::vec::Vec;
 use core::sync::atomic::AtomicU8;
 
@@ -426,6 +427,41 @@ impl ArrayStorage {
         }
         self.byte_len() as isize - before as isize
     }
+
+    pub fn estimate_set_len_delta(&self, new_len: usize) -> usize {
+        let cur_len = self.len();
+        if new_len <= cur_len || new_len > SPARSE_ARRAY_MIN_LEN {
+            return 0;
+        }
+        let grow = new_len - cur_len;
+        let promote = match self {
+            Self::UnboxedI32(v) => v.len().saturating_mul(core::mem::size_of::<i32>()),
+            _ => 0,
+        };
+        promote.saturating_add(grow.saturating_mul(core::mem::size_of::<Value>()))
+    }
+
+    pub fn set_len(&mut self, new_len: usize) -> Result<isize, GcError> {
+        let cur_len = self.len();
+        if new_len <= cur_len {
+            return Ok(self.truncate(new_len));
+        }
+        let before = self.byte_len();
+        if new_len > SPARSE_ARRAY_MIN_LEN {
+            self.maybe_transition_sparse(new_len);
+            if let Self::Sparse { len, .. } = self {
+                *len = u32::try_from(new_len).map_err(|_| GcError::OutOfMemory)?;
+            }
+        } else {
+            self.promote_to_compact64()?;
+            if let Self::Compact64(v) = self {
+                let grow = new_len - v.len();
+                v.try_reserve(grow).map_err(|_| GcError::OutOfMemory)?;
+                v.resize(new_len, Value::HOLE);
+            }
+        }
+        Ok(self.byte_len() as isize - before as isize)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -649,6 +685,10 @@ fn object_extra_bytes(kind: &ObjectKind) -> usize {
     }
 }
 
+pub const OBJ_FLAG_EXTENSIBLE: u8 = 1 << 0;
+pub const OBJ_FLAG_IS_PROTO: u8 = 1 << 1;
+pub const OBJ_FLAG_ARRAY_LEN_READONLY: u8 = 1 << 2;
+
 #[derive(Debug)]
 pub struct HeapObject {
     pub shape: ShapeId,
@@ -656,8 +696,7 @@ pub struct HeapObject {
     pub overflow: Option<Box<[Value]>>,
     pub kind: ObjectKind,
     pub size_bytes: usize,
-    pub is_proto: bool,
-    pub extensible: bool,
+    pub flags: u8,
 }
 
 impl HeapObject {
@@ -668,9 +707,23 @@ impl HeapObject {
             overflow: None,
             kind,
             size_bytes,
-            is_proto: false,
-            extensible: true,
+            flags: OBJ_FLAG_EXTENSIBLE,
         }
+    }
+
+    #[inline]
+    pub fn is_proto(&self) -> bool {
+        (self.flags & OBJ_FLAG_IS_PROTO) != 0
+    }
+
+    #[inline]
+    pub fn is_extensible(&self) -> bool {
+        (self.flags & OBJ_FLAG_EXTENSIBLE) != 0
+    }
+
+    #[inline]
+    pub fn is_array_len_readonly(&self) -> bool {
+        (self.flags & OBJ_FLAG_ARRAY_LEN_READONLY) != 0
     }
 
     #[inline]
@@ -1259,7 +1312,7 @@ impl Heap {
         if let Some(proto) = prototype
             && let Some(HandleSlot::Occupied(p)) = self.objects.get_mut(proto.0 as usize)
         {
-            p.is_proto = true;
+            p.flags |= OBJ_FLAG_IS_PROTO;
         }
         match self.insert_object(HeapObject::new(shape, kind, size)) {
             Ok(h) => Ok(h),
@@ -1988,13 +2041,11 @@ impl Heap {
             .shapes
             .try_alloc_shape(next)
             .ok_or(GcError::OutOfMemory)?;
+        let _ = is_dictionary;
         let obj = self.get_object_mut(handle)?;
-        let was_proto = obj.is_proto;
         obj.shape = new_shape_id;
         let _ = obj.set_slot(slot, Value::UNDEFINED);
-        if was_proto || is_dictionary {
-            self.bump_proto_epoch();
-        }
+        self.bump_proto_epoch();
         Ok(true)
     }
 
@@ -2073,11 +2124,11 @@ impl Heap {
         Ok(keys)
     }
     pub fn is_extensible(&self, handle: ObjectHandle) -> Result<bool, GcError> {
-        Ok(self.get_object(handle)?.extensible)
+        Ok(self.get_object(handle)?.is_extensible())
     }
 
     pub fn prevent_extensions(&mut self, handle: ObjectHandle) -> Result<(), GcError> {
-        self.get_object_mut(handle)?.extensible = false;
+        self.get_object_mut(handle)?.flags &= !OBJ_FLAG_EXTENSIBLE;
         Ok(())
     }
 
@@ -2098,8 +2149,8 @@ impl Heap {
             .ok_or(GcError::OutOfMemory)?;
         let obj = self.get_object_mut(handle)?;
         obj.shape = new_shape_id;
-        obj.extensible = false;
-        if obj.is_proto {
+        obj.flags &= !OBJ_FLAG_EXTENSIBLE;
+        if obj.is_proto() {
             self.bump_proto_epoch();
         }
         Ok(())
@@ -2127,8 +2178,11 @@ impl Heap {
             .ok_or(GcError::OutOfMemory)?;
         let obj = self.get_object_mut(handle)?;
         obj.shape = new_shape_id;
-        obj.extensible = false;
-        if obj.is_proto {
+        obj.flags &= !OBJ_FLAG_EXTENSIBLE;
+        if matches!(obj.kind, ObjectKind::Array(_)) {
+            obj.flags |= OBJ_FLAG_ARRAY_LEN_READONLY;
+        }
+        if obj.is_proto() {
             self.bump_proto_epoch();
         }
         Ok(())
@@ -2136,7 +2190,7 @@ impl Heap {
 
     pub fn is_sealed(&self, handle: ObjectHandle) -> Result<bool, GcError> {
         let obj = self.get_object(handle)?;
-        if obj.extensible {
+        if obj.is_extensible() {
             return Ok(false);
         }
         let shape = self.shapes.get(obj.shape).ok_or(GcError::InvalidHandle)?;
@@ -2145,7 +2199,10 @@ impl Heap {
 
     pub fn is_frozen(&self, handle: ObjectHandle) -> Result<bool, GcError> {
         let obj = self.get_object(handle)?;
-        if obj.extensible {
+        if obj.is_extensible() {
+            return Ok(false);
+        }
+        if matches!(obj.kind, ObjectKind::Array(_)) && !obj.is_array_len_readonly() {
             return Ok(false);
         }
         let shape = self.shapes.get(obj.shape).ok_or(GcError::InvalidHandle)?;
@@ -2165,7 +2222,7 @@ impl Heap {
     ) -> Result<bool, GcError> {
         let (shape_id, extensible) = {
             let o = self.get_object(handle)?;
-            (o.shape, o.extensible)
+            (o.shape, o.is_extensible())
         };
         let old_shape = self
             .shapes
@@ -2198,7 +2255,7 @@ impl Heap {
             let (added, was_proto) = {
                 let obj = self.get_object_mut(handle)?;
                 obj.shape = new_shape_id;
-                (obj.set_slot(existing.slot as usize, value)?, obj.is_proto)
+                (obj.set_slot(existing.slot as usize, value)?, obj.is_proto())
             };
             if was_proto || is_dictionary {
                 self.bump_proto_epoch();
@@ -2226,7 +2283,7 @@ impl Heap {
         let (added, was_proto) = {
             let obj = self.get_object_mut(handle)?;
             obj.shape = new_shape;
-            (obj.set_slot(slot as usize, value)?, obj.is_proto)
+            (obj.set_slot(slot as usize, value)?, obj.is_proto())
         };
         if was_proto || old_shape.is_dictionary {
             self.bump_proto_epoch();
@@ -2266,7 +2323,7 @@ impl Heap {
     ) -> Result<bool, GcError> {
         let (shape_id, extensible) = {
             let o = self.get_object(handle)?;
-            (o.shape, o.extensible)
+            (o.shape, o.is_extensible())
         };
         let existing = self
             .shapes
@@ -2280,7 +2337,7 @@ impl Heap {
             self.write_barrier(handle, value);
             let (added, was_proto) = {
                 let obj = self.get_object_mut(handle)?;
-                (obj.set_slot(desc.slot as usize, value)?, obj.is_proto)
+                (obj.set_slot(desc.slot as usize, value)?, obj.is_proto())
             };
             if was_proto {
                 self.bump_proto_epoch();
@@ -2308,7 +2365,7 @@ impl Heap {
         let (added, was_proto) = {
             let obj = self.get_object_mut(handle)?;
             obj.shape = new_shape;
-            (obj.set_slot(slot as usize, value)?, obj.is_proto)
+            (obj.set_slot(slot as usize, value)?, obj.is_proto())
         };
         if was_proto {
             self.bump_proto_epoch();
@@ -2361,7 +2418,7 @@ impl Heap {
         if let Some(p) = proto
             && let Some(HandleSlot::Occupied(po)) = self.objects.get_mut(p.0 as usize)
         {
-            po.is_proto = true;
+            po.flags |= OBJ_FLAG_IS_PROTO;
         }
 
         self.get_object_mut(handle)?.shape = new_shape;
@@ -2462,6 +2519,85 @@ impl Heap {
         };
         self.apply_byte_delta(delta);
         Ok(())
+    }
+
+    pub fn array_len_writable(&self, handle: ObjectHandle) -> Result<bool, GcError> {
+        Ok(!self.get_object(handle)?.is_array_len_readonly())
+    }
+
+    pub fn set_array_len_readonly(&mut self, handle: ObjectHandle) -> Result<(), GcError> {
+        self.get_object_mut(handle)?.flags |= OBJ_FLAG_ARRAY_LEN_READONLY;
+        Ok(())
+    }
+
+    /// Ajusta `length` conforme a ECMA-262 §10.4.2.4, respetando
+    /// `writable: false` y propiedades indexadas no configurables.
+    pub fn array_set_length(
+        &mut self,
+        handle: ObjectHandle,
+        new_len: usize,
+        atoms: &negu_runtime::AtomTable,
+        roots: &dyn TraceRoots,
+    ) -> Result<bool, GcError> {
+        let (cur_len, readonly, est) = {
+            let obj = self.get_object(handle)?;
+            match &obj.kind {
+                ObjectKind::Array(arr) => (
+                    arr.len(),
+                    obj.is_array_len_readonly(),
+                    arr.estimate_set_len_delta(new_len),
+                ),
+                _ => return Err(GcError::InvalidHandle),
+            }
+        };
+        if readonly {
+            return Ok(new_len == cur_len);
+        }
+        if new_len == cur_len {
+            return Ok(true);
+        }
+        if new_len < cur_len {
+            let mut blocked: Option<usize> = None;
+            let prop_names = self.own_property_names(handle, atoms)?;
+            for atom in prop_names.into_iter().rev() {
+                if let Some(s) = atoms.get_utf8_lossy(atom)
+                    && let Ok(idx) = s.parse::<u32>()
+                    && idx < u32::MAX
+                    && idx.to_string() == s
+                    && (idx as usize) >= new_len
+                    && !self.delete_property(handle, atom)?
+                {
+                    let floor = (idx as usize).saturating_add(1);
+                    blocked = Some(blocked.map_or(floor, |prev| prev.max(floor)));
+                }
+            }
+            let target = blocked.unwrap_or(new_len);
+            let delta = match &mut self.get_object_mut(handle)?.kind {
+                ObjectKind::Array(arr) => arr.truncate(target),
+                _ => return Err(GcError::InvalidHandle),
+            };
+            self.apply_byte_delta(delta);
+            return Ok(blocked.is_none());
+        }
+        let zeal = self.should_zeal_collect();
+        if zeal
+            || (est > 0 && self.allocated_bytes.saturating_add(est) > self.config.heap_limit_bytes)
+        {
+            let pinned = [Value::from_object(handle)];
+            self.collect(&CombinedRoots {
+                outer: roots,
+                local: &pinned,
+            });
+        }
+        if est > 0 && self.allocated_bytes.saturating_add(est) > self.config.heap_limit_bytes {
+            return Err(GcError::OutOfMemory);
+        }
+        let delta = match &mut self.get_object_mut(handle)?.kind {
+            ObjectKind::Array(arr) => arr.set_len(new_len)?,
+            _ => return Err(GcError::InvalidHandle),
+        };
+        self.apply_byte_delta(delta);
+        Ok(true)
     }
 
     /// Ejecuta un ciclo completo de Mark-and-Sweep preciso, iterativo y con

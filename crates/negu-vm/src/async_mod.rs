@@ -1131,15 +1131,24 @@ impl<const NANO: bool> Runner<'_, NANO> {
     }
 
     pub(crate) fn try_custom_iter(&mut self, val: Value) -> Result<Option<IterState>, VmError> {
-        let Some(oh) = val.as_object() else {
+        if val.is_null() || val.is_undefined() {
             return Ok(None);
-        };
+        }
         let scope = self.ctx.roots.open_scope();
         self.ctx.roots.push(val);
         let res = (|| -> Result<Option<IterState>, VmError> {
             let a_iter = self.ctx.atoms.intern_symbol(sym::ITERATOR);
-            let iter_method =
-                self.read_prop_value(Value::from_object(oh), a_iter, self.frames.len())?;
+            let iter_method = if val.is_object() {
+                self.read_prop_value(val, a_iter, self.frames.len())?
+            } else if val.is_string() {
+                self.read_prop_value(
+                    Value::from_object(self.ctx.intrinsics.string_proto),
+                    a_iter,
+                    self.frames.len(),
+                )?
+            } else {
+                return Ok(None);
+            };
             if iter_method.is_undefined() || iter_method.is_null() {
                 return Ok(None);
             }

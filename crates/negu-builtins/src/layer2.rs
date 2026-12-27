@@ -255,10 +255,27 @@ pub fn bootstrap_layer2(
         ("forEach", native::MAP_FOR_EACH, 1),
         ("keys", native::MAP_KEYS, 0),
         ("values", native::MAP_VALUES, 0),
-        ("entries", native::MAP_ENTRIES, 0),
     ] {
         def_native(heap, atoms, intrinsics, modern.map_proto, name, id, arity)?;
     }
+    let map_entries_fn =
+        alloc_native_fn(heap, atoms, intrinsics, "entries", native::MAP_ENTRIES, 0)?;
+    let a_entries = atoms.intern_str("entries");
+    heap.set_property_attrs(
+        modern.map_proto,
+        a_entries,
+        Value::from_object(map_entries_fn),
+        PropertyAttrs::NON_ENUM,
+        intrinsics,
+    )?;
+    let a_map_iter = atoms.intern_symbol(sym::ITERATOR);
+    heap.set_property_attrs(
+        modern.map_proto,
+        a_map_iter,
+        Value::from_object(map_entries_fn),
+        PropertyAttrs::NON_ENUM,
+        intrinsics,
+    )?;
     heap.set_property(global_obj, a_map, Value::from_object(map_ctor), intrinsics)?;
 
     // `Set`
@@ -290,8 +307,6 @@ pub fn bootstrap_layer2(
         ("delete", native::SET_DELETE, 1),
         ("clear", native::SET_CLEAR, 0),
         ("forEach", native::SET_FOR_EACH, 1),
-        ("keys", native::SET_VALUES, 0),
-        ("values", native::SET_VALUES, 0),
         ("entries", native::SET_ENTRIES, 0),
         ("union", native::SET_UNION, 1),
         ("intersection", native::SET_INTERSECTION, 1),
@@ -303,6 +318,30 @@ pub fn bootstrap_layer2(
     ] {
         def_native(heap, atoms, intrinsics, modern.set_proto, name, id, arity)?;
     }
+    let set_values_fn = alloc_native_fn(heap, atoms, intrinsics, "values", native::SET_VALUES, 0)?;
+    let a_set_values = atoms.intern_str("values");
+    let a_set_keys = atoms.intern_str("keys");
+    heap.set_property_attrs(
+        modern.set_proto,
+        a_set_values,
+        Value::from_object(set_values_fn),
+        PropertyAttrs::NON_ENUM,
+        intrinsics,
+    )?;
+    heap.set_property_attrs(
+        modern.set_proto,
+        a_set_keys,
+        Value::from_object(set_values_fn),
+        PropertyAttrs::NON_ENUM,
+        intrinsics,
+    )?;
+    heap.set_property_attrs(
+        modern.set_proto,
+        a_map_iter,
+        Value::from_object(set_values_fn),
+        PropertyAttrs::NON_ENUM,
+        intrinsics,
+    )?;
     heap.set_property(global_obj, a_set, Value::from_object(set_ctor), intrinsics)?;
 
     // `WeakMap`
@@ -1181,6 +1220,22 @@ pub fn bootstrap_layer2(
             arity,
         )?;
     }
+
+    let string_iter_fn = alloc_native_fn(
+        heap,
+        atoms,
+        intrinsics,
+        "[Symbol.iterator]",
+        native::STRING_ITER,
+        0,
+    )?;
+    let _ = heap.define_property(
+        intrinsics.string_proto,
+        a_iter,
+        Value::from_object(string_iter_fn),
+        PropertyAttrs::NON_ENUM,
+        intrinsics,
+    )?;
 
     // `EvalError` y `URIError` (`ADR-0050`): viven en `ModernIntrinsics` para no alterar Nano.
     let a_err = atoms.intern_str("Error");
