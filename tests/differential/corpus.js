@@ -561,3 +561,34 @@ var au1RefErr = "";
 try { (function () { return au1NoExiste; })(); } catch (e) { au1RefErr = e.name; }
 var au1SetFrom = Array.from(new Set([1, 2, 2]));
 emit("au1_core", [au1After0, au1After2, au1RefErr, typeof au1NoExiste, au1SetFrom.length, au1SetFrom.join(",")].join("|"));
+
+// 29. AU3-A: flechas con rest/coma final, of/static contextuales, __proto__ en literal y cadenas .then()
+var au3aProto = { x: 42 };
+var au3aO1 = { __proto__: au3aProto };
+var au3aO2 = { __proto__: 42 };
+var au3aO3 = { ["__proto__"]: au3aProto };
+var __proto__ = au3aProto;
+var au3aO4 = { __proto__ };
+var au3aO5 = { __proto__() { return 9; } };
+var of = 10;
+var static = 20;
+var au3aForOfSum = 0;
+for (let of of [1, 2, 3]) { au3aForOfSum += of; }
+var au3aNest = (function f0(a) { return (function f1(b) { return (function f2(c) { return (function f3(d) { return a + b + c + d; })(4); })(3); })(2); })(1);
+emit("au3a_core", [
+    ((...a) => a.length)(1, 2),
+    ((a, b,) => a + b)(3, 4),
+    of, static, au3aForOfSum,
+    Object.getPrototypeOf(au3aO1) === au3aProto,
+    au3aO1.x,
+    Object.getPrototypeOf(au3aO2) === Object.prototype,
+    Object.getPrototypeOf(au3aO3) === Object.prototype,
+    au3aO3.__proto__ === au3aProto,
+    Object.getPrototypeOf(au3aO4) === Object.prototype,
+    au3aO4.__proto__ === au3aProto,
+    au3aO5.__proto__(),
+    au3aNest,
+].join("|"));
+var au3aPr = Promise.resolve(0);
+for (var au3aI = 0; au3aI < 300; au3aI++) { au3aPr = au3aPr.then(x => x + 1); }
+au3aPr.then(x => emit("au3a_then", x));

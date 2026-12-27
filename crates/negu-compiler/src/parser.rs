@@ -10,7 +10,12 @@ use crate::span::Span;
 #[cfg(debug_assertions)]
 pub const MAX_PARSE_DEPTH: usize = 32;
 #[cfg(not(debug_assertions))]
-pub const MAX_PARSE_DEPTH: usize = 128;
+pub const MAX_PARSE_DEPTH: usize = 192;
+
+#[cfg(debug_assertions)]
+const PRIMARY_DEPTH_COST: usize = 2;
+#[cfg(not(debug_assertions))]
+const PRIMARY_DEPTH_COST: usize = 1;
 
 pub struct Parser<'a> {
     lexer: Lexer<'a>,
@@ -76,16 +81,148 @@ impl<'a> Parser<'a> {
         Ok(Script { strict, body })
     }
 
+    fn is_contextual_ident(&self) -> bool {
+        match &self.cur.kind {
+            TokenKind::Ident(_) | TokenKind::Of => true,
+            TokenKind::Static => !self.is_strict,
+            _ => false,
+        }
+    }
+
+    fn bump_contextual_ident(&mut self) -> Result<(String, Token), CompileError> {
+        let tok = self.bump()?;
+        self.check_escaped_ident(&tok)?;
+        let name = match &tok.kind {
+            TokenKind::Ident(s) => s.clone(),
+            TokenKind::Of => String::from("of"),
+            TokenKind::Static if !self.is_strict => String::from("static"),
+            other => {
+                return Err(CompileError::syntax(
+                    tok.span,
+                    format!("identificador esperado, se encontró {other:?}"),
+                ));
+            }
+        };
+        Ok((name, tok))
+    }
+
+    fn parse_paren_arrow_or_expr(
+        &mut self,
+        start: Span,
+        is_async: bool,
+    ) -> Result<Expr, CompileError> {
+        if matches!(self.cur.kind, TokenKind::RParen) {
+            self.bump()?;
+            if is_async {
+                self.expect(&TokenKind::Arrow)?;
+                return self.parse_arrow_body_async(start, Vec::new(), true, true);
+            }
+            if matches!(self.cur.kind, TokenKind::Arrow) && !self.cur.had_newline_before {
+                self.bump()?;
+                return self.parse_arrow_body(start, Vec::new(), true);
+            }
+            return Err(CompileError::syntax(
+                start,
+                "expresión entre paréntesis vacía",
+            ));
+        }
+        let saved_async = self.in_async;
+        if is_async {
+            self.in_async += 1;
+        }
+        let mut items = Vec::new();
+        let mut rest_param: Option<Param> = None;
+        let mut trailing_comma = false;
+        let parse_res = (|| -> Result<(), CompileError> {
+            loop {
+                if self.cur.kind == TokenKind::Ellipsis {
+                    let pstart = self.cur.span;
+                    self.bump()?;
+                    let pattern = self.parse_pattern()?;
+                    if matches!(self.cur.kind, TokenKind::Eq) {
+                        return Err(CompileError::syntax(
+                            self.cur.span,
+                            "el parámetro rest no admite valor por defecto",
+                        ));
+                    }
+                    if matches!(self.cur.kind, TokenKind::Comma) {
+                        return Err(CompileError::syntax(
+                            self.cur.span,
+                            "el parámetro rest debe ser el último",
+                        ));
+                    }
+                    rest_param = Some(Param {
+                        pattern,
+                        default: None,
+                        is_rest: true,
+                        span: pstart.merge(self.cur.span),
+                    });
+                    break;
+                }
+                items.push(self.parse_assign_expr(true)?);
+                if !self.eat(&TokenKind::Comma)? {
+                    break;
+                }
+                if matches!(self.cur.kind, TokenKind::RParen) {
+                    trailing_comma = true;
+                    break;
+                }
+            }
+            Ok(())
+        })();
+        self.in_async = saved_async;
+        parse_res?;
+        self.expect(&TokenKind::RParen)?;
+        if is_async {
+            self.expect(&TokenKind::Arrow)?;
+            let mut params = expr_items_to_arrow_params(items)?;
+            if let Some(rp) = rest_param {
+                params.push(rp);
+            }
+            return self.parse_arrow_body_async(start, params, true, true);
+        }
+        if matches!(self.cur.kind, TokenKind::Arrow) && !self.cur.had_newline_before {
+            let mut params = expr_items_to_arrow_params(items)?;
+            if let Some(rp) = rest_param {
+                params.push(rp);
+            }
+            self.bump()?;
+            return self.parse_arrow_body(start, params, true);
+        }
+        if rest_param.is_some() || trailing_comma {
+            return Err(CompileError::syntax(
+                start,
+                "se esperaba '=>' tras lista de parámetros flecha",
+            ));
+        }
+        if items.len() == 1 {
+            Ok(items.pop().unwrap())
+        } else {
+            Ok(Expr {
+                span: start.merge(self.cur.span),
+                kind: ExprKind::Sequence(items),
+            })
+        }
+    }
+
     fn enter(&mut self, span: Span) -> Result<(), CompileError> {
-        if self.depth >= MAX_PARSE_DEPTH {
+        self.enter_cost(span, 1)
+    }
+
+    fn enter_cost(&mut self, span: Span, cost: usize) -> Result<(), CompileError> {
+        if self.depth.saturating_add(cost) > MAX_PARSE_DEPTH {
             return Err(CompileError::recursion(span));
         }
-        self.depth += 1;
+        self.depth += cost;
         Ok(())
     }
 
     fn leave(&mut self) {
-        self.depth = self.depth.saturating_sub(1);
+        self.leave_cost(1);
+    }
+
+    fn leave_cost(&mut self, cost: usize) {
+        self.depth = self.depth.saturating_sub(cost);
     }
 
     fn bump(&mut self) -> Result<Token, CompileError> {
@@ -292,16 +429,9 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Break => {
                 self.bump()?;
-                let label = if !self.cur.had_newline_before
-                    && let TokenKind::Ident(_) = &self.cur.kind
-                {
-                    let tok = self.bump()?;
-                    self.check_escaped_ident(&tok)?;
-                    if let TokenKind::Ident(s) = tok.kind {
-                        Some(s)
-                    } else {
-                        None
-                    }
+                let label = if !self.cur.had_newline_before && self.is_contextual_ident() {
+                    let (s, _) = self.bump_contextual_ident()?;
+                    Some(s)
                 } else {
                     None
                 };
@@ -316,16 +446,9 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Continue => {
                 self.bump()?;
-                let label = if !self.cur.had_newline_before
-                    && let TokenKind::Ident(_) = &self.cur.kind
-                {
-                    let tok = self.bump()?;
-                    self.check_escaped_ident(&tok)?;
-                    if let TokenKind::Ident(s) = tok.kind {
-                        Some(s)
-                    } else {
-                        None
-                    }
+                let label = if !self.cur.had_newline_before && self.is_contextual_ident() {
+                    let (s, _) = self.bump_contextual_ident()?;
+                    Some(s)
                 } else {
                     None
                 };
@@ -373,6 +496,30 @@ impl<'a> Parser<'a> {
         Ok(stmts)
     }
 
+    fn parse_fn_body_block(&mut self) -> Result<Vec<Stmt>, CompileError> {
+        self.expect(&TokenKind::LBrace)?;
+        let mut stmts = Vec::new();
+        let mut in_prologue = true;
+        let target: Vec<u16> = "use strict".encode_utf16().collect();
+        while !matches!(self.cur.kind, TokenKind::RBrace | TokenKind::Eof) {
+            let st = self.parse_stmt()?;
+            if in_prologue {
+                if let StmtKind::Expr(ref e) = st.kind
+                    && let ExprKind::String(JsLitStr(ref units)) = e.kind
+                {
+                    if units == &target {
+                        self.is_strict = true;
+                    }
+                } else {
+                    in_prologue = false;
+                }
+            }
+            stmts.push(st);
+        }
+        self.expect(&TokenKind::RBrace)?;
+        Ok(stmts)
+    }
+
     fn parse_var_decls(
         &mut self,
         kind: VarKind,
@@ -407,27 +554,33 @@ impl<'a> Parser<'a> {
 
     fn parse_pattern(&mut self) -> Result<Pattern, CompileError> {
         let start = self.cur.span;
+        self.enter(start)?;
+        let res = self.parse_pattern_inner(start);
+        self.leave();
+        res
+    }
+
+    fn parse_pattern_inner(&mut self, start: Span) -> Result<Pattern, CompileError> {
         let kind = match &self.cur.kind {
-            TokenKind::Ident(_) => {
-                let tok = self.bump()?;
-                self.check_escaped_ident(&tok)?;
-                if let TokenKind::Ident(name) = tok.kind {
-                    if self.in_async > 0 && name == "await" {
-                        return Err(CompileError::syntax(
-                            tok.span,
-                            "identificador 'await' no permitido en función async",
-                        ));
-                    }
-                    if self.in_generator > 0 && name == "yield" {
-                        return Err(CompileError::syntax(
-                            tok.span,
-                            "identificador 'yield' no permitido en generador",
-                        ));
-                    }
-                    PatternKind::Ident(name)
-                } else {
-                    return Err(CompileError::syntax(start, "identificador esperado"));
+            TokenKind::Ident(_) | TokenKind::Of => {
+                let (name, tok) = self.bump_contextual_ident()?;
+                if self.in_async > 0 && name == "await" {
+                    return Err(CompileError::syntax(
+                        tok.span,
+                        "identificador 'await' no permitido en función async",
+                    ));
                 }
+                if self.in_generator > 0 && name == "yield" {
+                    return Err(CompileError::syntax(
+                        tok.span,
+                        "identificador 'yield' no permitido en generador",
+                    ));
+                }
+                PatternKind::Ident(name)
+            }
+            TokenKind::Static if !self.is_strict => {
+                let (name, _) = self.bump_contextual_ident()?;
+                PatternKind::Ident(name)
             }
             TokenKind::LBracket => {
                 self.bump()?;
@@ -490,6 +643,12 @@ impl<'a> Parser<'a> {
                     let value = if self.eat(&TokenKind::Colon)? {
                         self.parse_pattern()?
                     } else if let PropKey::Ident(ref name) = key {
+                        if self.is_strict && name == "static" {
+                            return Err(CompileError::syntax(
+                                start,
+                                "identificador reservado 'static' en modo estricto",
+                            ));
+                        }
                         Pattern {
                             kind: PatternKind::Ident(name.clone()),
                             span: start,
@@ -917,7 +1076,7 @@ impl<'a> Parser<'a> {
             self.eat_semi()?;
             return Ok(StmtKind::Import { specifiers, source });
         }
-        if let TokenKind::Ident(_) = &self.cur.kind {
+        if self.is_contextual_ident() {
             let local = self.parse_prop_name()?;
             specifiers.push(ImportSpec::Default(local));
             if self.eat(&TokenKind::Comma)? {
@@ -1036,14 +1195,9 @@ impl<'a> Parser<'a> {
             self.expect(&TokenKind::Function)?;
         }
         let is_generator = !is_method && self.eat(&TokenKind::Star)?;
-        let name = if let TokenKind::Ident(_) = &self.cur.kind {
-            let tok = self.bump()?;
-            self.check_escaped_ident(&tok)?;
-            if let TokenKind::Ident(s) = tok.kind {
-                Some(s)
-            } else {
-                None
-            }
+        let name = if self.is_contextual_ident() {
+            let (s, _) = self.bump_contextual_ident()?;
+            Some(s)
         } else if require_name {
             return Err(CompileError::syntax(
                 self.cur.span,
@@ -1066,7 +1220,7 @@ impl<'a> Parser<'a> {
         }
         let parsed = (|| -> Result<(Vec<Param>, Vec<Stmt>), CompileError> {
             let params = self.parse_params()?;
-            let body = self.parse_block()?;
+            let body = self.parse_fn_body_block()?;
             Ok((params, body))
         })();
         if bumped_gen {
@@ -1088,6 +1242,12 @@ impl<'a> Parser<'a> {
             return Err(CompileError::syntax(
                 start,
                 "directiva 'use strict' prohibida con parámetros no simples",
+            ));
+        }
+        if strict && name.as_deref() == Some("static") {
+            return Err(CompileError::syntax(
+                start,
+                "nombre de función reservado 'static' en modo estricto",
             ));
         }
         if has_non_simple
@@ -1121,6 +1281,12 @@ impl<'a> Parser<'a> {
         let mut param_names = std::collections::BTreeSet::new();
         for p in &params {
             collect_pat_names_local(&p.pattern, &mut param_names);
+        }
+        if strict && param_names.contains("static") {
+            return Err(CompileError::syntax(
+                start,
+                "parámetro reservado 'static' en modo estricto",
+            ));
         }
         for st in &body {
             if let Some(dup) = top_level_lexical_conflict(st, &param_names) {
@@ -1184,14 +1350,9 @@ impl<'a> Parser<'a> {
         let saved_strict = self.is_strict;
         self.is_strict = true;
         let res = (|| -> Result<ClassDef, CompileError> {
-            let name = if let TokenKind::Ident(_) = &self.cur.kind {
-                let tok = self.bump()?;
-                self.check_escaped_ident(&tok)?;
-                if let TokenKind::Ident(s) = tok.kind {
-                    Some(s)
-                } else {
-                    None
-                }
+            let name = if self.is_contextual_ident() {
+                let (s, _) = self.bump_contextual_ident()?;
+                Some(s)
             } else if require_name {
                 return Err(CompileError::syntax(
                     self.cur.span,
@@ -1418,11 +1579,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_assign_expr(&mut self, allow_in: bool) -> Result<Expr, CompileError> {
-        let start = self.cur.span;
-        self.enter(start)?;
-        let res = self.parse_assign_inner(allow_in);
-        self.leave();
-        res
+        self.parse_assign_inner(allow_in)
     }
 
     fn parse_assign_inner(&mut self, allow_in: bool) -> Result<Expr, CompileError> {
@@ -1454,7 +1611,10 @@ impl<'a> Parser<'a> {
         };
         if let Some(op) = op {
             self.bump()?;
-            let right = self.parse_assign_expr(allow_in)?;
+            self.enter(start)?;
+            let right = self.parse_assign_expr(allow_in);
+            self.leave();
+            let right = right?;
             return Ok(Expr {
                 span: start.merge(right.span),
                 kind: ExprKind::Assign {
@@ -1485,12 +1645,13 @@ impl<'a> Parser<'a> {
     ) -> Result<Expr, CompileError> {
         let saved_loop = core::mem::take(&mut self.in_loop);
         let saved_switch = core::mem::take(&mut self.in_switch);
+        let saved_strict = self.is_strict;
         self.in_function += 1;
         if is_async {
             self.in_async += 1;
         }
         let result = if matches!(self.cur.kind, TokenKind::LBrace) {
-            self.parse_block().map(|b| (b, false))
+            self.parse_fn_body_block().map(|b| (b, false))
         } else {
             self.parse_assign_expr(allow_in).map(|e| {
                 let sp = e.span;
@@ -1509,8 +1670,28 @@ impl<'a> Parser<'a> {
         self.in_function -= 1;
         self.in_loop = saved_loop;
         self.in_switch = saved_switch;
+        self.is_strict = saved_strict;
         let (body, is_expr_body) = result?;
         let strict = !is_expr_body && has_use_strict_directive(&body);
+        let has_non_simple = params.iter().any(|p| {
+            p.is_rest || p.default.is_some() || !matches!(p.pattern.kind, PatternKind::Ident(_))
+        });
+        if has_non_simple && strict {
+            return Err(CompileError::syntax(
+                start,
+                "directiva 'use strict' prohibida con parámetros no simples",
+            ));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for p in &params {
+            check_no_dup_pattern_names(&p.pattern, &mut seen)?;
+        }
+        if strict && seen.contains("static") {
+            return Err(CompileError::syntax(
+                start,
+                "parámetro reservado 'static' en modo estricto",
+            ));
+        }
         Ok(Expr {
             span: start.merge(self.cur.span),
             kind: ExprKind::Function(Box::new(Function {
@@ -2005,10 +2186,201 @@ impl<'a> Parser<'a> {
 
     fn parse_primary_expr(&mut self) -> Result<Expr, CompileError> {
         let start = self.cur.span;
-        self.enter(start)?;
+        self.enter_cost(start, PRIMARY_DEPTH_COST)?;
         let res = self.parse_primary_inner();
-        self.leave();
+        self.leave_cost(PRIMARY_DEPTH_COST);
         res
+    }
+
+    fn parse_array_literal(&mut self) -> Result<ExprKind, CompileError> {
+        self.bump()?;
+        let mut elems = Vec::new();
+        while !matches!(self.cur.kind, TokenKind::RBracket | TokenKind::Eof) {
+            if self.eat(&TokenKind::Comma)? {
+                elems.push(ArrayElem::Hole);
+                continue;
+            }
+            if self.eat(&TokenKind::Ellipsis)? {
+                elems.push(ArrayElem::Spread(self.parse_assign_expr(true)?));
+            } else {
+                elems.push(ArrayElem::Expr(self.parse_assign_expr(true)?));
+            }
+            if !self.eat(&TokenKind::Comma)? {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RBracket)?;
+        Ok(ExprKind::Array(elems))
+    }
+
+    fn parse_object_literal(&mut self) -> Result<ExprKind, CompileError> {
+        self.lexer.note_open_brace();
+        self.bump()?;
+        let mut props = Vec::new();
+        while !matches!(self.cur.kind, TokenKind::RBrace | TokenKind::Eof) {
+            let pstart = self.cur.span;
+            if self.eat(&TokenKind::Ellipsis)? {
+                let val = self.parse_assign_expr(true)?;
+                props.push(ObjectProp {
+                    key: PropKey::Ident(String::new()),
+                    value: val,
+                    is_method: false,
+                    is_spread: true,
+                    is_shorthand: false,
+                    accessor_kind: 0,
+                    span: pstart.merge(self.cur.span),
+                });
+            } else {
+                let mut is_async = false;
+                let mut is_gen = false;
+                let mut accessor_kind = 0u8;
+                if !self.cur.has_escape
+                    && matches!(&self.cur.kind, TokenKind::Ident(s) if s == "async")
+                    && self
+                        .peek_next_char_same_line()
+                        .is_some_and(|ch| !matches!(ch, ':' | '(' | ',' | '}' | '='))
+                {
+                    self.bump()?;
+                    is_async = true;
+                }
+                if self.eat(&TokenKind::Star)? {
+                    is_gen = true;
+                }
+                if !is_async
+                    && !is_gen
+                    && !self.cur.has_escape
+                    && matches!(&self.cur.kind, TokenKind::Ident(s) if s == "get" || s == "set")
+                {
+                    let rest = self.lexer_src_from(self.cur.span.end as usize);
+                    let trimmed = rest.trim_start();
+                    let next_ch = trimmed.chars().next();
+                    if next_ch.is_some()
+                        && !matches!(next_ch, Some(':' | '(' | ',' | '}' | '='))
+                        && let TokenKind::Ident(kw) = self.bump()?.kind
+                    {
+                        accessor_kind = if kw == "get" { 1 } else { 2 };
+                    }
+                }
+                let key_tok_has_escape = self.cur.has_escape;
+                let key_tok_span = self.cur.span;
+                let key = self.parse_prop_key()?;
+                let (final_key, value, is_method, is_shorthand) =
+                    if is_async || is_gen || accessor_kind != 0 {
+                        let saved_gen = self.in_generator;
+                        let saved_async = self.in_async;
+                        if is_gen {
+                            self.in_generator += 1;
+                        }
+                        if is_async {
+                            self.in_async += 1;
+                        }
+                        let f = self.parse_function(false, true, is_async);
+                        self.in_generator = saved_gen;
+                        self.in_async = saved_async;
+                        let mut f = f?;
+                        f.is_generator = is_gen;
+                        f.is_async = is_async;
+                        if f.params.iter().any(param_has_super_call)
+                            || f.body.iter().any(stmt_has_direct_super_call)
+                        {
+                            return Err(CompileError::syntax(
+                                f.span,
+                                "no se permite 'super()' en método de objeto",
+                            ));
+                        }
+                        (
+                            key,
+                            Expr {
+                                span: f.span,
+                                kind: ExprKind::Function(Box::new(f)),
+                            },
+                            true,
+                            false,
+                        )
+                    } else if self.eat(&TokenKind::Colon)? {
+                        (key, self.parse_assign_expr(true)?, false, false)
+                    } else if matches!(self.cur.kind, TokenKind::LParen) {
+                        let f = self.parse_function(false, true, false)?;
+                        if f.params.iter().any(param_has_super_call)
+                            || f.body.iter().any(stmt_has_direct_super_call)
+                        {
+                            return Err(CompileError::syntax(
+                                f.span,
+                                "no se permite 'super()' en método de objeto",
+                            ));
+                        }
+                        (
+                            key,
+                            Expr {
+                                span: f.span,
+                                kind: ExprKind::Function(Box::new(f)),
+                            },
+                            true,
+                            false,
+                        )
+                    } else if let PropKey::Ident(ref name) = key {
+                        if self.is_strict && name == "static" {
+                            return Err(CompileError::syntax(
+                                key_tok_span,
+                                "identificador reservado 'static' en modo estricto",
+                            ));
+                        }
+                        if key_tok_has_escape
+                            && is_escaped_reserved_word(
+                                name,
+                                self.in_async > 0 || self.is_module,
+                                self.in_generator > 0,
+                                self.is_strict,
+                            )
+                        {
+                            return Err(CompileError::syntax(
+                                key_tok_span,
+                                format!("palabra reservada con escape Unicode: '{name}'"),
+                            ));
+                        }
+                        let val = if self.eat(&TokenKind::Eq)? {
+                            let def = self.parse_assign_expr(true)?;
+                            Expr {
+                                span: pstart.merge(def.span),
+                                kind: ExprKind::Assign {
+                                    op: AssignOp::Assign,
+                                    left: Box::new(Expr {
+                                        span: pstart,
+                                        kind: ExprKind::Ident(name.clone()),
+                                    }),
+                                    right: Box::new(def),
+                                },
+                            }
+                        } else {
+                            Expr {
+                                span: pstart,
+                                kind: ExprKind::Ident(name.clone()),
+                            }
+                        };
+                        (key.clone(), val, false, true)
+                    } else {
+                        return Err(CompileError::syntax(
+                            pstart,
+                            "se esperaba ':' en literal de objeto",
+                        ));
+                    };
+                props.push(ObjectProp {
+                    key: final_key,
+                    value,
+                    is_method,
+                    is_spread: false,
+                    is_shorthand,
+                    accessor_kind,
+                    span: pstart.merge(self.cur.span),
+                });
+            }
+            if !self.eat(&TokenKind::Comma)? {
+                break;
+            }
+        }
+        let _ = self.lexer.is_template_close_brace();
+        self.expect(&TokenKind::RBrace)?;
+        Ok(ExprKind::Object(props))
     }
 
     fn parse_primary_inner(&mut self) -> Result<Expr, CompileError> {
@@ -2096,19 +2468,10 @@ impl<'a> Parser<'a> {
                     ExprKind::Function(Box::new(f))
                 } else if matches!(self.cur.kind, TokenKind::LParen) {
                     self.bump()?;
-                    if matches!(self.cur.kind, TokenKind::RParen) {
-                        self.bump()?;
-                        self.expect(&TokenKind::Arrow)?;
-                        return self.parse_arrow_body_async(start, Vec::new(), true, true);
-                    }
-                    let inner = self.parse_expr(true)?;
-                    self.expect(&TokenKind::RParen)?;
-                    self.expect(&TokenKind::Arrow)?;
-                    let params = expr_to_arrow_params(inner)?;
-                    return self.parse_arrow_body_async(start, params, true, true);
-                } else if let TokenKind::Ident(param_name) = self.cur.kind.clone() {
-                    let pspan = self.cur.span;
-                    self.bump()?;
+                    return self.parse_paren_arrow_or_expr(start, true);
+                } else if self.is_contextual_ident() && !matches!(self.cur.kind, TokenKind::Of) {
+                    let (param_name, ptok) = self.bump_contextual_ident()?;
+                    let pspan = ptok.span;
                     if matches!(self.cur.kind, TokenKind::Arrow) && !self.cur.had_newline_before {
                         self.bump()?;
                         let param = Param {
@@ -2148,229 +2511,32 @@ impl<'a> Parser<'a> {
                     ExprKind::Undefined
                 }
             }
-            TokenKind::Ident(_) => {
-                let tok = self.bump()?;
-                self.check_escaped_ident(&tok)?;
-                if let TokenKind::Ident(s) = tok.kind {
-                    if self.in_generator > 0 && s == "yield" {
-                        return Err(CompileError::syntax(
-                            tok.span,
-                            "identificador 'yield' no permitido en generador",
-                        ));
-                    }
-                    if self.in_async > 0 && s == "await" {
-                        return Err(CompileError::syntax(
-                            tok.span,
-                            "identificador 'await' no permitido en función async",
-                        ));
-                    }
-                    ExprKind::Ident(s)
-                } else {
-                    ExprKind::Undefined
+            TokenKind::Ident(_) | TokenKind::Of => {
+                let (s, tok) = self.bump_contextual_ident()?;
+                if self.in_generator > 0 && s == "yield" {
+                    return Err(CompileError::syntax(
+                        tok.span,
+                        "identificador 'yield' no permitido en generador",
+                    ));
                 }
+                if self.in_async > 0 && s == "await" {
+                    return Err(CompileError::syntax(
+                        tok.span,
+                        "identificador 'await' no permitido en función async",
+                    ));
+                }
+                ExprKind::Ident(s)
+            }
+            TokenKind::Static if !self.is_strict => {
+                let (s, _) = self.bump_contextual_ident()?;
+                ExprKind::Ident(s)
             }
             TokenKind::LParen => {
                 self.bump()?;
-                if matches!(self.cur.kind, TokenKind::RParen) {
-                    self.bump()?;
-                    if matches!(self.cur.kind, TokenKind::Arrow) && !self.cur.had_newline_before {
-                        self.bump()?;
-                        return self.parse_arrow_body(start, Vec::new(), true);
-                    }
-                    return Err(CompileError::syntax(
-                        start,
-                        "expresión entre paréntesis vacía",
-                    ));
-                }
-                // Manejar `(...rest) =>` y `(a = 1) =>` / `(a, b) =>`
-                let inner = self.parse_expr(true)?;
-                self.expect(&TokenKind::RParen)?;
-                if matches!(self.cur.kind, TokenKind::Arrow) && !self.cur.had_newline_before {
-                    let params = expr_to_arrow_params(inner)?;
-                    self.bump()?;
-                    return self.parse_arrow_body(start, params, true);
-                }
-                return Ok(inner);
+                return self.parse_paren_arrow_or_expr(start, false);
             }
-            TokenKind::LBracket => {
-                self.bump()?;
-                let mut elems = Vec::new();
-                while !matches!(self.cur.kind, TokenKind::RBracket | TokenKind::Eof) {
-                    if self.eat(&TokenKind::Comma)? {
-                        elems.push(ArrayElem::Hole);
-                        continue;
-                    }
-                    if self.eat(&TokenKind::Ellipsis)? {
-                        elems.push(ArrayElem::Spread(self.parse_assign_expr(true)?));
-                    } else {
-                        elems.push(ArrayElem::Expr(self.parse_assign_expr(true)?));
-                    }
-                    if !self.eat(&TokenKind::Comma)? {
-                        break;
-                    }
-                }
-                self.expect(&TokenKind::RBracket)?;
-                ExprKind::Array(elems)
-            }
-            TokenKind::LBrace => {
-                self.lexer.note_open_brace();
-                self.bump()?;
-                let mut props = Vec::new();
-                while !matches!(self.cur.kind, TokenKind::RBrace | TokenKind::Eof) {
-                    let pstart = self.cur.span;
-                    if self.eat(&TokenKind::Ellipsis)? {
-                        let val = self.parse_assign_expr(true)?;
-                        props.push(ObjectProp {
-                            key: PropKey::Ident(String::new()),
-                            value: val,
-                            is_method: false,
-                            is_spread: true,
-                            accessor_kind: 0,
-                            span: pstart.merge(self.cur.span),
-                        });
-                    } else {
-                        let mut is_async = false;
-                        let mut is_gen = false;
-                        let mut accessor_kind = 0u8;
-                        if !self.cur.has_escape
-                            && matches!(&self.cur.kind, TokenKind::Ident(s) if s == "async")
-                            && self
-                                .peek_next_char_same_line()
-                                .is_some_and(|ch| !matches!(ch, ':' | '(' | ',' | '}' | '='))
-                        {
-                            self.bump()?;
-                            is_async = true;
-                        }
-                        if self.eat(&TokenKind::Star)? {
-                            is_gen = true;
-                        }
-                        if !is_async
-                            && !is_gen
-                            && !self.cur.has_escape
-                            && matches!(&self.cur.kind, TokenKind::Ident(s) if s == "get" || s == "set")
-                        {
-                            let rest = self.lexer_src_from(self.cur.span.end as usize);
-                            let trimmed = rest.trim_start();
-                            let next_ch = trimmed.chars().next();
-                            if next_ch.is_some()
-                                && !matches!(next_ch, Some(':' | '(' | ',' | '}' | '='))
-                                && let TokenKind::Ident(kw) = self.bump()?.kind
-                            {
-                                accessor_kind = if kw == "get" { 1 } else { 2 };
-                            }
-                        }
-                        let key_tok_has_escape = self.cur.has_escape;
-                        let key_tok_span = self.cur.span;
-                        let key = self.parse_prop_key()?;
-                        let (final_key, value, is_method) =
-                            if is_async || is_gen || accessor_kind != 0 {
-                                let saved_gen = self.in_generator;
-                                let saved_async = self.in_async;
-                                if is_gen {
-                                    self.in_generator += 1;
-                                }
-                                if is_async {
-                                    self.in_async += 1;
-                                }
-                                let f = self.parse_function(false, true, is_async);
-                                self.in_generator = saved_gen;
-                                self.in_async = saved_async;
-                                let mut f = f?;
-                                f.is_generator = is_gen;
-                                f.is_async = is_async;
-                                if f.params.iter().any(param_has_super_call)
-                                    || f.body.iter().any(stmt_has_direct_super_call)
-                                {
-                                    return Err(CompileError::syntax(
-                                        f.span,
-                                        "no se permite 'super()' en método de objeto",
-                                    ));
-                                }
-                                (
-                                    key,
-                                    Expr {
-                                        span: f.span,
-                                        kind: ExprKind::Function(Box::new(f)),
-                                    },
-                                    true,
-                                )
-                            } else if self.eat(&TokenKind::Colon)? {
-                                (key, self.parse_assign_expr(true)?, false)
-                            } else if matches!(self.cur.kind, TokenKind::LParen) {
-                                let f = self.parse_function(false, true, false)?;
-                                if f.params.iter().any(param_has_super_call)
-                                    || f.body.iter().any(stmt_has_direct_super_call)
-                                {
-                                    return Err(CompileError::syntax(
-                                        f.span,
-                                        "no se permite 'super()' en método de objeto",
-                                    ));
-                                }
-                                (
-                                    key,
-                                    Expr {
-                                        span: f.span,
-                                        kind: ExprKind::Function(Box::new(f)),
-                                    },
-                                    true,
-                                )
-                            } else if let PropKey::Ident(ref name) = key {
-                                if key_tok_has_escape
-                                    && is_escaped_reserved_word(
-                                        name,
-                                        self.in_async > 0 || self.is_module,
-                                        self.in_generator > 0,
-                                        self.is_strict,
-                                    )
-                                {
-                                    return Err(CompileError::syntax(
-                                        key_tok_span,
-                                        format!("palabra reservada con escape Unicode: '{name}'"),
-                                    ));
-                                }
-                                let val = if self.eat(&TokenKind::Eq)? {
-                                    let def = self.parse_assign_expr(true)?;
-                                    Expr {
-                                        span: pstart.merge(def.span),
-                                        kind: ExprKind::Assign {
-                                            op: AssignOp::Assign,
-                                            left: Box::new(Expr {
-                                                span: pstart,
-                                                kind: ExprKind::Ident(name.clone()),
-                                            }),
-                                            right: Box::new(def),
-                                        },
-                                    }
-                                } else {
-                                    Expr {
-                                        span: pstart,
-                                        kind: ExprKind::Ident(name.clone()),
-                                    }
-                                };
-                                (key.clone(), val, false)
-                            } else {
-                                return Err(CompileError::syntax(
-                                    pstart,
-                                    "se esperaba ':' en literal de objeto",
-                                ));
-                            };
-                        props.push(ObjectProp {
-                            key: final_key,
-                            value,
-                            is_method,
-                            is_spread: false,
-                            accessor_kind,
-                            span: pstart.merge(self.cur.span),
-                        });
-                    }
-                    if !self.eat(&TokenKind::Comma)? {
-                        break;
-                    }
-                }
-                let _ = self.lexer.is_template_close_brace();
-                self.expect(&TokenKind::RBrace)?;
-                ExprKind::Object(props)
-            }
+            TokenKind::LBracket => self.parse_array_literal()?,
+            TokenKind::LBrace => self.parse_object_literal()?,
             TokenKind::Function => {
                 let f = self.parse_function(false, false, false)?;
                 ExprKind::Function(Box::new(f))
@@ -2552,23 +2718,37 @@ fn stmt_has_direct_super_call_or_arguments(stmt: &Stmt) -> bool {
 }
 
 fn pat_has_direct_super_call_or_arguments(pat: &Pattern) -> bool {
-    match &pat.kind {
-        PatternKind::Ident(_) => false,
-        PatternKind::Array(els) => els.iter().flatten().any(|el| {
-            pat_has_direct_super_call_or_arguments(&el.pattern)
-                || el
-                    .default
-                    .as_ref()
-                    .is_some_and(expr_has_direct_super_call_or_arguments)
-        }),
-        PatternKind::Object(ps) => ps.iter().any(|p| {
-            matches!(&p.key, PropKey::Computed(e) if expr_has_direct_super_call_or_arguments(e))
-                || pat_has_direct_super_call_or_arguments(&p.value)
-                || p.default
-                    .as_ref()
-                    .is_some_and(expr_has_direct_super_call_or_arguments)
-        }),
+    let mut stack = vec![pat];
+    while let Some(cur) = stack.pop() {
+        match &cur.kind {
+            PatternKind::Ident(_) => {}
+            PatternKind::Array(els) => {
+                for el in els.iter().flatten() {
+                    if el
+                        .default
+                        .as_ref()
+                        .is_some_and(expr_has_direct_super_call_or_arguments)
+                    {
+                        return true;
+                    }
+                    stack.push(&el.pattern);
+                }
+            }
+            PatternKind::Object(ps) => {
+                for p in ps {
+                    if matches!(&p.key, PropKey::Computed(e) if expr_has_direct_super_call_or_arguments(e))
+                        || p.default
+                            .as_ref()
+                            .is_some_and(expr_has_direct_super_call_or_arguments)
+                    {
+                        return true;
+                    }
+                    stack.push(&p.value);
+                }
+            }
+        }
     }
+    false
 }
 
 fn expr_has_direct_super_call_or_arguments(expr: &Expr) -> bool {
@@ -2667,18 +2847,21 @@ fn expr_has_direct_super_call_or_arguments(expr: &Expr) -> bool {
 }
 
 fn collect_pat_names_local(pat: &Pattern, out: &mut std::collections::BTreeSet<String>) {
-    match &pat.kind {
-        PatternKind::Ident(n) => {
-            out.insert(n.clone());
-        }
-        PatternKind::Array(els) => {
-            for el in els.iter().flatten() {
-                collect_pat_names_local(&el.pattern, out);
+    let mut stack = vec![pat];
+    while let Some(cur) = stack.pop() {
+        match &cur.kind {
+            PatternKind::Ident(n) => {
+                out.insert(n.clone());
             }
-        }
-        PatternKind::Object(ps) => {
-            for p in ps {
-                collect_pat_names_local(&p.value, out);
+            PatternKind::Array(els) => {
+                for el in els.iter().rev().flatten() {
+                    stack.push(&el.pattern);
+                }
+            }
+            PatternKind::Object(ps) => {
+                for p in ps.iter().rev() {
+                    stack.push(&p.value);
+                }
             }
         }
     }
@@ -2719,23 +2902,37 @@ fn param_has_forbidden_expr(p: &Param, forbid_await: bool, forbid_yield: bool) -
 }
 
 fn pat_has_forbidden_expr(pat: &Pattern, forbid_await: bool, forbid_yield: bool) -> bool {
-    match &pat.kind {
-        PatternKind::Ident(_) => false,
-        PatternKind::Array(els) => els.iter().flatten().any(|el| {
-            pat_has_forbidden_expr(&el.pattern, forbid_await, forbid_yield)
-                || el
-                    .default
-                    .as_ref()
-                    .is_some_and(|e| expr_has_forbidden_expr(e, forbid_await, forbid_yield))
-        }),
-        PatternKind::Object(ps) => ps.iter().any(|p| {
-            matches!(&p.key, PropKey::Computed(e) if expr_has_forbidden_expr(e, forbid_await, forbid_yield))
-                || pat_has_forbidden_expr(&p.value, forbid_await, forbid_yield)
-                || p.default
-                    .as_ref()
-                    .is_some_and(|e| expr_has_forbidden_expr(e, forbid_await, forbid_yield))
-        }),
+    let mut stack = vec![pat];
+    while let Some(cur) = stack.pop() {
+        match &cur.kind {
+            PatternKind::Ident(_) => {}
+            PatternKind::Array(els) => {
+                for el in els.iter().flatten() {
+                    if el
+                        .default
+                        .as_ref()
+                        .is_some_and(|e| expr_has_forbidden_expr(e, forbid_await, forbid_yield))
+                    {
+                        return true;
+                    }
+                    stack.push(&el.pattern);
+                }
+            }
+            PatternKind::Object(ps) => {
+                for p in ps {
+                    if matches!(&p.key, PropKey::Computed(e) if expr_has_forbidden_expr(e, forbid_await, forbid_yield))
+                        || p.default
+                            .as_ref()
+                            .is_some_and(|e| expr_has_forbidden_expr(e, forbid_await, forbid_yield))
+                    {
+                        return true;
+                    }
+                    stack.push(&p.value);
+                }
+            }
+        }
     }
+    false
 }
 
 fn expr_has_forbidden_expr(expr: &Expr, forbid_await: bool, forbid_yield: bool) -> bool {
@@ -2826,18 +3023,31 @@ fn param_has_super_call(p: &Param) -> bool {
 }
 
 fn pat_has_super_call(pat: &Pattern) -> bool {
-    match &pat.kind {
-        PatternKind::Ident(_) => false,
-        PatternKind::Array(els) => els.iter().flatten().any(|el| {
-            pat_has_super_call(&el.pattern)
-                || el.default.as_ref().is_some_and(expr_has_direct_super_call)
-        }),
-        PatternKind::Object(ps) => ps.iter().any(|p| {
-            matches!(&p.key, PropKey::Computed(e) if expr_has_direct_super_call(e))
-                || pat_has_super_call(&p.value)
-                || p.default.as_ref().is_some_and(expr_has_direct_super_call)
-        }),
+    let mut stack = vec![pat];
+    while let Some(cur) = stack.pop() {
+        match &cur.kind {
+            PatternKind::Ident(_) => {}
+            PatternKind::Array(els) => {
+                for el in els.iter().flatten() {
+                    if el.default.as_ref().is_some_and(expr_has_direct_super_call) {
+                        return true;
+                    }
+                    stack.push(&el.pattern);
+                }
+            }
+            PatternKind::Object(ps) => {
+                for p in ps {
+                    if matches!(&p.key, PropKey::Computed(e) if expr_has_direct_super_call(e))
+                        || p.default.as_ref().is_some_and(expr_has_direct_super_call)
+                    {
+                        return true;
+                    }
+                    stack.push(&p.value);
+                }
+            }
+        }
     }
+    false
 }
 
 fn stmt_has_direct_super_call(stmt: &Stmt) -> bool {
@@ -2982,23 +3192,26 @@ fn check_no_dup_pattern_names(
     pat: &Pattern,
     seen: &mut std::collections::BTreeSet<String>,
 ) -> Result<(), CompileError> {
-    match &pat.kind {
-        PatternKind::Ident(n) => {
-            if !seen.insert(n.clone()) {
-                return Err(CompileError::syntax(
-                    pat.span,
-                    format!("parámetro duplicado no permitido: '{n}'"),
-                ));
+    let mut stack = vec![pat];
+    while let Some(cur) = stack.pop() {
+        match &cur.kind {
+            PatternKind::Ident(n) => {
+                if !seen.insert(n.clone()) {
+                    return Err(CompileError::syntax(
+                        cur.span,
+                        format!("parámetro duplicado no permitido: '{n}'"),
+                    ));
+                }
             }
-        }
-        PatternKind::Array(els) => {
-            for el in els.iter().flatten() {
-                check_no_dup_pattern_names(&el.pattern, seen)?;
+            PatternKind::Array(els) => {
+                for el in els.iter().rev().flatten() {
+                    stack.push(&el.pattern);
+                }
             }
-        }
-        PatternKind::Object(ps) => {
-            for p in ps {
-                check_no_dup_pattern_names(&p.value, seen)?;
+            PatternKind::Object(ps) => {
+                for p in ps.iter().rev() {
+                    stack.push(&p.value);
+                }
             }
         }
     }
@@ -3032,6 +3245,10 @@ fn expr_to_arrow_params(mut expr: Expr) -> Result<Vec<Param>, CompileError> {
             span: sp,
         }],
     };
+    expr_items_to_arrow_params(items)
+}
+
+fn expr_items_to_arrow_params(items: Vec<Expr>) -> Result<Vec<Param>, CompileError> {
     let mut params = Vec::with_capacity(items.len());
     for mut item in items {
         let sp = item.span;
@@ -3075,47 +3292,110 @@ fn expr_to_arrow_params(mut expr: Expr) -> Result<Vec<Param>, CompileError> {
     Ok(params)
 }
 
-fn expr_to_pattern(mut expr: Expr) -> Result<Pattern, CompileError> {
-    let sp = expr.span;
-    let kind = match expr.take_kind() {
-        ExprKind::Ident(name) => PatternKind::Ident(name),
-        ExprKind::Array(elems) => {
-            let mut out = Vec::new();
-            for el in elems {
-                match el {
-                    ArrayElem::Hole => out.push(None),
-                    ArrayElem::Expr(e) => out.push(Some(ArrayPatElem {
-                        pattern: expr_to_pattern(e)?,
-                        default: None,
-                        is_rest: false,
-                    })),
-                    ArrayElem::Spread(e) => out.push(Some(ArrayPatElem {
-                        pattern: expr_to_pattern(e)?,
-                        default: None,
-                        is_rest: true,
-                    })),
+fn expr_to_pattern(root: Expr) -> Result<Pattern, CompileError> {
+    enum Task {
+        Enter(Expr),
+        BuildArray {
+            span: Span,
+            meta: Vec<Option<bool>>,
+        },
+        BuildObject {
+            span: Span,
+            meta: Vec<(PropKey, bool)>,
+        },
+    }
+    let mut tasks = vec![Task::Enter(root)];
+    let mut values: Vec<Pattern> = Vec::new();
+    while let Some(task) = tasks.pop() {
+        match task {
+            Task::Enter(mut expr) => {
+                let sp = expr.span;
+                match expr.take_kind() {
+                    ExprKind::Ident(name) => values.push(Pattern {
+                        kind: PatternKind::Ident(name),
+                        span: sp,
+                    }),
+                    ExprKind::Array(elems) => {
+                        let mut meta = Vec::with_capacity(elems.len());
+                        let mut children = Vec::new();
+                        for el in elems {
+                            match el {
+                                ArrayElem::Hole => meta.push(None),
+                                ArrayElem::Expr(e) => {
+                                    meta.push(Some(false));
+                                    children.push(e);
+                                }
+                                ArrayElem::Spread(e) => {
+                                    meta.push(Some(true));
+                                    children.push(e);
+                                }
+                            }
+                        }
+                        tasks.push(Task::BuildArray { span: sp, meta });
+                        for child in children.into_iter().rev() {
+                            tasks.push(Task::Enter(child));
+                        }
+                    }
+                    ExprKind::Object(props) => {
+                        let mut meta = Vec::with_capacity(props.len());
+                        let mut children = Vec::new();
+                        for p in props {
+                            meta.push((p.key, p.is_spread));
+                            children.push(p.value);
+                        }
+                        tasks.push(Task::BuildObject { span: sp, meta });
+                        for child in children.into_iter().rev() {
+                            tasks.push(Task::Enter(child));
+                        }
+                    }
+                    _ => {
+                        return Err(CompileError::syntax(
+                            sp,
+                            "parámetro de función flecha inválido",
+                        ));
+                    }
                 }
             }
-            PatternKind::Array(out)
-        }
-        ExprKind::Object(props) => {
-            let mut out = Vec::new();
-            for p in props {
-                out.push(ObjectPatProp {
-                    key: p.key,
-                    value: expr_to_pattern(p.value)?,
-                    default: None,
-                    is_rest: p.is_spread,
+            Task::BuildArray { span, meta } => {
+                let non_hole = meta.iter().filter(|m| m.is_some()).count();
+                let start = values.len() - non_hole;
+                let mut child_iter = values.drain(start..);
+                let mut out = Vec::with_capacity(meta.len());
+                for m in meta {
+                    match m {
+                        None => out.push(None),
+                        Some(is_rest) => out.push(Some(ArrayPatElem {
+                            pattern: child_iter.next().unwrap(),
+                            default: None,
+                            is_rest,
+                        })),
+                    }
+                }
+                drop(child_iter);
+                values.push(Pattern {
+                    kind: PatternKind::Array(out),
+                    span,
                 });
             }
-            PatternKind::Object(out)
+            Task::BuildObject { span, meta } => {
+                let start = values.len() - meta.len();
+                let mut child_iter = values.drain(start..);
+                let mut out = Vec::with_capacity(meta.len());
+                for (key, is_rest) in meta {
+                    out.push(ObjectPatProp {
+                        key,
+                        value: child_iter.next().unwrap(),
+                        default: None,
+                        is_rest,
+                    });
+                }
+                drop(child_iter);
+                values.push(Pattern {
+                    kind: PatternKind::Object(out),
+                    span,
+                });
+            }
         }
-        _ => {
-            return Err(CompileError::syntax(
-                sp,
-                "parámetro de función flecha inválido",
-            ));
-        }
-    };
-    Ok(Pattern { kind, span: sp })
+    }
+    Ok(values.pop().unwrap())
 }

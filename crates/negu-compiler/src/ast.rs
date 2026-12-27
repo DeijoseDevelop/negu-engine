@@ -246,6 +246,7 @@ pub struct ObjectProp {
     pub value: Expr,
     pub is_method: bool,
     pub is_spread: bool,
+    pub is_shorthand: bool,
     /// `0` = dato/método, `1` = getter, `2` = setter (`op::DEF_METHOD`).
     pub accessor_kind: u8,
     pub span: Span,

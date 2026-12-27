@@ -4985,7 +4985,9 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             op::SET_PROTO => {
                 let r_obj = read_reg(self.ctx, pc)?;
                 let obj = self.regs[r_obj].as_object().ok_or(VmError::TypeError)?;
-                self.ctx.heap.set_prototype(obj, self.acc.as_object())?;
+                if self.acc.is_object() || self.acc.is_null() {
+                    self.ctx.heap.set_prototype(obj, self.acc.as_object())?;
+                }
             }
             op::FOR_IN_INIT => {
                 let r_iter = read_reg(self.ctx, pc)?;

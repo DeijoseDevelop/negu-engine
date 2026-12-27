@@ -204,18 +204,21 @@ pub fn collect_block_lexicals(stmts: &[Stmt]) -> Vec<(String, VarKind)> {
 }
 
 pub fn collect_pattern_names(pat: &Pattern, out: &mut BTreeSet<String>) {
-    match &pat.kind {
-        PatternKind::Ident(n) => {
-            out.insert(n.clone());
-        }
-        PatternKind::Array(elems) => {
-            for el in elems.iter().flatten() {
-                collect_pattern_names(&el.pattern, out);
+    let mut stack = vec![pat];
+    while let Some(cur) = stack.pop() {
+        match &cur.kind {
+            PatternKind::Ident(n) => {
+                out.insert(n.clone());
             }
-        }
-        PatternKind::Object(props) => {
-            for p in props {
-                collect_pattern_names(&p.value, out);
+            PatternKind::Array(elems) => {
+                for el in elems.iter().rev().flatten() {
+                    stack.push(&el.pattern);
+                }
+            }
+            PatternKind::Object(props) => {
+                for p in props.iter().rev() {
+                    stack.push(&p.value);
+                }
             }
         }
     }
