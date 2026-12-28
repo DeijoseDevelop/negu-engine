@@ -248,6 +248,8 @@ pub struct VmContext {
     free_module_slots: Vec<u32>,
     active_module_count: usize,
     uninstalled_sentinel: Option<Arc<VerifiedModule>>,
+    pub(crate) reg_pool: Vec<Value>,
+    pub(crate) frame_pool: Vec<crate::frame::CallFrame>,
     pub host_fns: Vec<HostCallback>,
     pub tier1: Tier1State,
     pub interrupt: InterruptHandle,
@@ -425,6 +427,8 @@ impl VmContext {
             free_module_slots: Vec::new(),
             active_module_count: 0,
             uninstalled_sentinel: None,
+            reg_pool: Vec::new(),
+            frame_pool: Vec::new(),
             host_fns: Vec::new(),
             tier1: Tier1State::new(tier, ic_budget_bytes),
             interrupt: InterruptHandle::new(),
@@ -515,6 +519,27 @@ impl VmContext {
 
     pub fn has_observer(&self) -> bool {
         self.observer.is_some()
+    }
+
+    pub(crate) fn return_exec_pools(
+        &mut self,
+        mut regs: Vec<Value>,
+        mut frames: Vec<crate::frame::CallFrame>,
+    ) {
+        regs.clear();
+        if regs.capacity() > 512 {
+            regs.shrink_to(256);
+        }
+        if self.reg_pool.is_empty() && regs.capacity() > 0 {
+            self.reg_pool = regs;
+        }
+        frames.clear();
+        if frames.capacity() > 64 {
+            frames.shrink_to(32);
+        }
+        if self.frame_pool.is_empty() && frames.capacity() > 0 {
+            self.frame_pool = frames;
+        }
     }
 
     pub fn has_fixed_limits(&self) -> bool {

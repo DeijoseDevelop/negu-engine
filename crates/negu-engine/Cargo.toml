@@ -57,3 +57,7 @@ required-features = ["fixed-handles", "compiler"]
 [[example]]
 name = "compile_profile"
 required-features = ["compiler"]
+
+[[example]]
+name = "vm_t0_t1_bench"
+required-features = ["compiler", "nano"]
