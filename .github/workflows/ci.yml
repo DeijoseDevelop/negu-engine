@@ -61,7 +61,7 @@ jobs:
         timeout-minutes: 10
         run: |
           cargo test --release -p negu-engine --test audit_au1 --test audit_au3
-          cargo test --release -p negu-engine --test audit_au2 au2_await_controls_rejected_and_cancelled au2_job_queue_capacity_4096_and_finalizer_retention
+          cargo test --release -p negu-engine --test audit_au2 -- --exact au2_await_controls_rejected_and_cancelled au2_job_queue_capacity_4096_and_finalizer_retention
           cargo test --release -p negu-cli --test cli_promises
 
       - name: Caché de bibliotecas AU4
