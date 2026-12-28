@@ -169,3 +169,130 @@ impl WxPolicy {
         }
     }
 }
+
+/// Transición experimental de una hoja síncrona. Solo el piloto aislado
+/// habilita esta interfaz. El llamador interpretado conserva todas sus raíces.
+#[cfg(feature = "jit-hooks")]
+pub enum LeafExit {
+    Fallback,
+    Return,
+    Resume(u32),
+    Interrupt,
+}
+
+#[cfg(feature = "jit-hooks")]
+pub struct LeafState<'a> {
+    pub module: &'a VerifiedModule,
+    pub function: u32,
+    pub regs: &'a mut [u64],
+    pub acc: u64,
+    pub budget: u64,
+    pub interrupt: &'a core::sync::atomic::AtomicBool,
+}
+
+#[cfg(feature = "jit-hooks")]
+impl DeoptState<'_> {
+    /// Solo se admite la entrada en PC cero. Una salida parcial debe
+    /// devolver el PC pendiente antes de cobrarlo, nunca reiniciar la hoja.
+    pub fn run_leaf(
+        &mut self,
+        run: impl FnOnce(&mut LeafState<'_>) -> LeafExit,
+    ) -> Result<(), VmError> {
+        let frame = self.frames.last().ok_or(VmError::InvalidBytecode)?;
+        if self.ctx.interrupt.is_interrupted() {
+            return Err(VmError::Interrupted);
+        }
+        if self.frames.len() < 2
+            || frame.pc != 0
+            || frame.frame_size > 64
+            || frame.is_derived_ctor
+            || frame.construct_obj.is_some()
+            || frame.generator_obj.is_some()
+            || frame.pending.is_some()
+            || frame.super_pending
+            || frame.args.is_some()
+            || self.frames[self.frames.len() - 2].super_pending
+        {
+            return Ok(());
+        }
+        let module = &self.ctx.modules[frame.module_id as usize].module;
+        let regs = self
+            .regs
+            .get(frame.reg_base..)
+            .filter(|r| r.len() == frame.frame_size)
+            .ok_or(VmError::InvalidBytecode)?;
+        let mut slots = [0; 64];
+        for (slot, value) in slots.iter_mut().zip(regs) {
+            *slot = value.raw_bits();
+        }
+        let mut leaf = LeafState {
+            module,
+            function: frame.fn_idx,
+            regs: &mut slots[..regs.len()],
+            acc: self.acc.raw_bits(),
+            budget: self.budget as u64,
+            interrupt: self.ctx.interrupt.as_atomic(),
+        };
+        let exit = run(&mut leaf);
+        if matches!(exit, LeafExit::Fallback) {
+            return Ok(());
+        }
+        if matches!(exit, LeafExit::Interrupt) || self.ctx.interrupt.is_interrupted() {
+            return Err(VmError::Interrupted);
+        }
+        // Una hoja sin asignaciones solo puede devolver referencias ya
+        // presentes en su marco. Rechazar handles ajenos y aumentos de cuota.
+        let valid = |bits: u64| {
+            let v = Value::from_raw_bits_internal(bits);
+            v.is_number()
+                || v.is_bool()
+                || v.is_null()
+                || v.is_undefined()
+                || v.is_uninitialized()
+                || bits == self.acc.raw_bits()
+                || regs.iter().any(|r| r.raw_bits() == bits)
+        };
+        if leaf.regs.len() != regs.len()
+            || leaf.function != frame.fn_idx
+            || !core::ptr::eq(leaf.module, module.as_ref())
+            || leaf.budget > self.budget as u64
+            || !valid(leaf.acc)
+            || !leaf.regs.iter().copied().all(valid)
+        {
+            return Err(VmError::InvalidBytecode);
+        }
+        let base = frame.reg_base;
+        match exit {
+            LeafExit::Resume(pc) => {
+                let fd = &module.functions()[frame.fn_idx as usize];
+                let code = &module.code()[fd.code_offset as usize..][..fd.code_len as usize];
+                let mut offset = 0;
+                while offset < pc as usize {
+                    let wide = code.get(offset) == Some(&op::WIDE);
+                    offset += usize::from(wide);
+                    let instruction = spec(*code.get(offset).ok_or(VmError::InvalidBytecode)?)
+                        .ok_or(VmError::InvalidBytecode)?;
+                    offset += 1 + operands_len(instruction, wide);
+                }
+                if offset != pc as usize || offset >= code.len() {
+                    return Err(VmError::InvalidBytecode);
+                }
+                self.frames.last_mut().ok_or(VmError::InvalidBytecode)?.pc = offset;
+                for (slot, &bits) in self.regs[base..].iter_mut().zip(leaf.regs.iter()) {
+                    *slot = Value::from_raw_bits_internal(bits);
+                }
+            }
+            LeafExit::Return => {
+                if leaf.budget == self.budget as u64 {
+                    return Err(VmError::InvalidBytecode);
+                }
+                self.frames.pop();
+                self.regs.truncate(base);
+            }
+            _ => return Err(VmError::InvalidBytecode),
+        }
+        self.acc = Value::from_raw_bits_internal(leaf.acc);
+        self.budget = leaf.budget as usize;
+        Ok(())
+    }
+}

@@ -12,6 +12,7 @@ nano = []
 fixed-handles = ["nano"]
 debug = []
 aot-hooks = []
+jit-hooks = ["debug"]
 default = []
 intl = ["negu-builtins/intl"]
 

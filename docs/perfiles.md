@@ -9,7 +9,7 @@ opciones de optimización de Cargo son decisiones distintas.
 | Nano | `cargo build --release -p negu-engine --no-default-features --features nano --example nano` | Consolidado. El host abre un archivo y ofrece `print`. El núcleo usa T0 y la biblioteca esencial. |
 | Core | `cargo build --release -p negu-cli` | Predeterminado, T0/T1. La biblioteca admite `--no-default-features` para retirar el compilador. |
 | Full | `cargo build --release -p negu-cli --features full --target-dir target/lab-full` | Consolidado. Añade inspección síncrona por instrucción mediante la API Rust. |
-| Performance | Investigación | Pendiente de Fase 7. No hay JIT ni una opción que lo simule. |
+| Performance | Investigación | Piloto T2 separado. El motor distribuido permanece sin JIT. |
 
 ## Flujo de Nano
 
@@ -86,6 +86,8 @@ de tamaños compila con `release-size` en directorios separados y comprueba la
 salida para todas las cargas con y sin DEBUG. Los datos quedan en
 `benchmarks/results/`. El ejemplo Nano y el CLI tienen responsabilidades
 diferentes. Sus tamaños no miden el coste marginal de la biblioteca.
+
+El [piloto T2 en Linux x86-64](../backends/negu-jit/README.md#validación-del-piloto-n-y-o) verifica publicación y retirada de código y reanudación de hojas en T0 con `jit-hooks` solo en pruebas. ADR-0082 y ADR-0083 están propuestos. Performance sigue sin activación para aplicaciones.
 
 ## Puertas para la Fase 7
 

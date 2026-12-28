@@ -1920,7 +1920,11 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
         let arg0 = args.first().copied().unwrap_or(Value::UNDEFINED);
         let arg1 = args.get(1).copied().unwrap_or(Value::UNDEFINED);
         match id {
-            native::OBJECT_IS => Ok(Value::from_bool(negu_builtins::object::is(arg0, arg1))),
+            native::OBJECT_IS => Ok(Value::from_bool(if arg0.is_number() && arg1.is_number() {
+                arg0.same_value(arg1)
+            } else {
+                ops::strict_eq(&self.ctx.heap, arg0, arg1)?
+            })),
             native::OBJECT_KEYS | native::OBJECT_VALUES | native::OBJECT_ENTRIES => {
                 self.enumerable_properties(id, arg0, _stop_depth)
             }

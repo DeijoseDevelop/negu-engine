@@ -4,9 +4,8 @@ Workspace aislado de Fase 7 abierto bajo dictamen favorable condicionado por
 plataforma ([`ADR-0080`](../../docs/adr/0080-dictamen-apertura-fase-7-y-piloto-t2.md))
 y decisión de arquitectura [`ADR-0081`](../../docs/adr/0081-seleccion-backend-t2-y-aislamiento-negu-jit.md).
 
-> **Estado:** investigación experimental en **Linux x86-64**. No está
-> conectado a `negu-vm` ni a los perfiles Nano, Core o Full (`has_jit = false`).
-> La integración opt-in (`jit-hooks`) se realiza en la etapa `O`.
+> **Estado:** investigación experimental en **Linux x86-64**. La prueba aislada usa `jit-hooks` para reanudar en T0.
+> Nano, Core y Full mantienen `has_jit = false`.
 
 ## Aislamiento y seguridad
 
@@ -78,3 +77,36 @@ scripts/limit-load.sh cargo clippy --manifest-path backends/negu-jit/Cargo.toml 
 scripts/limit-load.sh cargo test --manifest-path backends/negu-jit/Cargo.toml --workspace --features negu-jit/cranelift-bench --offline
 scripts/limit-load.sh cargo run --manifest-path backends/negu-jit/Cargo.toml --release --offline --example m2_compare --features negu-jit/cranelift-bench
 ```
+
+## Validación del piloto N y O
+
+Base `2f25cf13b9d6f5934df21c7d8d38e4d7256a5b89` con cambios locales del 2026-12-28. Linux Mint 27, kernel 7.0.0-56-generic, proceso x86-64, AMD Ryzen 7 7730U, rustc 1.97.1. Perfil de pruebas sin optimización, un trabajador, cuota del 75 % de un núcleo, límite alto de 2 GiB, máximo 3 GiB y sin swap.
+
+El piloto usa `JitConfig::enabled` explícito. `compile_or_fallback` permite interpretar la misma imagen al rechazar la entrada. `require_native_entry` distingue la ausencia de ejecución nativa desde la creación del motor. `retire_all` invalida identificadores y restablece la admisión. Los contadores históricos permanecen disponibles.
+
+- [Publicación](crates/negu-jit/src/wx_mem.rs). Observación de RW y RX en Linux, errores parciales inyectados, comprobación de desaparición del mapeo y denegación simulada con tres ejecuciones interpretadas y un intento de compilación.
+- [Presión](crates/negu-jit/tests/pilot_m.rs). 128 ciclos con una función permitida, una segunda solicitud rechazada por ciclo y cero bytes de código y metadatos registrados tras cada retirada. Se comprueban además identificadores retirados y ajenos.
+- [Reanudación](crates/negu-jit/tests/transition.rs). El adaptador de prueba captura una hoja en T0 y fuerza T2. Comprueba retorno, coerción, desbordamiento, NaN, ambos infinitos, cero negativo, excepciones, agotamiento del heap del llamador, cancelación en un retroceso y efectos en finally. Compara valores y presupuesto con T0 y T1. El GC se fuerza antes y después de la hoja. No hay promoción automática.
+
+Reproducir desde la raíz del repositorio con los comandos anteriores y, para ver la contabilidad de sumLoop, ejecutar el siguiente control.
+
+```sh
+scripts/limit-load.sh cargo test --manifest-path backends/negu-jit/Cargo.toml --offline --test pilot_m publication_pressure -- --nocapture
+```
+
+En sumLoop se registraron 21 posiciones, 6 puntos seguros, 4 096 B de páginas y una cota temporal de 100 568 B. La fórmula anterior contabilizaba 312 B de mapas. La nueva contabiliza 744 B con la entrada y las capacidades reservadas. Son dos definiciones contables sobre la misma función, sin inferencia sobre RSS o latencia. El límite temporal predeterminado de baseline es 16 MiB más 8 KiB.
+
+### Matriz provisional
+
+Todas las filas corresponden a la base anterior. El rendimiento de estos cambios está pendiente en las seis. El ensayo de Linux no autoriza la distribución de Performance.
+
+| Destino | Construcción y prueba | Próxima evidencia |
+|---|---|---|
+| Linux x86-64 | Piloto nativo, controles N y transición parcial O | Completar O y medir P |
+| Linux ARM64 | Pendiente | Emisor AArch64, permisos y coherencia de caché en hardware |
+| Windows x86-64 | Comprobación cruzada con emisor excluido | ABI MSVC, permisos y ejecución local |
+| Windows ARM64 | Pendiente | Emisor y ejecución ARM64 en Windows |
+| macOS ARM64 | Pendiente | Firma, autorización y protección de escritura |
+| macOS x86-64 | Pendiente | Ejecución Intel y denegación de permisos |
+
+Las cinco filas restantes requieren ejecutores nativos. Se conserva la ruta interpretada. Véanse [ADR-0082](../../docs/adr/0082-publicacion-y-retirada-t2.md) y [ADR-0083](../../docs/adr/0083-reanudacion-hojas-t2.md), ambos propuestos.

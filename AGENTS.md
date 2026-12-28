@@ -26,6 +26,8 @@ este archivo.
 
 ## 2. Estado actual (actualizar al cambiar)
 
+El [piloto T2 en Linux x86-64](backends/negu-jit/README.md#validación-del-piloto-n-y-o) verifica publicación y retirada de código y reanudación de hojas en T0 con `jit-hooks` solo en pruebas. ADR-0082 y ADR-0083 están propuestos. Performance sigue sin activación para aplicaciones.
+
 Versión 0.1.0 — Fases 0, 1, 2, 3, 4, 5 y 6 con infraestructura completa;
 conformidad ECMAScript todavía en progreso (sin declarar conformidad completa):
 (laboratorio + `Compact64` + handles indexados + VM de acumulador T0/T1
@@ -131,7 +133,7 @@ saltos fusionados, dos receptores por IC heredada y `memory-gc`.
 
 **No existe todavía** (no fingir que existe):
 
-- T2 Baseline JIT, GC generacional, T3 Optimizing JIT, `Intl` con CLDR
+- T2 Baseline JIT integrado en perfiles, GC generacional, T3 Optimizing JIT, `Intl` con CLDR
   completo ni conformidad ECMAScript completa (ver línea base en `ADR-0031` y
   evolución en README).
 

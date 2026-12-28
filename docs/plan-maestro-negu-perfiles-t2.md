@@ -397,10 +397,12 @@ El auditor comunica que la cifra de bibliotecas compatibles siguió en 12 pese a
 
 **Depende de M.** Implementación piloto en Linux x86-64 con adaptadores de plataforma aislados. Mantener desactivado el uso por aplicaciones hasta completar O.
 
-- [ ] **N1. Generar funciones verificadas.** Traducir únicamente el subconjunto admitido y conservar relación de posición nativa con PC de bytecode, costes y ubicación de valores vivos. Verificar convención de llamada, alineación y preservación de registros.
-- [ ] **N2. Aplicar W^X.** La memoria destinada a código admite escritura o ejecución de forma excluyente. Completar emisión y referencias, sincronizar las cachés que corresponda y publicar solo tras validar permisos. Retirar el código del despacho antes de liberarlo. Esperar a que terminen los ejecutores activos. Probar negativas de permisos y errores parciales.
-- [ ] **N3. Presupuestar toda la operación.** Contar memoria temporal del compilador, páginas redondeadas, metadatos y código vivo. Acotar el número de funciones y bytes por instancia. Ante falta de memoria opcional, mantener el intérprete disponible y evitar intentos repetidos en cada llamada.
-- [ ] **N4. Limitar la activación.** En plataformas restringidas excluir el JIT al compilar. En una plataforma permitida con denegación del sistema, informar la razón y continuar mediante un backend admitido cuando el contrato lo permita. Una petición explícita de comprobar T2 debe informar si no llegó a activarse.
+- [x] **N1. Generar funciones verificadas.** Traducir únicamente el subconjunto admitido y conservar relación de posición nativa con PC de bytecode, costes y ubicación de valores vivos. Verificar convención de llamada, alineación y preservación de registros.
+- [x] **N2. Aplicar W^X.** La memoria destinada a código admite escritura o ejecución de forma excluyente. Completar emisión y referencias, sincronizar las cachés que corresponda y publicar solo tras validar permisos. Retirar el código del despacho antes de liberarlo. Esperar a que terminen los ejecutores activos. Probar negativas de permisos y errores parciales.
+- [x] **N3. Presupuestar toda la operación.** Contar memoria temporal del compilador, páginas redondeadas, metadatos y código vivo. Acotar el número de funciones y bytes por instancia. Ante falta de memoria opcional, mantener el intérprete disponible y evitar intentos repetidos en cada llamada.
+- [x] **N4. Limitar la activación.** En plataformas restringidas excluir el JIT al compilar. En una plataforma permitida con denegación del sistema, informar la razón y continuar mediante un backend admitido cuando el contrato lo permita. Una petición explícita de comprobar T2 debe informar si no llegó a activarse.
+
+**Evidencia técnica del piloto, 2026-12-28.** [Informe N y O](../backends/negu-jit/README.md#validación-del-piloto-n-y-o) y [ADR-0082 propuesto](adr/0082-publicacion-y-retirada-t2.md). Las marcas de N y O indican controles del ensayo aislado. La aceptación de los ADR y la habilitación del producto siguen pendientes. Se verificaron 128 ciclos en Linux x86-64. Se simuló la denegación de permisos. La cuota temporal se refiere a reservas del compilador baseline.
 
 **Cierre.** Ensayo aislado de emisión, publicación, ejecución, retirada y destrucción, repetido bajo presión. Cero ventanas de escritura y ejecución simultáneas, referencias a código retirado o páginas pendientes tras destruir el runtime. Conservar el informe del sistema y arquitectura realmente utilizados.
 
@@ -408,11 +410,13 @@ El auditor comunica que la cifra de bibliotecas compatibles siguió en 12 pese a
 
 **Depende de N.** Partir de [marcos](../crates/negu-vm/src/frame.rs), [contrato T0](../crates/negu-vm/src/deopt.rs), [pruebas de reanudación](../crates/negu-engine/tests/deopt_contract.rs) y [raíces](../crates/negu-gc/src/roots.rs).
 
-- [ ] **O1. Describir el estado.** Identificar PC pendiente, módulo y función, registros vivos, acumulador, temporales, argumentos, cierres, receptores, excepciones pendientes y presupuesto restante. Para cada punto seguro, localizar referencias en registros nativos, pila o ubicaciones conservadas. Mantener metadatos válidos mientras exista un marco activo.
+- [x] **O1. Describir el estado.** Identificar PC pendiente, módulo y función, registros vivos, acumulador, temporales, argumentos, cierres, receptores, excepciones pendientes y presupuesto restante. Para cada punto seguro, localizar referencias en registros nativos, pila o ubicaciones conservadas. Mantener metadatos válidos mientras exista un marco activo.
 - [ ] **O2. Habilitar puntos seguros.** Probar llamadas, asignaciones, límites de bucles y cruces con el runtime. Forzar GC e interrupción en cada punto alcanzable del piloto. Garantizar un límite de respuesta y evitar que una llamada nativa reinicie el presupuesto.
-- [ ] **O3. Reconstruir el marco.** Cuando falle una guarda, transferir la ejecución al PC exacto, especificando qué efectos ya ocurrieron y qué operación falta por cobrar. Distinguir fallo previo a la entrada de abandono tras ejecutar parte de la función. Nunca volver a ejecutar por defecto una función parcialmente completada.
-- [ ] **O4. Propagar errores.** Probar retorno normal, excepción capturada y no capturada, cancelación no interceptable, OOM y paso por `finally` en el llamador interpretado. Hasta admitir marcos complejos, seleccionar interpretación antes de entrar.
+- [x] **O3. Reconstruir el marco.** Cuando falle una guarda, transferir la ejecución al PC exacto, especificando qué efectos ya ocurrieron y qué operación falta por cobrar. Distinguir fallo previo a la entrada de abandono tras ejecutar parte de la función. Nunca volver a ejecutar por defecto una función parcialmente completada.
+- [x] **O4. Propagar errores.** Probar retorno normal, excepción capturada y no capturada, cancelación no interceptable, OOM y paso por `finally` en el llamador interpretado. Hasta admitir marcos complejos, seleccionar interpretación antes de entrar.
 - [ ] **O5. Comparar diferencialmente.** Usar la misma imagen y entrada en T0, T1, AOT cuando sea aplicable y T2 forzado. Probar `NaN`, `-0`, infinitos, enteros que desbordan, coerciones y cambios de tipo. Verificar también trazas de efectos y presupuesto, además del valor impreso.
+
+**Avance experimental.** [ADR-0083 propuesto](adr/0083-reanudacion-hojas-t2.md) y [pruebas](../backends/negu-jit/crates/negu-jit/tests/transition.rs). El adaptador de prueba captura T0 al entrar en una hoja y reanuda con su cuota y PC pendientes. Se comprobó la coerción a "41" con efectos del llamador y GC antes y después de T2. O2 sigue abierto hasta forzar GC e interrupción en cada punto alcanzable y medir el límite de respuesta. O5 requiere añadir AOT a la comparación de la misma imagen y completar las trazas. P depende de cerrar O y Q requiere los ejecutores de la [matriz provisional](../backends/negu-jit/README.md#matriz-provisional).
 
 **Caso de aceptación.** Una función que suma uno recibe primero enteros. Tras su promoción recibe la cadena `"4"` y debe producir `"41"`. Si se ejecutó un efecto observable antes del cambio, debe aparecer una sola vez. Probar transiciones con un contador del host cuando esas llamadas estén soportadas. Mientras tanto, comprobar el efecto desde un llamador interpretado.
 
@@ -567,10 +571,10 @@ Cada fila propone un tema de ADR, con numeración **orientativa** suponiendo que
 | K | 0073 | Integración AOT e interfaces públicas que requieran cambios. |
 | L | 0074 | Dictamen sobre la apertura de Fase 7. |
 | M | 0075 | Selección de backend T2 y aislamiento del workspace. |
-| N | 0076 | Propiedad, publicación y retirada de memoria ejecutable. |
-| O | 0077 | Mapas de raíces, puntos seguros, excepciones y desoptimización. |
-| P | 0078 | Política de promoción, límites y amortización. |
-| Q | 0079 | Disponibilidad y validación de Performance por plataforma. |
+| N | 0082 | Propiedad, publicación y retirada de memoria ejecutable. |
+| O | 0083 | Mapas de raíces, puntos seguros, excepciones y desoptimización. |
+| P | Por asignar | Política de promoción, límites y amortización. |
+| Q | Por asignar | Disponibilidad y validación de Performance por plataforma. |
 
 En AU1–AU4 documentar por ADR las decisiones nuevas sobre ciclo de vida de callbacks, límites de cola, capacidad para `Math.random`, datos Unicode y protocolo de bibliotecas reales. Asignar números en el orden efectivo de adopción y desplazar las propuestas de la tabla según corresponda.
 

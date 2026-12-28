@@ -1,5 +1,6 @@
 #![cfg(feature = "compiler")]
 
+#[cfg(feature = "nano")]
 use std::sync::Arc;
 
 use negu_engine::{Engine, Error, ExecutionTier, Value};
@@ -219,5 +220,16 @@ fn f5_t0_host_controls_budget_stack_interrupts_reentrancy_and_pools() {
             nano.run(Arc::from(bytes)).unwrap().as_number(),
             Some(2999.0)
         );
+    }
+}
+
+#[test]
+fn object_is_uses_primitive_content_after_coercion() {
+    for tier in [ExecutionTier::T0, ExecutionTier::T1] {
+        let engine = Engine::builder().execution_tier(tier).build();
+        let mut ctx = engine.create_context().unwrap();
+        let src = "function inc(x){return x+1;} Object.is(inc('4'),'41') && Object.is(0/0,0/0) && !Object.is(0,-0) && !Object.is({},{});";
+        let result = engine.eval_in(&mut ctx, src).unwrap();
+        assert_eq!(result.raw_bits(), Value::TRUE.raw_bits());
     }
 }

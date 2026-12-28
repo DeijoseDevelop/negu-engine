@@ -25,4 +25,4 @@ target-lexicon = { version = "=0.13.6", optional = true }
 
 [dev-dependencies]
 negu-compiler = { path = "../../../../crates/negu-compiler" }
-negu-engine = { path = "../../../../crates/negu-engine" }
+negu-engine = { path = "../../../../crates/negu-engine", features = ["jit-hooks"] }
