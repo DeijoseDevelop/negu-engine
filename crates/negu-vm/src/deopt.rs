@@ -198,101 +198,151 @@ impl DeoptState<'_> {
         &mut self,
         run: impl FnOnce(&mut LeafState<'_>) -> LeafExit,
     ) -> Result<(), VmError> {
-        let frame = self.frames.last().ok_or(VmError::InvalidBytecode)?;
+        if self.frames.is_empty() {
+            return Err(VmError::InvalidBytecode);
+        }
         if self.ctx.interrupt.is_interrupted() {
             return Err(VmError::Interrupted);
         }
-        if self.frames.len() < 2
-            || frame.pc != 0
-            || frame.frame_size > 64
-            || frame.is_derived_ctor
-            || frame.construct_obj.is_some()
-            || frame.generator_obj.is_some()
-            || frame.pending.is_some()
-            || frame.super_pending
-            || frame.args.is_some()
-            || self.frames[self.frames.len() - 2].super_pending
-        {
+        if self.frames.len() < 2 || self.frames[self.frames.len() - 2].super_pending {
             return Ok(());
         }
-        let module = &self.ctx.modules[frame.module_id as usize].module;
-        let regs = self
-            .regs
-            .get(frame.reg_base..)
-            .filter(|r| r.len() == frame.frame_size)
-            .ok_or(VmError::InvalidBytecode)?;
-        let mut slots = [0; 64];
-        for (slot, value) in slots.iter_mut().zip(regs) {
-            *slot = value.raw_bits();
-        }
-        let mut leaf = LeafState {
-            module,
-            function: frame.fn_idx,
-            regs: &mut slots[..regs.len()],
-            acc: self.acc.raw_bits(),
-            budget: self.budget as u64,
-            interrupt: self.ctx.interrupt.as_atomic(),
-        };
-        let exit = run(&mut leaf);
-        if matches!(exit, LeafExit::Fallback) {
-            return Ok(());
-        }
-        if matches!(exit, LeafExit::Interrupt) || self.ctx.interrupt.is_interrupted() {
-            return Err(VmError::Interrupted);
-        }
-        // Una hoja sin asignaciones solo puede devolver referencias ya
-        // presentes en su marco. Rechazar handles ajenos y aumentos de cuota.
-        let valid = |bits: u64| {
-            let v = Value::from_raw_bits_internal(bits);
-            v.is_number()
-                || v.is_bool()
-                || v.is_null()
-                || v.is_undefined()
-                || v.is_uninitialized()
-                || bits == self.acc.raw_bits()
-                || regs.iter().any(|r| r.raw_bits() == bits)
-        };
-        if leaf.regs.len() != regs.len()
-            || leaf.function != frame.fn_idx
-            || !core::ptr::eq(leaf.module, module.as_ref())
-            || leaf.budget > self.budget as u64
-            || !valid(leaf.acc)
-            || !leaf.regs.iter().copied().all(valid)
-        {
-            return Err(VmError::InvalidBytecode);
-        }
-        let base = frame.reg_base;
-        match exit {
-            LeafExit::Resume(pc) => {
-                let fd = &module.functions()[frame.fn_idx as usize];
-                let code = &module.code()[fd.code_offset as usize..][..fd.code_len as usize];
-                let mut offset = 0;
-                while offset < pc as usize {
-                    let wide = code.get(offset) == Some(&op::WIDE);
-                    offset += usize::from(wide);
-                    let instruction = spec(*code.get(offset).ok_or(VmError::InvalidBytecode)?)
-                        .ok_or(VmError::InvalidBytecode)?;
-                    offset += 1 + operands_len(instruction, wide);
-                }
-                if offset != pc as usize || offset >= code.len() {
-                    return Err(VmError::InvalidBytecode);
-                }
-                self.frames.last_mut().ok_or(VmError::InvalidBytecode)?.pc = offset;
-                for (slot, &bits) in self.regs[base..].iter_mut().zip(leaf.regs.iter()) {
-                    *slot = Value::from_raw_bits_internal(bits);
-                }
-            }
-            LeafExit::Return => {
-                if leaf.budget == self.budget as u64 {
-                    return Err(VmError::InvalidBytecode);
-                }
-                self.frames.pop();
-                self.regs.truncate(base);
-            }
-            _ => return Err(VmError::InvalidBytecode),
-        }
-        self.acc = Value::from_raw_bits_internal(leaf.acc);
-        self.budget = leaf.budget as usize;
-        Ok(())
+        dispatch_leaf(
+            self.ctx,
+            &mut self.frames,
+            &mut self.regs,
+            &mut self.acc,
+            &mut self.budget,
+            run,
+        )
     }
+}
+
+/// Entrada experimental del host. Conserva los mismos controles, pools y
+/// cuota de call_function. Solo la primera hoja puede cambiar de nivel.
+#[cfg(feature = "jit-hooks")]
+pub fn call_with_leaf(
+    ctx: &mut VmContext,
+    callee: Value,
+    this_val: Value,
+    args: &[Value],
+    budget: usize,
+    run: impl FnOnce(&mut LeafState<'_>) -> LeafExit,
+) -> Result<Value, VmError> {
+    super::call_with_runner(ctx, callee, this_val, args, budget, |runner| {
+        runner.invoke_with_entry(callee, this_val, args, false, |s| {
+            dispatch_leaf(
+                s.ctx,
+                &mut s.frames,
+                &mut s.regs,
+                &mut s.acc,
+                &mut s.budget,
+                run,
+            )
+        })
+    })
+}
+
+#[cfg(feature = "jit-hooks")]
+fn dispatch_leaf(
+    ctx: &VmContext,
+    frames: &mut Vec<DeoptFrameState>,
+    regs_all: &mut Vec<Value>,
+    acc: &mut Value,
+    budget: &mut usize,
+    run: impl FnOnce(&mut LeafState<'_>) -> LeafExit,
+) -> Result<(), VmError> {
+    let frame = frames.last().ok_or(VmError::InvalidBytecode)?;
+    if ctx.interrupt.is_interrupted() {
+        return Err(VmError::Interrupted);
+    }
+    if frame.pc != 0
+        || frame.frame_size > 64
+        || frame.is_derived_ctor
+        || frame.construct_obj.is_some()
+        || frame.generator_obj.is_some()
+        || frame.pending.is_some()
+        || frame.super_pending
+        || frame.args.is_some()
+    {
+        return Ok(());
+    }
+    let module = &ctx.modules[frame.module_id as usize].module;
+    let regs = regs_all
+        .get(frame.reg_base..)
+        .filter(|r| r.len() == frame.frame_size)
+        .ok_or(VmError::InvalidBytecode)?;
+    let mut slots = [0; 64];
+    for (slot, value) in slots.iter_mut().zip(regs) {
+        *slot = value.raw_bits();
+    }
+    let mut leaf = LeafState {
+        module,
+        function: frame.fn_idx,
+        regs: &mut slots[..regs.len()],
+        acc: acc.raw_bits(),
+        budget: *budget as u64,
+        interrupt: ctx.interrupt.as_atomic(),
+    };
+    let exit = run(&mut leaf);
+    if matches!(exit, LeafExit::Fallback) {
+        return Ok(());
+    }
+    if matches!(exit, LeafExit::Interrupt) || ctx.interrupt.is_interrupted() {
+        return Err(VmError::Interrupted);
+    }
+    // Una hoja sin asignaciones solo puede devolver referencias ya
+    // presentes en su marco. Rechazar handles ajenos y aumentos de cuota.
+    let valid = |bits: u64| {
+        let v = Value::from_raw_bits_internal(bits);
+        v.is_number()
+            || v.is_bool()
+            || v.is_null()
+            || v.is_undefined()
+            || v.is_uninitialized()
+            || bits == acc.raw_bits()
+            || regs.iter().any(|r| r.raw_bits() == bits)
+    };
+    if leaf.regs.len() != regs.len()
+        || leaf.function != frame.fn_idx
+        || !core::ptr::eq(leaf.module, module.as_ref())
+        || leaf.budget > *budget as u64
+        || !valid(leaf.acc)
+        || !leaf.regs.iter().copied().all(valid)
+    {
+        return Err(VmError::InvalidBytecode);
+    }
+    let base = frame.reg_base;
+    match exit {
+        LeafExit::Resume(pc) => {
+            let fd = &module.functions()[frame.fn_idx as usize];
+            let code = &module.code()[fd.code_offset as usize..][..fd.code_len as usize];
+            let mut offset = 0;
+            while offset < pc as usize {
+                let wide = code.get(offset) == Some(&op::WIDE);
+                offset += usize::from(wide);
+                let instruction = spec(*code.get(offset).ok_or(VmError::InvalidBytecode)?)
+                    .ok_or(VmError::InvalidBytecode)?;
+                offset += 1 + operands_len(instruction, wide);
+            }
+            if offset != pc as usize || offset >= code.len() {
+                return Err(VmError::InvalidBytecode);
+            }
+            frames.last_mut().ok_or(VmError::InvalidBytecode)?.pc = offset;
+            for (slot, &bits) in regs_all[base..].iter_mut().zip(leaf.regs.iter()) {
+                *slot = Value::from_raw_bits_internal(bits);
+            }
+        }
+        LeafExit::Return => {
+            if leaf.budget == *budget as u64 {
+                return Err(VmError::InvalidBytecode);
+            }
+            frames.pop();
+            regs_all.truncate(base);
+        }
+        _ => return Err(VmError::InvalidBytecode),
+    }
+    *acc = Value::from_raw_bits_internal(leaf.acc);
+    *budget = leaf.budget as usize;
+    Ok(())
 }

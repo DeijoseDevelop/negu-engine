@@ -1178,7 +1178,7 @@ fn main() -> io::Result<()> {
     let Some(command) = args.first() else {
         eprintln!(
             "negu-lab — laboratorio comparativo (Fase 0)\n\
-             uso: negu-lab memory-gc | phases [--profile nano|core|full] [--tier t0|t1] [--runs N] [--workload W] | setup [motores...] | measure [--tier t0|t1] [--suite base|extended|promotion] [negu|negu-nano|negu-full|otros...]\n\
+             uso: negu-lab promotion-cost | memory-gc | phases [--profile nano|core|full] [--tier t0|t1] [--runs N] [--workload W] | setup [motores...] | measure [--tier t0|t1] [--suite base|extended|promotion] [negu|negu-nano|negu-full|otros...]\n\
              sin motores: todos los del manifiesto"
         );
         return Ok(());
@@ -1196,6 +1196,20 @@ fn main() -> io::Result<()> {
         }
     }
     match command.as_str() {
+        "promotion-cost" => {
+            if args.len() != 1 {
+                return Err(io::Error::other("uso: negu-lab promotion-cost"));
+            }
+            let status = Command::new("python3")
+                .arg("-B")
+                .arg(bench_dir().join("experiments/p-cost.py"))
+                .status()?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err(io::Error::other("falló el ensayo de promoción"))
+            }
+        }
         "memory-gc" => memory_gc(),
         "phases" => cmd_phases(&args[1..]),
         "setup" => cmd_setup(&engines, &args[1..]),

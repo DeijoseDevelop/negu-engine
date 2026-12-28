@@ -1,101 +1,14 @@
 //! Barrido funcional de promoción por entrada. La captura T0 y el contador
 //! de pasos instrumentan las decisiones, no sirven para comparar latencias.
-use negu_engine::{Engine, ExecutionTier, VerifiedModule, deopt::*};
-use negu_jit::{CompiledFnId, JitConfig, JitEngine, JitError, JitOutcome};
-use std::{cell::Cell, ops::ControlFlow, rc::Rc, sync::Arc};
+use negu_engine::{Engine, ExecutionTier, deopt::*};
+use negu_jit::JitConfig;
+use std::{cell::Cell, ops::ControlFlow, rc::Rc};
 
 const BUDGET: usize = 100_000;
 const CALLS: u64 = 256;
-const GUARD_LIMIT: u64 = 2;
-
-enum Status {
-    Observing,
-    Ready(CompiledFnId),
-    Rejected(JitError),
-    Unstable,
-}
-
-// Una posición por instancia del ensayo. Arc conserva la identidad y versión
-// de la imagen mientras haya código que dependa de ella.
-struct Site {
-    image: Arc<VerifiedModule>,
-    function: u32,
-    jit: JitEngine,
-    status: Status,
-    threshold: u64,
-    completed: u64,
-    work: u64,
-    first_native: Option<u64>,
-    retired_bytes: usize,
-}
-
-impl Site {
-    fn new(image: Arc<VerifiedModule>, function: u32, config: JitConfig, threshold: u64) -> Self {
-        Self {
-            image,
-            function,
-            jit: JitEngine::new(config),
-            status: Status::Observing,
-            threshold,
-            completed: 0,
-            work: 0,
-            first_native: None,
-            retired_bytes: 0,
-        }
-    }
-
-    fn retire(&mut self) {
-        let stats = self.jit.stats();
-        self.retired_bytes += stats.metadata_bytes_used + stats.code_bytes_used;
-        self.jit.retire_all();
-        self.status = Status::Unstable;
-    }
-
-    fn enter(&mut self, leaf: &mut LeafState<'_>) -> LeafExit {
-        if !std::ptr::eq(leaf.module, self.image.as_ref()) || leaf.function != self.function {
-            // Una entrada de otra versión o función no hereda el código
-            // ni el historial de la posición anterior.
-            if matches!(self.status, Status::Ready(_)) {
-                self.retire();
-            }
-            return LeafExit::Fallback;
-        }
-        let size = u64::from(self.image.functions()[self.function as usize].code_len);
-        if matches!(self.status, Status::Observing)
-            && self.completed >= self.threshold
-            && self.work >= 4 * size
-        {
-            self.status = match self.jit.compile_function(leaf.module, leaf.function) {
-                Ok(id) => Status::Ready(id),
-                Err(err) => Status::Rejected(err),
-            };
-        }
-        let Status::Ready(id) = self.status else {
-            return LeafExit::Fallback;
-        };
-        let outcome = self
-            .jit
-            .execute(
-                id,
-                leaf.regs,
-                &mut leaf.acc,
-                &mut leaf.budget,
-                Some(leaf.interrupt),
-            )
-            .unwrap();
-        self.first_native.get_or_insert(self.completed + 1);
-        match outcome {
-            JitOutcome::Return(_) => LeafExit::Return,
-            JitOutcome::Interrupt { .. } => LeafExit::Interrupt,
-            JitOutcome::Deopt { pc } => {
-                if self.jit.stats().deopt_exits >= GUARD_LIMIT {
-                    self.retire();
-                }
-                LeafExit::Resume(pc)
-            }
-        }
-    }
-}
+#[path = "support/site.rs"]
+mod site;
+use site::Site;
 
 fn run(body: &str, argument: &str, threshold: u64, config: JitConfig, calls: u64) -> Site {
     let source = format!("function f(x){{{body}}} f({argument});");
@@ -139,10 +52,7 @@ fn run(body: &str, argument: &str, threshold: u64, config: JitConfig, calls: u64
             (ctx.format_value(actual), left),
             (oracle.format_value(expected), remaining)
         );
-        site.completed += 1;
-        if matches!(site.status, Status::Observing) {
-            site.work += steps.get();
-        }
+        site.observe(steps.get());
     }
     site
 }
@@ -173,11 +83,7 @@ fn main() {
         for threshold in [1, 8, 32, 128, 512] {
             let site = run(body, arg, threshold, enabled(), calls);
             let stats = site.jit.stats();
-            let reason = match &site.status {
-                Status::Rejected(e) => e.to_string(),
-                Status::Unstable => "guardas".into(),
-                _ => String::new(),
-            };
+            let reason = site.rejection();
             println!(
                 "{name},{threshold},{calls},{},{},{},{},{},{},{},{},{reason}",
                 site.image.functions()[1].code_len,
@@ -250,10 +156,10 @@ mod tests {
             },
             128,
         );
-        assert!(matches!(
-            site.status,
-            Status::Rejected(JitError::CodeBudgetExceeded)
-        ));
+        assert_eq!(
+            site.rejection(),
+            negu_jit::JitError::CodeBudgetExceeded.to_string()
+        );
         assert_eq!(site.jit.stats().compile_attempts, 1);
         assert_eq!(site.jit.stats().native_entries, 0);
     }

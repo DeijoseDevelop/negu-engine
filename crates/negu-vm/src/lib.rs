@@ -279,6 +279,20 @@ pub fn call_function(
     args: &[Value],
     budget: usize,
 ) -> Result<Value, VmError> {
+    call_with_runner(ctx, callee, this_val, args, budget, |runner| {
+        runner.invoke_callback(callee, this_val, args)
+    })
+}
+
+#[inline]
+fn call_with_runner(
+    ctx: &mut VmContext,
+    callee: Value,
+    this_val: Value,
+    args: &[Value],
+    budget: usize,
+    invoke: impl FnOnce(&mut Runner<'_>) -> Result<Value, VmError>,
+) -> Result<Value, VmError> {
     if ctx.interrupt.is_interrupted() {
         return Err(VmError::Interrupted);
     }
@@ -305,7 +319,7 @@ pub fn call_function(
         active_joins: Vec::new(),
         native_new_target: Value::UNDEFINED,
     };
-    let result = runner.invoke_callback(callee, this_val, args);
+    let result = invoke(&mut runner);
     let remaining = runner.budget;
     if runner.ctx.active_budget.is_some() {
         runner.ctx.active_budget = Some(remaining);
@@ -866,11 +880,26 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
         args: &[Value],
         construct: bool,
     ) -> Result<Value, VmError> {
+        self.invoke_with_entry(callee, this_val, args, construct, |_| Ok(()))
+    }
+
+    #[inline]
+    fn invoke_with_entry(
+        &mut self,
+        callee: Value,
+        this_val: Value,
+        args: &[Value],
+        construct: bool,
+        on_entry: impl FnOnce(&mut Self) -> Result<(), VmError>,
+    ) -> Result<Value, VmError> {
         self.with_native_depth(|s| {
             let stop_depth = s.frames.len();
             let saved_regs_len = s.regs.len();
             let res = (|| {
                 s.push_call(callee, this_val, args, construct, stop_depth)?;
+                if s.frames.len() == stop_depth + 1 {
+                    on_entry(s)?;
+                }
                 if s.frames.len() > stop_depth {
                     s.run_until_depth(stop_depth)
                 } else {

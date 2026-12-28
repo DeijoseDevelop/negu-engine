@@ -115,3 +115,16 @@ scripts/limit-load.sh target/release/negu-lab measure --suite promotion --tier t
 | app-bundle | Aplicación sintética | 426718 |
 
 La corrida local `20261228T141220Z` sobre `62db36f` con cambios de P5 usó Linux x86-64, un trabajador, el 75 % de un núcleo, 2 GiB de presión y 3 GiB máximos sin swap. Negu T1 y QuickJS-ng v0.19.0 coincidieron en siete cargas, por fuente y bytecode, con diez muestras por serie. Los 28 grupos se verificaron sin fallos ni discrepancias. Los datos crudos, entorno y resumen están en el directorio correspondiente de `benchmarks/results/`. Esta comparación verifica controles. La política de promoción y su rentabilidad requieren medir T2 por separado.
+
+## Coste y amortización de T2
+
+[ADR-0087 propuesto](../docs/adr/0087-coste-y-amortizacion-t2.md) y [resultados de Linux x86-64](p-cost-linux-x64.md). Desde la raíz, con Python 3, GNU time y la cadena LLVM del backend AOT disponibles, ejecutar en serie.
+
+```sh
+scripts/limit-load.sh cargo build --locked --offline --release -p negu-lab
+scripts/limit-load.sh cargo build --locked --offline --release --manifest-path backends/negu-jit/Cargo.toml --example cost
+scripts/limit-load.sh cargo build --locked --offline --release --manifest-path backends/negu-aot/Cargo.toml
+scripts/limit-load.sh target/release/negu-lab promotion-cost
+```
+
+El comando imprime el directorio de campaña. Allí quedan los CSV, RSS, entorno, resultados AOT, curvas completas, summary.json y report.md. Para recalcular los agregados sin repetir la medición, pasar ese directorio a `scripts/limit-load.sh python3 -B benchmarks/experiments/p-cost.py`. Las pruebas de cálculo se ejecutan con `scripts/limit-load.sh python3 -B -m unittest discover -s benchmarks/experiments -p test_promotion_report.py`.

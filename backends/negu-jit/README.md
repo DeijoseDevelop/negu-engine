@@ -133,3 +133,5 @@ El [barrido de P1 y P2](../../docs/adr/0086-promocion-por-entrada.md) opera sobr
 scripts/limit-load.sh cargo test --offline --manifest-path backends/negu-jit/Cargo.toml --example promotion
 scripts/limit-load.sh cargo run --release --offline --manifest-path backends/negu-jit/Cargo.toml --example promotion
 ```
+
+El ejemplo cost comparte la política de promoción y ensaya la entrada del host por jit-hooks. Véanse la [receta de P3 y P4](../../benchmarks/README.md#coste-y-amortización-de-t2) y las [curvas](../../benchmarks/p-cost-linux-x64.md).
