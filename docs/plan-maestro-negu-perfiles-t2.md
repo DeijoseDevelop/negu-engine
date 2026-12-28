@@ -440,7 +440,7 @@ El auditor comunica que la cifra de bibliotecas compatibles siguió en 12 pese a
 
 ## Q. Performance multiplataforma
 
-**Depende de P.** Extender [CI](../.github/workflows/ci.yml), [distribución](../.github/workflows/release.yml) y [paquetes](../platforms/dist/). La matriz de distribución incluye los seis destinos. El [informe de Q](performance.md#matriz-de-validación-nativa) distingue el paquete ordinario del diagnóstico T2. Solo se verificó localmente Linux x86-64.
+**Depende de P.** Extender [CI](../.github/workflows/ci.yml), [distribución](../.github/workflows/release.yml) y [paquetes](../platforms/dist/). La matriz de distribución incluye los seis destinos. El [informe de Q](performance.md#matriz-de-validación-nativa) distingue el paquete ordinario del diagnóstico T2. El [registro de paquetes y ABI](performance.md#verificación-de-paquetes-en-github-actions) reúne las comprobaciones por ejecutor. Solo Linux x86-64 acredita entrada T2.
 
 | Orden acordado | Sistema y arquitectura | Target Rust | Evidencia nativa específica |
 |---|---|---|---|
@@ -457,6 +457,7 @@ El auditor comunica que la cifra de bibliotecas compatibles siguió en 12 pese a
 - [x] **Q4. Publicar la matriz.** Por combinación indicar revisión, compilación, prueba nativa, corrección, rendimiento, restricciones y enlace a evidencia. Si falta hardware o autorización, marcar la fila pendiente y conservar T0/T1 o AOT admitido. Continuar el trabajo independiente sin declarar soporte de esa fila.
 
 **Avance de Q1–Q3.** [ADR-0088 propuesto](adr/0088-validacion-nativa-performance.md). En Linux x86-64 se repitieron N–P y se verificó el paquete experimental instalado. La [segunda campaña](../benchmarks/q-linux-x64.md) confirmó amortización automática en la llamada 35 de arithmetic-calls. Los otros cinco destinos siguen pendientes de implementación y ejecución nativa.
+**Q1 por destino.** La [prueba de permisos y retorno a T1](adr/0089-comprobar-permisos-por-destino.md) se ejecuta en Linux y Windows. macOS queda pendiente. Los paquetes ordinarios pasaron en los cuatro destinos de la [matriz](performance.md#verificación-de-paquetes-en-github-actions).
 
 **Cierre.** La meta completa exige seis informes nativos satisfactorios. Un piloto operativo representa un avance parcial. Separar expresamente disponibilidad experimental, beneficio medido y recomendación de uso.
 

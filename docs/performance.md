@@ -25,7 +25,18 @@ La revisión de referencia para las seis filas es 03ae3cc0c86eba58dc0f5b57d4b98b
 | macOS ARM64 | macos-15 | Pendiente | Pendiente | Sin medir | Falta emisor, firma y protección de escritura por hilo |
 | macOS x86-64 | macos-15-intel | Pendiente | Pendiente | Sin medir | Falta publicación y prueba de política restrictiva en Intel |
 
-Los cinco destinos pendientes carecen de informe nativo. El backend actual rechaza esas combinaciones. El flujo Release comprueba la arquitectura del ejecutor, el host de rustc, las dependencias y la ABI instalada de los paquetes ordinarios. Solo la opción manual pilot solicita además la prueba de Linux x86-64. El archivo experimental queda fuera de dist y de la publicación.
+Los cinco destinos pendientes carecen de informe nativo de T2. El backend actual rechaza esas combinaciones. El flujo Release comprueba la arquitectura del ejecutor, el host de rustc, las dependencias y la ABI instalada de los paquetes ordinarios. Solo la opción manual pilot solicita además la prueba de Linux x86-64. El archivo experimental queda fuera de dist y de la publicación.
+
+## Verificación de paquetes en GitHub Actions
+
+[Corrida manual de Q](https://github.com/DeijoseDevelop/negu-engine/actions/runs/52381299045) del 2026-12-28 sobre 9da42c2205240f16fb93376ec32750b3722fa5e6, con Rust 1.97.1 y perfil release. Los enlaces apuntan a los registros del inventario y las pruebas de cada ejecutor. Las pruebas de ABI corresponden a la biblioteca instalada. La columna T2 identifica únicamente la prueba adicional del diagnóstico.
+
+| Sistema observado | Host de rustc | Paquete y ABI C | T2 |
+|---|---|---|---|
+| Ubuntu 26.04.1 LTS | x86_64-unknown-linux-gnu | [Verificado](https://github.com/DeijoseDevelop/negu-engine/actions/runs/52381299045/job/162022265378) | Resultado 42 en ambas rutas, 0 y 1 entradas nativas respectivamente, sin desoptimización |
+| Ubuntu 24.04.5 LTS | aarch64-unknown-linux-gnu | [Verificado](https://github.com/DeijoseDevelop/negu-engine/actions/runs/52381299045/job/162022265122) | Pendiente |
+| Windows Server 2025, 10.0.26100 | x86_64-pc-windows-msvc | [Verificado](https://github.com/DeijoseDevelop/negu-engine/actions/runs/52381299045/job/162022264980) | Pendiente |
+| Windows 11, 10.0.26200 | aarch64-pc-windows-msvc | [Verificado](https://github.com/DeijoseDevelop/negu-engine/actions/runs/52381299045/job/162022264700) | Pendiente |
 
 ## Reproducción desde el repositorio
 
