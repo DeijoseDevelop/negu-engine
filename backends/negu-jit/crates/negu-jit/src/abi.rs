@@ -58,12 +58,14 @@ const _: () = {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JitBackendKind {
     BaselineX64,
+    BaselineAarch64,
     CraneliftInProc,
 }
 
 impl JitBackendKind {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::BaselineAarch64 => "baseline-aarch64",
             Self::BaselineX64 => "baseline-x64",
             Self::CraneliftInProc => "cranelift-inproc",
         }
@@ -74,7 +76,7 @@ impl JitBackendKind {
 pub struct PcMapEntry {
     /// Instrucciones completadas en el bloque antes de este PC.
     pub completed_in_block: u32,
-    /// Máscara conservadora de las ranuras del marco, relativas a RBP.
+    /// Máscara conservadora de las ranuras del marco, relativas a la base de registros.
     pub live_regs_mask: u64,
     pub bc_pc: u32,
     pub native_offset: u32,

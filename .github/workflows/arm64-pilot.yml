@@ -1,0 +1,47 @@
+name: Piloto T2 Linux ARM64
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'backends/negu-jit/**'
+      - '.github/workflows/arm64-pilot.yml'
+      - 'scripts/verify-performance.sh'
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.97.1
+      - name: Verificar plataforma y permisos antes de ejecutar T2
+        run: |
+          bash scripts/check-native.sh aarch64-unknown-linux-gnu
+          cc -std=c11 -Wall -Wextra -Werror platforms/tests/page_permissions.c -o /tmp/check-pages
+          /tmp/check-pages
+          free -h
+          uptime
+      - name: Verificar N, O y paquete experimental
+        run: scripts/limit-load.sh bash scripts/verify-performance.sh
+      - name: Repetir promoción y amortización en hardware ARM64
+        run: |
+          scripts/limit-load.sh bash -ec '
+            cargo build --locked --release -p negu-lab
+            cargo build --locked --release --manifest-path backends/negu-jit/Cargo.toml --example cost --example promotion
+            mkdir -p benchmarks/results
+            backends/negu-jit/target/release/examples/promotion > benchmarks/results/sweep.csv
+            target/release/negu-lab promotion-cost
+          '
+          cat benchmarks/results/p-cost-*/report.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: evidencia-linux-arm64
+          path: |
+            benchmarks/results/p-cost-*/
+            benchmarks/results/o5-*/results.tsv
+            benchmarks/results/sweep.csv

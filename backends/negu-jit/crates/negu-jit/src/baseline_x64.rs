@@ -906,6 +906,8 @@ pub(crate) fn scratch_bound(len: usize) -> usize {
     len.saturating_mul(PER_BYTE).saturating_add(FIXED_CODE)
 }
 
+pub(crate) use compile_baseline_x64 as compile;
+
 /// Compila una `JitMirFunction` validada a código máquina x86-64 System V.
 pub fn compile_baseline_x64(mir: &JitMirFunction) -> Result<CompiledBuffer, JitError> {
     emit_function(

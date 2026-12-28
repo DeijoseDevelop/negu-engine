@@ -19,10 +19,17 @@ fn main() -> ExitCode {
                 std::env::consts::ARCH,
                 if cfg!(all(
                     target_os = "linux",
-                    target_arch = "x86_64",
+                    any(
+                        target_arch = "x86_64",
+                        all(target_arch = "aarch64", target_endian = "little")
+                    ),
                     target_pointer_width = "64"
                 )) {
-                    "baseline-x64"
+                    if cfg!(target_arch = "aarch64") {
+                        "baseline-aarch64"
+                    } else {
+                        "baseline-x64"
+                    }
                 } else {
                     "none"
                 }

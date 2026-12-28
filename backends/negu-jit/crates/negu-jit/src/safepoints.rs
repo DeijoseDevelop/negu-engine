@@ -1,5 +1,5 @@
 //! Inyección de salidas antes de cada operación segura del piloto.
-use crate::{JitConfig, JitEngine, JitOutcome, baseline_x64};
+use crate::{JitConfig, JitEngine, JitOutcome, baseline};
 use negu_engine::{Engine, ExecutionTier, VmError, deopt::*};
 
 #[test]
@@ -38,7 +38,7 @@ fn collect_and_cancel_at_each_native_safepoint() {
         ..Default::default()
     });
     let mir = jit.prepare_fn(&module, point.function).unwrap();
-    let normal = baseline_x64::compile_baseline_x64(&mir).unwrap();
+    let normal = baseline::compile(&mir).unwrap();
     let stops: Vec<_> = normal
         .safepoints
         .iter()
@@ -46,7 +46,7 @@ fn collect_and_cancel_at_each_native_safepoint() {
         .collect();
     assert!(stops.len() >= 4);
     for stop in &stops {
-        let buf = baseline_x64::emit_function(&mir, Some(stop.bc_pc)).unwrap();
+        let buf = baseline::emit_function(&mir, Some(stop.bc_pc)).unwrap();
         let id = jit.publish_buffer(buf, mir.frame_size as usize, 0).unwrap();
         for cancel in [false, true] {
             let mut ctx = engine.create_context().unwrap();

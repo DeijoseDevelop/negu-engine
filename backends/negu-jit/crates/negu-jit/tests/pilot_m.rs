@@ -288,8 +288,15 @@ fn assert_pilot_parity(use_cranelift: Option<&str>, expected_backend: JitBackend
 }
 
 #[test]
-fn baseline_x64_executes_natively_and_matches_t0_t1() {
-    assert_pilot_parity(None, JitBackendKind::BaselineX64);
+fn baseline_executes_natively_and_matches_t0_t1() {
+    assert_pilot_parity(
+        None,
+        if cfg!(target_arch = "aarch64") {
+            JitBackendKind::BaselineAarch64
+        } else {
+            JitBackendKind::BaselineX64
+        },
+    );
 }
 
 #[cfg(feature = "cranelift-bench")]
@@ -676,4 +683,46 @@ fn promotion_controls_distinguish_eligible_leaves_from_one_shot_code() {
             mir.validate().unwrap();
         }
     }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn arm64_republication_observes_new_code_and_respects_aapcs64() {
+    let images = [
+        compile_verified("function f(x){return x+1;}"),
+        compile_verified("function f(x){return x-1;}"),
+    ];
+    let mut jit = JitEngine::new(JitConfig {
+        enabled: true,
+        max_compiled_functions: 1,
+        ..Default::default()
+    });
+    for round in 0..128 {
+        let index = round % 2;
+        let (id, exit, _, _, left) = run_jit_call(
+            &mut jit,
+            &images[index],
+            1,
+            &[Value::from_int32(41)],
+            100,
+            None,
+            None,
+        );
+        assert_eq!(
+            jit.compiled_backend(id),
+            Some(JitBackendKind::BaselineAarch64)
+        );
+        assert!(
+            jit.pc_map(id)
+                .unwrap()
+                .iter()
+                .all(|e| e.native_offset % 4 == 0)
+        );
+        assert!(matches!(exit,JitOutcome::Return(v) if v.as_number()==Some([42.,40.][index])));
+        assert!(left < 100);
+        jit.retire_all();
+        assert_eq!(jit.stats().code_bytes_used, 0);
+    }
+    assert_eq!(jit.stats().native_entries, 128);
+    assert_eq!(jit.stats().deopt_exits, 0);
 }

@@ -75,8 +75,12 @@ def measure():
     print(directory, flush=True)
     exact = [JIT, AOT / "negu-aot", AOT / "libnegu_aot_rt.a",
              *[ROOT / f"benchmarks/workloads/{c}.js" for c in CASES]]
-    cpu = next(line.split(":")[-1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
-               if line.startswith("model name"))
+    fields = dict(line.split(":", 1) for line in Path("/proc/cpuinfo").read_text().splitlines()
+                  if ":" in line)
+    info = {k.strip(): v.strip() for k, v in fields.items()}
+    cpu = info.get("model name") or " ".join(
+        [platform.machine(), *(f"{key}={info[key]}" for key in
+          ("CPU implementer", "CPU part", "CPU revision") if key in info)])
     metadata = {"base": output("git", "rev-parse", "HEAD"), "utc": stamp, "cpu": cpu,
                 "platform": platform.platform(), "rustc": output("rustc", "-Vv"),
                 "clang": output("clang", "--version").splitlines()[0], "profile": "release",

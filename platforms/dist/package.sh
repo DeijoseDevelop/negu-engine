@@ -40,8 +40,12 @@ esac
 
 PREFIX=negu
 if [[ -n ${NEGU_PERFORMANCE_PROBE:-} ]]; then
-  [[ $OS_TAG == linux && $ARCH_TAG == x86_64 ]] || exit 1
-  [[ $("$NEGU_PERFORMANCE_PROBE" --capabilities) == 'os=linux arch=x86_64 experimental=true jit_default=false backend=baseline-x64 ffi_jit=false' ]] || exit 1
+  case "$OS_TAG-$ARCH_TAG" in
+    linux-x86_64) backend=baseline-x64 ;;
+    linux-aarch64) backend=baseline-aarch64 ;;
+    *) exit 1 ;;
+  esac
+  [[ $("$NEGU_PERFORMANCE_PROBE" --capabilities) == "os=linux arch=$ARCH_TAG experimental=true jit_default=false backend=$backend ffi_jit=false" ]] || exit 1
   PREFIX=negu-performance-experimental
 fi
 PKG_NAME="${PREFIX}-${VERSION}-${OS_TAG}-${ARCH_TAG}"

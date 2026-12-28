@@ -97,9 +97,7 @@ auditando las siete condiciones (`AU1`–`AU4`, conformidad Test262, memoria y
 perfiles, variaciones históricas `A4`, brecha T1 vs. nativo, contrato de
 reanudación T0/T1 y aislamiento) y fijando el presupuesto del piloto T2 en
 `backends/negu-jit/` para **Linux x86-64**. Nano, Core y Full conservan
-`has_jit = false` y cero dependencias JIT. Las otras cinco plataformas
-(`Linux ARM64`, `Windows x86-64`, `Windows ARM64`, `macOS ARM64`,
-`macOS x86-64`) permanecen pendientes de hardware nativo hasta la Etapa `Q`.
+`has_jit = false` y cero dependencias JIT. [ADR-0090](adr/0090-emisor-baseline-linux-arm64.md) amplía el piloto aislado a Linux ARM64. La [matriz](performance.md) registra las pruebas por destino.
 
 [ADR-0059](laboratorio-0059.md) mide los perfiles, Boa, XS, el resto de
 referencias y AOT en Linux. Quedan la réplica física en el resto de plataformas

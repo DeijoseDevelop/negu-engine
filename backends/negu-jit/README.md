@@ -4,7 +4,7 @@ Workspace aislado de Fase 7 abierto bajo dictamen favorable condicionado por
 plataforma ([`ADR-0080`](../../docs/adr/0080-dictamen-apertura-fase-7-y-piloto-t2.md))
 y decisión de arquitectura [`ADR-0081`](../../docs/adr/0081-seleccion-backend-t2-y-aislamiento-negu-jit.md).
 
-> **Estado:** investigación experimental en **Linux x86-64**. La prueba aislada usa `jit-hooks` para reanudar en T0.
+> **Estado:** investigación experimental en **Linux x86-64 y ARM64**. Véase [ADR-0090](../../docs/adr/0090-emisor-baseline-linux-arm64.md). La prueba aislada usa `jit-hooks` para reanudar en T0.
 > Nano, Core y Full mantienen `has_jit = false`.
 
 ## Aislamiento y seguridad
@@ -98,7 +98,7 @@ En sumLoop se registraron 21 posiciones, 6 puntos seguros, 4 096 B de páginas y
 
 ### Matriz provisional
 
-Todas las filas corresponden a la base anterior. El rendimiento de estos cambios está pendiente en las seis. El ensayo de Linux no autoriza la distribución de Performance.
+Esta tabla histórica corresponde a la base anterior. El [estado actual](../../docs/performance.md) se mantiene por separado. El rendimiento de estos cambios está pendiente en las seis. El ensayo de Linux no autoriza la distribución de Performance.
 
 | Destino | Construcción y prueba | Próxima evidencia |
 |---|---|---|

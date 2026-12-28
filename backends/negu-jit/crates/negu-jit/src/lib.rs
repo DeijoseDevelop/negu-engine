@@ -20,10 +20,33 @@ pub mod config;
 pub mod cranelift_bench;
 mod wx_mem;
 
-use core::sync::atomic::AtomicBool;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_pointer_width = "64"
+))]
+mod baseline_aarch64;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_pointer_width = "64"
+))]
+use baseline_aarch64 as baseline;
 #[cfg(all(
     target_os = "linux",
     target_arch = "x86_64",
+    target_pointer_width = "64"
+))]
+use baseline_x64 as baseline;
+use core::sync::atomic::AtomicBool;
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_endian = "little")
+    ),
     target_pointer_width = "64"
 ))]
 use std::time::Instant;
@@ -31,7 +54,10 @@ use std::time::Instant;
 use negu_bytecode::VerifiedModule;
 #[cfg(all(
     target_os = "linux",
-    target_arch = "x86_64",
+    any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_endian = "little")
+    ),
     target_pointer_width = "64"
 ))]
 use negu_jit_mir::{JitEligibility, lower_function};
@@ -57,7 +83,10 @@ pub struct CompiledFnId {
 
 #[cfg(all(
     target_os = "linux",
-    target_arch = "x86_64",
+    any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_endian = "little")
+    ),
     target_pointer_width = "64"
 ))]
 fn next_serial() -> Result<usize, JitError> {
@@ -146,7 +175,10 @@ impl JitEngine {
 
     #[cfg(all(
         target_os = "linux",
-        target_arch = "x86_64",
+        any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_endian = "little")
+        ),
         target_pointer_width = "64"
     ))]
     fn publish_buffer(
@@ -211,7 +243,10 @@ impl JitEngine {
 
     #[cfg(all(
         target_os = "linux",
-        target_arch = "x86_64",
+        any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_endian = "little")
+        ),
         target_pointer_width = "64"
     ))]
     fn prepare_fn(
@@ -254,7 +289,7 @@ impl JitEngine {
         }
     }
 
-    /// Compila una sola función mediante el emisor `baseline-x64`.
+    /// Compila una sola función mediante el emisor baseline nativo.
     pub fn compile_function(
         &mut self,
         module: &VerifiedModule,
@@ -265,7 +300,10 @@ impl JitEngine {
         }
         #[cfg(not(all(
             target_os = "linux",
-            target_arch = "x86_64",
+            any(
+                target_arch = "x86_64",
+                all(target_arch = "aarch64", target_endian = "little")
+            ),
             target_pointer_width = "64"
         )))]
         {
@@ -275,7 +313,10 @@ impl JitEngine {
         }
         #[cfg(all(
             target_os = "linux",
-            target_arch = "x86_64",
+            any(
+                target_arch = "x86_64",
+                all(target_arch = "aarch64", target_endian = "little")
+            ),
             target_pointer_width = "64"
         ))]
         {
@@ -299,7 +340,10 @@ impl JitEngine {
 
     #[cfg(all(
         target_os = "linux",
-        target_arch = "x86_64",
+        any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_endian = "little")
+        ),
         target_pointer_width = "64"
     ))]
     fn compile_baseline(
@@ -314,7 +358,7 @@ impl JitEngine {
             .map_or(0, |fd| fd.code_len);
         if len <= self.config.max_fn_bytecode_bytes {
             // Reserva conservadora por byte de entrada para MIR, parches y emisión.
-            let scratch = baseline_x64::scratch_bound(len as usize);
+            let scratch = baseline::scratch_bound(len as usize);
             if scratch > self.config.max_scratch_bytes {
                 return Err(JitError::ScratchBudgetExceeded);
             }
@@ -322,7 +366,7 @@ impl JitEngine {
         }
         self.stats.compile_attempts += 1;
         let mir = self.prepare_fn(module, fn_idx)?;
-        let buf = baseline_x64::compile_baseline_x64(&mir)?;
+        let buf = baseline::compile(&mir)?;
         let frame_size = mir.frame_size as usize;
         drop(mir);
         let compile_ns = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
@@ -414,7 +458,10 @@ impl JitEngine {
 #[cfg(all(
     test,
     target_os = "linux",
-    target_arch = "x86_64",
+    any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_endian = "little")
+    ),
     target_pointer_width = "64"
 ))]
 mod safepoints;

@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Desde la raíz, bajo scripts/limit-load.sh. Solo el piloto Linux x86-64.
+# Desde la raíz, bajo scripts/limit-load.sh. Solo el piloto Linux x86-64 o ARM64.
 set -euo pipefail
-[[ $(uname -sm) == "Linux x86_64" ]]
-bash scripts/check-native.sh x86_64-unknown-linux-gnu
+case "$(uname -sm)" in
+  "Linux x86_64"|"Linux aarch64") bash scripts/check-native.sh "$(uname -m)-unknown-linux-gnu" ;;
+  *) exit 1 ;;
+esac
 manifest=backends/negu-jit/Cargo.toml
 cargo test --locked --manifest-path "$manifest" --workspace
 cargo test --locked --manifest-path "$manifest" --example promotion --example cost

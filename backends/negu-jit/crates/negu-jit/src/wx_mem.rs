@@ -9,14 +9,20 @@
 use crate::abi::JitExecState;
 #[cfg(all(
     target_os = "linux",
-    target_arch = "x86_64",
+    any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_endian = "little")
+    ),
     target_pointer_width = "64"
 ))]
 use crate::config::JitError;
 
 #[cfg(all(
     target_os = "linux",
-    target_arch = "x86_64",
+    any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_endian = "little")
+    ),
     target_pointer_width = "64"
 ))]
 mod imp {
@@ -111,6 +117,8 @@ mod imp {
             // SAFETY: `ptr` apunta a `mapped_len` bytes recién mapeados como RW
             // y exclusivos de este propietario; `code.len() <= mapped_len`.
             unsafe {
+                // ARM64 conserva el relleno anónimo a cero (UDF).
+                #[cfg(target_arch = "x86_64")]
                 ptr::write_bytes(ptr, 0xCC, mapped_len);
                 ptr::copy_nonoverlapping(code.as_ptr(), ptr, code.len());
             }
@@ -122,13 +130,49 @@ mod imp {
             if rc != 0 {
                 return Err(JitError::MemoryProtectFailed);
             }
+            #[cfg(target_arch = "aarch64")]
+            owner.sync_instructions();
             #[cfg(test)]
             observe_mapping(ptr, "r-xp")?;
             Ok(owner)
         }
 
+        #[cfg(target_arch = "aarch64")]
+        fn sync_instructions(&self) {
+            use core::arch::asm;
+            let ctr: u64;
+            // SAFETY: solo leemos CTR_EL0. El mapeo propio sigue vivo y RX.
+            unsafe {
+                asm!("mrs {}, ctr_el0", out(reg) ctr, options(nostack, preserves_flags));
+            }
+            let start = self.ptr.addr();
+            let end = start + self.code_len;
+            let lines = |shift: u32| {
+                let bytes = 4usize << ((ctr >> shift) & 15);
+                (start & !(bytes - 1)..end).step_by(bytes)
+            };
+            // SAFETY: las operaciones afectan solo las líneas de la hoja.
+            // IDC y DIC indican cuándo se puede omitir cada mantenimiento.
+            // Las barreras ordenan escrituras e invalidación antes de la entrada.
+            unsafe {
+                if ctr & (1 << 28) == 0 {
+                    for addr in lines(16) {
+                        asm!("dc cvau, {}", in(reg) addr, options(nostack,preserves_flags));
+                    }
+                }
+                asm!("dsb ish", options(nostack, preserves_flags));
+                if ctr & (1 << 29) == 0 {
+                    for addr in lines(0) {
+                        asm!("ic ivau, {}", in(reg) addr, options(nostack,preserves_flags));
+                    }
+                    asm!("dsb ish", options(nostack, preserves_flags));
+                }
+                asm!("isb", options(nostack, preserves_flags));
+            }
+        }
+
         pub fn call(&self, state: &mut JitExecState) -> u32 {
-            // SAFETY: `self.ptr` contiene código nativo x86-64 System V recién
+            // SAFETY: `self.ptr` contiene código nativo de la arquitectura activa recién
             // validado y mapeado como RX; su firma ABI es
             // `extern "C" fn(*mut JitExecState) -> u32`. El llamador garantiza
             // `state.regs` con longitud >= `frame_size`.
@@ -249,7 +293,10 @@ mod imp {
 
 #[cfg(not(all(
     target_os = "linux",
-    target_arch = "x86_64",
+    any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_endian = "little")
+    ),
     target_pointer_width = "64"
 )))]
 mod imp {
@@ -275,7 +322,10 @@ mod imp {
 pub use imp::ExecutableCode;
 #[cfg(all(
     target_os = "linux",
-    target_arch = "x86_64",
+    any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_endian = "little")
+    ),
     target_pointer_width = "64"
 ))]
 pub use imp::page_size;

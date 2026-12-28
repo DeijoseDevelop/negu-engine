@@ -1,6 +1,6 @@
 # Performance experimental
 
-El paquete negu-performance-experimental contiene la CLI y la ABI C ordinarias y un ejecutable de diagnóstico separado para Linux x86-64. Este último ejecuta una suma fija, sin leer el árbol fuente. No admite programas externos. La biblioteca C sigue anunciando has_jit=false.
+El paquete negu-performance-experimental contiene la CLI y la ABI C ordinarias y un ejecutable de diagnóstico separado para Linux x86-64 o ARM64. Este último ejecuta una suma fija, sin leer el árbol fuente. No admite programas externos. La biblioteca C sigue anunciando has_jit=false.
 
 Desde el directorio instalado ejecutar en orden, con el limitador de recursos del repositorio cuando corresponda.
 
@@ -14,18 +14,18 @@ La consulta informa el backend compilado. La segunda orden usa T1 y debe devolve
 
 ## Matriz de validación nativa
 
-La revisión de referencia para las seis filas es 03ae3cc0c86eba58dc0f5b57d4b98bb945a0eb44. El empaquetado y el diagnóstico pertenecen al cambio de ADR-0088. La matriz distingue ejecutores configurados y resultados observados. Una fila pendiente conserva el intérprete o el AOT que admita su destino. No hay recomendación de activar T2 para aplicaciones.
+La revisión inicial de referencia es 03ae3cc0c86eba58dc0f5b57d4b98bb945a0eb44. El empaquetado y el diagnóstico pertenecen al cambio de ADR-0088. La matriz distingue ejecutores configurados y resultados observados. Una fila pendiente conserva el intérprete o el AOT que admita su destino. No hay recomendación de activar T2 para aplicaciones.
 
 | Sistema | Ejecutor previsto | Compilación T2 | Prueba nativa y corrección | Rendimiento | Restricción y evidencia |
 |---|---|---|---|---|---|
 | Linux x86-64 | ubuntu-latest | release local | Piloto local, W^X, ABI System V y transición | Solo suma repetida | Una hoja por instancia, ADR-0088 |
-| Linux ARM64 | ubuntu-24.04-arm | Pendiente | Pendiente | Sin medir | Falta emisor AArch64 y prueba de caché de instrucciones |
+| Linux ARM64 | ubuntu-24.04-arm | Emisor ARM64, pruebas emuladas | Pendiente de hardware | Sin medir | ADR-0090 |
 | Windows x86-64 | windows-latest | Pendiente | Pendiente | Sin medir | Falta ABI MSVC, permisos y sincronización |
 | Windows ARM64 | windows-11-arm | Pendiente | Pendiente | Sin medir | Falta emisor, ABI, retirada y cancelación en ARM64 |
 | macOS ARM64 | macos-15 | Pendiente | Pendiente | Sin medir | Falta emisor, firma y protección de escritura por hilo |
 | macOS x86-64 | macos-15-intel | Pendiente | Pendiente | Sin medir | Falta publicación y prueba de política restrictiva en Intel |
 
-Los cinco destinos pendientes carecen de informe nativo de T2. El backend actual rechaza esas combinaciones. El flujo Release comprueba la arquitectura del ejecutor, el host de rustc, las dependencias y la ABI instalada de los paquetes ordinarios. Solo la opción manual pilot solicita además la prueba de Linux x86-64. El archivo experimental queda fuera de dist y de la publicación.
+Los emisores se limitan a Linux x86-64 y ARM64. Windows y macOS conservan el rechazo de T2. El flujo Release comprueba la arquitectura del ejecutor, el host de rustc, las dependencias y la ABI instalada de los paquetes ordinarios. Solo la opción manual pilot solicita además la prueba de Linux x86-64. El archivo experimental queda fuera de dist y de la publicación.
 
 ## Verificación de paquetes en GitHub Actions
 
@@ -51,7 +51,7 @@ La [corrida de Q1](https://github.com/DeijoseDevelop/negu-engine/actions/runs/52
 
 ## Reproducción desde el repositorio
 
-En Linux x86-64 con Rust 1.97.1, clang, compiladores C y C++, CMake y pkg-config, desde la raíz ejecutar:
+En Linux x86-64 o ARM64 con Rust 1.97.1, clang, compiladores C y C++, CMake y pkg-config, desde la raíz ejecutar:
 
 ```sh
 scripts/limit-load.sh bash scripts/verify-performance.sh
