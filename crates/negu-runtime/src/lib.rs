@@ -156,6 +156,13 @@ impl Value {
         self.0
     }
 
+    /// Uso interno entre crates del núcleo para reconstruir un `Value`
+    /// previamente almacenado en el búfer fijo sin perder sentinels internos.
+    #[inline]
+    pub const fn from_raw_bits_internal(bits: u64) -> Self {
+        Self(bits)
+    }
+
     /// Reconstruye un `Value` desde bits externos (por ejemplo `NeguValue` en FFI)
     /// rechazando sentinels internos (`UNINITIALIZED`, `HOLE`) y etiquetas inválidas.
     /// Cualquier NaN en el dominio IEEE 754 se normaliza al NaN canónico.

@@ -25,6 +25,11 @@ pub use negu_vm::{
     DEFAULT_IC_BUDGET_BYTES, ExecutionTier, HostCallback, InterruptHandle, Job, Observer,
     VmContext, VmError,
 };
+#[cfg(feature = "fixed-handles")]
+pub use negu_vm::{
+    FixedCallView, FixedError, FixedHostHandler, FixedInterruptFlag, FixedMemoryReport, FixedNano,
+    FixedNanoConfig, FixedProgram,
+};
 
 #[cfg(feature = "compiler")]
 pub use negu_compiler::CompileOptions;

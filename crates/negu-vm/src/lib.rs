@@ -13,6 +13,8 @@ mod async_mod;
 pub mod context;
 #[cfg(feature = "debug")]
 pub mod debug;
+#[cfg(feature = "fixed-handles")]
+pub mod fixed;
 pub mod frame;
 pub mod ops;
 #[cfg(feature = "debug")]
@@ -37,6 +39,11 @@ use negu_runtime::{
 pub use aot::{AotCallOutcome, AotDispatcher, AotRootTracer};
 pub use context::{
     EvalCompiler, HostCallback, InterruptHandle, Job, LoadedModule, Observer, VmContext, VmError,
+};
+#[cfg(feature = "fixed-handles")]
+pub use fixed::{
+    FixedCallView, FixedError, FixedHostHandler, FixedInterruptFlag, FixedMemoryReport, FixedNano,
+    FixedNanoConfig, FixedProgram,
 };
 use frame::{CallFrame, IterState, PendingCompletion, VmRoots};
 pub use tier1::{DEFAULT_IC_BUDGET_BYTES, ExecutionTier};

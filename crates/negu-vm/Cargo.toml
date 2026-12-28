@@ -9,6 +9,7 @@ workspace = true
 
 [features]
 nano = []
+fixed-handles = ["nano"]
 debug = []
 aot-hooks = []
 default = []
