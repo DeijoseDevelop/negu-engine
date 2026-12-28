@@ -653,3 +653,27 @@ fn optional_budget_failures_stop_retries() {
         assert_eq!(jit.stats().compiled_fns, 0);
     }
 }
+
+#[test]
+fn promotion_controls_distinguish_eligible_leaves_from_one_shot_code() {
+    let root =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../benchmarks/workloads");
+    for (name, leaf) in [
+        ("arithmetic-loop", None),
+        ("fibonacci", None),
+        ("arithmetic-calls", Some("sumRange")),
+        ("cold-call", Some("addOne")),
+        ("tiny-calls", Some("addOne")),
+        ("type-switch", Some("addOne")),
+    ] {
+        let source = fs::read_to_string(root.join(format!("{name}.js"))).unwrap();
+        let module = compile_verified(&source);
+        let limits = JitConfig::default().limits();
+        let report = analyze_module_eligibility(&module, limits);
+        assert_eq!(report.eligible_fns, usize::from(leaf.is_some()), "{name}");
+        if let Some(leaf) = leaf {
+            let mir = negu_jit_mir::lower_function(&module, find_fn_idx(&module, leaf), limits);
+            mir.validate().unwrap();
+        }
+    }
+}

@@ -94,3 +94,24 @@ enmascaradas y `_omitted`) y `report.md`. Nunca publicar medias sin dispersión
 ni mezclar arquitecturas —ni modos fuente/precompilado— en una cifra agregada.
 La tabla de coste marginal sobre `startup` no trunca negativos: los valores
 negativos o dentro del `stdev` de `startup` se marcan como ruido.
+
+## Controles de promoción
+
+La selección experimental de [ADR-0085](../docs/adr/0085-controles-de-promocion.md) se ejecuta desde la raíz, con los motores de referencia ya preparados.
+
+```sh
+scripts/limit-load.sh cargo build --release --locked -p negu-lab
+scripts/limit-load.sh target/release/negu-lab measure --suite promotion --tier t1 negu quickjs-ng
+```
+
+| Carga | Condición observada | Salida |
+|---|---|---|
+| cold-call | Una entrada a addOne | 42 |
+| tiny-calls | 100 000 entradas con enteros | 100000 |
+| type-switch | 10 000 enteros seguidos de 90 000 entradas alternadas | 55000&#124;45000 |
+| arithmetic-loop | Un bucle de nivel superior, sin OSR | 20000000 |
+| arithmetic-calls | 10 000 llamadas de 1 000 iteraciones | 20000000 |
+| fibonacci | Recursión | 317811 |
+| app-bundle | Aplicación sintética | 426718 |
+
+La corrida local `20261228T141220Z` sobre `62db36f` con cambios de P5 usó Linux x86-64, un trabajador, el 75 % de un núcleo, 2 GiB de presión y 3 GiB máximos sin swap. Negu T1 y QuickJS-ng v0.19.0 coincidieron en siete cargas, por fuente y bytecode, con diez muestras por serie. Los 28 grupos se verificaron sin fallos ni discrepancias. Los datos crudos, entorno y resumen están en el directorio correspondiente de `benchmarks/results/`. Esta comparación verifica controles. La política de promoción y su rentabilidad requieren medir T2 por separado.

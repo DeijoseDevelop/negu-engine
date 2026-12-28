@@ -44,6 +44,15 @@ const EXTENDED_WORKLOADS: [&str; 6] = [
     "plugin-sandbox",
     "service-steady",
 ];
+const PROMOTION_WORKLOADS: [&str; 7] = [
+    "cold-call",
+    "tiny-calls",
+    "type-switch",
+    "arithmetic-loop",
+    "arithmetic-calls",
+    "fibonacci",
+    "app-bundle",
+];
 const COLD_START_RUNS: usize = 30;
 const WORKLOAD_RUNS: usize = 10;
 const WARMUP_RUNS: usize = 1;
@@ -615,8 +624,11 @@ fn cmd_measure(engines: &BTreeMap<String, Engine>, args: &[String]) -> io::Resul
                 match args.get(idx + 1).map(String::as_str) {
                     Some("base") => suite = "base",
                     Some("extended") => suite = "extended",
+                    Some("promotion") => suite = "promotion",
                     _ => {
-                        return Err(io::Error::other("se esperaba --suite base|extended"));
+                        return Err(io::Error::other(
+                            "se esperaba --suite base|extended|promotion",
+                        ));
                     }
                 }
                 idx += 2;
@@ -624,7 +636,7 @@ fn cmd_measure(engines: &BTreeMap<String, Engine>, args: &[String]) -> io::Resul
             other => {
                 if !engines.contains_key(other) {
                     return Err(io::Error::other(format!(
-                        "motor u opción desconocida: {other}. Uso: measure [--tier t0|t1] [--suite base|extended] [motores...]"
+                        "motor u opción desconocida: {other}. Uso: measure [--tier t0|t1] [--suite base|extended|promotion] [motores...]"
                     )));
                 }
                 selected_owned.push(other.to_string());
@@ -633,10 +645,10 @@ fn cmd_measure(engines: &BTreeMap<String, Engine>, args: &[String]) -> io::Resul
         }
     }
     let selected: &[String] = &selected_owned;
-    let active_workloads: &[&str] = if suite == "extended" {
-        &EXTENDED_WORKLOADS
-    } else {
-        &WORKLOADS
+    let active_workloads: &[&str] = match suite {
+        "promotion" => &PROMOTION_WORKLOADS,
+        "extended" => &EXTENDED_WORKLOADS,
+        _ => &WORKLOADS,
     };
     let vendor = bench_dir().join("vendor");
     let workloads_dir = bench_dir().join("workloads");
@@ -891,9 +903,10 @@ fn cmd_measure(engines: &BTreeMap<String, Engine>, args: &[String]) -> io::Resul
     fs::create_dir_all(&out_dir)?;
 
     let mut environment_json = format!(
-        "{{\n  \"timestamp_utc\": \"{}\",\n  \"host\": {{\"hostname\": \"{}\", \
+        "{{\n  \"suite\": \"{}\",\n  \"timestamp_utc\": \"{}\",\n  \"host\": {{\"hostname\": \"{}\", \
          \"os\": \"{}\", \"kernel\": \"{}\", \"machine\": \"{}\", \
          \"cpu_model\": \"{}\", \"cpu_cores\": {}}},\n  \"toolchain\": {{",
+        json_escape(suite),
         json_escape(&env.timestamp),
         json_escape(&env.hostname),
         json_escape(&env.os_desc),
@@ -1165,7 +1178,7 @@ fn main() -> io::Result<()> {
     let Some(command) = args.first() else {
         eprintln!(
             "negu-lab — laboratorio comparativo (Fase 0)\n\
-             uso: negu-lab memory-gc | phases [--profile nano|core|full] [--tier t0|t1] [--runs N] [--workload W] | setup [motores...] | measure [--tier t0|t1] [--suite base|extended] [negu|negu-nano|negu-full|otros...]\n\
+             uso: negu-lab memory-gc | phases [--profile nano|core|full] [--tier t0|t1] [--runs N] [--workload W] | setup [motores...] | measure [--tier t0|t1] [--suite base|extended|promotion] [negu|negu-nano|negu-full|otros...]\n\
              sin motores: todos los del manifiesto"
         );
         return Ok(());
