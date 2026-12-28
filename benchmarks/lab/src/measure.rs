@@ -16,6 +16,41 @@ const MAX_STDOUT_BYTES: usize = 4096;
 const MAX_STDERR_BYTES: usize = 512;
 static NEXT_STAT_ID: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SmapsRollup {
+    pub rss_kib: u64,
+    pub pss_kib: u64,
+    pub private_dirty_kib: u64,
+}
+
+#[allow(dead_code)]
+pub fn read_smaps_rollup(pid: &str) -> Option<SmapsRollup> {
+    let text = fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).ok()?;
+    let mut rss = None;
+    let mut pss = None;
+    let mut dirty = None;
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(k) = parts.next() else {
+            continue;
+        };
+        let Some(v) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        match k {
+            "Rss:" => rss = Some(v),
+            "Pss:" => pss = Some(v),
+            "Private_Dirty:" => dirty = Some(v),
+            _ => {}
+        }
+    }
+    Some(SmapsRollup {
+        rss_kib: rss?,
+        pss_kib: pss?,
+        private_dirty_kib: dirty?,
+    })
+}
+
 pub struct Sample {
     pub wall_ns: u128,
     pub maxrss_kib: i64,

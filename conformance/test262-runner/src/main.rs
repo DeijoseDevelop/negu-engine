@@ -636,7 +636,33 @@ fn cmd_run(
     Ok(())
 }
 
-fn cmd_check_passlist(passlist_path: &str) -> Result<(), String> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TestProfile {
+    Nano,
+    Core,
+    Full,
+}
+
+fn parse_profile(s: &str) -> Result<TestProfile, String> {
+    match s {
+        "nano" => Ok(TestProfile::Nano),
+        "core" => Ok(TestProfile::Core),
+        "full" => {
+            if cfg!(feature = "full") {
+                Ok(TestProfile::Full)
+            } else {
+                Err(
+                    "se requiere compilar negu-test262 con `--features full` para --profile full"
+                        .into(),
+                )
+            }
+        }
+        _ => Err("se esperaba --profile nano|core|full".into()),
+    }
+}
+
+fn cmd_check_passlist(profile: TestProfile, passlist_path: &str) -> Result<(), String> {
+    let nano = profile == TestProfile::Nano;
     let vendor = PathBuf::from("conformance/vendor/test262");
     if !vendor.exists() {
         return Err("test262 no encontrado; ejecuta `negu-test262 setup`".into());
@@ -682,16 +708,27 @@ fn cmd_check_passlist(passlist_path: &str) -> Result<(), String> {
             }
         }
         let strict = fm.flags.iter().any(|f| f == "onlyStrict");
-        match run_single_test(
-            &engine, &vendor, &path, &src, &h, strict, is_async, is_module, &fm,
-        ) {
+        let res = if nano {
+            match run_nano(&engine, &src, &h, strict, &fm) {
+                Some(r) => r,
+                None => {
+                    regressions.push(format!("SKIPPED: {rel}"));
+                    continue;
+                }
+            }
+        } else {
+            run_single_test(
+                &engine, &vendor, &path, &src, &h, strict, is_async, is_module, &fm,
+            )
+        };
+        match res {
             Ok(true) => passed += 1,
             Ok(false) => regressions.push(format!("FAIL: {rel}")),
             Err(()) => regressions.push(format!("CRASH: {rel}")),
         }
     }
     println!(
-        "Passlist {passlist_path}: {passed}/{} aprobadas, {} regresiones",
+        "Passlist {passlist_path} ({profile:?}): {passed}/{} aprobadas, {} regresiones",
         entries.len(),
         regressions.len()
     );
@@ -719,7 +756,7 @@ fn main() -> ExitCode {
         };
     }
     let res = if args.first().map(String::as_str) == Some("run") {
-        let mut nano = false;
+        let mut profile = TestProfile::Core;
         let mut dirs_key = "dirs";
         let mut filter: Option<&str> = None;
         let mut json_out: Option<&str> = None;
@@ -731,10 +768,15 @@ fn main() -> ExitCode {
             match args[i].as_str() {
                 "--profile" => {
                     match args.get(i + 1).map(String::as_str) {
-                        Some("nano") => nano = true,
-                        Some("core") => nano = false,
-                        _ => {
-                            parse_err = Some("se esperaba --profile core|nano".into());
+                        Some(p) => match parse_profile(p) {
+                            Ok(tp) => profile = tp,
+                            Err(e) => {
+                                parse_err = Some(e);
+                                break;
+                            }
+                        },
+                        None => {
+                            parse_err = Some("se esperaba --profile nano|core|full".into());
                             break;
                         }
                     }
@@ -803,17 +845,19 @@ fn main() -> ExitCode {
         if let Some(e) = parse_err {
             Err(e)
         } else if let Some(pl) = check_passlist {
-            if nano {
-                Err("La passlist de regresión requiere Core".into())
-            } else {
-                cmd_check_passlist(pl)
-            }
+            cmd_check_passlist(profile, pl)
         } else {
-            cmd_run(nano, dirs_key, filter, json_out, write_passlist)
+            cmd_run(
+                profile == TestProfile::Nano,
+                dirs_key,
+                filter,
+                json_out,
+                write_passlist,
+            )
         }
     } else {
         Err(
-            "uso: negu-test262 <setup|run [--profile core|nano] [--expanded] [--dirs-key <clave>] [--filter <dir>] [--json <out.json>] [--write-passlist <file>] [--check-passlist <file>]>"
+            "uso: negu-test262 <setup|run [--profile nano|core|full] [--expanded] [--dirs-key <clave>] [--filter <dir>] [--json <out.json>] [--write-passlist <file>] [--check-passlist <file>]>"
                 .into(),
         )
     };
@@ -857,5 +901,17 @@ mod tests {
         let dummy = vendor.join("test/language/comments/S7.4_A1_T1.js");
         let mut loader = Test262ModuleLoader::new(vendor.to_path_buf(), &dummy);
         assert!(loader.resolve("../../../../Cargo.toml", None).is_err());
+    }
+
+    #[test]
+    fn parses_supported_profiles() {
+        assert_eq!(parse_profile("nano"), Ok(TestProfile::Nano));
+        assert_eq!(parse_profile("core"), Ok(TestProfile::Core));
+        if cfg!(feature = "full") {
+            assert_eq!(parse_profile("full"), Ok(TestProfile::Full));
+        } else {
+            assert!(parse_profile("full").is_err());
+        }
+        assert!(parse_profile("invalid").is_err());
     }
 }

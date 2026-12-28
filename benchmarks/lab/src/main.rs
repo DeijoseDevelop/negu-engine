@@ -36,6 +36,14 @@ const WORKLOADS: [&str; 10] = [
     "richards",
     "deltablue",
 ];
+const EXTENDED_WORKLOADS: [&str; 6] = [
+    "rules-short",
+    "json-roundtrip",
+    "host-calls",
+    "promises-burst",
+    "plugin-sandbox",
+    "service-steady",
+];
 const COLD_START_RUNS: usize = 30;
 const WORKLOAD_RUNS: usize = 10;
 const WARMUP_RUNS: usize = 1;
@@ -587,19 +595,49 @@ fn push_entry(
 }
 
 fn cmd_measure(engines: &BTreeMap<String, Engine>, args: &[String]) -> io::Result<()> {
-    let (tier, selected) = match args {
-        [flag, tier, rest @ ..] if flag == "--tier" && matches!(tier.as_str(), "t0" | "t1") => {
-            (tier.as_str(), rest)
-        }
-        _ => ("t1", args),
-    };
-    for name in selected {
-        if !engines.contains_key(name) {
-            return Err(io::Error::other(format!(
-                "motor u opción desconocida: {name}. Uso: measure [--tier t0|t1] [motores...]"
-            )));
+    let mut tier = "t1";
+    let mut suite = "base";
+    let mut selected_owned: Vec<String> = Vec::new();
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--tier" => {
+                match args.get(idx + 1).map(String::as_str) {
+                    Some("t0") => tier = "t0",
+                    Some("t1") => tier = "t1",
+                    _ => {
+                        return Err(io::Error::other("se esperaba --tier t0|t1"));
+                    }
+                }
+                idx += 2;
+            }
+            "--suite" => {
+                match args.get(idx + 1).map(String::as_str) {
+                    Some("base") => suite = "base",
+                    Some("extended") => suite = "extended",
+                    _ => {
+                        return Err(io::Error::other("se esperaba --suite base|extended"));
+                    }
+                }
+                idx += 2;
+            }
+            other => {
+                if !engines.contains_key(other) {
+                    return Err(io::Error::other(format!(
+                        "motor u opción desconocida: {other}. Uso: measure [--tier t0|t1] [--suite base|extended] [motores...]"
+                    )));
+                }
+                selected_owned.push(other.to_string());
+                idx += 1;
+            }
         }
     }
+    let selected: &[String] = &selected_owned;
+    let active_workloads: &[&str] = if suite == "extended" {
+        &EXTENDED_WORKLOADS
+    } else {
+        &WORKLOADS
+    };
     let vendor = bench_dir().join("vendor");
     let workloads_dir = bench_dir().join("workloads");
     let rss_shim = measure::ensure_rss_shim(
@@ -767,7 +805,7 @@ fn cmd_measure(engines: &BTreeMap<String, Engine>, args: &[String]) -> io::Resul
             ));
             continue;
         }
-        let workloads: Vec<&str> = WORKLOADS
+        let workloads: Vec<&str> = active_workloads
             .iter()
             .copied()
             .filter(|w| *w != "startup" || engine.capabilities.iter().any(|c| c == "print"))
@@ -841,7 +879,7 @@ fn cmd_measure(engines: &BTreeMap<String, Engine>, args: &[String]) -> io::Resul
     }
 
     let mut source_sizes: BTreeMap<String, u64> = BTreeMap::new();
-    for workload in WORKLOADS {
+    for workload in active_workloads {
         let f = workloads_dir.join(format!("{workload}.js"));
         if let Ok(meta) = f.metadata() {
             source_sizes.insert(workload.to_string(), meta.len());
@@ -998,6 +1036,95 @@ fn cmd_measure(engines: &BTreeMap<String, Engine>, args: &[String]) -> io::Resul
     Ok(())
 }
 
+fn cmd_phases(args: &[String]) -> io::Result<()> {
+    let mut tier = "t1";
+    let mut profile = "core";
+    let mut runs = "5";
+    let mut workload_filter: Option<&str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--tier" => {
+                tier = args.get(i + 1).map(String::as_str).unwrap_or("t1");
+                i += 2;
+            }
+            "--profile" => {
+                profile = args.get(i + 1).map(String::as_str).unwrap_or("core");
+                i += 2;
+            }
+            "--runs" => {
+                runs = args.get(i + 1).map(String::as_str).unwrap_or("5");
+                i += 2;
+            }
+            "--workload" => {
+                workload_filter = args.get(i + 1).map(String::as_str);
+                i += 2;
+            }
+            other => return Err(io::Error::other(format!("opción desconocida: {other}"))),
+        }
+    }
+    let root = workspace_root();
+    let features = if profile == "full" {
+        "full,nano"
+    } else {
+        "nano"
+    };
+    setup::run(
+        &[
+            "cargo",
+            "build",
+            "--release",
+            "--locked",
+            "-p",
+            "negu-engine",
+            "--features",
+            features,
+            "--example",
+            "phase_bench",
+        ],
+        Some(&root),
+    )?;
+    let bin = root.join("target/release/examples/phase_bench");
+    let dir = bench_dir().join("results").join(format!(
+        "phases-{profile}-{tier}-{}",
+        utc_timestamp().replace(':', "")
+    ));
+    fs::create_dir_all(&dir)?;
+    let mut rows = Vec::new();
+    for w in WORKLOADS {
+        if let Some(f) = workload_filter
+            && w != f
+        {
+            continue;
+        }
+        let out = Command::new(&bin)
+            .args([
+                "--workload",
+                w,
+                "--tier",
+                tier,
+                "--profile",
+                profile,
+                "--runs",
+                runs,
+            ])
+            .current_dir(&root)
+            .output()?;
+        if !out.status.success() {
+            return Err(io::Error::other(format!(
+                "phase_bench falló en {w}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            )));
+        }
+        rows.push(String::from_utf8_lossy(&out.stdout).trim().to_string());
+    }
+    let json = format!("[\n  {}\n]\n", rows.join(",\n  "));
+    fs::write(dir.join("phases.json"), &json)?;
+    fs::write(dir.join("commit"), git_head(&root))?;
+    println!("Resultados phases en {}", dir.display());
+    Ok(())
+}
+
 fn memory_gc() -> io::Result<()> {
     let root = workspace_root();
     let dir = bench_dir()
@@ -1038,7 +1165,7 @@ fn main() -> io::Result<()> {
     let Some(command) = args.first() else {
         eprintln!(
             "negu-lab — laboratorio comparativo (Fase 0)\n\
-             uso: negu-lab memory-gc | setup [motores...] | measure [--tier t0|t1] [negu|negu-nano|negu-full|otros...]\n\
+             uso: negu-lab memory-gc | phases [--profile nano|core|full] [--tier t0|t1] [--runs N] [--workload W] | setup [motores...] | measure [--tier t0|t1] [--suite base|extended] [negu|negu-nano|negu-full|otros...]\n\
              sin motores: todos los del manifiesto"
         );
         return Ok(());
@@ -1057,6 +1184,7 @@ fn main() -> io::Result<()> {
     }
     match command.as_str() {
         "memory-gc" => memory_gc(),
+        "phases" => cmd_phases(&args[1..]),
         "setup" => cmd_setup(&engines, &args[1..]),
         "measure" => cmd_measure(&engines, &args[1..]),
         "report" => Err(io::Error::new(

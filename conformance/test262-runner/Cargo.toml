@@ -7,5 +7,8 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+full = ["negu-engine/full"]
+
 [dependencies]
 negu-engine = { path = "../../crates/negu-engine", features = ["nano"] }
