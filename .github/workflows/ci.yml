@@ -130,8 +130,9 @@ jobs:
         run: ./platforms/dist/package.ps1 -BuildDir target/release -OutDir dist
 
   verify-macos:
-    name: P0 macOS — verificación y paquete
-    runs-on: macos-latest
+    name: P0 macOS (Intel) — verificación y paquete
+    # La matriz de distribución conserva ARM64 y comprueba ambas arquitecturas.
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
 
@@ -231,7 +232,8 @@ jobs:
         run: |
           git clone --depth 1 --branch v0.19.0 https://github.com/quickjs-ng/quickjs.git /tmp/qjs
           cmake -S /tmp/qjs -B /tmp/qjs/build -DCMAKE_BUILD_TYPE=Release
-          cmake --build /tmp/qjs/build --target qjs -j
+          cmake --build /tmp/qjs/build --target qjs_exe -j 1
+          test -x /tmp/qjs/build/qjs
 
       - run: cargo build --release -p negu-cli -p negu-test262
 
@@ -262,7 +264,8 @@ jobs:
         run: |
           git clone --depth 1 --branch v0.19.0 https://github.com/quickjs-ng/quickjs.git /tmp/qjs
           cmake -S /tmp/qjs -B /tmp/qjs/build -DCMAKE_BUILD_TYPE=Release
-          cmake --build /tmp/qjs/build --target qjs -j 1
+          cmake --build /tmp/qjs/build --target qjs_exe -j 1
+          test -x /tmp/qjs/build/qjs
 
       - run: cargo build --release -p negu-cli
 

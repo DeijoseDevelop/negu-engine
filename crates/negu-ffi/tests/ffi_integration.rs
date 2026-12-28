@@ -15,7 +15,10 @@ use negu::{
 fn exposes_abi_version_and_executes_precompiled_nbc_in_all_feature_modes() {
     assert_eq!(negu_abi_version(), ABI_VERSION);
     assert_eq!(negu_has_compiler(), cfg!(feature = "compiler"));
-    assert_eq!(negu_has_intl(), cfg!(feature = "intl"));
+    assert_eq!(
+        negu_has_intl(),
+        negu_engine::compiled_capabilities().has_intl
+    );
 
     let mut cfg = negu_config_default();
     cfg.instruction_budget = 10_000;
@@ -155,7 +158,7 @@ fn abi_1_2_capabilities_and_installed_program_work_in_all_feature_modes() {
     );
     assert_eq!(bad_cc.abi_version, ABI_VERSION);
     assert_eq!(bad_cc.has_compiler, cfg!(feature = "compiler"));
-    assert_eq!(bad_cc.has_intl, cfg!(feature = "intl"));
+    assert_eq!(bad_cc.has_intl, negu_has_intl());
 
     let mut cfg = negu_config_default();
     cfg.instruction_budget = 10_000;

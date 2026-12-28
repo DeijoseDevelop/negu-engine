@@ -150,7 +150,7 @@ pub extern "C" fn negu_has_compiler() -> bool {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn negu_has_intl() -> bool {
-    cfg!(feature = "intl")
+    negu_engine::compiled_capabilities().has_intl
 }
 
 // --- Motor ---
