@@ -16,7 +16,7 @@ const DEFAULT_BENCH_WARMUP: usize = 3;
 
 const USAGE: &str = "\
 Uso:
-  negu run <archivo.js|archivo.mjs|archivo.nbc> [--module] [--heap-limit <bytes|K|M>] [--stack-limit <frames>] [--budget <instrucciones>] [--max-jobs <N>] [--tier <t0|t1>] [--trace-gc] [--profile-json <salida.json>]
+  negu run <archivo.js|archivo.mjs|archivo.nbc> [--module] [--heap-limit <bytes|K|M>] [--stack-limit <frames>] [--budget <instrucciones>] [--max-jobs <N>] [--tier <t0|t1>] [--trace-gc] [--profile-json <salida.json>] [--source-map <ruta.map>]
   negu build <archivo.js|archivo.nbc> --target <bytecode|native> [-o <salida>] [--strip-debug] [--backend <cranelift|llvm>] [--opt <0|2|3|z>]
   negu inspect <archivo.nbc>
   negu benchmark <archivo.js|archivo.nbc> [--runs <N>] [--warmup <W>] [--mode <source|bytecode|both>] [--budget <instrucciones>] [--heap-limit <bytes|K|M>] [--max-jobs <N>] [--tier <t0|t1>] [--json <salida.json>]
@@ -44,6 +44,7 @@ enum CliCmd {
         is_module: bool,
         trace_gc: bool,
         profile_json: Option<PathBuf>,
+        source_map: Option<PathBuf>,
     },
     Build {
         input: PathBuf,
@@ -137,6 +138,7 @@ fn parse_args(args: &[String]) -> Result<CliCmd, String> {
             let mut is_module = false;
             let mut trace_gc = false;
             let mut profile_json = None;
+            let mut source_map = None;
             let mut i = 2;
             while i < args.len() {
                 match args[i].as_str() {
@@ -151,6 +153,11 @@ fn parse_args(args: &[String]) -> Result<CliCmd, String> {
                     "--profile-json" => {
                         let val = args.get(i + 1).ok_or("falta ruta para --profile-json")?;
                         profile_json = Some(PathBuf::from(val));
+                        i += 2;
+                    }
+                    "--source-map" => {
+                        let val = args.get(i + 1).ok_or("falta ruta para --source-map")?;
+                        source_map = Some(PathBuf::from(val));
                         i += 2;
                     }
                     "--heap-limit" => {
@@ -191,6 +198,7 @@ fn parse_args(args: &[String]) -> Result<CliCmd, String> {
                 is_module,
                 trace_gc,
                 profile_json,
+                source_map,
             })
         }
         "build" => {
@@ -384,6 +392,7 @@ fn format_error(err: Error) -> String {
         Error::BudgetExceeded => "Presupuesto de instrucciones agotado.".into(),
         Error::StackOverflow => "RangeError: desbordamiento de pila de llamadas.".into(),
         Error::Interrupted => "Ejecución interrumpida por el host.".into(),
+        Error::NonResumable(reason) => format!("Contexto no reanudable: {reason}"),
         Error::JobQueueFull => "Cola de trabajos llena.".into(),
         Error::ModuleLimitExceeded => "Límite de módulos por contexto excedido.".into(),
         Error::TypeError => "TypeError: error de tipo en tiempo de ejecución.".into(),
@@ -443,9 +452,25 @@ fn is_nbc_input(path: &Path, bytes: &[u8]) -> bool {
             .is_some_and(|ext| ext.eq_ignore_ascii_case("nbc"))
 }
 
+fn json_opt_str(s: Option<&str>) -> String {
+    match s {
+        Some(v) => format!("\"{}\"", json_escape(v)),
+        None => "null".into(),
+    }
+}
+
+fn json_opt_u32(v: Option<u32>) -> String {
+    match v {
+        Some(n) => n.to_string(),
+        None => "null".into(),
+    }
+}
+
 struct CliObsData {
     gc_cycles: Vec<GcCycleStats>,
     samples: BTreeMap<(u32, u32), u64>,
+    pc_samples: BTreeMap<(u32, u32, usize), u64>,
+    total_samples: u64,
 }
 
 struct CliObserver {
@@ -457,26 +482,25 @@ impl Observer for CliObserver {
     fn on_gc_cycle(&mut self, stats: GcCycleStats) {
         if self.trace_gc {
             eprintln!(
-                "[gc] cycle={} before={}B after={}B reclaimed={}B live_objs={} live_strs={} eph_passes={}",
+                "[gc] cycle={} before={}B after={}B reclaimed={}B live_objs={} live_strs={} eph_passes={} pause_us={}",
                 stats.cycle,
                 stats.before_bytes,
                 stats.after_bytes,
                 stats.reclaimed_bytes,
                 stats.live_objects,
                 stats.live_strings,
-                stats.ephemeron_passes
+                stats.ephemeron_passes,
+                stats.pause_us
             );
         }
         self.data.borrow_mut().gc_cycles.push(stats);
     }
 
-    fn on_sample(&mut self, mod_id: u32, fn_idx: u32, _pc: usize) {
-        *self
-            .data
-            .borrow_mut()
-            .samples
-            .entry((mod_id, fn_idx))
-            .or_insert(0) += 1;
+    fn on_sample(&mut self, mod_id: u32, fn_idx: u32, pc: usize) {
+        let mut d = self.data.borrow_mut();
+        *d.samples.entry((mod_id, fn_idx)).or_insert(0) += 1;
+        *d.pc_samples.entry((mod_id, fn_idx, pc)).or_insert(0) += 1;
+        d.total_samples = d.total_samples.saturating_add(1);
     }
 }
 
@@ -491,8 +515,21 @@ fn run_file(
     is_module: bool,
     trace_gc: bool,
     profile_json: Option<PathBuf>,
+    source_map: Option<PathBuf>,
 ) -> Result<(), String> {
     let bytes = fs::read(&path).map_err(|e| format!("{path:?}: {e}"))?;
+    #[cfg(not(feature = "full"))]
+    if source_map.is_some() {
+        return Err("--source-map requiere compilar negu-cli con --features full".into());
+    }
+    #[cfg(feature = "full")]
+    let parsed_map = if let Some(map_path) = source_map.as_ref() {
+        let raw = fs::read_to_string(map_path).map_err(|e| format!("{map_path:?}: {e}"))?;
+        Some(negu_engine::SourceMap::parse(&raw).map_err(|e| format!("{map_path:?}: {e}"))?)
+    } else {
+        None
+    };
+
     let engine = build_engine(budget, heap_limit, stack_limit, max_jobs, tier);
     let mut ctx = engine.create_context().map_err(format_error)?;
     ctx.set_clock(Rc::new(|| {
@@ -502,19 +539,25 @@ fn run_file(
             .unwrap_or(0.0)
     }));
     ctx.set_random(make_cli_rng());
+    let sample_interval: u64 = if profile_json.is_some() { 256 } else { 0 };
     let obs_data = if trace_gc || profile_json.is_some() {
         let data = Rc::new(RefCell::new(CliObsData {
             gc_cycles: Vec::new(),
             samples: BTreeMap::new(),
+            pc_samples: BTreeMap::new(),
+            total_samples: 0,
         }));
-        let interval = if profile_json.is_some() { 256 } else { 0 };
         ctx.set_observer(
             Box::new(CliObserver {
                 trace_gc,
                 data: Rc::clone(&data),
             }),
-            interval,
+            sample_interval,
         );
+        if profile_json.is_some() {
+            ctx.set_tier1_counters_enabled(true);
+            ctx.set_alloc_profiling(true);
+        }
         Some(data)
     } else {
         None
@@ -541,9 +584,31 @@ fn run_file(
     )
     .map_err(format_error)?;
 
+    let run_start = Instant::now();
     let value = if is_nbc_input(&path, &bytes) {
         let module = engine.load_nbc(&bytes).map_err(format_error)?;
-        engine.run_module(&mut ctx, module).map_err(format_error)?
+        #[cfg(feature = "full")]
+        if let Some(map) = parsed_map {
+            let id = engine
+                .load_module_with_debug(&mut ctx, module, Some(map), None)
+                .map_err(format_error)?;
+            match engine
+                .debug_start_loaded(&mut ctx, id, &[], negu_engine::DebugStepMode::Continue)
+                .map_err(format_error)?
+            {
+                negu_engine::RunOutcome::Completed(v) => v,
+                negu_engine::RunOutcome::Paused(session) => {
+                    session.abort();
+                    return Err("sesión pausada inesperadamente en negu run".into());
+                }
+            }
+        } else {
+            engine.run_module(&mut ctx, module).map_err(format_error)?
+        }
+        #[cfg(not(feature = "full"))]
+        {
+            engine.run_module(&mut ctx, module).map_err(format_error)?
+        }
     } else if is_module || path.extension().is_some_and(|e| e == "mjs") {
         struct FsModuleLoader;
         impl negu_engine::ModuleLoader for FsModuleLoader {
@@ -580,7 +645,18 @@ fn run_file(
     } else {
         let source =
             String::from_utf8(bytes).map_err(|e| format!("{path:?}: UTF-8 inválido: {e}"))?;
-        engine.eval_in(&mut ctx, &source).map_err(format_error)?
+        #[cfg(feature = "full")]
+        if let Some(map) = parsed_map {
+            engine
+                .eval_in_with_debug(&mut ctx, &source, Some(map))
+                .map_err(format_error)?
+        } else {
+            engine.eval_in(&mut ctx, &source).map_err(format_error)?
+        }
+        #[cfg(not(feature = "full"))]
+        {
+            engine.eval_in(&mut ctx, &source).map_err(format_error)?
+        }
     };
 
     while engine
@@ -588,6 +664,8 @@ fn run_file(
         .map_err(format_error)?
         > 0
     {}
+    let elapsed_ms = run_start.elapsed().as_secs_f64() * 1000.0;
+    let instructions_executed = budget.saturating_sub(ctx.last_budget_left);
 
     if !printed.get() && !value.is_undefined() {
         if let Some(n) = value.as_number() {
@@ -597,9 +675,16 @@ fn run_file(
         }
     }
     if let (Some(out_path), Some(data)) = (profile_json, obs_data) {
-        let diag = Engine::heap_diagnostics(&ctx);
+        let mem = ctx.memory_profile();
+        let diag = mem.heap;
+        let t1 = mem.tier1_stats;
         let d = data.borrow();
-        let mut json = String::from("{\n  \"heap\": {\n");
+        let mut json = String::from("{\n  \"schema_version\": 2,\n");
+        json.push_str(&format!(
+            "  \"sampling\": {{\"sample_kind\":\"instruction_counter\",\"timing_kind\":\"monotonic_wall_ms\",\"sample_interval_instructions\":{sample_interval},\"instructions_executed\":{instructions_executed},\"total_samples\":{},\"elapsed_ms\":{elapsed_ms:.4}}},\n",
+            d.total_samples
+        ));
+        json.push_str("  \"heap\": {\n");
         json.push_str(&format!(
             "    \"allocated_bytes\": {}, \"peak_bytes\": {}, \"live_objects\": {}, \"live_strings\": {}, \"shapes_count\": {}, \"total_collections\": {}, \"total_reclaimed_bytes\": {}\n  }},\n",
             diag.allocated_bytes,
@@ -616,8 +701,13 @@ fn run_file(
                 json.push(',');
             }
             json.push_str(&format!(
-                "{{\"cycle\":{},\"before_bytes\":{},\"after_bytes\":{},\"reclaimed_bytes\":{},\"ephemeron_passes\":{}}}",
-                c.cycle, c.before_bytes, c.after_bytes, c.reclaimed_bytes, c.ephemeron_passes
+                "{{\"cycle\":{},\"before_bytes\":{},\"after_bytes\":{},\"reclaimed_bytes\":{},\"ephemeron_passes\":{},\"pause_us\":{}}}",
+                c.cycle,
+                c.before_bytes,
+                c.after_bytes,
+                c.reclaimed_bytes,
+                c.ephemeron_passes,
+                c.pause_us
             ));
         }
         json.push_str("],\n  \"samples\": [");
@@ -629,7 +719,104 @@ fn run_file(
                 "{{\"module_id\":{m},\"fn_idx\":{f},\"count\":{cnt}}}"
             ));
         }
-        json.push_str("]\n}\n");
+        json.push_str("],\n  \"pc_samples\": [");
+        for (i, (&(m, f, pc), &cnt)) in d.pc_samples.iter().enumerate() {
+            if i > 0 {
+                json.push(',');
+            }
+            let loc = ctx.resolve_location(m, f, pc);
+            let fn_name = loc.as_ref().and_then(|l| l.function_name.as_deref());
+            let gen_line = loc.as_ref().and_then(|l| l.gen_line);
+            let gen_col = loc.as_ref().and_then(|l| l.gen_column);
+            let orig_src = loc.as_ref().and_then(|l| l.orig_source.as_deref());
+            let orig_line = loc.as_ref().and_then(|l| l.orig_line);
+            let orig_col = loc.as_ref().and_then(|l| l.orig_column);
+            let orig_name = loc.as_ref().and_then(|l| l.orig_name.as_deref());
+            let complete = loc
+                .as_ref()
+                .is_some_and(|l| l.has_debug_info && l.has_source_map);
+            json.push_str(&format!(
+                "{{\"module_id\":{m},\"fn_idx\":{f},\"pc\":{pc},\"count\":{cnt},\"function\":{},\"gen_line\":{},\"gen_column\":{},\"orig_source\":{},\"orig_line\":{},\"orig_column\":{},\"orig_name\":{},\"maps_complete\":{complete}}}",
+                json_opt_str(fn_name),
+                json_opt_u32(gen_line),
+                json_opt_u32(gen_col),
+                json_opt_str(orig_src),
+                json_opt_u32(orig_line),
+                json_opt_u32(orig_col),
+                json_opt_str(orig_name),
+            ));
+        }
+        json.push_str("],\n  \"memory_profile\": {\n");
+        json.push_str(&format!(
+            "    \"maps_complete\": {}, \"pressure_ratio_pct\": {}, \"total_gc_pause_us\": {}, \"total_allocs\": {}, \"total_bytes\": {},\n    \"categories\": {{",
+            mem.maps_complete,
+            mem.pressure_ratio_pct,
+            mem.total_gc_pause_us,
+            mem.allocations.total_allocs,
+            mem.allocations.total_bytes,
+        ));
+        for idx in 0..negu_engine::AllocCategory::COUNT {
+            if idx > 0 {
+                json.push(',');
+            }
+            let cat = match idx {
+                0 => negu_engine::AllocCategory::Ordinary,
+                1 => negu_engine::AllocCategory::Array,
+                2 => negu_engine::AllocCategory::String,
+                3 => negu_engine::AllocCategory::Rope,
+                4 => negu_engine::AllocCategory::Function,
+                5 => negu_engine::AllocCategory::ClosureUpvalue,
+                6 => negu_engine::AllocCategory::BigInt,
+                7 => negu_engine::AllocCategory::Buffer,
+                8 => negu_engine::AllocCategory::Collection,
+                9 => negu_engine::AllocCategory::RegExp,
+                10 => negu_engine::AllocCategory::PromiseOrGenerator,
+                11 => negu_engine::AllocCategory::Shape,
+                12 => negu_engine::AllocCategory::Overflow,
+                _ => negu_engine::AllocCategory::Other,
+            };
+            let st = mem.allocations.get(cat);
+            json.push_str(&format!(
+                "\"{}\":{{\"count\":{},\"bytes\":{}}}",
+                cat.name(),
+                st.count,
+                st.bytes
+            ));
+        }
+        json.push_str("},\n    \"site_allocations\": [");
+        for (i, site) in mem.site_allocations.iter().take(128).enumerate() {
+            if i > 0 {
+                json.push(',');
+            }
+            let gen_line = site.location.as_ref().and_then(|l| l.gen_line);
+            let orig_src = site
+                .location
+                .as_ref()
+                .and_then(|l| l.orig_source.as_deref());
+            let orig_line = site.location.as_ref().and_then(|l| l.orig_line);
+            json.push_str(&format!(
+                "{{\"module_id\":{},\"fn_idx\":{},\"pc\":{},\"category\":\"{}\",\"count\":{},\"bytes\":{},\"gen_line\":{},\"orig_source\":{},\"orig_line\":{}}}",
+                site.module_id,
+                site.fn_idx,
+                site.pc,
+                site.category.name(),
+                site.count,
+                site.bytes,
+                json_opt_u32(gen_line),
+                json_opt_str(orig_src),
+                json_opt_u32(orig_line),
+            ));
+        }
+        json.push_str("]\n  },\n  \"tier1\": {");
+        json.push_str(&format!(
+            "\"hits\":{},\"misses\":{},\"megamorphic_sites\":{},\"ic_bytes\":{},\"peak_ic_bytes\":{}",
+            t1.get_hits.saturating_add(t1.set_hits),
+            t1.get_misses.saturating_add(t1.set_misses),
+            t1.megamorphic_sites,
+            t1.ic_table_bytes,
+            t1.peak_ic_table_bytes
+        ));
+        json.push_str("}\n}\n");
         fs::write(&out_path, json).map_err(|e| format!("{out_path:?}: {e}"))?;
     }
     Ok(())
@@ -1149,6 +1336,7 @@ fn run() -> Result<(), String> {
             is_module,
             trace_gc,
             profile_json,
+            source_map,
         } => run_file(
             path,
             heap_limit,
@@ -1159,6 +1347,7 @@ fn run() -> Result<(), String> {
             is_module,
             trace_gc,
             profile_json,
+            source_map,
         )?,
         CliCmd::Build {
             input,
@@ -1240,6 +1429,7 @@ mod tests {
                 is_module: false,
                 trace_gc: false,
                 profile_json: None,
+                source_map: None,
             }
         );
 

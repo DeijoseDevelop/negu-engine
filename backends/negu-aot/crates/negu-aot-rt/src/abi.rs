@@ -314,6 +314,7 @@ fn format_vm_error(err: &VmError) -> String {
         VmError::BudgetExceeded => "presupuesto de instrucciones agotado".into(),
         VmError::StackOverflow => "desbordamiento de pila de llamadas".into(),
         VmError::Interrupted => "ejecución interrumpida".into(),
+        VmError::NonResumable(reason) => format!("contexto no reanudable: {reason}"),
         VmError::JobQueueFull => "cola de microtareas llena".into(),
         VmError::ModuleLimitExceeded => "límite de módulos alcanzado".into(),
         VmError::TypeError => "TypeError".into(),

@@ -16,13 +16,13 @@ use core::cell::RefCell;
 use core::sync::atomic::AtomicU32;
 #[cfg(target_has_atomic = "64")]
 use core::sync::atomic::AtomicU64;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use negu_builtins::{Intrinsics, bootstrap_with_library};
 use negu_bytecode::{AtomEntry, Constant, VerifiedModule};
 use negu_gc::{
-    FunctionTarget, GcCycleStats, GcError, Heap, HeapConfig, HeapDiagnostics, HeapStats, HostFnId,
-    ObjectKind, RootStack,
+    AllocCategory, AllocCategoryStats, AllocationSummary, FunctionTarget, GcCycleStats, GcError,
+    Heap, HeapConfig, HeapDiagnostics, HeapStats, HostFnId, ObjectKind, RootStack,
 };
 use negu_runtime::{
     AtomId, AtomTable, BigIntHandle, JsBigInt, JsString, ObjectHandle, PropertyAttrs, StringHandle,
@@ -32,7 +32,7 @@ use negu_runtime::{
 #[cfg(feature = "aot-hooks")]
 use crate::aot::{AotDispatcher, AotRootTracer};
 use crate::frame::ContextRoots;
-use crate::tier1::{DEFAULT_IC_BUDGET_BYTES, ExecutionTier, Tier1State};
+use crate::tier1::{DEFAULT_IC_BUDGET_BYTES, ExecutionTier, Tier1State, Tier1Stats};
 
 /// Límite por defecto de trabajos encolados por contexto.
 pub const DEFAULT_MAX_JOBS: usize = 4096;
@@ -91,12 +91,118 @@ pub struct Job {
     pub args: Vec<Value>,
 }
 
+/// Banderas cooperativas de control de herramientas entre hilos (`J5`, `ADR-0078`).
+pub const TOOL_REQ_PAUSE: u8 = 1 << 0;
+pub const TOOL_REQ_DETACH_OBSERVER: u8 = 1 << 1;
+pub const TOOL_REQ_DETACH_DEBUG: u8 = 1 << 2;
+pub const TOOL_REQ_DISABLE_ALLOC_PROF: u8 = 1 << 3;
+
+/// Manejador `Send + Sync` para solicitar cambios cooperativos de diagnóstico
+/// en puntos seguros sin mutar `VmContext` desde otro hilo (`J5`).
+#[derive(Clone, Debug)]
+pub struct ToolControlHandle(Arc<AtomicU8>);
+
+impl Default for ToolControlHandle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ToolControlHandle {
+    pub fn new() -> Self {
+        Self(Arc::new(AtomicU8::new(0)))
+    }
+
+    #[inline]
+    pub fn request_pause(&self) {
+        self.0.fetch_or(TOOL_REQ_PAUSE, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn request_detach_observer(&self) {
+        self.0.fetch_or(TOOL_REQ_DETACH_OBSERVER, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn request_detach_debug_hook(&self) {
+        self.0.fetch_or(TOOL_REQ_DETACH_DEBUG, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn request_disable_alloc_profiling(&self) {
+        self.0
+            .fetch_or(TOOL_REQ_DISABLE_ALLOC_PROF, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn has_pending(&self) -> bool {
+        self.0.load(Ordering::Acquire) != 0
+    }
+
+    #[inline]
+    pub fn take_pending(&self) -> u8 {
+        self.0.swap(0, Ordering::AcqRel)
+    }
+
+    #[inline]
+    pub fn clear(&self) {
+        self.0.store(0, Ordering::Release);
+    }
+}
+
+/// Ubicación resuelta de un `(module_id, fn_idx, pc)` combinando DEBUG y Source Map v3 (`J2`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResolvedLocation {
+    pub module_id: u32,
+    pub fn_idx: u32,
+    pub pc: usize,
+    pub function_name: Option<String>,
+    pub gen_line: Option<u32>,
+    pub gen_column: Option<u32>,
+    pub orig_source: Option<String>,
+    pub orig_line: Option<u32>,
+    pub orig_column: Option<u32>,
+    pub orig_name: Option<String>,
+    pub has_debug_info: bool,
+    pub has_source_map: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedAllocSite {
+    pub module_id: u32,
+    pub fn_idx: u32,
+    pub pc: usize,
+    pub category: AllocCategory,
+    pub count: u64,
+    pub bytes: u64,
+    pub location: Option<ResolvedLocation>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MemoryProfile {
+    pub heap: HeapDiagnostics,
+    pub allocations: AllocationSummary,
+    pub site_allocations: Vec<ResolvedAllocSite>,
+    pub maps_complete: bool,
+    pub total_gc_pause_us: u64,
+    pub pressure_ratio_pct: u32,
+    pub tier1_stats: Tier1Stats,
+    pub clock_ms: f64,
+}
+
+#[derive(Default)]
+pub(crate) struct AllocProfilerState {
+    pub current_site: Option<(u32, u32, usize)>,
+    pub by_site: BTreeMap<(u32, u32, usize, AllocCategory), AllocCategoryStats>,
+}
+
 /// Error de tiempo de ejecución en la VM T0.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VmError {
     BudgetExceeded,
     StackOverflow,
     Interrupted,
+    NonResumable(&'static str),
     JobQueueFull,
     ModuleLimitExceeded,
     TypeError,
@@ -253,6 +359,7 @@ pub struct VmContext {
     pub host_fns: Vec<HostCallback>,
     pub tier1: Tier1State,
     pub interrupt: InterruptHandle,
+    pub(crate) tool_control: ToolControlHandle,
     pub jobs: VecDeque<Job>,
     pub max_jobs: usize,
     pub max_modules: usize,
@@ -265,6 +372,7 @@ pub struct VmContext {
     pub modern: Option<Box<ModernContextState>>,
     pub observer: Option<Rc<RefCell<Box<dyn Observer>>>>,
     pub sample_interval: u64,
+    pub(crate) alloc_profiler: Option<Rc<RefCell<AllocProfilerState>>>,
     pub(crate) clock: Option<Rc<dyn Fn() -> f64>>,
     pub(crate) rng: Option<Rc<dyn Fn() -> f64>>,
     #[cfg(feature = "debug")]
@@ -288,6 +396,164 @@ impl VmContext {
     #[cfg(feature = "debug")]
     pub fn attach_debug_locals(&mut self, id: u32, info: crate::debug::DebugLocalInfo) {
         self.debug_locals.insert(id, info);
+    }
+    #[cfg(feature = "debug")]
+    pub fn detach_debug_locals(&mut self, id: u32) -> Option<crate::debug::DebugLocalInfo> {
+        self.debug_locals.remove(&id)
+    }
+
+    pub fn tool_control_handle(&self) -> ToolControlHandle {
+        self.tool_control.clone()
+    }
+
+    pub fn check_resumable(&self) -> Result<(), &'static str> {
+        if self.modern.is_none() {
+            return Err("Nano no admite sesiones de depuración reanudables");
+        }
+        if self.active_budget.is_some() || self.active_call_depth > 0 {
+            return Err("contexto con ejecución activa o reentrada no reanudable");
+        }
+        if self.interrupt.is_interrupted() {
+            return Err("contexto interrumpido por el host");
+        }
+        Ok(())
+    }
+
+    pub fn resolve_location(
+        &self,
+        mod_id: u32,
+        fn_idx: u32,
+        pc: usize,
+    ) -> Option<ResolvedLocation> {
+        if !self.is_module_active(mod_id) {
+            return None;
+        }
+        let loaded = self.modules.get(mod_id as usize)?;
+        let module = &loaded.module;
+        let fd = module.functions().get(fn_idx as usize)?;
+        let function_name = if fd.name_atom != negu_bytecode::NO_ATOM {
+            loaded
+                .atom_map
+                .get(fd.name_atom as usize)
+                .and_then(|&a| self.atoms.get(a))
+                .map(|s| s.to_utf8_lossy())
+        } else {
+            None
+        };
+        let has_debug_info = !module.module().debug.is_empty();
+        let gen_loc = u32::try_from(pc)
+            .ok()
+            .and_then(|p| module.lookup_location(fn_idx, p));
+        #[cfg(feature = "debug")]
+        let (has_source_map, orig_source, orig_line, orig_column, orig_name) =
+            match self.source_maps.get(&mod_id) {
+                Some(map) => match gen_loc.and_then(|(l, c)| map.lookup(l, c)) {
+                    Some(o) => (
+                        true,
+                        Some(String::from(o.source)),
+                        Some(o.line),
+                        Some(o.column),
+                        o.name.map(String::from),
+                    ),
+                    None => (true, None, None, None, None),
+                },
+                None => (false, None, None, None, None),
+            };
+        #[cfg(not(feature = "debug"))]
+        let (has_source_map, orig_source, orig_line, orig_column, orig_name) =
+            (false, None, None, None, None);
+        Some(ResolvedLocation {
+            module_id: mod_id,
+            fn_idx,
+            pc,
+            function_name,
+            gen_line: gen_loc.map(|x| x.0),
+            gen_column: gen_loc.map(|x| x.1),
+            orig_source,
+            orig_line,
+            orig_column,
+            orig_name,
+            has_debug_info,
+            has_source_map,
+        })
+    }
+
+    pub fn set_alloc_profiling(&mut self, enabled: bool) {
+        if enabled {
+            if self.alloc_profiler.is_none() {
+                let state = Rc::new(RefCell::new(AllocProfilerState::default()));
+                let hook_state = Rc::clone(&state);
+                self.heap.set_alloc_hook(Some(Box::new(move |cat, bytes| {
+                    let mut st = hook_state.borrow_mut();
+                    if let Some((m, f, pc)) = st.current_site {
+                        let e = st.by_site.entry((m, f, pc, cat)).or_default();
+                        e.count = e.count.saturating_add(1);
+                        e.bytes = e.bytes.saturating_add(bytes as u64);
+                    }
+                })));
+                self.alloc_profiler = Some(state);
+            }
+        } else {
+            self.heap.set_alloc_hook(None);
+            self.alloc_profiler = None;
+        }
+    }
+
+    pub fn has_alloc_profiling(&self) -> bool {
+        self.alloc_profiler.is_some()
+    }
+
+    pub fn memory_profile(&self) -> MemoryProfile {
+        let heap = self.heap.diagnostics();
+        let allocations = self.heap.allocation_summary();
+        let mut site_allocations = Vec::new();
+        let mut maps_complete = true;
+        for idx in 0..self.modules.len() {
+            if self.is_module_active(idx as u32) {
+                let has_dbg = !self.modules[idx].module.module().debug.is_empty();
+                #[cfg(feature = "debug")]
+                let has_map = self.source_maps.contains_key(&(idx as u32));
+                #[cfg(not(feature = "debug"))]
+                let has_map = false;
+                if !has_dbg || (cfg!(feature = "debug") && !has_map) {
+                    maps_complete = false;
+                }
+            }
+        }
+        if let Some(prof) = self.alloc_profiler.as_ref() {
+            let st = prof.borrow();
+            site_allocations.reserve(st.by_site.len());
+            for (&(module_id, fn_idx, pc, category), &stats) in &st.by_site {
+                let location = self.resolve_location(module_id, fn_idx, pc);
+                if location.as_ref().is_some_and(|l| {
+                    !l.has_debug_info || (cfg!(feature = "debug") && !l.has_source_map)
+                }) {
+                    maps_complete = false;
+                }
+                site_allocations.push(ResolvedAllocSite {
+                    module_id,
+                    fn_idx,
+                    pc,
+                    category,
+                    count: stats.count,
+                    bytes: stats.bytes,
+                    location,
+                });
+            }
+        }
+        let limit = self.heap.config().heap_limit_bytes.max(1);
+        let pressure_ratio_pct =
+            ((heap.allocated_bytes.saturating_mul(100)) / limit).min(u32::MAX as usize) as u32;
+        MemoryProfile {
+            heap,
+            allocations,
+            site_allocations,
+            maps_complete,
+            total_gc_pause_us: self.heap.total_gc_pause_us(),
+            pressure_ratio_pct,
+            tier1_stats: self.tier1.stats(),
+            clock_ms: self.now_ms(),
+        }
     }
 
     pub fn modern(&self) -> Option<&ModernContextState> {
@@ -432,6 +698,7 @@ impl VmContext {
             host_fns: Vec::new(),
             tier1: Tier1State::new(tier, ic_budget_bytes),
             interrupt: InterruptHandle::new(),
+            tool_control: ToolControlHandle::new(),
             jobs: VecDeque::new(),
             max_jobs: DEFAULT_MAX_JOBS,
             max_modules: DEFAULT_MAX_MODULES,
@@ -444,6 +711,7 @@ impl VmContext {
             modern: MODERN.then(|| Box::new(ModernContextState::new())),
             observer: None,
             sample_interval: 0,
+            alloc_profiler: None,
             clock: None,
             rng: None,
             #[cfg(feature = "debug")]
@@ -486,8 +754,20 @@ impl VmContext {
         self.sample_interval = sample_interval;
     }
 
+    pub fn clear_observer(&mut self) {
+        self.heap.set_gc_hook(None);
+        self.observer = None;
+        self.sample_interval = 0;
+    }
+
     pub fn set_clock(&mut self, clock: Rc<dyn Fn() -> f64>) {
+        self.heap.set_clock(Some(Rc::clone(&clock)));
         self.clock = Some(clock);
+    }
+
+    pub fn clear_clock(&mut self) {
+        self.heap.set_clock(None);
+        self.clock = None;
     }
 
     pub fn now_ms(&self) -> f64 {
@@ -519,6 +799,11 @@ impl VmContext {
 
     pub fn has_observer(&self) -> bool {
         self.observer.is_some()
+    }
+
+    #[inline]
+    pub fn has_step_hooks(&self) -> bool {
+        self.alloc_profiler.is_some() || self.has_debug_hook()
     }
 
     pub(crate) fn return_exec_pools(

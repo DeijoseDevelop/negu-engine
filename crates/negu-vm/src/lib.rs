@@ -11,8 +11,6 @@ extern crate alloc;
 pub mod aot;
 mod async_mod;
 pub mod context;
-#[cfg(feature = "debug")]
-pub mod debug;
 #[cfg(feature = "fixed-handles")]
 pub mod fixed;
 pub mod frame;
@@ -39,7 +37,9 @@ use negu_runtime::{
 pub use aot::{AotCallOutcome, AotDispatcher, AotRootTracer};
 pub use context::{
     EvalCompiler, HostCallback, InstalledProgram, InterruptHandle, Job, LoadedModule,
-    ModuleEvalRecord, Observer, VmContext, VmError,
+    MemoryProfile, ModuleEvalRecord, Observer, ResolvedAllocSite, ResolvedLocation,
+    TOOL_REQ_DETACH_DEBUG, TOOL_REQ_DETACH_OBSERVER, TOOL_REQ_DISABLE_ALLOC_PROF, TOOL_REQ_PAUSE,
+    ToolControlHandle, VmContext, VmError,
 };
 #[cfg(feature = "fixed-handles")]
 pub use fixed::{
@@ -418,6 +418,8 @@ macro_rules! vm_roots {
     };
 }
 
+#[cfg(feature = "debug")]
+pub mod debug;
 #[cfg(feature = "debug")]
 pub mod deopt;
 mod sequence;
@@ -3431,13 +3433,47 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
     }
     #[inline(never)]
     fn run_until_depth(&mut self, stop_depth: usize) -> Result<Value, VmError> {
-        self.dispatch_until(stop_depth, |_, _, _| false)
+        self.dispatch_until(stop_depth, |_, _, _, _, _| false)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_step_hooks(&mut self, mod_id: u32, fn_idx: u32, pc: usize) -> Result<bool, VmError> {
+        #[cfg(feature = "debug")]
+        if let Some(hook) = self.ctx.debug_hook.as_mut() {
+            let top = self.frames.len() - 1;
+            let reg_base = self.frames[top].reg_base;
+            let frame = debug::DebugFrame {
+                heap: &self.ctx.heap,
+                source_map: self.ctx.source_maps.get(&mod_id),
+                locals_info: self
+                    .ctx
+                    .debug_locals
+                    .get(&mod_id)
+                    .and_then(|l| l.fn_locals.get(fn_idx as usize))
+                    .map(Vec::as_slice),
+                module_id: mod_id,
+                function: fn_idx,
+                pc,
+                depth: self.frames.len(),
+                module: &self.ctx.modules[mod_id as usize].module,
+                registers: &self.regs[reg_base..reg_base + self.frames[top].frame_size],
+                accumulator: self.acc,
+            };
+            if hook(frame).is_break() {
+                return Ok(true);
+            }
+        }
+        if let Some(prof) = self.ctx.alloc_profiler.as_ref() {
+            prof.borrow_mut().current_site = Some((mod_id, fn_idx, pc));
+        }
+        Ok(false)
     }
 
     fn dispatch_until(
         &mut self,
         stop_depth: usize,
-        mut pause: impl FnMut(u32, u32, usize) -> bool,
+        mut pause: impl FnMut(u32, u32, usize, usize, bool) -> bool,
     ) -> Result<Value, VmError> {
         let mut top = self.frames.len() - 1;
         let (mut mod_id, mut fn_idx, mut reg_base, mut pc) = {
@@ -3454,12 +3490,32 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
         };
         let mut code = &cur_mod.code()[code_start..code_end];
         let tier1_on = !NANO && self.ctx.tier1.is_enabled();
-        let has_observer = self.ctx.observer.is_some() && self.ctx.sample_interval > 0;
+        let mut has_observer = self.ctx.observer.is_some() && self.ctx.sample_interval > 0;
+        let mut step_hooks = self.ctx.has_step_hooks();
         let mut sample_ctr = 0u64;
 
         loop {
+            let mut coop_pause = false;
             if (self.budget & 0xFF) == 0 {
                 self.check_interrupt()?;
+                if self.ctx.tool_control.has_pending() {
+                    let req = self.ctx.tool_control.take_pending();
+                    if (req & context::TOOL_REQ_DETACH_OBSERVER) != 0 {
+                        self.ctx.clear_observer();
+                        has_observer = false;
+                    }
+                    #[cfg(feature = "debug")]
+                    if (req & context::TOOL_REQ_DETACH_DEBUG) != 0 {
+                        self.ctx.clear_debug_hook();
+                    }
+                    if (req & context::TOOL_REQ_DISABLE_ALLOC_PROF) != 0 {
+                        self.ctx.set_alloc_profiling(false);
+                    }
+                    step_hooks = self.ctx.has_step_hooks();
+                    if (req & context::TOOL_REQ_PAUSE) != 0 {
+                        coop_pause = true;
+                    }
+                }
                 if has_observer {
                     sample_ctr = sample_ctr.wrapping_add(256);
                     if sample_ctr >= self.ctx.sample_interval {
@@ -3474,33 +3530,13 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 self.frames[top].pc = pc;
                 return Err(VmError::BudgetExceeded);
             }
-            if pause(mod_id, fn_idx, pc) {
+            if pause(mod_id, fn_idx, pc, self.frames.len(), coop_pause) {
                 self.frames[top].pc = pc;
                 return Ok(self.acc);
             }
-            #[cfg(feature = "debug")]
-            if let Some(hook) = self.ctx.debug_hook.as_mut() {
-                let frame = debug::DebugFrame {
-                    heap: &self.ctx.heap,
-                    source_map: self.ctx.source_maps.get(&mod_id),
-                    locals_info: self
-                        .ctx
-                        .debug_locals
-                        .get(&mod_id)
-                        .and_then(|l| l.fn_locals.get(fn_idx as usize))
-                        .map(Vec::as_slice),
-                    module_id: mod_id,
-                    function: fn_idx,
-                    pc,
-                    depth: self.frames.len(),
-                    module: &self.ctx.modules[mod_id as usize].module,
-                    registers: &self.regs[reg_base..reg_base + self.frames[top].frame_size],
-                    accumulator: self.acc,
-                };
-                if hook(frame).is_break() {
-                    self.frames[top].pc = pc;
-                    return Err(VmError::Interrupted);
-                }
+            if step_hooks && self.run_step_hooks(mod_id, fn_idx, pc)? {
+                self.frames[top].pc = pc;
+                return Err(VmError::Interrupted);
             }
             self.budget -= 1;
 
@@ -4370,6 +4406,8 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 code_start = fd.code_offset as usize;
                 code_end = (fd.code_offset + fd.code_len) as usize;
                 code = &cur_mod.code()[code_start..code_end];
+                has_observer = self.ctx.observer.is_some() && self.ctx.sample_interval > 0;
+                step_hooks = self.ctx.has_step_hooks();
             }
         }
     }

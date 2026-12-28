@@ -61,3 +61,7 @@ required-features = ["compiler"]
 [[example]]
 name = "vm_t0_t1_bench"
 required-features = ["compiler", "nano"]
+
+[[example]]
+name = "full_tools_bench"
+required-features = ["compiler"]

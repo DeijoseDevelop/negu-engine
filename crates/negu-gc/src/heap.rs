@@ -152,6 +152,78 @@ pub struct HeapStats {
     pub free_handles: usize,
 }
 
+/// Categoría contable de asignaciones del heap (`J3`, `ADR-0078`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum AllocCategory {
+    Ordinary = 0,
+    Array = 1,
+    String = 2,
+    Rope = 3,
+    Function = 4,
+    ClosureUpvalue = 5,
+    BigInt = 6,
+    Buffer = 7,
+    Collection = 8,
+    RegExp = 9,
+    PromiseOrGenerator = 10,
+    Shape = 11,
+    Overflow = 12,
+    Other = 13,
+}
+
+impl AllocCategory {
+    pub const COUNT: usize = 14;
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Ordinary => "ordinary",
+            Self::Array => "array",
+            Self::String => "string",
+            Self::Rope => "rope",
+            Self::Function => "function",
+            Self::ClosureUpvalue => "closure_upvalue",
+            Self::BigInt => "bigint",
+            Self::Buffer => "buffer",
+            Self::Collection => "collection",
+            Self::RegExp => "regexp",
+            Self::PromiseOrGenerator => "promise_or_generator",
+            Self::Shape => "shape",
+            Self::Overflow => "overflow",
+            Self::Other => "other",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AllocCategoryStats {
+    pub count: u64,
+    pub bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AllocationSummary {
+    pub categories: [AllocCategoryStats; AllocCategory::COUNT],
+    pub total_allocs: u64,
+    pub total_bytes: u64,
+}
+
+impl AllocationSummary {
+    #[inline]
+    pub fn get(&self, cat: AllocCategory) -> AllocCategoryStats {
+        self.categories[cat as usize]
+    }
+
+    #[inline]
+    fn record(&mut self, cat: AllocCategory, bytes: usize) {
+        let entry = &mut self.categories[cat as usize];
+        entry.count = entry.count.saturating_add(1);
+        entry.bytes = entry.bytes.saturating_add(bytes as u64);
+        self.total_allocs = self.total_allocs.saturating_add(1);
+        self.total_bytes = self.total_bytes.saturating_add(bytes as u64);
+    }
+}
+
 /// Estadísticas detalladas de un ciclo individual de recolección (`ADR-0030`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GcCycleStats {
@@ -162,6 +234,7 @@ pub struct GcCycleStats {
     pub live_objects: usize,
     pub live_strings: usize,
     pub ephemeron_passes: u32,
+    pub pause_us: u64,
 }
 
 /// Instantánea estructurada de diagnóstico del heap (`ADR-0030`).
@@ -790,6 +863,47 @@ impl core::fmt::Debug for GcHook {
     }
 }
 
+struct AllocHook(Box<dyn FnMut(AllocCategory, usize)>);
+
+impl core::fmt::Debug for AllocHook {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("AllocHook(..)")
+    }
+}
+
+struct GcClock(alloc::rc::Rc<dyn Fn() -> f64>);
+
+impl core::fmt::Debug for GcClock {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("GcClock(..)")
+    }
+}
+
+fn classify_object_kind(kind: &ObjectKind) -> AllocCategory {
+    match kind {
+        ObjectKind::Ordinary => AllocCategory::Ordinary,
+        ObjectKind::Array(_) => AllocCategory::Array,
+        ObjectKind::Function(_) | ObjectKind::BoundFunction(_) => AllocCategory::Function,
+        ObjectKind::Upvalue(_) => AllocCategory::ClosureUpvalue,
+        ObjectKind::ArrayBuffer(_)
+        | ObjectKind::SharedArrayBuffer(_)
+        | ObjectKind::TypedArray(_)
+        | ObjectKind::DataView(_) => AllocCategory::Buffer,
+        ObjectKind::Map(_)
+        | ObjectKind::Set(_)
+        | ObjectKind::WeakMap(_)
+        | ObjectKind::WeakSet(_) => AllocCategory::Collection,
+        ObjectKind::RegExp(_) => AllocCategory::RegExp,
+        ObjectKind::Promise(_) | ObjectKind::Generator(_) => AllocCategory::PromiseOrGenerator,
+        ObjectKind::Error(_)
+        | ObjectKind::PrimitiveWrapper(_)
+        | ObjectKind::Accessor(_)
+        | ObjectKind::WeakRef(_)
+        | ObjectKind::FinalizationRegistry(_)
+        | ObjectKind::Proxy { .. } => AllocCategory::Other,
+    }
+}
+
 #[derive(Debug, Default)]
 struct GcBuffers {
     gc_worklist: Vec<ObjectHandle>,
@@ -828,6 +942,10 @@ pub struct Heap {
     #[cfg(feature = "gc-timing")]
     gc_start_hook: Option<fn()>,
     gc_hook: Option<GcHook>,
+    alloc_summary: AllocationSummary,
+    alloc_hook: Option<AllocHook>,
+    gc_clock: Option<GcClock>,
+    total_gc_pause_us: u64,
     gc_zeal: u32,
     gc_zeal_counter: u32,
     adaptive_headroom_bytes: usize,
@@ -1007,6 +1125,10 @@ impl Heap {
             #[cfg(feature = "gc-timing")]
             gc_start_hook: None,
             gc_hook: None,
+            alloc_summary: AllocationSummary::default(),
+            alloc_hook: None,
+            gc_clock: None,
+            total_gc_pause_us: 0,
             gc_zeal: 0,
             gc_zeal_counter: 0,
             adaptive_headroom_bytes: 0,
@@ -1163,6 +1285,45 @@ impl Heap {
     }
     pub fn set_gc_hook(&mut self, hook: Option<Box<dyn FnMut(GcCycleStats)>>) {
         self.gc_hook = hook.map(GcHook);
+    }
+
+    pub fn set_alloc_hook(&mut self, hook: Option<Box<dyn FnMut(AllocCategory, usize)>>) {
+        self.alloc_hook = hook.map(AllocHook);
+    }
+
+    pub fn set_clock(&mut self, clock: Option<alloc::rc::Rc<dyn Fn() -> f64>>) {
+        self.gc_clock = clock.map(GcClock);
+    }
+
+    #[inline]
+    pub fn allocation_summary(&self) -> AllocationSummary {
+        self.alloc_summary
+    }
+
+    #[inline]
+    pub fn reset_allocation_summary(&mut self) {
+        self.alloc_summary = AllocationSummary::default();
+    }
+
+    #[inline]
+    pub fn total_gc_pause_us(&self) -> u64 {
+        self.total_gc_pause_us
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn invoke_alloc_hook(&mut self, cat: AllocCategory, bytes: usize) {
+        if let Some(hook) = self.alloc_hook.as_mut() {
+            (hook.0)(cat, bytes);
+        }
+    }
+
+    #[inline]
+    fn record_alloc(&mut self, cat: AllocCategory, bytes: usize) {
+        self.alloc_summary.record(cat, bytes);
+        if self.alloc_hook.is_some() {
+            self.invoke_alloc_hook(cat, bytes);
+        }
     }
 
     /// Subconjunto auditable de reservas indirectas de Nano.
@@ -1339,6 +1500,7 @@ impl Heap {
             self.collect(&alloc_roots);
         }
         self.charge_bytes_checked(size)?;
+        let shapes_before = self.shapes.len();
         let Some(shape) = self.shapes.try_create_with_proto(prototype) else {
             self.allocated_bytes -= size;
             return Err(GcError::OutOfMemory);
@@ -1348,8 +1510,19 @@ impl Heap {
         {
             p.flags |= OBJ_FLAG_IS_PROTO;
         }
+        let cat = classify_object_kind(&kind);
+        let grew_shape = self.shapes.len() > shapes_before;
         match self.insert_object(HeapObject::new(shape, kind, size)) {
-            Ok(h) => Ok(h),
+            Ok(h) => {
+                self.record_alloc(cat, size);
+                if grew_shape {
+                    self.record_alloc(
+                        AllocCategory::Shape,
+                        core::mem::size_of::<negu_runtime::Shape>(),
+                    );
+                }
+                Ok(h)
+            }
             Err(e) => {
                 self.allocated_bytes = self.allocated_bytes.saturating_sub(size);
                 Err(e)
@@ -1391,7 +1564,9 @@ impl Heap {
             self.live_bigints += 1;
             Ok(BigIntHandle(idx))
         };
-        if res.is_err() {
+        if res.is_ok() {
+            self.record_alloc(AllocCategory::BigInt, size);
+        } else {
             self.allocated_bytes = self.allocated_bytes.saturating_sub(size);
         }
         res
@@ -1784,6 +1959,10 @@ impl Heap {
             return Err(GcError::HandleTableExhausted);
         }
         let size = STRING_HEADER_BYTES.saturating_add(entry.byte_cost());
+        let cat = match &entry {
+            StringEntry::Flat(_) => AllocCategory::String,
+            StringEntry::Cons { .. } => AllocCategory::Rope,
+        };
         self.charge_bytes(size, roots)?;
         let res = if self.free_str_head != FREE_END {
             let idx = self.free_str_head as usize;
@@ -1808,7 +1987,9 @@ impl Heap {
             self.live_strings += 1;
             Ok(StringHandle(idx))
         };
-        if res.is_err() {
+        if res.is_ok() {
+            self.record_alloc(cat, size);
+        } else {
             self.allocated_bytes = self.allocated_bytes.saturating_sub(size);
         }
         res
@@ -2303,6 +2484,7 @@ impl Heap {
                         local: &pinned,
                     },
                 )?;
+                self.record_alloc(AllocCategory::Overflow, added);
             }
             return Ok(true);
         }
@@ -2331,6 +2513,7 @@ impl Heap {
                     local: &pinned,
                 },
             )?;
+            self.record_alloc(AllocCategory::Overflow, added);
         }
         Ok(true)
     }
@@ -2385,6 +2568,7 @@ impl Heap {
                         local: &pinned,
                     },
                 )?;
+                self.record_alloc(AllocCategory::Overflow, added);
             }
             return Ok(true);
         }
@@ -2413,6 +2597,7 @@ impl Heap {
                     local: &pinned,
                 },
             )?;
+            self.record_alloc(AllocCategory::Overflow, added);
         }
         Ok(true)
     }
@@ -2641,6 +2826,8 @@ impl Heap {
         if let Some(start) = self.gc_start_hook {
             start();
         }
+        let clock = self.gc_clock.as_ref().map(|c| alloc::rc::Rc::clone(&c.0));
+        let gc_t0 = clock.as_ref().map(|c| c());
         let before_bytes = self.allocated_bytes;
         let mut scratch = self.scratch.take().unwrap_or_default();
         let mut worklist = core::mem::take(&mut scratch.gc_worklist);
@@ -3045,6 +3232,11 @@ impl Heap {
         let reclaimed = before_bytes.saturating_sub(live_bytes);
         self.bytes_reclaimed = self.bytes_reclaimed.saturating_add(reclaimed as u64);
         self.collections = self.collections.saturating_add(1);
+        let pause_us = match (clock, gc_t0) {
+            (Some(c), Some(start)) => ((c() - start).max(0.0) * 1000.0) as u64,
+            _ => 0,
+        };
+        self.total_gc_pause_us = self.total_gc_pause_us.saturating_add(pause_us);
         let cycle_stats = GcCycleStats {
             cycle: self.collections,
             before_bytes,
@@ -3053,6 +3245,7 @@ impl Heap {
             live_objects: live_objs,
             live_strings: live_strs,
             ephemeron_passes,
+            pause_us,
         };
         self.last_cycle = Some(cycle_stats);
         if let Some(hook) = self.gc_hook.as_mut() {

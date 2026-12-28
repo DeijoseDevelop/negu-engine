@@ -113,7 +113,7 @@ pub fn capture_deopt_at(
     }
     let mut runner = super::entry_runner::<false>(ctx, id, budget)?;
     let mut captured = false;
-    runner.dispatch_until(0, |m, f, pc| {
+    runner.dispatch_until(0, |m, f, pc, _, _| {
         captured = m == id && f == point.function && pc == point.pc as usize;
         captured
     })?;

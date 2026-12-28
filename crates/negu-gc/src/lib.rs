@@ -7,10 +7,10 @@ pub mod heap;
 pub mod roots;
 
 pub use heap::{
-    AccessorData, ArrayStorage, BoundFunctionData, DataViewData, ErrorData, FinalizationEntry,
-    FinalizationRegistryData, FunctionData, FunctionTarget, GcCycleStats, GcError, GeneratorData,
-    GeneratorState, Heap, HeapConfig, HeapDiagnostics, HeapObject, HeapStats, HostFnId, NativeFnId,
-    ObjectKind, PromiseData, PromiseReaction, PromiseState, RegExpData, TypedArrayData,
-    TypedArrayKind,
+    AccessorData, AllocCategory, AllocCategoryStats, AllocationSummary, ArrayStorage,
+    BoundFunctionData, DataViewData, ErrorData, FinalizationEntry, FinalizationRegistryData,
+    FunctionData, FunctionTarget, GcCycleStats, GcError, GeneratorData, GeneratorState, Heap,
+    HeapConfig, HeapDiagnostics, HeapObject, HeapStats, HostFnId, NativeFnId, ObjectKind,
+    PromiseData, PromiseReaction, PromiseState, RegExpData, TypedArrayData, TypedArrayKind,
 };
 pub use roots::{CombinedRoots, RootScope, RootStack, TraceRoots, Tracer};

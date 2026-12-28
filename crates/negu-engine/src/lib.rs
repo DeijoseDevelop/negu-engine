@@ -16,15 +16,22 @@ pub use negu_bytecode::{
     decode_and_verify, decode_and_verify_arc, disassemble, required_verify_scratch,
     verify_borrowed,
 };
-pub use negu_gc::{GcCycleStats, HeapConfig, HeapDiagnostics, HeapStats};
+pub use negu_gc::{
+    AllocCategory, AllocCategoryStats, AllocationSummary, GcCycleStats, HeapConfig,
+    HeapDiagnostics, HeapStats,
+};
 pub use negu_runtime::Value;
 #[cfg(feature = "debug")]
-pub use negu_vm::debug::{DebugFrame, DebugLocalInfo, LocalVarSpan, OriginalLocation, SourceMap};
+pub use negu_vm::debug::{
+    DebugFrame, DebugLocalInfo, DebugStepMode, DebugStopReason, LocalBinding, LocalVarSpan,
+    OriginalLocation, PausedSession, RunOutcome, SourceMap,
+};
 #[cfg(feature = "debug")]
 pub use negu_vm::deopt;
 pub use negu_vm::{
     DEFAULT_IC_BUDGET_BYTES, ExecutionTier, HostCallback, InstalledProgram, InterruptHandle, Job,
-    ModuleEvalRecord, Observer, Tier1Stats, VmContext, VmError,
+    MemoryProfile, ModuleEvalRecord, Observer, ResolvedAllocSite, ResolvedLocation, Tier1Stats,
+    ToolControlHandle, VmContext, VmError,
 };
 #[cfg(feature = "fixed-handles")]
 pub use negu_vm::{
@@ -57,6 +64,7 @@ pub enum Error {
     BudgetExceeded,
     StackOverflow,
     Interrupted,
+    NonResumable(&'static str),
     JobQueueFull,
     ModuleLimitExceeded,
     TypeError,
@@ -76,6 +84,7 @@ impl From<VmError> for Error {
             VmError::BudgetExceeded => Self::BudgetExceeded,
             VmError::StackOverflow => Self::StackOverflow,
             VmError::Interrupted => Self::Interrupted,
+            VmError::NonResumable(msg) => Self::NonResumable(msg),
             VmError::JobQueueFull => Self::JobQueueFull,
             VmError::ModuleLimitExceeded => Self::ModuleLimitExceeded,
             VmError::TypeError => Self::TypeError,
@@ -394,6 +403,56 @@ impl Engine {
         let (bytes, locals) = self.compile_to_nbc_with_locals(source)?;
         let id = self.load_module_with_debug(ctx, self.load_nbc(&bytes)?, map, Some(locals))?;
         negu_vm::execute_loaded(ctx, id, self.instruction_budget).map_err(Error::from)
+    }
+
+    #[cfg(feature = "debug")]
+    pub fn debug_start_loaded<'a>(
+        &self,
+        ctx: &'a mut VmContext,
+        mod_id: u32,
+        breakpoints: &[(u32, u32, usize)],
+        step_mode: DebugStepMode,
+    ) -> Result<RunOutcome<'a>, Error> {
+        negu_vm::debug::debug_start_loaded(
+            ctx,
+            mod_id,
+            self.instruction_budget,
+            breakpoints,
+            step_mode,
+        )
+        .map_err(Error::from)
+    }
+
+    #[cfg(feature = "debug")]
+    pub fn debug_start_program<'a>(
+        &self,
+        ctx: &'a mut VmContext,
+        program: InstalledProgram,
+        breakpoints: &[(u32, u32, usize)],
+        step_mode: DebugStepMode,
+    ) -> Result<RunOutcome<'a>, Error> {
+        negu_vm::debug::debug_start_program(
+            ctx,
+            program,
+            self.instruction_budget,
+            breakpoints,
+            step_mode,
+        )
+        .map_err(Error::from)
+    }
+
+    #[cfg(all(feature = "debug", feature = "compiler"))]
+    pub fn debug_start_source<'a>(
+        &self,
+        ctx: &'a mut VmContext,
+        source: &str,
+        map: Option<SourceMap>,
+        step_mode: DebugStepMode,
+    ) -> Result<(u32, RunOutcome<'a>), Error> {
+        let (bytes, locals) = self.compile_to_nbc_with_locals(source)?;
+        let id = self.load_module_with_debug(ctx, self.load_nbc(&bytes)?, map, Some(locals))?;
+        let outcome = self.debug_start_loaded(ctx, id, &[], step_mode)?;
+        Ok((id, outcome))
     }
 
     pub const fn profile(&self) -> Profile {
