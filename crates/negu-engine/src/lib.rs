@@ -93,6 +93,8 @@ pub struct EngineBuilder {
     max_modules: usize,
     execution_tier: ExecutionTier,
     ic_budget_bytes: usize,
+    gc_adaptive_headroom_bytes: Option<usize>,
+    gc_max_growth_factor_pct: Option<usize>,
 }
 
 impl Default for EngineBuilder {
@@ -105,6 +107,8 @@ impl Default for EngineBuilder {
             max_modules: negu_vm::context::DEFAULT_MAX_MODULES,
             execution_tier: ExecutionTier::T1,
             ic_budget_bytes: DEFAULT_IC_BUDGET_BYTES,
+            gc_adaptive_headroom_bytes: None,
+            gc_max_growth_factor_pct: None,
         }
     }
 }
@@ -145,6 +149,16 @@ impl EngineBuilder {
         self
     }
 
+    pub fn gc_adaptive_policy(
+        mut self,
+        min_headroom_bytes: usize,
+        max_growth_factor_pct: usize,
+    ) -> Self {
+        self.gc_adaptive_headroom_bytes = Some(min_headroom_bytes);
+        self.gc_max_growth_factor_pct = Some(max_growth_factor_pct);
+        self
+    }
+
     pub fn build(self) -> Engine {
         Engine {
             instruction_budget: self.instruction_budget,
@@ -154,6 +168,8 @@ impl EngineBuilder {
             max_modules: self.max_modules,
             execution_tier: self.execution_tier,
             ic_budget_bytes: self.ic_budget_bytes,
+            gc_adaptive_headroom_bytes: self.gc_adaptive_headroom_bytes,
+            gc_max_growth_factor_pct: self.gc_max_growth_factor_pct,
         }
     }
 }
@@ -166,6 +182,8 @@ pub struct Engine {
     max_modules: usize,
     execution_tier: ExecutionTier,
     ic_budget_bytes: usize,
+    gc_adaptive_headroom_bytes: Option<usize>,
+    gc_max_growth_factor_pct: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -454,7 +472,13 @@ impl Engine {
 
     pub fn create_context(&self) -> Result<VmContext, Error> {
         VmContext::new_with_tier(self.heap_config, self.execution_tier, self.ic_budget_bytes)
-            .map(|ctx| {
+            .map(|mut ctx| {
+                if let (Some(h), Some(g)) = (
+                    self.gc_adaptive_headroom_bytes,
+                    self.gc_max_growth_factor_pct,
+                ) {
+                    ctx.heap.set_adaptive_policy(h, g);
+                }
                 let ctx = ctx
                     .with_max_call_depth(self.stack_limit)
                     .with_max_jobs(self.max_jobs)

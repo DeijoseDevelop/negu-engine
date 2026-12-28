@@ -329,3 +329,168 @@ fn phase_b_new_paths_survive_gc_zeal_1() {
         1,
     );
 }
+
+#[test]
+fn c3_callbacks_subclasses_proxy_async_iter_weak_and_exceptions_under_zeal_1() {
+    let engine = Engine::new(50_000_000);
+    let mut ctx = engine.create_context().expect("context");
+    ctx.set_random(alloc::rc::Rc::new(|| 0.5));
+    let log = alloc::rc::Rc::new(core::cell::RefCell::new(Vec::<String>::new()));
+    let log_cb = alloc::rc::Rc::clone(&log);
+    ctx.register_native(
+        "hostBridge",
+        2,
+        alloc::rc::Rc::new(move |c, _this, args| {
+            let cb = args[0];
+            let payload = args[1];
+            let res =
+                negu_vm::call_function(c, cb, negu_engine::Value::UNDEFINED, &[payload], 100_000)?;
+            let s = c.format_value(res);
+            log_cb.borrow_mut().push(s);
+            Ok(res)
+        }),
+    )
+    .expect("hostBridge");
+    ctx.heap.set_gc_zeal(1);
+    let src = r#"
+        class BaseArr extends Array {
+            constructor(a, b) {
+                super(a, b);
+                this.tag = { nt: new.target.name };
+            }
+        }
+        var ba = new BaseArr(10, 20);
+        var hostRes = hostBridge(function(obj) {
+            return { echoed: obj.v + ba[1] + ba.tag.nt.length };
+        }, { v: 15 });
+
+        var pTarget = { a: 5, b: 6 };
+        var pLog = [];
+        var proxy = new Proxy(pTarget, {
+            get: function(t, k) { pLog.push('g:' + String(k)); return t[k] * 2; },
+            set: function(t, k, v) { pLog.push('s:' + String(k)); t[k] = v; return true; },
+            ownKeys: function(t) { return Object.keys(t); }
+        });
+        proxy.c = 7;
+        var pSum = proxy.a + proxy.b + proxy.c;
+
+        var customIter = {
+            [Symbol.iterator]: function() {
+                var i = 0;
+                return {
+                    next: function() {
+                        if (i < 3) return { value: { n: ++i }, done: false };
+                        return { value: undefined, done: true };
+                    }
+                };
+            }
+        };
+        var itSum = 0;
+        for (var item of customIter) itSum += item.n;
+
+        var wm = new WeakMap();
+        var ws = new WeakSet();
+        var wr;
+        var finCalled = [];
+        var fr = new FinalizationRegistry(function(held) { finCalled.push(held); });
+        (function() {
+            var k1 = { alive: 1 };
+            var k2 = { temp: 2 };
+            wm.set(k1, k2);
+            wm.set(k2, { chained: 99 });
+            ws.add(k1);
+            wr = new WeakRef({ gone: true });
+            fr.register({ target: 1 }, 'finalized');
+        })();
+
+        var caught = '';
+        try {
+            try {
+                throw new RangeError('inner', { cause: { id: 7 } });
+            } catch (e) {
+                caught = e.name + ':' + e.cause.id;
+                throw new Error('outer');
+            } finally {
+                caught += ':fin';
+            }
+        } catch (e2) {
+            caught += ':' + e2.message;
+        }
+
+        async function* agen() {
+            yield await Promise.resolve({ a: 1 });
+            yield await Promise.resolve({ a: 2 });
+        }
+        var agOut = 0;
+        (async function() {
+            for await (var x of agen()) {
+                agOut += x.a;
+            }
+        })();
+        JSON.stringify([hostRes.echoed, pSum, pLog.length, itSum, caught, wr.deref() === undefined]);
+    "#;
+    let val = engine.eval_in(&mut ctx, src).expect("eval");
+    let val_str = ctx.format_value(val);
+    let _ = engine.poll_jobs(&mut ctx, 10_000).expect("poll");
+    let _ = ctx.collect_garbage();
+    let _ = engine.poll_jobs(&mut ctx, 10_000).expect("poll finalizers");
+    let ag = engine.eval_in(&mut ctx, "agOut;").expect("agOut");
+    assert_eq!(ctx.format_value(ag), "3");
+    assert_eq!(log.borrow().as_slice(), &["[object Object]"]);
+    assert_eq!(val_str, r#"[42,36,4,6,"RangeError:7:fin:outer",true]"#);
+    let fin_len = engine.eval_in(&mut ctx, "finCalled.length;").expect("fin");
+    assert_eq!(fin_len.as_number(), Some(1.0));
+}
+
+#[test]
+fn c3_interrupt_oom_and_drop_under_gc_zeal() {
+    let engine = Engine::builder()
+        .instruction_budget(50_000_000)
+        .heap_limit(128 * 1024)
+        .build();
+    let mut ctx = engine.create_context().expect("context");
+    ctx.heap.set_gc_zeal(2);
+    // Cancelación explícita.
+    ctx.interrupt_handle().request_interrupt();
+    assert!(matches!(
+        engine.eval_in(&mut ctx, "1 + 2;"),
+        Err(negu_engine::Error::Interrupted)
+    ));
+    ctx.interrupt_handle().clear();
+    // OOM limpio sin pánico bajo gc_zeal.
+    let oom = engine.eval_in(
+        &mut ctx,
+        "var keep = []; for (var i = 0; i < 50000; i++) { keep.push({ a: i, b: 'x' + i }); }",
+    );
+    assert!(matches!(oom, Err(negu_engine::Error::OutOfMemory)));
+    // Presión sostenida seguida de destrucción y verificación de estado.
+    let ok = engine
+        .eval_in(
+            &mut ctx,
+            "keep = null; var s = 0; for (var i = 0; i < 50; i++) s += i; s;",
+        )
+        .expect("recover after OOM");
+    assert_eq!(ok.as_number(), Some(1225.0));
+    drop(ctx);
+}
+
+#[test]
+fn c3_tail_trim_reclaims_metadata_capacity_after_transient_peak() {
+    let engine = Engine::new(50_000_000);
+    let mut ctx = engine.create_context().expect("context");
+    let before = ctx.heap_diagnostics();
+    engine
+        .eval_in(
+            &mut ctx,
+            "var tmp = []; for (var i = 0; i < 5000; i++) { tmp.push({ a: i }); } tmp = null;",
+        )
+        .expect("transient");
+    let _ = ctx.collect_garbage();
+    let after = ctx.heap_diagnostics();
+    assert!(
+        after.handle_capacity < before.handle_capacity + 256,
+        "handle_capacity debió recortarse tras liberar la cola: before={}, after={}",
+        before.handle_capacity,
+        after.handle_capacity
+    );
+}

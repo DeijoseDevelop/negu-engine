@@ -92,18 +92,41 @@ impl TraceRoots for CombinedRoots<'_> {
     }
 }
 
+#[inline]
+pub(crate) fn bitset_get(words: &[u64], idx: usize) -> bool {
+    words
+        .get(idx >> 6)
+        .is_some_and(|w| (w & (1u64 << (idx & 63))) != 0)
+}
+
+#[inline]
+pub(crate) fn bitset_set(words: &mut [u64], idx: usize) -> bool {
+    if let Some(word) = words.get_mut(idx >> 6) {
+        let mask = 1u64 << (idx & 63);
+        let was_set = (*word & mask) != 0;
+        *word |= mask;
+        !was_set
+    } else {
+        false
+    }
+}
+
 /// Marcador iterativo que alimenta las worklists de objetos y strings del GC.
 pub struct Tracer<'a> {
     pub(crate) obj_worklist: &'a mut Vec<ObjectHandle>,
     pub(crate) str_worklist: &'a mut Vec<StringHandle>,
-    pub(crate) obj_marks: &'a mut [bool],
-    pub(crate) str_marks: &'a mut [bool],
-    pub(crate) bigint_marks: &'a mut [bool],
+    pub(crate) obj_marks: &'a mut [u64],
+    pub(crate) str_marks: &'a mut [u64],
+    pub(crate) bigint_marks: &'a mut [u64],
 }
 
 impl<'a> Tracer<'a> {
     #[inline]
     pub fn mark_value(&mut self, value: Value) {
+        // Todos los valores primitivos no gestionados (f64, imm, int32) viven por debajo de TAG_OBJECT.
+        if value.raw_bits() < 0xfffa_0000_0000_0000 {
+            return;
+        }
         if let Some(h) = value.as_object() {
             self.mark_object(h);
         } else if let Some(s) = value.as_string() {
@@ -115,30 +138,19 @@ impl<'a> Tracer<'a> {
 
     #[inline]
     pub fn mark_bigint(&mut self, handle: BigIntHandle) {
-        let idx = handle.0 as usize;
-        if let Some(flag) = self.bigint_marks.get_mut(idx) {
-            *flag = true;
-        }
+        let _ = bitset_set(self.bigint_marks, handle.0 as usize);
     }
 
     #[inline]
     pub fn mark_object(&mut self, handle: ObjectHandle) {
-        let idx = handle.0 as usize;
-        if let Some(flag) = self.obj_marks.get_mut(idx)
-            && !*flag
-        {
-            *flag = true;
+        if bitset_set(self.obj_marks, handle.0 as usize) {
             self.obj_worklist.push(handle);
         }
     }
 
     #[inline]
     pub fn mark_string(&mut self, handle: StringHandle) {
-        let idx = handle.0 as usize;
-        if let Some(flag) = self.str_marks.get_mut(idx)
-            && !*flag
-        {
-            *flag = true;
+        if bitset_set(self.str_marks, handle.0 as usize) {
             self.str_worklist.push(handle);
         }
     }

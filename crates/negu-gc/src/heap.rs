@@ -17,7 +17,7 @@ use negu_runtime::{
     PropertyAttrs, ShapeId, ShapeTable, StringHandle, Value,
 };
 
-use crate::roots::{CombinedRoots, TraceRoots, Tracer};
+use crate::roots::{CombinedRoots, TraceRoots, Tracer, bitset_get, bitset_set};
 
 const OBJECT_HEADER_BYTES: usize = core::mem::size_of::<HeapObject>();
 const STRING_HEADER_BYTES: usize = 24;
@@ -785,9 +785,9 @@ impl core::fmt::Debug for GcHook {
 struct GcBuffers {
     gc_worklist: Vec<ObjectHandle>,
     gc_str_worklist: Vec<StringHandle>,
-    gc_obj_marks: Vec<bool>,
-    gc_str_marks: Vec<bool>,
-    gc_bigint_marks: Vec<bool>,
+    gc_obj_marks: Vec<u64>,
+    gc_str_marks: Vec<u64>,
+    gc_bigint_marks: Vec<u64>,
     gc_live_weak_maps: Vec<ObjectHandle>,
 }
 /// Heap principal monohilo con tabla de handles indexados (`handle_raw`) y
@@ -821,6 +821,8 @@ pub struct Heap {
     gc_hook: Option<GcHook>,
     gc_zeal: u32,
     gc_zeal_counter: u32,
+    adaptive_headroom_bytes: usize,
+    max_growth_factor_pct: usize,
 }
 
 struct AllocRoots<'a> {
@@ -998,7 +1000,20 @@ impl Heap {
             gc_hook: None,
             gc_zeal: 0,
             gc_zeal_counter: 0,
+            adaptive_headroom_bytes: 0,
+            max_growth_factor_pct: config.growth_factor_pct,
         }
+    }
+
+    /// Configura los parámetros adaptativos del umbral de GC sin alterar `HeapConfig`.
+    /// En modo `fixed-handles` permanecen desactivados para preservar el techo estático.
+    pub fn set_adaptive_policy(&mut self, min_headroom_bytes: usize, max_growth_factor_pct: usize) {
+        self.adaptive_headroom_bytes = min_headroom_bytes;
+        self.max_growth_factor_pct = max_growth_factor_pct.max(self.config.growth_factor_pct);
+    }
+
+    pub fn adaptive_policy(&self) -> (usize, usize) {
+        (self.adaptive_headroom_bytes, self.max_growth_factor_pct)
     }
 
     pub fn set_gc_zeal(&mut self, every: u32) {
@@ -1111,12 +1126,13 @@ impl Heap {
             .map_err(|_| GcError::OutOfMemory)?;
         scratch
             .gc_obj_marks
-            .try_reserve_exact(objects)
+            .try_reserve_exact(objects.div_ceil(64))
             .map_err(|_| GcError::OutOfMemory)?;
         scratch
             .gc_str_marks
-            .try_reserve_exact(strings)
+            .try_reserve_exact(strings.div_ceil(64))
             .map_err(|_| GcError::OutOfMemory)?;
+        h.adaptive_headroom_bytes = 0;
         Ok(h)
     }
     #[cfg(feature = "fixed-handles")]
@@ -1126,9 +1142,9 @@ impl Heap {
             + self.scratch.as_ref().map_or(0, |buffers| {
                 buffers.gc_worklist.capacity() * size_of::<ObjectHandle>()
                     + buffers.gc_str_worklist.capacity() * size_of::<StringHandle>()
-                    + buffers.gc_obj_marks.capacity() * size_of::<bool>()
-                    + buffers.gc_str_marks.capacity() * size_of::<bool>()
-                    + buffers.gc_bigint_marks.capacity() * size_of::<bool>()
+                    + buffers.gc_obj_marks.capacity() * size_of::<u64>()
+                    + buffers.gc_str_marks.capacity() * size_of::<u64>()
+                    + buffers.gc_bigint_marks.capacity() * size_of::<u64>()
                     + buffers.gc_live_weak_maps.capacity() * size_of::<ObjectHandle>()
             })
     }
@@ -2630,9 +2646,12 @@ impl Heap {
         bigint_marks.clear();
         let mut live_weak_maps = core::mem::take(&mut scratch.gc_live_weak_maps);
         live_weak_maps.clear();
-        obj_marks.resize(self.objects.len(), false);
-        str_marks.resize(self.strings.len(), false);
-        bigint_marks.resize(self.bigints.len(), false);
+        obj_marks.resize(self.objects.len().div_ceil(64), 0);
+        str_marks.resize(self.strings.len().div_ceil(64), 0);
+        let has_bigints = !self.bigints.is_empty();
+        if has_bigints {
+            bigint_marks.resize(self.bigints.len().div_ceil(64), 0);
+        }
         let mut ephemeron_passes = 0u32;
 
         {
@@ -2678,6 +2697,9 @@ impl Heap {
                         for &slot in ov.iter() {
                             tracer.mark_value(slot);
                         }
+                    }
+                    if matches!(obj.kind, ObjectKind::Ordinary) {
+                        continue;
                     }
                     match &obj.kind {
                         ObjectKind::Ordinary
@@ -2810,24 +2832,19 @@ impl Heap {
                         self.strings.get(sh.0 as usize)
                     {
                         let (l, r) = (*left, *right);
-                        let l_idx = l.0 as usize;
-                        if let Some(flag) = str_marks.get_mut(l_idx)
-                            && !*flag
-                        {
-                            *flag = true;
+                        if bitset_set(&mut str_marks, l.0 as usize) {
                             str_worklist.push(l);
                         }
-                        let r_idx = r.0 as usize;
-                        if let Some(flag) = str_marks.get_mut(r_idx)
-                            && !*flag
-                        {
-                            *flag = true;
+                        if bitset_set(&mut str_marks, r.0 as usize) {
                             str_worklist.push(r);
                         }
                     }
                 }
             }
 
+            if live_weak_maps.is_empty() {
+                break;
+            }
             let mut discovered = false;
             ephemeron_passes = ephemeron_passes.saturating_add(1);
             for &wm_handle in &live_weak_maps {
@@ -2836,7 +2853,7 @@ impl Heap {
                 };
                 if let ObjectKind::WeakMap(entries) = &obj.kind {
                     for &(k, v) in entries.iter() {
-                        if obj_marks.get(k.0 as usize).copied().unwrap_or(false) {
+                        if bitset_get(&obj_marks, k.0 as usize) {
                             let prev_w = worklist.len();
                             let prev_s = str_worklist.len();
                             let mut tracer = Tracer {
@@ -2861,25 +2878,37 @@ impl Heap {
 
         // Fase Sweep: poda entradas débiles con claves muertas, recicla handles
         // (o los pone en cuarentena bajo gc_zeal para detectar ABA/UAF) y recalcula bytes vivos.
-        let quarantine = self.gc_zeal > 0 && !self.has_fixed_limits();
+        let fixed_mode = self.has_fixed_limits();
+        let quarantine = self.gc_zeal > 0 && !fixed_mode;
+        let can_trim = !fixed_mode && !quarantine;
         let mut live_bytes = 0usize;
         let mut live_objs = 0usize;
+        let mut last_live_obj: Option<usize> = None;
         for (idx, slot) in self.objects.iter_mut().enumerate() {
             if let HandleSlot::Occupied(obj) = slot {
-                if obj_marks[idx] {
+                if bitset_get(&obj_marks, idx) {
                     live_objs += 1;
+                    last_live_obj = Some(idx);
+                    let ov_bytes = obj
+                        .overflow
+                        .as_ref()
+                        .map_or(0, |s| s.len() * core::mem::size_of::<Value>());
+                    if matches!(obj.kind, ObjectKind::Ordinary) {
+                        live_bytes = live_bytes
+                            .saturating_add(OBJECT_HEADER_BYTES)
+                            .saturating_add(ov_bytes);
+                        continue;
+                    }
                     match &mut obj.kind {
                         ObjectKind::WeakMap(entries) => {
-                            entries.retain(|&(k, _)| {
-                                obj_marks.get(k.0 as usize).copied().unwrap_or(false)
-                            });
+                            entries.retain(|&(k, _)| bitset_get(&obj_marks, k.0 as usize));
                         }
                         ObjectKind::WeakSet(keys) => {
-                            keys.retain(|&k| obj_marks.get(k.0 as usize).copied().unwrap_or(false));
+                            keys.retain(|&k| bitset_get(&obj_marks, k.0 as usize));
                         }
                         ObjectKind::WeakRef(target) => {
                             if let Some(t) = *target
-                                && !obj_marks.get(t.0 as usize).copied().unwrap_or(false)
+                                && !bitset_get(&obj_marks, t.0 as usize)
                             {
                                 *target = None;
                             }
@@ -2888,11 +2917,10 @@ impl Heap {
                             let cb = fr.callback;
                             let pending = &mut self.pending_finalizers;
                             fr.entries.retain_mut(|e| {
-                                let target_alive =
-                                    obj_marks.get(e.target.0 as usize).copied().unwrap_or(false);
+                                let target_alive = bitset_get(&obj_marks, e.target.0 as usize);
                                 if target_alive {
                                     if let Some(tok) = e.unregister_token
-                                        && !obj_marks.get(tok.0 as usize).copied().unwrap_or(false)
+                                        && !bitset_get(&obj_marks, tok.0 as usize)
                                     {
                                         e.unregister_token = None;
                                     }
@@ -2906,13 +2934,9 @@ impl Heap {
                         _ => {}
                     }
                     let extra = object_extra_bytes(&obj.kind);
-                    let ov = obj
-                        .overflow
-                        .as_ref()
-                        .map_or(0, |s| s.len() * core::mem::size_of::<Value>());
                     live_bytes = live_bytes
                         .saturating_add(OBJECT_HEADER_BYTES)
-                        .saturating_add(ov)
+                        .saturating_add(ov_bytes)
                         .saturating_add(extra);
                 } else if quarantine {
                     *slot = HandleSlot::Free(FREE_END);
@@ -2922,12 +2946,28 @@ impl Heap {
                 }
             }
         }
+        if can_trim {
+            let new_obj_len = last_live_obj.map_or(0, |i| i + 1);
+            if new_obj_len < self.objects.len() {
+                self.objects.truncate(new_obj_len);
+                let mut head = FREE_END;
+                for (i, slot) in self.objects.iter_mut().enumerate().rev() {
+                    if matches!(slot, HandleSlot::Free(_)) {
+                        *slot = HandleSlot::Free(head);
+                        head = i as u32;
+                    }
+                }
+                self.free_obj_head = head;
+            }
+        }
 
         let mut live_strs = 0usize;
+        let mut last_live_str: Option<usize> = None;
         for (idx, slot) in self.strings.iter_mut().enumerate() {
             if let HandleSlot::Occupied(s) = slot {
-                if str_marks[idx] {
+                if bitset_get(&str_marks, idx) {
                     live_strs += 1;
+                    last_live_str = Some(idx);
                     live_bytes = live_bytes
                         .saturating_add(STRING_HEADER_BYTES.saturating_add(s.byte_cost()));
                 } else if quarantine {
@@ -2938,20 +2978,47 @@ impl Heap {
                 }
             }
         }
+        if can_trim {
+            let new_str_len = last_live_str.map_or(0, |i| i + 1);
+            if new_str_len < self.strings.len() {
+                self.strings.truncate(new_str_len);
+                let mut head = FREE_END;
+                for (i, slot) in self.strings.iter_mut().enumerate().rev() {
+                    if matches!(slot, HandleSlot::Free(_)) {
+                        *slot = HandleSlot::Free(head);
+                        head = i as u32;
+                    }
+                }
+                self.free_str_head = head;
+            }
+        }
 
         let mut live_bigs = 0usize;
-        for (idx, slot) in self.bigints.iter_mut().enumerate() {
-            if let HandleSlot::Occupied(b) = slot {
-                if bigint_marks[idx] {
-                    live_bigs += 1;
-                    live_bytes =
-                        live_bytes.saturating_add(BIGINT_HEADER_BYTES.saturating_add(b.byte_len()));
-                } else if quarantine {
-                    *slot = HandleSlot::Free(FREE_END);
-                } else {
-                    *slot = HandleSlot::Free(self.free_bigint_head);
-                    self.free_bigint_head = idx as u32;
+        if has_bigints {
+            for (idx, slot) in self.bigints.iter_mut().enumerate() {
+                if let HandleSlot::Occupied(b) = slot {
+                    if bitset_get(&bigint_marks, idx) {
+                        live_bigs += 1;
+                        live_bytes = live_bytes
+                            .saturating_add(BIGINT_HEADER_BYTES.saturating_add(b.byte_len()));
+                    } else if quarantine {
+                        *slot = HandleSlot::Free(FREE_END);
+                    } else {
+                        *slot = HandleSlot::Free(self.free_bigint_head);
+                        self.free_bigint_head = idx as u32;
+                    }
                 }
+            }
+        }
+
+        if !fixed_mode {
+            let obj_words = self.objects.len().div_ceil(64);
+            if obj_marks.capacity() > obj_words.saturating_mul(4) && obj_marks.capacity() > 1024 {
+                obj_marks.shrink_to(obj_words.saturating_mul(2).max(64));
+            }
+            let str_words = self.strings.len().div_ceil(64);
+            if str_marks.capacity() > str_words.saturating_mul(4) && str_marks.capacity() > 1024 {
+                str_marks.shrink_to(str_words.saturating_mul(2).max(64));
             }
         }
 
@@ -2983,11 +3050,26 @@ impl Heap {
             (hook.0)(cycle_stats);
         }
 
+        let factor = if !fixed_mode
+            && before_bytes > 0
+            && reclaimed.saturating_mul(5) < before_bytes
+            && live_bytes.saturating_mul(2) < self.config.heap_limit_bytes
+        {
+            self.max_growth_factor_pct
+                .min(self.config.growth_factor_pct.saturating_add(50))
+        } else {
+            self.config.growth_factor_pct
+        };
         let grown = live_bytes
-            .saturating_mul(self.config.growth_factor_pct)
+            .saturating_mul(factor)
             .checked_div(100)
             .unwrap_or(self.config.heap_limit_bytes);
-        self.next_gc_threshold = grown
+        let with_headroom = if !fixed_mode {
+            grown.max(live_bytes.saturating_add(self.adaptive_headroom_bytes))
+        } else {
+            grown
+        };
+        self.next_gc_threshold = with_headroom
             .max(self.config.initial_gc_threshold)
             .min(self.config.heap_limit_bytes);
 
