@@ -54,6 +54,8 @@ macro_rules! ctx_roots {
             intrinsics: &$ctx.intrinsics,
             extra: &$ctx.roots,
             jobs: &$ctx.jobs,
+            modules: &$ctx.modules,
+            module_generations: &$ctx.module_generations,
             modern: $ctx.modern.as_deref(),
             aot_roots: $ctx.aot_root_tracer.as_deref(),
         }
@@ -169,6 +171,9 @@ where
 /// Resuelve una constante del pool del módulo `mod_id` ya materializada.
 #[inline]
 pub fn load_const(ctx: &VmContext, mod_id: u32, const_idx: usize) -> Result<Value, VmError> {
+    if !ctx.is_module_active(mod_id) {
+        return Err(VmError::InvalidProgram);
+    }
     let loaded = ctx
         .modules
         .get(mod_id as usize)

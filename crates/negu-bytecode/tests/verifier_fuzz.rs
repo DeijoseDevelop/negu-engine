@@ -1,7 +1,7 @@
 use negu_bytecode::{
     AtomEntry, CHECKSUM_END, CHECKSUM_OFFSET, Constant, ExceptionHandler, FunctionDesc,
-    HandlerKind, Module, NO_ATOM, NO_PARENT_FN, UpvalueDesc, VerifyError, checksum,
-    decode_and_verify, disassemble, encode, op,
+    HandlerKind, Module, NO_ATOM, NO_PARENT_FN, SectionKind, UpvalueDesc, VerifyError, checksum,
+    decode_and_verify, disassemble, encode, fn_flags, op, required_verify_scratch, verify_borrowed,
 };
 
 fn sample_valid_module() -> Module {
@@ -243,5 +243,256 @@ fn rejects_call_argument_range_past_frame_size() {
     assert_eq!(
         decode_and_verify(&bytes).unwrap_err(),
         VerifyError::InvalidRegisterIndex
+    );
+}
+
+fn assert_borrowed_matches_owned(bytes: &[u8]) {
+    let owned = decode_and_verify(bytes);
+    let need = required_verify_scratch(bytes);
+    let mut scratch = vec![0u8; need.unwrap_or(64).max(64)];
+    let borrowed = verify_borrowed(bytes, &mut scratch);
+    match (owned, borrowed) {
+        (Ok(o), Ok(b)) => {
+            assert_eq!(b.header(), o.header());
+            assert_eq!(b.sections(), o.sections());
+            assert_eq!(b.entry_fn(), o.entry_fn());
+            assert_eq!(b.requires_modern_runtime(), o.requires_modern_runtime());
+            assert_eq!(b.code(), o.code());
+            assert_eq!(b.atom_count() as usize, o.atoms().len());
+            for (i, a) in o.atoms().iter().enumerate() {
+                let ba = b.atom(i as u32).unwrap();
+                match a {
+                    AtomEntry::Latin1(bytes) => {
+                        assert!(ba.is_latin1());
+                        assert_eq!(ba.as_bytes(), bytes.as_ref());
+                    }
+                    AtomEntry::Utf16(units) => {
+                        assert!(!ba.is_latin1());
+                        assert_eq!(ba.len(), units.len());
+                        for (j, &u) in units.iter().enumerate() {
+                            assert_eq!(ba.utf16_unit(j), Some(u));
+                        }
+                    }
+                }
+            }
+            assert_eq!(b.constant_count() as usize, o.constants().len());
+            for (i, c) in o.constants().iter().enumerate() {
+                assert_eq!(b.constant(i as u32), Some(*c));
+            }
+            assert_eq!(b.function_count() as usize, o.functions().len());
+            for (i, f) in o.functions().iter().enumerate() {
+                assert_eq!(b.function(i as u32), Some(*f));
+            }
+            assert_eq!(b.upvalue_count() as usize, o.upvalues().len());
+            for (i, u) in o.upvalues().iter().enumerate() {
+                assert_eq!(b.upvalue(i as u32), Some(*u));
+            }
+            assert_eq!(b.exception_count() as usize, o.exceptions().len());
+            for (i, e) in o.exceptions().iter().enumerate() {
+                assert_eq!(b.exception(i as u32), Some(*e));
+            }
+            assert_eq!(b.import_count() as usize, o.imports().len());
+            for (i, imp) in o.imports().iter().enumerate() {
+                assert_eq!(b.import(i as u32), Some(*imp));
+            }
+            assert_eq!(b.export_count() as usize, o.exports().len());
+            for (i, exp) in o.exports().iter().enumerate() {
+                assert_eq!(b.export(i as u32), Some(*exp));
+            }
+            assert_eq!(b.debug_count() as usize, o.debug().len());
+            for (i, d) in o.debug().iter().enumerate() {
+                assert_eq!(b.debug_entry(i as u32), Some(*d));
+                assert_eq!(
+                    b.lookup_location(d.fn_idx, d.pc_offset),
+                    o.lookup_location(d.fn_idx, d.pc_offset)
+                );
+            }
+        }
+        (Err(e1), Err(e2)) => assert_eq!(e1, e2, "error mismatch"),
+        (o, b) => panic!(
+            "resultado divergente: owned={:?}, borrowed={:?}",
+            o.err(),
+            b.err()
+        ),
+    }
+}
+
+#[test]
+fn verify_borrowed_matches_owned_and_enforces_exact_scratch() {
+    let valid = encode(&sample_valid_module()).unwrap();
+    assert_borrowed_matches_owned(&valid);
+    // Sección `Modules` omitida cuando no hay imports/exports (D6).
+    let parsed = decode_and_verify(&valid).unwrap();
+    assert!(
+        parsed
+            .sections()
+            .iter()
+            .all(|s| s.kind != SectionKind::Modules)
+    );
+
+    let need = required_verify_scratch(&valid).unwrap();
+    assert!(need >= 1);
+    let mut too_small = vec![0u8; need - 1];
+    assert_eq!(
+        verify_borrowed(&valid, &mut too_small).unwrap_err(),
+        VerifyError::ScratchExhausted
+    );
+    let mut exact = vec![0u8; need];
+    assert!(verify_borrowed(&valid, &mut exact).is_ok());
+
+    for len in 0..valid.len() {
+        assert_borrowed_matches_owned(&valid[..len]);
+    }
+    for i in 0..valid.len() {
+        let mut mutated = valid.clone();
+        mutated[i] ^= 0x55;
+        assert_borrowed_matches_owned(&mutated);
+    }
+
+    // Ciclo `parent_fn` y `RequiresModernRuntime` por flags, BigInt y opcodes.
+    let mut cycle = sample_valid_module();
+    cycle.functions[0].parent_fn = 0;
+    let cycle_bytes = encode(&cycle).unwrap();
+    assert_borrowed_matches_owned(&cycle_bytes);
+    assert_eq!(
+        decode_and_verify(&cycle_bytes).unwrap_err(),
+        VerifyError::FunctionCycle
+    );
+
+    let mut modern_flag = sample_valid_module();
+    modern_flag.functions[0].flags = fn_flags::ASYNC;
+    let mf_bytes = encode(&modern_flag).unwrap();
+    assert_borrowed_matches_owned(&mf_bytes);
+    assert!(
+        decode_and_verify(&mf_bytes)
+            .unwrap()
+            .requires_modern_runtime()
+    );
+
+    let mut modern_bi = sample_valid_module();
+    modern_bi.constants.push(Constant::BigInt(0));
+    let mb_bytes = encode(&modern_bi).unwrap();
+    assert_borrowed_matches_owned(&mb_bytes);
+    assert!(
+        decode_and_verify(&mb_bytes)
+            .unwrap()
+            .requires_modern_runtime()
+    );
+
+    // Salto inválido y handlers cruzados en `verify_borrowed`.
+    let mut bad_jump = sample_valid_module();
+    bad_jump.code = vec![op::JMP, 1, 0, 0, 0, op::RET];
+    bad_jump.functions[0].code_len = bad_jump.code.len() as u32;
+    bad_jump.functions[0].exc_count = 0;
+    bad_jump.exceptions.clear();
+    assert_borrowed_matches_owned(&encode(&bad_jump).unwrap());
+
+    let mut crossed = sample_valid_module();
+    crossed.code = vec![op::LDI8, 1, op::LDI8, 2, op::LDI8, 3, op::RET];
+    crossed.functions[0].code_len = crossed.code.len() as u32;
+    crossed.exceptions = vec![
+        ExceptionHandler {
+            try_start: 0,
+            try_end: 4,
+            handler_pc: 6,
+            catch_reg: 0,
+            kind: HandlerKind::Catch,
+        },
+        ExceptionHandler {
+            try_start: 2,
+            try_end: 6,
+            handler_pc: 6,
+            catch_reg: 0,
+            kind: HandlerKind::Catch,
+        },
+    ];
+    crossed.functions[0].exc_count = 2;
+    assert_borrowed_matches_owned(&encode(&crossed).unwrap());
+}
+
+#[test]
+fn frozen_nbc_v10_v11_v12_fixtures_round_trip_and_reject_future_versions() {
+    // Fixture binario mínimo congelado (retorna 42), parametrizado por `minor`.
+    fn build_frozen(minor: u16) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"NEGU");
+        out.extend_from_slice(&1u16.to_le_bytes()); // major
+        out.extend_from_slice(&minor.to_le_bytes()); // minor
+        out.extend_from_slice(&0u64.to_le_bytes()); // features
+        out.extend_from_slice(&5u16.to_le_bytes()); // section_count (sin Modules ni Debug)
+        out.extend_from_slice(&0u64.to_le_bytes()); // checksum placeholder
+        let atoms = 0u32.to_le_bytes();
+        let consts = 0u32.to_le_bytes();
+        let mut funcs = Vec::new();
+        funcs.extend_from_slice(&0u32.to_le_bytes()); // entry_fn
+        funcs.extend_from_slice(&1u32.to_le_bytes()); // fn_count
+        funcs.extend_from_slice(&0u32.to_le_bytes()); // upval_count
+        funcs.extend_from_slice(&u32::MAX.to_le_bytes()); // name_atom
+        funcs.extend_from_slice(&0u16.to_le_bytes()); // arity
+        funcs.extend_from_slice(&1u16.to_le_bytes()); // frame_size
+        funcs.extend_from_slice(&0u16.to_le_bytes()); // upvalue_count
+        funcs.extend_from_slice(&0u16.to_le_bytes()); // flags
+        funcs.extend_from_slice(&u32::MAX.to_le_bytes()); // parent_fn
+        funcs.extend_from_slice(&0u32.to_le_bytes()); // code_offset
+        funcs.extend_from_slice(&3u32.to_le_bytes()); // code_len
+        funcs.extend_from_slice(&0u32.to_le_bytes()); // upval_offset
+        funcs.extend_from_slice(&0u32.to_le_bytes()); // exc_start
+        funcs.extend_from_slice(&0u32.to_le_bytes()); // exc_count
+        let code = [op::LDI8, 42, op::RET];
+        let exc = 0u32.to_le_bytes();
+        let payload_start = 34 + 5 * 20;
+        let total =
+            payload_start + atoms.len() + consts.len() + funcs.len() + code.len() + exc.len();
+        out.extend_from_slice(&(total as u64).to_le_bytes());
+
+        let mut off = payload_start as u64;
+        for (kind, len) in [
+            (1u16, atoms.len()),
+            (2u16, consts.len()),
+            (3u16, funcs.len()),
+            (4u16, code.len()),
+            (5u16, exc.len()),
+        ] {
+            out.extend_from_slice(&kind.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&off.to_le_bytes());
+            out.extend_from_slice(&(len as u64).to_le_bytes());
+            off += len as u64;
+        }
+        out.extend_from_slice(&atoms);
+        out.extend_from_slice(&consts);
+        out.extend_from_slice(&funcs);
+        out.extend_from_slice(&code);
+        out.extend_from_slice(&exc);
+        resign(&mut out);
+        out
+    }
+
+    for minor in [0u16, 1, 2] {
+        let img = build_frozen(minor);
+        assert_borrowed_matches_owned(&img);
+        let m = decode_and_verify(&img).unwrap();
+        assert_eq!(m.header().major, 1);
+        assert_eq!(m.header().minor, minor);
+    }
+
+    let v13 = build_frozen(3);
+    assert_eq!(
+        decode_and_verify(&v13).unwrap_err(),
+        VerifyError::UnsupportedMinor(3)
+    );
+    let mut v20 = build_frozen(0);
+    v20[4..6].copy_from_slice(&2u16.to_le_bytes());
+    resign(&mut v20);
+    assert_eq!(
+        decode_and_verify(&v20).unwrap_err(),
+        VerifyError::UnsupportedMajor(2)
+    );
+    let mut bad_sec = build_frozen(2);
+    bad_sec[34..36].copy_from_slice(&99u16.to_le_bytes());
+    resign(&mut bad_sec);
+    assert_eq!(
+        decode_and_verify(&bad_sec).unwrap_err(),
+        VerifyError::UnknownSection(99)
     );
 }

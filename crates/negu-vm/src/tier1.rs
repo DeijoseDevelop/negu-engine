@@ -146,6 +146,32 @@ impl Tier1State {
         }
     }
 
+    pub fn register_or_reuse_module(&mut self, mod_id: u32, fn_count: usize) {
+        if !self.enabled {
+            return;
+        }
+        let idx = mod_id as usize;
+        if idx >= self.fn_calls.len() {
+            self.fn_calls.resize_with(idx + 1, Vec::new);
+        }
+        self.fn_calls[idx] = vec![0u32; fn_count];
+    }
+
+    pub fn invalidate_module(&mut self, mod_id: u32) {
+        if !self.enabled {
+            return;
+        }
+        if let Some(fns) = self.fn_calls.get_mut(mod_id as usize) {
+            fns.clear();
+        }
+        let mod_bits = (mod_id as u64) & 0x0007_ffff;
+        for slot in &mut self.slots {
+            if slot.tag != 0 && ((slot.tag & !(1u64 << 63)) >> 44) == mod_bits {
+                *slot = PropIcSlot::EMPTY;
+            }
+        }
+    }
+
     #[inline]
     pub fn record_call(&mut self, mod_id: u32, fn_idx: u32) {
         if self.enabled
@@ -158,7 +184,9 @@ impl Tier1State {
 
     #[inline]
     fn site_key(mod_id: u32, fn_idx: u32, pc: usize) -> (usize, u64) {
-        let raw_tag = ((mod_id as u64) << 44) ^ ((fn_idx as u64) << 22) ^ (pc as u64 & 0x003f_ffff)
+        let raw_tag = (((mod_id as u64) & 0x0007_ffff) << 44)
+            ^ (((fn_idx as u64) & 0x003f_ffff) << 22)
+            ^ (pc as u64 & 0x003f_ffff)
             | (1u64 << 63);
         let h = raw_tag.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32;
         (h as usize, raw_tag)

@@ -31,8 +31,8 @@ pub use format::{
 };
 pub use opcodes::{OpSpec, OperandKind, can_widen, is_terminator, op, operands_len, spec};
 pub use verify::{
-    SectionSummary, VerifiedHeader, VerifiedModule, VerifyError, decode_and_verify,
-    decode_and_verify_arc,
+    BorrowedAtom, BorrowedModule, SectionSummary, VerifiedHeader, VerifiedModule, VerifyError,
+    decode_and_verify, decode_and_verify_arc, required_verify_scratch, verify_borrowed,
 };
 
 /// Programa legacy en memoria (Fases 1 y 2); se mantiene temporalmente para

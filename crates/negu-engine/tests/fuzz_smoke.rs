@@ -88,6 +88,8 @@ fn deterministic_fuzz_smoke_parser_verifier_and_eval_gc() {
 
     // 2. Verificador `.nbc` sobre mutaciones binarias de un módulo válido.
     let base = engine.compile_to_nbc("let x = 1; x + 2;").unwrap();
+    let mut scratch = vec![0u8; negu_engine::required_verify_scratch(&base).unwrap()];
+    assert!(negu_engine::verify_borrowed(&base, &mut scratch).is_ok());
     for _ in 0..300 {
         let mut buf = base.clone();
         let flips = (rng.next() as usize % 6) + 1;
@@ -95,6 +97,12 @@ fn deterministic_fuzz_smoke_parser_verifier_and_eval_gc() {
             let pos = rng.next() as usize % buf.len();
             buf[pos] ^= (rng.next() as u8).max(1);
         }
-        let _ = decode_and_verify(&buf);
+        let owned = decode_and_verify(&buf);
+        let borrowed = negu_engine::verify_borrowed(&buf, &mut scratch).map(|_| ());
+        if let Err(e) = owned {
+            assert_eq!(borrowed.err(), Some(e));
+        } else {
+            assert!(borrowed.is_ok());
+        }
     }
 }

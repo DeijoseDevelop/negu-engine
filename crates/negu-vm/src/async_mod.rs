@@ -25,6 +25,8 @@ macro_rules! roots {
             intrinsics: &$s.ctx.intrinsics,
             extra: &$s.ctx.roots,
             jobs: &$s.ctx.jobs,
+            modules: &$s.ctx.modules,
+            module_generations: &$s.ctx.module_generations,
             modern: $s.ctx.modern.as_deref(),
             #[cfg(feature = "aot-hooks")]
             aot_roots: $s.ctx.aot_root_tracer.as_deref(),
@@ -73,6 +75,8 @@ struct CombinedRoots<'a> {
     intrinsics: &'a negu_builtins::Intrinsics,
     extra: &'a negu_gc::RootStack,
     jobs: &'a alloc::collections::VecDeque<Job>,
+    modules: &'a [crate::context::LoadedModule],
+    module_generations: &'a [u32],
     modern: Option<&'a crate::context::ModernContextState>,
     #[cfg(feature = "aot-hooks")]
     aot_roots: Option<&'a dyn crate::aot::AotRootTracer>,
@@ -86,6 +90,8 @@ impl negu_gc::TraceRoots for CombinedRoots<'_> {
                 intrinsics: self.intrinsics,
                 extra: self.extra,
                 jobs: self.jobs,
+                modules: self.modules,
+                module_generations: self.module_generations,
                 modern: self.modern,
                 #[cfg(feature = "aot-hooks")]
                 aot_roots: self.aot_roots,
@@ -103,6 +109,8 @@ impl negu_gc::TraceRoots for CombinedRoots<'_> {
                 intrinsics: self.intrinsics,
                 extra: self.extra,
                 jobs: self.jobs,
+                modules: self.modules,
+                module_generations: self.module_generations,
                 modern: self.modern,
                 #[cfg(feature = "aot-hooks")]
                 aot_roots: self.aot_roots,
@@ -123,6 +131,8 @@ fn aggregate_rejection(
                 intrinsics: &ctx.intrinsics,
                 extra: &ctx.roots,
                 jobs: &ctx.jobs,
+                modules: &ctx.modules,
+                module_generations: &ctx.module_generations,
                 modern: ctx.modern.as_deref(),
                 #[cfg(feature = "aot-hooks")]
                 aot_roots: ctx.aot_root_tracer.as_deref(),
@@ -179,6 +189,8 @@ fn push_internal_fn(
             intrinsics: &ctx.intrinsics,
             extra: &ctx.roots,
             jobs: &ctx.jobs,
+            modules: &ctx.modules,
+            module_generations: &ctx.module_generations,
             modern: ctx.modern.as_deref(),
             #[cfg(feature = "aot-hooks")]
             aot_roots: ctx.aot_root_tracer.as_deref(),
@@ -212,6 +224,8 @@ fn make_iter_result(
                 intrinsics: &ctx.intrinsics,
                 extra: &ctx.roots,
                 jobs: &ctx.jobs,
+                modules: &ctx.modules,
+                module_generations: &ctx.module_generations,
                 modern: ctx.modern.as_deref(),
                 #[cfg(feature = "aot-hooks")]
                 aot_roots: ctx.aot_root_tracer.as_deref(),
@@ -227,6 +241,8 @@ fn make_iter_result(
             intrinsics: &ctx.intrinsics,
             extra: &ctx.roots,
             jobs: &ctx.jobs,
+            modules: &ctx.modules,
+            module_generations: &ctx.module_generations,
             modern: ctx.modern.as_deref(),
             #[cfg(feature = "aot-hooks")]
             aot_roots: ctx.aot_root_tracer.as_deref(),
@@ -365,6 +381,8 @@ fn attach_then_in_ctx(
                 intrinsics: &ctx.intrinsics,
                 extra: &ctx.roots,
                 jobs: &ctx.jobs,
+                modules: &ctx.modules,
+                module_generations: &ctx.module_generations,
                 modern: ctx.modern.as_deref(),
                 #[cfg(feature = "aot-hooks")]
                 aot_roots: ctx.aot_root_tracer.as_deref(),
@@ -423,6 +441,8 @@ fn make_resolve_reject(
                 intrinsics: &ctx.intrinsics,
                 extra: &ctx.roots,
                 jobs: &ctx.jobs,
+                modules: &ctx.modules,
+                module_generations: &ctx.module_generations,
                 modern: ctx.modern.as_deref(),
                 #[cfg(feature = "aot-hooks")]
                 aot_roots: ctx.aot_root_tracer.as_deref(),
@@ -1252,20 +1272,24 @@ impl<const NANO: bool> Runner<'_, NANO> {
     }
 
     pub(crate) fn export_binding(&mut self, mod_id: u32, export_atom: AtomId, cell: Value) {
-        let Some(modern) = self.ctx.modern.as_mut() else {
-            return;
-        };
         let is_star = self
             .ctx
             .atoms
             .get_utf8_lossy(export_atom)
             .is_some_and(|s| s == "*");
         if is_star {
-            let star_target = modern.last_star_import.take();
+            let star_target = self
+                .ctx
+                .modern
+                .as_mut()
+                .and_then(|m| m.last_star_import.take());
             let default_atom = self.ctx.atoms.intern_str("default");
             if let Some((ns_h, src_mod_id)) = star_target
                 && cell.as_object() == Some(ns_h)
             {
+                let Some(modern) = self.ctx.modern.as_mut() else {
+                    return;
+                };
                 let entries: Vec<(AtomId, Value)> = modern
                     .module_exports
                     .get(src_mod_id as usize)
@@ -1293,29 +1317,75 @@ impl<const NANO: bool> Runner<'_, NANO> {
                     .filter(|&k| k != default_atom)
                     .collect();
                 for k in keys {
-                    if let Ok(v) = self.ctx.heap.get_property(oh, k) {
-                        self.ctx.roots.push(v);
-                        if let Some(table) = modern.module_exports.get_mut(mod_id as usize) {
-                            table.entry(k).or_insert(v);
-                        }
+                    if let Ok(v) = self.ctx.heap.get_property(oh, k)
+                        && let Some(modern) = self.ctx.modern.as_mut()
+                        && let Some(table) = modern.module_exports.get_mut(mod_id as usize)
+                    {
+                        table.entry(k).or_insert(v);
                     }
                 }
                 return;
             }
         }
-        self.ctx.roots.push(cell);
-        if let Some(table) = modern.module_exports.get_mut(mod_id as usize) {
+        let existing_opt = self
+            .ctx
+            .modern
+            .as_ref()
+            .and_then(|m| m.module_exports.get(mod_id as usize))
+            .and_then(|t| t.get(&export_atom).copied());
+        // En ciclos `a <-> b`, `import_binding` puede haber pre-creado una celda
+        // `Upvalue` compartida antes de que este módulo se evalúe; reutilizarla
+        // conserva los live bindings entre ambos módulos.
+        if let Some(existing_val) = existing_opt
+            && let (Some(existing_oh), Some(new_oh)) = (existing_val.as_object(), cell.as_object())
+            && existing_oh != new_oh
+        {
+            let new_inner = match self.ctx.heap.get_object(new_oh).ok().map(|o| &o.kind) {
+                Some(ObjectKind::Upvalue(u)) => Some(*u),
+                _ => None,
+            };
+            if let Some(val) = new_inner
+                && let Ok(ObjectKind::Upvalue(eu)) = self
+                    .ctx
+                    .heap
+                    .get_object_mut(existing_oh)
+                    .map(|o| &mut o.kind)
+            {
+                *eu = val;
+                if let Some(frame) = self.frames.last() {
+                    let start = frame.reg_base;
+                    let end = (start + frame.frame_size).min(self.regs.len());
+                    for r in &mut self.regs[start..end] {
+                        if r.as_object() == Some(new_oh) {
+                            *r = existing_val;
+                        }
+                    }
+                }
+                if self.acc.as_object() == Some(new_oh) {
+                    self.acc = existing_val;
+                }
+                return;
+            }
+        }
+        if let Some(modern) = self.ctx.modern.as_mut()
+            && let Some(table) = modern.module_exports.get_mut(mod_id as usize)
+        {
             table.insert(export_atom, cell);
         }
     }
 
     pub(crate) fn import_binding(
         &mut self,
+        owner_mod_id: u32,
         spec_atom: AtomId,
         export_atom: AtomId,
     ) -> Result<Value, VmError> {
         let spec = self.ctx.atoms.get_utf8_lossy(spec_atom).unwrap_or_default();
-        let Some(target_mod_id) = self.ctx.cached_module_id(&spec) else {
+        let target_mod_id = self
+            .ctx
+            .resolve_module_spec(owner_mod_id, &spec)
+            .or_else(|| self.ctx.cached_module_id(&spec));
+        let Some(target_mod_id) = target_mod_id else {
             return Ok(Value::UNDEFINED);
         };
         let export_name = self
@@ -1380,14 +1450,31 @@ impl<const NANO: bool> Runner<'_, NANO> {
             self.ctx.roots.close_scope(scope);
             return res;
         }
-        Ok(self
+        if let Some(existing) = self
+            .ctx
+            .modern
+            .as_ref()
+            .and_then(|m| m.module_exports.get(target_mod_id as usize))
+            .and_then(|m| m.get(&export_atom).copied())
+        {
+            return Ok(existing);
+        }
+        // Pre-reservar celda compartida para ciclos `a <-> b`.
+        let cell = self
+            .ctx
+            .heap
+            .alloc_upvalue(Value::UNDEFINED, &roots!(self))?;
+        let val = Value::from_object(cell);
+        if let Some(table) = self
             .ctx
             .modern_mut()
             .ok_or(VmError::InvalidBytecode)?
             .module_exports
-            .get(target_mod_id as usize)
-            .and_then(|m| m.get(&export_atom).copied())
-            .unwrap_or(Value::UNDEFINED))
+            .get_mut(target_mod_id as usize)
+        {
+            table.insert(export_atom, val);
+        }
+        Ok(val)
     }
 
     fn fn_upvalues(&self, fn_obj: ObjectHandle) -> Result<Vec<Value>, VmError> {

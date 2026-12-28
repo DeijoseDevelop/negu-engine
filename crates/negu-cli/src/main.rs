@@ -388,6 +388,9 @@ fn format_error(err: Error) -> String {
         Error::ModuleLimitExceeded => "Límite de módulos por contexto excedido.".into(),
         Error::TypeError => "TypeError: error de tipo en tiempo de ejecución.".into(),
         Error::InvalidBytecode => "Bytecode inválido.".into(),
+        Error::InvalidProgram => {
+            "Programa instalado inválido o perteneciente a otro contexto.".into()
+        }
         Error::OutOfMemory => "Memoria del heap agotada.".into(),
         Error::UncaughtException {
             name,

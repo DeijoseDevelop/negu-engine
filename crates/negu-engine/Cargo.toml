@@ -45,3 +45,7 @@ required-features = ["compiler", "nano"]
 
 [[example]]
 name = "minimal_host"
+
+[[example]]
+name = "nbc_report"
+required-features = ["compiler"]

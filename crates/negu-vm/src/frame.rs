@@ -11,7 +11,7 @@ use negu_runtime::{ObjectHandle, Value};
 
 #[cfg(feature = "aot-hooks")]
 use crate::aot::AotRootTracer;
-use crate::context::Job;
+use crate::context::{Job, LoadedModule};
 
 /// Estado pendiente al ejecutar un bloque `finally`.
 #[derive(Clone, Copy, Debug)]
@@ -44,9 +44,24 @@ pub struct ContextRoots<'a> {
     pub intrinsics: &'a Intrinsics,
     pub extra: &'a RootStack,
     pub jobs: &'a VecDeque<Job>,
+    pub modules: &'a [LoadedModule],
+    pub module_generations: &'a [u32],
     pub modern: Option<&'a crate::context::ModernContextState>,
     #[cfg(feature = "aot-hooks")]
     pub aot_roots: Option<&'a dyn AotRootTracer>,
+}
+
+fn trace_modules(modules: &[LoadedModule], module_generations: &[u32], tracer: &mut Tracer<'_>) {
+    for (i, m) in modules.iter().enumerate() {
+        if module_generations.get(i).is_some_and(|&g| (g & 1) == 1) {
+            for sh in m.string_consts.iter().flatten() {
+                tracer.mark_string(*sh);
+            }
+            for bh in m.bigint_consts.iter().flatten() {
+                tracer.mark_bigint(*bh);
+            }
+        }
+    }
 }
 
 fn trace_modern(modern: Option<&crate::context::ModernContextState>, tracer: &mut Tracer<'_>) {
@@ -73,6 +88,7 @@ impl<'a> TraceRoots for ContextRoots<'a> {
                 tracer.mark_value(arg);
             }
         }
+        trace_modules(self.modules, self.module_generations, tracer);
         trace_modern(self.modern, tracer);
         #[cfg(feature = "aot-hooks")]
         if let Some(aot) = self.aot_roots {
@@ -86,6 +102,8 @@ pub struct VmRoots<'a> {
     pub intrinsics: &'a Intrinsics,
     pub extra: &'a RootStack,
     pub jobs: &'a VecDeque<Job>,
+    pub modules: &'a [LoadedModule],
+    pub module_generations: &'a [u32],
     pub modern: Option<&'a crate::context::ModernContextState>,
     #[cfg(feature = "aot-hooks")]
     pub aot_roots: Option<&'a dyn AotRootTracer>,
@@ -109,6 +127,7 @@ impl<'a> TraceRoots for VmRoots<'a> {
                 tracer.mark_value(arg);
             }
         }
+        trace_modules(self.modules, self.module_generations, tracer);
         trace_modern(self.modern, tracer);
         #[cfg(feature = "aot-hooks")]
         if let Some(aot) = self.aot_roots {

@@ -12,8 +12,9 @@ use alloc::vec::Vec;
 
 pub use negu_builtins as builtins;
 pub use negu_bytecode::{
-    NBC_MAGIC, Program, VerifiedHeader, VerifiedModule, VerifyError, decode_and_verify,
-    decode_and_verify_arc, disassemble,
+    BorrowedAtom, BorrowedModule, NBC_MAGIC, Program, VerifiedHeader, VerifiedModule, VerifyError,
+    decode_and_verify, decode_and_verify_arc, disassemble, required_verify_scratch,
+    verify_borrowed,
 };
 pub use negu_gc::{GcCycleStats, HeapConfig, HeapDiagnostics, HeapStats};
 pub use negu_runtime::Value;
@@ -22,8 +23,8 @@ pub use negu_vm::debug::{DebugFrame, DebugLocalInfo, LocalVarSpan, OriginalLocat
 #[cfg(feature = "debug")]
 pub use negu_vm::deopt;
 pub use negu_vm::{
-    DEFAULT_IC_BUDGET_BYTES, ExecutionTier, HostCallback, InterruptHandle, Job, Observer,
-    VmContext, VmError,
+    DEFAULT_IC_BUDGET_BYTES, ExecutionTier, HostCallback, InstalledProgram, InterruptHandle, Job,
+    ModuleEvalRecord, Observer, VmContext, VmError,
 };
 #[cfg(feature = "fixed-handles")]
 pub use negu_vm::{
@@ -41,6 +42,14 @@ pub trait ModuleLoader {
     fn load(&mut self, resolved_id: &str) -> Result<String, Error>;
 }
 
+/// Distingue ejecución de script clásico frente a módulo ES aunque el módulo
+/// no tenga declaraciones `import`/`export`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProgramKind {
+    Script,
+    Module,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     SyntaxError(String),
@@ -52,6 +61,7 @@ pub enum Error {
     ModuleLimitExceeded,
     TypeError,
     InvalidBytecode,
+    InvalidProgram,
     OutOfMemory,
     UncaughtException {
         name: String,
@@ -70,6 +80,7 @@ impl From<VmError> for Error {
             VmError::ModuleLimitExceeded => Self::ModuleLimitExceeded,
             VmError::TypeError => Self::TypeError,
             VmError::InvalidBytecode => Self::InvalidBytecode,
+            VmError::InvalidProgram => Self::InvalidProgram,
             VmError::OutOfMemory => Self::OutOfMemory,
             VmError::UncaughtException {
                 name,
@@ -526,6 +537,50 @@ impl Engine {
             .map_err(Error::VerifyError)
     }
 
+    /// Instala un `Arc<VerifiedModule>` reutilizable en `ctx`.
+    pub fn install_module(
+        &self,
+        ctx: &mut VmContext,
+        module: Arc<VerifiedModule>,
+    ) -> Result<InstalledProgram, Error> {
+        if module.requires_modern_runtime() && ctx.modern().is_none() {
+            return Err(Error::VerifyError(VerifyError::RequiresModernRuntime));
+        }
+        ctx.install_program(module).map_err(Error::from)
+    }
+
+    /// Ejecuta un programa previamente instalado en `ctx`.
+    pub fn invoke(&self, ctx: &mut VmContext, program: InstalledProgram) -> Result<Value, Error> {
+        negu_vm::invoke_program(ctx, program, self.instruction_budget).map_err(Error::from)
+    }
+
+    /// Desinstala un programa previamente instalado y libera su slot y raíces.
+    pub fn uninstall(&self, ctx: &mut VmContext, program: InstalledProgram) -> Result<(), Error> {
+        ctx.uninstall_program(program).map_err(Error::from)
+    }
+
+    /// Ejecuta un `Arc<VerifiedModule>` indicando explícitamente si es script o módulo ES.
+    pub fn run_program(
+        &self,
+        ctx: &mut VmContext,
+        kind: ProgramKind,
+        module: Arc<VerifiedModule>,
+    ) -> Result<Value, Error> {
+        if kind == ProgramKind::Module && ctx.modern().is_none() {
+            return Err(Error::VerifyError(VerifyError::RequiresModernRuntime));
+        }
+        self.run_module(ctx, module)
+    }
+
+    /// Verifica y ejecuta una imagen `.nbc` como módulo ES (requiere perfil Core/Full).
+    pub fn eval_es_module_nbc(&self, ctx: &mut VmContext, bytes: &[u8]) -> Result<Value, Error> {
+        if ctx.modern().is_none() {
+            return Err(Error::VerifyError(VerifyError::RequiresModernRuntime));
+        }
+        let module = self.load_nbc(bytes)?;
+        self.run_program(ctx, ProgramKind::Module, module)
+    }
+
     /// Ejecuta un `Arc<VerifiedModule>` dentro de un `VmContext` existente.
     pub fn run_module(
         &self,
@@ -558,8 +613,8 @@ impl Engine {
             .map_err(|e| Error::SyntaxError(e.to_string()))
     }
 
-    /// Resuelve, compila, verifica y ejecuta un grafo de módulos ES usando el
-    /// `ModuleLoader` explícito del host (sin acceso al sistema de archivos en el núcleo).
+    /// Resuelve, compila, enlaza (pre-registro en fase 1) y evalúa (fase 2) un
+    /// grafo de módulos ES usando el `ModuleLoader` explícito del host.
     #[cfg(feature = "compiler")]
     pub fn eval_module(
         &self,
@@ -567,54 +622,98 @@ impl Engine {
         entry_id: &str,
         loader: &mut dyn ModuleLoader,
     ) -> Result<Value, Error> {
-        let mut visiting = alloc::collections::BTreeSet::new();
-        self.load_and_exec_module(ctx, entry_id, loader, &mut visiting)
+        if ctx.modern().is_none() {
+            return Err(Error::VerifyError(VerifyError::RequiresModernRuntime));
+        }
+        if let Some(rec) = ctx.module_eval_record(entry_id) {
+            return match rec {
+                ModuleEvalRecord::Failed(_, err) => Err(Error::from(err.clone())),
+                ModuleEvalRecord::Evaluating(_) | ModuleEvalRecord::Evaluated(_) => {
+                    Ok(Value::UNDEFINED)
+                }
+            };
+        }
+        let mut order: Vec<(String, InstalledProgram)> = Vec::new();
+        if let Err(err) = self.link_module(ctx, entry_id, loader, &mut order) {
+            for (id, prog) in order.into_iter().rev() {
+                ctx.remove_module_eval_record(&id);
+                let _ = ctx.uninstall_program(prog);
+            }
+            return Err(err);
+        }
+        let mut last_val = Value::UNDEFINED;
+        let mut iter = order.into_iter();
+        while let Some((id, prog)) = iter.next() {
+            match negu_vm::invoke_program(ctx, prog, self.instruction_budget) {
+                Ok(v) => {
+                    ctx.set_module_eval_record(id, ModuleEvalRecord::Evaluated(prog.slot()));
+                    last_val = v;
+                }
+                Err(vm_err) => {
+                    ctx.set_module_eval_record(
+                        id,
+                        ModuleEvalRecord::Failed(prog.slot(), vm_err.clone()),
+                    );
+                    for (rest_id, rest_prog) in iter {
+                        ctx.remove_module_eval_record(&rest_id);
+                        let _ = ctx.uninstall_program(rest_prog);
+                    }
+                    return Err(Error::from(vm_err));
+                }
+            }
+        }
+        Ok(last_val)
     }
 
     #[cfg(feature = "compiler")]
-    fn load_and_exec_module(
+    fn link_module(
         &self,
         ctx: &mut VmContext,
         resolved_id: &str,
         loader: &mut dyn ModuleLoader,
-        visiting: &mut alloc::collections::BTreeSet<String>,
-    ) -> Result<Value, Error> {
-        if ctx.has_cached_module(resolved_id) || visiting.contains(resolved_id) {
-            return Ok(Value::UNDEFINED);
+        order: &mut Vec<(String, InstalledProgram)>,
+    ) -> Result<u32, Error> {
+        if let Some(rec) = ctx.module_eval_record(resolved_id) {
+            return match rec {
+                ModuleEvalRecord::Evaluating(id) | ModuleEvalRecord::Evaluated(id) => Ok(*id),
+                ModuleEvalRecord::Failed(_, err) => Err(Error::from(err.clone())),
+            };
         }
-        visiting.insert(String::from(resolved_id));
         let source = loader.load(resolved_id)?;
         let nbc = self.compile_module_to_nbc(&source)?;
         let verified = self.load_nbc(&nbc)?;
-        // Reescribimos `module_atom` -> resolved_id en la caché vía mapa de átomos en `ctx`.
-        let deps: Vec<(String, String)> = verified
-            .imports()
-            .iter()
-            .map(|imp| {
+        let prog = ctx.install_program(verified.clone()).map_err(Error::from)?;
+        let mod_id = prog.slot();
+        ctx.set_module_eval_record(
+            String::from(resolved_id),
+            ModuleEvalRecord::Evaluating(mod_id),
+        );
+
+        let link_res: Result<(), Error> = (|| {
+            let mut seen_specs = alloc::collections::BTreeSet::new();
+            for imp in verified.imports() {
                 let spec = match &verified.atoms()[imp.module_atom as usize] {
                     negu_bytecode::AtomEntry::Latin1(b) => {
                         b.iter().map(|&c| c as char).collect::<String>()
                     }
                     negu_bytecode::AtomEntry::Utf16(u) => String::from_utf16_lossy(u),
                 };
-                let target = loader.resolve(&spec, Some(resolved_id))?;
-                Ok((spec, target))
-            })
-            .collect::<Result<Vec<_>, Error>>()?;
-        for (spec, dep_id) in deps {
-            let _ = self.load_and_exec_module(ctx, &dep_id, loader, visiting)?;
-            if let Some(dep_mod_id) = ctx.cached_module_id(&dep_id) {
-                ctx.cache_module(spec, dep_mod_id);
+                if !seen_specs.insert(spec.clone()) {
+                    continue;
+                }
+                let dep_id = loader.resolve(&spec, Some(resolved_id))?;
+                let dep_mod_id = self.link_module(ctx, &dep_id, loader, order)?;
+                ctx.set_module_spec_target(mod_id, spec, dep_mod_id);
             }
+            Ok(())
+        })();
+        if let Err(err) = link_res {
+            ctx.remove_module_eval_record(resolved_id);
+            let _ = ctx.uninstall_program(prog);
+            return Err(err);
         }
-        visiting.remove(resolved_id);
-        negu_vm::execute_named_module(
-            ctx,
-            String::from(resolved_id),
-            verified,
-            self.instruction_budget,
-        )
-        .map_err(Error::from)
+        order.push((String::from(resolved_id), prog));
+        Ok(mod_id)
     }
 
     /// Invoca una función JS o nativa dentro de un `VmContext`.
@@ -744,6 +843,40 @@ impl Nano {
     #[cfg(feature = "fixed-handles")]
     pub fn collect_garbage(&mut self) -> usize {
         self.ctx.collect_garbage()
+    }
+
+    pub fn install(&mut self, bytes: Arc<[u8]>) -> Result<InstalledProgram, Error> {
+        let module = decode_and_verify_arc(bytes).map_err(Error::VerifyError)?;
+        self.install_module(Arc::new(module))
+    }
+
+    pub fn install_module(
+        &mut self,
+        module: Arc<VerifiedModule>,
+    ) -> Result<InstalledProgram, Error> {
+        if module.requires_modern_runtime() {
+            return Err(Error::VerifyError(VerifyError::RequiresModernRuntime));
+        }
+        negu_vm::install_nano_program(&mut self.ctx, module).map_err(Error::from)
+    }
+
+    pub fn invoke(&mut self, program: InstalledProgram) -> Result<Value, Error> {
+        negu_vm::invoke_nano_program(&mut self.ctx, program, self.budget).map_err(Error::from)
+    }
+
+    pub fn uninstall(&mut self, program: InstalledProgram) -> Result<(), Error> {
+        self.ctx.uninstall_program(program).map_err(Error::from)
+    }
+
+    pub fn run_program(
+        &mut self,
+        kind: ProgramKind,
+        module: Arc<VerifiedModule>,
+    ) -> Result<Value, Error> {
+        if kind == ProgramKind::Module {
+            return Err(Error::VerifyError(VerifyError::RequiresModernRuntime));
+        }
+        self.run_module(module)
     }
 
     pub fn run(&mut self, bytes: Arc<[u8]>) -> Result<Value, Error> {

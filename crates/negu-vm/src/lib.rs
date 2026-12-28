@@ -38,7 +38,8 @@ use negu_runtime::{
 #[cfg(feature = "aot-hooks")]
 pub use aot::{AotCallOutcome, AotDispatcher, AotRootTracer};
 pub use context::{
-    EvalCompiler, HostCallback, InterruptHandle, Job, LoadedModule, Observer, VmContext, VmError,
+    EvalCompiler, HostCallback, InstalledProgram, InterruptHandle, Job, LoadedModule,
+    ModuleEvalRecord, Observer, VmContext, VmError,
 };
 #[cfg(feature = "fixed-handles")]
 pub use fixed::{
@@ -155,11 +156,56 @@ pub fn execute_loaded(ctx: &mut VmContext, mod_id: u32, budget: usize) -> Result
     }
     run_loaded::<false>(ctx, mod_id, budget)
 }
+/// Ejecuta un `InstalledProgram` previamente instalado en `ctx`.
+pub fn invoke_program(
+    ctx: &mut VmContext,
+    program: InstalledProgram,
+    budget: usize,
+) -> Result<Value, VmError> {
+    if ctx.interrupt.is_interrupted() {
+        return Err(VmError::Interrupted);
+    }
+    let mod_id = ctx.validate_program(program)?;
+    run_loaded::<false>(ctx, mod_id, budget)
+}
+
+/// Instala un `VerifiedModule` en un `VmContext` Nano (T0) y devuelve su handle.
+#[cfg(feature = "nano")]
+pub fn install_nano_program(
+    ctx: &mut VmContext,
+    module: Arc<VerifiedModule>,
+) -> Result<InstalledProgram, VmError> {
+    if ctx.intrinsics.modern().is_ok() || ctx.tier1.is_enabled() {
+        return Err(VmError::TypeError);
+    }
+    ctx.install_program_for::<true>(module)
+}
+
+/// Ejecuta un `InstalledProgram` previamente instalado en un `VmContext` Nano (T0).
+#[cfg(feature = "nano")]
+pub fn invoke_nano_program(
+    ctx: &mut VmContext,
+    program: InstalledProgram,
+    budget: usize,
+) -> Result<Value, VmError> {
+    if ctx.intrinsics.modern().is_ok() || ctx.tier1.is_enabled() {
+        return Err(VmError::TypeError);
+    }
+    if ctx.interrupt.is_interrupted() {
+        return Err(VmError::Interrupted);
+    }
+    let mod_id = ctx.validate_program(program)?;
+    run_loaded::<true>(ctx, mod_id, budget)
+}
+
 fn entry_runner<const NANO: bool>(
     ctx: &mut VmContext,
     mod_id: u32,
     budget: usize,
 ) -> Result<Runner<'_, NANO>, VmError> {
+    if !ctx.is_module_active(mod_id) {
+        return Err(VmError::InvalidProgram);
+    }
     let effective_budget = ctx.active_budget.map_or(budget, |b| b.min(budget));
     let entry_fn = ctx
         .modules
@@ -346,6 +392,8 @@ macro_rules! vm_roots {
             intrinsics: &$s.ctx.intrinsics,
             extra: &$s.ctx.roots,
             jobs: &$s.ctx.jobs,
+            modules: &$s.ctx.modules,
+            module_generations: &$s.ctx.module_generations,
             modern: $s.ctx.modern.as_deref(),
             #[cfg(feature = "aot-hooks")]
             aot_roots: $s.ctx.aot_root_tracer.as_deref(),
@@ -960,6 +1008,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             && let Some(oh) = callee.as_object()
             && let ObjectKind::Function(fd) = &self.ctx.heap.get_object(oh)?.kind
             && let FunctionTarget::Bytecode { module_id, fn_idx } = fd.target
+            && self.ctx.is_module_active(module_id)
             && self.ctx.active_call_depth + self.frames.len() < self.ctx.max_call_depth
         {
             let fd = &self.ctx.modules[module_id as usize].module.functions()[fn_idx as usize];
@@ -1116,6 +1165,9 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
         };
         match target {
             FunctionTarget::Bytecode { module_id, fn_idx } => {
+                if !self.ctx.is_module_active(module_id) {
+                    return Err(VmError::InvalidProgram);
+                }
                 if self.ctx.active_call_depth + self.frames.len() >= self.ctx.max_call_depth {
                     self.throw_new_error(
                         JsErrorKind::RangeError,
@@ -1380,6 +1432,9 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
 
         match target {
             FunctionTarget::Bytecode { module_id, fn_idx } => {
+                if !self.ctx.is_module_active(module_id) {
+                    return Err(VmError::InvalidProgram);
+                }
                 if self.ctx.active_call_depth + self.frames.len() >= self.ctx.max_call_depth {
                     self.throw_new_error(
                         JsErrorKind::RangeError,
@@ -5557,7 +5612,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 let e_idx = read_u32w(self.ctx, pc)? as usize;
                 let spec_atom = self.ctx.modules[s.mod_id as usize].atom_map[m_idx];
                 let exp_atom = self.ctx.modules[s.mod_id as usize].atom_map[e_idx];
-                self.acc = self.import_binding(spec_atom, exp_atom)?;
+                self.acc = self.import_binding(s.mod_id, spec_atom, exp_atom)?;
             }
             _ => {
                 self.frames[s.top].pc = *pc;

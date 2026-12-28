@@ -318,6 +318,7 @@ fn format_vm_error(err: &VmError) -> String {
         VmError::ModuleLimitExceeded => "límite de módulos alcanzado".into(),
         VmError::TypeError => "TypeError".into(),
         VmError::InvalidBytecode => "bytecode inválido".into(),
+        VmError::InvalidProgram => "programa instalado inválido".into(),
         VmError::OutOfMemory => "límite de memoria del heap agotado".into(),
         VmError::UncaughtException {
             name,

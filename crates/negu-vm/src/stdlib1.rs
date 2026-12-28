@@ -20,6 +20,8 @@ macro_rules! roots {
             intrinsics: &$s.ctx.intrinsics,
             extra: &$s.ctx.roots,
             jobs: &$s.ctx.jobs,
+            modules: &$s.ctx.modules,
+            module_generations: &$s.ctx.module_generations,
             modern: $s.ctx.modern.as_deref(),
             #[cfg(feature = "aot-hooks")]
             aot_roots: $s.ctx.aot_root_tracer.as_deref(),

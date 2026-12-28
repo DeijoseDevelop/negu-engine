@@ -12,6 +12,10 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefCell;
+#[cfg(not(target_has_atomic = "64"))]
+use core::sync::atomic::AtomicU32;
+#[cfg(target_has_atomic = "64")]
+use core::sync::atomic::AtomicU64;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use negu_builtins::{Intrinsics, bootstrap_with_library};
@@ -97,6 +101,7 @@ pub enum VmError {
     ModuleLimitExceeded,
     TypeError,
     InvalidBytecode,
+    InvalidProgram,
     OutOfMemory,
     UncaughtException {
         name: alloc::string::String,
@@ -140,12 +145,60 @@ pub struct LoadedModule {
     pub bigint_consts: Vec<Option<BigIntHandle>>,
 }
 
+/// Identificador opaco y generacional de un programa verificado instalado en un
+/// `VmContext` concreto (`ADR-0071`). Impide reutilizar slots ya desinstalados
+/// o mezclar handles entre contextos.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InstalledProgram {
+    context_id: u64,
+    slot: u32,
+    generation: u32,
+}
+
+impl InstalledProgram {
+    #[inline]
+    pub fn context_id(self) -> u64 {
+        self.context_id
+    }
+
+    #[inline]
+    pub fn slot(self) -> u32 {
+        self.slot
+    }
+
+    #[inline]
+    pub fn generation(self) -> u32 {
+        self.generation
+    }
+}
+
+#[cfg(target_has_atomic = "64")]
+fn next_context_id() -> u64 {
+    static NEXT_CONTEXT_ID: AtomicU64 = AtomicU64::new(1);
+    NEXT_CONTEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+#[cfg(not(target_has_atomic = "64"))]
+fn next_context_id() -> u64 {
+    static NEXT_CONTEXT_ID: AtomicU32 = AtomicU32::new(1);
+    NEXT_CONTEXT_ID.fetch_add(1, Ordering::Relaxed) as u64
+}
+
+/// Estado explícito de evaluación de un módulo ES en la caché por `canonical_id`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ModuleEvalRecord {
+    Evaluating(u32),
+    Evaluated(u32),
+    Failed(u32, VmError),
+}
+
 pub struct ModernContextState {
     pub symbol_descs: Vec<Option<String>>,
     pub symbol_registry: BTreeMap<String, SymbolId>,
     pub symbol_reverse: BTreeMap<SymbolId, String>,
     pub module_exports: Vec<BTreeMap<AtomId, Value>>,
-    pub module_cache: BTreeMap<String, u32>,
+    pub module_spec_maps: Vec<BTreeMap<String, u32>>,
+    pub module_cache: BTreeMap<String, ModuleEvalRecord>,
     pub active_module_id: Option<u32>,
     pub last_star_import: Option<(ObjectHandle, u32)>,
     pub eval_compiler: Option<EvalCompiler>,
@@ -171,6 +224,7 @@ impl ModernContextState {
             symbol_registry: BTreeMap::new(),
             symbol_reverse: BTreeMap::new(),
             module_exports: Vec::new(),
+            module_spec_maps: Vec::new(),
             module_cache: BTreeMap::new(),
             active_module_id: None,
             last_star_import: None,
@@ -180,6 +234,7 @@ impl ModernContextState {
 }
 /// Estado mutable aislado de una instancia de VM (§19).
 pub struct VmContext {
+    context_id: u64,
     #[cfg(feature = "debug")]
     pub(crate) source_maps: BTreeMap<u32, crate::debug::SourceMap>,
     #[cfg(feature = "debug")]
@@ -189,6 +244,10 @@ pub struct VmContext {
     pub intrinsics: Intrinsics,
     pub roots: RootStack,
     pub modules: Vec<LoadedModule>,
+    pub module_generations: Vec<u32>,
+    free_module_slots: Vec<u32>,
+    active_module_count: usize,
+    uninstalled_sentinel: Option<Arc<VerifiedModule>>,
     pub host_fns: Vec<HostCallback>,
     pub tier1: Tier1State,
     pub interrupt: InterruptHandle,
@@ -238,16 +297,77 @@ impl VmContext {
     pub fn has_eval_compiler(&self) -> bool {
         self.modern().is_some_and(|m| m.eval_compiler.is_some())
     }
+    pub fn module_eval_record(&self, id: &str) -> Option<&ModuleEvalRecord> {
+        self.modern()?.module_cache.get(id)
+    }
     pub fn cached_module_id(&self, id: &str) -> Option<u32> {
-        self.modern()?.module_cache.get(id).copied()
+        match self.modern()?.module_cache.get(id)? {
+            ModuleEvalRecord::Evaluating(mod_id)
+            | ModuleEvalRecord::Evaluated(mod_id)
+            | ModuleEvalRecord::Failed(mod_id, _) => Some(*mod_id),
+        }
     }
     pub fn has_cached_module(&self, id: &str) -> bool {
         self.cached_module_id(id).is_some()
     }
     pub fn cache_module(&mut self, key: String, id: u32) {
         if let Some(m) = self.modern_mut() {
-            m.module_cache.insert(key, id);
+            m.module_cache.insert(key, ModuleEvalRecord::Evaluated(id));
         }
+    }
+    pub fn set_module_eval_record(&mut self, key: String, record: ModuleEvalRecord) {
+        if let Some(m) = self.modern_mut() {
+            m.module_cache.insert(key, record);
+        }
+    }
+    pub fn remove_module_eval_record(&mut self, key: &str) {
+        if let Some(m) = self.modern_mut() {
+            m.module_cache.remove(key);
+        }
+    }
+    pub fn set_module_spec_target(&mut self, owner_mod_id: u32, spec: String, target_mod_id: u32) {
+        if let Some(m) = self.modern_mut()
+            && let Some(map) = m.module_spec_maps.get_mut(owner_mod_id as usize)
+        {
+            map.insert(spec, target_mod_id);
+        }
+    }
+    pub fn resolve_module_spec(&self, owner_mod_id: u32, spec: &str) -> Option<u32> {
+        self.modern()?
+            .module_spec_maps
+            .get(owner_mod_id as usize)?
+            .get(spec)
+            .copied()
+    }
+    #[inline]
+    pub fn context_id(&self) -> u64 {
+        self.context_id
+    }
+    #[inline]
+    pub fn is_module_active(&self, mod_id: u32) -> bool {
+        let idx = mod_id as usize;
+        idx < self.modules.len()
+            && self
+                .module_generations
+                .get(idx)
+                .is_some_and(|&g| (g & 1) == 1)
+    }
+    #[inline]
+    pub fn installed_program_count(&self) -> usize {
+        self.active_module_count
+    }
+    pub fn validate_program(&self, program: InstalledProgram) -> Result<u32, VmError> {
+        if program.context_id != self.context_id {
+            return Err(VmError::InvalidProgram);
+        }
+        let idx = program.slot as usize;
+        if idx >= self.modules.len()
+            || (program.generation & 1) == 0
+            || self.module_generations.get(idx).copied() != Some(program.generation)
+        {
+            return Err(VmError::InvalidProgram);
+        }
+        Ok(program.slot)
     }
 
     /// El host puede inspeccionar cada paso o interrumpir con `ControlFlow::Break(())`.
@@ -295,11 +415,16 @@ impl VmContext {
         let intrinsics = bootstrap_with_library::<MODERN>(&mut heap, &mut atoms)?;
         let base_proto_epoch = heap.proto_epoch();
         Ok(Self {
+            context_id: next_context_id(),
             heap,
             atoms,
             intrinsics,
             roots: RootStack::new(),
             modules: Vec::new(),
+            module_generations: Vec::new(),
+            free_module_slots: Vec::new(),
+            active_module_count: 0,
+            uninstalled_sentinel: None,
             host_fns: Vec::new(),
             tier1: Tier1State::new(tier, ic_budget_bytes),
             interrupt: InterruptHandle::new(),
@@ -540,6 +665,8 @@ impl VmContext {
             intrinsics: &self.intrinsics,
             extra: &self.roots,
             jobs: &self.jobs,
+            modules: &self.modules,
+            module_generations: &self.module_generations,
             modern: self.modern.as_deref(),
             #[cfg(feature = "aot-hooks")]
             aot_roots: self.aot_root_tracer.as_deref(),
@@ -580,6 +707,8 @@ impl VmContext {
                 intrinsics: &self.intrinsics,
                 extra: &self.roots,
                 jobs: &self.jobs,
+                modules: &self.modules,
+                module_generations: &self.module_generations,
                 modern: self.modern.as_deref(),
                 #[cfg(feature = "aot-hooks")]
                 aot_roots: self.aot_root_tracer.as_deref(),
@@ -602,6 +731,8 @@ impl VmContext {
             intrinsics: &self.intrinsics,
             extra: &self.roots,
             jobs: &self.jobs,
+            modules: &self.modules,
+            module_generations: &self.module_generations,
             modern: self.modern.as_deref(),
             #[cfg(feature = "aot-hooks")]
             aot_roots: self.aot_root_tracer.as_deref(),
@@ -617,32 +748,127 @@ impl VmContext {
     /// Registra un `Arc<VerifiedModule>` en esta instancia, remapeando sus
     /// átomos locales a los `AtomId` de esta instancia.
     pub fn load_module(&mut self, module: Arc<VerifiedModule>) -> Result<u32, VmError> {
-        self.load_module_for::<false>(module)
+        Ok(self.install_program_for::<false>(module)?.slot())
+    }
+
+    /// Instala un programa verificado y devuelve un handle generacional reutilizable.
+    pub fn install_program(
+        &mut self,
+        module: Arc<VerifiedModule>,
+    ) -> Result<InstalledProgram, VmError> {
+        self.install_program_for::<false>(module)
     }
 
     pub(crate) fn load_module_for<const NANO: bool>(
         &mut self,
         module: Arc<VerifiedModule>,
     ) -> Result<u32, VmError> {
+        Ok(self.install_program_for::<NANO>(module)?.slot())
+    }
+
+    pub(crate) fn install_program_for<const NANO: bool>(
+        &mut self,
+        module: Arc<VerifiedModule>,
+    ) -> Result<InstalledProgram, VmError> {
         if module.requires_modern_runtime() && (NANO || self.intrinsics.modern().is_err()) {
             return Err(VmError::InvalidBytecode);
         }
-        if self.modules.len() >= self.max_modules {
+        if self.active_module_count >= self.max_modules {
             return Err(VmError::ModuleLimitExceeded);
         }
-        // Las constantes sólo se convierten en raíces permanentes al publicar el módulo.
+        // Las constantes se enraízan sólo mientras se construye `LoadedModule`;
+        // una vez publicado, `trace_modules` mantiene vivas sus raíces hasta desinstalar.
         let scope = self.roots.open_scope();
         let result = self.install_module::<NANO>(module);
-        if result.is_err() {
-            self.roots.close_scope(scope);
-        }
+        self.roots.close_scope(scope);
         result
+    }
+
+    /// Desinstala un programa previamente instalado, libera sus tablas y devuelve
+    /// su slot para reutilización con generación incrementada.
+    pub fn uninstall_program(&mut self, program: InstalledProgram) -> Result<(), VmError> {
+        let slot = self.validate_program(program)?;
+        let idx = slot as usize;
+        if self.uninstalled_sentinel.is_none() {
+            let ret_code = [negu_bytecode::op::RET];
+            let raw = negu_bytecode::encode(&negu_bytecode::Module {
+                features: 0,
+                entry_fn: 0,
+                atoms: Vec::new(),
+                constants: Vec::new(),
+                functions: vec![negu_bytecode::FunctionDesc {
+                    name_atom: negu_bytecode::NO_ATOM,
+                    arity: 0,
+                    frame_size: 0,
+                    upvalue_count: 0,
+                    flags: 0,
+                    parent_fn: negu_bytecode::NO_PARENT_FN,
+                    code_offset: 0,
+                    code_len: 1,
+                    upval_offset: 0,
+                    exc_start: 0,
+                    exc_count: 0,
+                }],
+                upvalues: Vec::new(),
+                code: ret_code.to_vec(),
+                exceptions: Vec::new(),
+                imports: Vec::new(),
+                exports: Vec::new(),
+                debug: Vec::new(),
+            })
+            .map_err(|_| VmError::OutOfMemory)?;
+            let verified =
+                negu_bytecode::decode_and_verify(&raw).map_err(|_| VmError::InvalidBytecode)?;
+            self.uninstalled_sentinel = Some(Arc::new(verified));
+        }
+        let sentinel = self
+            .uninstalled_sentinel
+            .as_ref()
+            .map(Arc::clone)
+            .ok_or(VmError::InvalidBytecode)?;
+        self.module_generations[idx] = self.module_generations[idx].wrapping_add(1);
+        self.active_module_count = self.active_module_count.saturating_sub(1);
+        self.modules[idx] = LoadedModule {
+            module: sentinel,
+            atom_map: Vec::new(),
+            string_consts: Vec::new(),
+            bigint_consts: Vec::new(),
+        };
+        if let Some(m) = self.modern_mut() {
+            if let Some(exports) = m.module_exports.get_mut(idx) {
+                exports.clear();
+            }
+            if let Some(specs) = m.module_spec_maps.get_mut(idx) {
+                specs.clear();
+            }
+            if let Some((_, src_mod)) = m.last_star_import
+                && src_mod == slot
+            {
+                m.last_star_import = None;
+            }
+            m.module_cache.retain(|_, rec| {
+                let id = match rec {
+                    ModuleEvalRecord::Evaluating(i)
+                    | ModuleEvalRecord::Evaluated(i)
+                    | ModuleEvalRecord::Failed(i, _) => *i,
+                };
+                id != slot
+            });
+        }
+        self.tier1.invalidate_module(slot);
+        #[cfg(feature = "debug")]
+        {
+            self.source_maps.remove(&slot);
+            self.debug_locals.remove(&slot);
+        }
+        self.free_module_slots.push(slot);
+        Ok(())
     }
 
     fn install_module<const NANO: bool>(
         &mut self,
         module: Arc<VerifiedModule>,
-    ) -> Result<u32, VmError> {
+    ) -> Result<InstalledProgram, VmError> {
         let mut atom_map = Vec::with_capacity(module.atoms().len());
         for entry in module.atoms() {
             let js = match entry {
@@ -659,6 +885,8 @@ impl VmContext {
                 intrinsics: &self.intrinsics,
                 extra: &self.roots,
                 jobs: &self.jobs,
+                modules: &self.modules,
+                module_generations: &self.module_generations,
                 modern: self.modern.as_deref(),
                 #[cfg(feature = "aot-hooks")]
                 aot_roots: self.aot_root_tracer.as_deref(),
@@ -670,7 +898,6 @@ impl VmContext {
                         AtomEntry::Utf16(units) => JsString::from_utf16(units),
                     };
                     let handle = self.heap.alloc_string(s, &roots)?;
-                    // Raíz permanente para constantes string del módulo.
                     self.roots.push(Value::from_string(handle));
                     string_consts.push(Some(handle));
                     if !NANO {
@@ -698,21 +925,46 @@ impl VmContext {
             }
         }
 
-        let id = u32::try_from(self.modules.len()).map_err(|_| VmError::OutOfMemory)?;
         let fn_count = module.functions().len();
-        self.modules.push(LoadedModule {
+        let loaded = LoadedModule {
             module,
             atom_map,
             string_consts,
             bigint_consts,
-        });
-        if !NANO && let Some(m) = self.modern_mut() {
-            m.module_exports.push(BTreeMap::new())
-        }
+        };
+        let (slot, generation) = if let Some(reused) = self.free_module_slots.pop() {
+            let idx = reused as usize;
+            let generation = self.module_generations[idx].wrapping_add(1);
+            self.module_generations[idx] = generation;
+            self.modules[idx] = loaded;
+            if !NANO && let Some(m) = self.modern_mut() {
+                if let Some(exports) = m.module_exports.get_mut(idx) {
+                    exports.clear();
+                }
+                if let Some(specs) = m.module_spec_maps.get_mut(idx) {
+                    specs.clear();
+                }
+            }
+            (reused, generation)
+        } else {
+            let id = u32::try_from(self.modules.len()).map_err(|_| VmError::OutOfMemory)?;
+            self.modules.push(loaded);
+            self.module_generations.push(1);
+            if !NANO && let Some(m) = self.modern_mut() {
+                m.module_exports.push(BTreeMap::new());
+                m.module_spec_maps.push(BTreeMap::new());
+            }
+            (id, 1)
+        };
+        self.active_module_count += 1;
         if !NANO {
-            self.tier1.register_module(fn_count);
+            self.tier1.register_or_reuse_module(slot, fn_count);
         }
-        Ok(id)
+        Ok(InstalledProgram {
+            context_id: self.context_id,
+            slot,
+            generation,
+        })
     }
 
     /// Registra una función nativa del host en el objeto global (`global_obj`).
@@ -730,6 +982,8 @@ impl VmContext {
                 intrinsics: &self.intrinsics,
                 extra: &self.roots,
                 jobs: &self.jobs,
+                modules: &self.modules,
+                module_generations: &self.module_generations,
                 modern: self.modern.as_deref(),
                 #[cfg(feature = "aot-hooks")]
                 aot_roots: self.aot_root_tracer.as_deref(),
@@ -750,6 +1004,8 @@ impl VmContext {
                 intrinsics: &self.intrinsics,
                 extra: &self.roots,
                 jobs: &self.jobs,
+                modules: &self.modules,
+                module_generations: &self.module_generations,
                 modern: self.modern.as_deref(),
                 #[cfg(feature = "aot-hooks")]
                 aot_roots: self.aot_root_tracer.as_deref(),

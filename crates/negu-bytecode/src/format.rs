@@ -327,7 +327,9 @@ pub fn encode(module: &Module) -> Result<Vec<u8>, EncodeError> {
     sections.push((SectionKind::Functions, funcs_sec));
     sections.push((SectionKind::Code, module.code.clone()));
     sections.push((SectionKind::Exceptions, exc_sec));
-    sections.push((SectionKind::Modules, mods_sec));
+    if !mods_sec.is_empty() {
+        sections.push((SectionKind::Modules, mods_sec));
+    }
 
     if !module.debug.is_empty() {
         let mut dbg_sec = Vec::new();

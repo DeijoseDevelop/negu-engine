@@ -332,17 +332,21 @@ impl FnBuilder {
     }
 
     fn emit_number(&mut self, n: f64, consts: &mut ConstPool) -> Result<(), CompileError> {
-        if n.is_finite()
-            && n.fract() == 0.0
-            && (-128.0..=127.0).contains(&n)
-            && !(n == 0.0 && n.is_sign_negative())
-        {
-            self.emit_op(op::LDI8);
-            self.emit_u8(n as i8 as u8);
-        } else {
-            let k = consts.intern(Constant::Float64(n.to_bits()))?;
-            self.emit_u16_idx_op(op::LDK, k);
+        let is_neg_zero = n == 0.0 && n.is_sign_negative();
+        if !is_neg_zero && n.is_finite() && n.fract() == 0.0 {
+            if (-128.0..=127.0).contains(&n) {
+                self.emit_op(op::LDI8);
+                self.emit_u8(n as i8 as u8);
+                return Ok(());
+            }
+            if (i32::MIN as f64..=i32::MAX as f64).contains(&n) {
+                let k = consts.intern(Constant::Int32(n as i32))?;
+                self.emit_u16_idx_op(op::LDK, k);
+                return Ok(());
+            }
         }
+        let k = consts.intern(Constant::Float64(n.to_bits()))?;
+        self.emit_u16_idx_op(op::LDK, k);
         Ok(())
     }
 }
@@ -408,6 +412,14 @@ impl ConstPool {
     }
 
     fn intern(&mut self, c: Constant) -> Result<u32, CompileError> {
+        // Canonicalizar NaN (`negu_runtime::CANONICAL_NAN_BITS`) sin fusionar -0.0 y +0.0.
+        const CANONICAL_NAN_BITS: u64 = 0x7ff8_0000_0000_0000;
+        let c = match c {
+            Constant::Float64(b) if f64::from_bits(b).is_nan() => {
+                Constant::Float64(CANONICAL_NAN_BITS)
+            }
+            other => other,
+        };
         let key = match c {
             Constant::Float64(b) => ConstKey::Float64(b),
             Constant::Int32(n) => ConstKey::Int32(n),
@@ -3449,8 +3461,12 @@ impl Compiler {
                     }
                 },
                 UnaryOp::Neg => {
-                    self.emit_expr(fn_idx, arg)?;
-                    self.fns[fn_idx].emit_op(op::NEG);
+                    if let ExprKind::Number(n) = arg.kind {
+                        self.fns[fn_idx].emit_number(-n, &mut self.consts)?;
+                    } else {
+                        self.emit_expr(fn_idx, arg)?;
+                        self.fns[fn_idx].emit_op(op::NEG);
+                    }
                 }
                 UnaryOp::Pos => {
                     self.emit_expr(fn_idx, arg)?;

@@ -372,6 +372,9 @@ pub fn format_error(err: &Error) -> String {
         Error::ModuleLimitExceeded => String::from("Límite de módulos por contexto excedido."),
         Error::TypeError => String::from("TypeError: error de tipo en tiempo de ejecución."),
         Error::InvalidBytecode => String::from("Bytecode inválido."),
+        Error::InvalidProgram => {
+            String::from("Programa instalado inválido o perteneciente a otro contexto.")
+        }
         Error::OutOfMemory => String::from("Memoria del heap agotada."),
         Error::UncaughtException {
             name,
@@ -391,7 +394,9 @@ pub fn map_error(ctx: &ContextHandle, err: Error) -> NeguStatus {
     ctx.set_last_error(format_error(&err));
     match err {
         Error::SyntaxError(_) => NeguStatus::Syntax,
-        Error::VerifyError(_) | Error::InvalidBytecode => NeguStatus::Verify,
+        Error::VerifyError(_) | Error::InvalidBytecode | Error::InvalidProgram => {
+            NeguStatus::Verify
+        }
         Error::BudgetExceeded => NeguStatus::BudgetExceeded,
         Error::StackOverflow => NeguStatus::StackOverflow,
         Error::Interrupted => NeguStatus::Interrupted,
