@@ -1,5 +1,6 @@
 /target/
 /backends/negu-aot/target/
+/backends/negu-jit/target/
 /fuzz/target/
 /benchmarks/results/
 tests/libraries/vendor/

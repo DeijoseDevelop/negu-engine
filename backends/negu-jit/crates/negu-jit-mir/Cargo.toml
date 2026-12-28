@@ -1,0 +1,15 @@
+[package]
+name = "negu-jit-mir"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+negu-bytecode = { path = "../../../../crates/negu-bytecode" }
+negu-runtime = { path = "../../../../crates/negu-runtime" }
+
+[dev-dependencies]
+negu-compiler = { path = "../../../../crates/negu-compiler" }

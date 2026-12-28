@@ -1,0 +1,523 @@
+//! Pruebas de integración del piloto T2 (`ADR-0081`, Etapa M):
+//! - Ejecución nativa real (`native_entries > 0`).
+//! - Paridad exacta de resultado y presupuesto frente a T0 y T1.
+//! - Guardias de desoptimización en PC exacto sin corrupción de estado.
+//! - Límites de `JitConfig` y elegibilidad sobre cargas reales.
+
+use core::sync::atomic::AtomicBool;
+use std::fs;
+
+use negu_bytecode::{AtomEntry, NO_ATOM, VerifiedModule, decode_and_verify};
+use negu_compiler::{CompileOptions, compile_to_nbc};
+use negu_engine::{Engine, Error, ExecutionTier, Value};
+use negu_jit::{
+    JitBackendKind, JitConfig, JitEngine, JitError, JitOutcome, analyze_module_eligibility,
+};
+
+const PILOT_JS: &str = r#"
+function add1(x) {
+    return x + 1;
+}
+function sumLoop(n) {
+    let i = 0;
+    let s = 0;
+    while (i < n) {
+        s = s + i;
+        i = i + 1;
+    }
+    return s;
+}
+function gcd(a, b) {
+    while (b !== 0) {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    return a;
+}
+function collatz(n) {
+    let steps = 0;
+    while (n !== 1) {
+        if ((n % 2) === 0) {
+            n = n / 2;
+        } else {
+            n = n * 3 + 1;
+        }
+        steps = steps + 1;
+    }
+    return steps;
+}
+function arithMix(a, b) {
+    let x = a + b;
+    x = x - 7;
+    x = x * 3;
+    x = x % 1009;
+    let y = (a & b) | ((a ^ b) << 1);
+    y = (y >> 2) + (~b);
+    let neg = -x;
+    let pos = +a;
+    let cmp = (x <= y) && (a !== b) && (a > 0) && (b >= 0);
+    let z = cmp ? neg : pos;
+    let nu = null;
+    let fb = nu ?? 42;
+    let t = z + fb;
+    let c = t;
+    c = c + (t === 0 ? 1 : 0);
+    return (!false) ? c : 0;
+}
+function incDecTest(a) {
+    let x = a;
+    let prev = x++;
+    let prev2 = x--;
+    return prev + prev2 + x;
+}
+function shiftTest(a, b) {
+    return (a >>> b) + (a << 2) + (a >> 1);
+}
+function nullishTest(x) {
+    return x ?? 99;
+}
+function condTest(x) {
+    if (x) {
+        return 10;
+    }
+    return 20;
+}
+"#;
+
+fn compile_verified(src: &str) -> VerifiedModule {
+    let bytes = compile_to_nbc(src, CompileOptions { emit_debug: false }).expect("compile");
+    decode_and_verify(&bytes).expect("verify")
+}
+
+fn find_fn_idx(module: &VerifiedModule, name: &str) -> u32 {
+    module
+        .functions()
+        .iter()
+        .enumerate()
+        .find_map(|(i, fd)| {
+            if fd.name_atom == NO_ATOM {
+                return None;
+            }
+            match &module.atoms()[fd.name_atom as usize] {
+                AtomEntry::Latin1(bytes) if bytes.as_ref() == name.as_bytes() => Some(i as u32),
+                _ => None,
+            }
+        })
+        .unwrap_or_else(|| panic!("función no encontrada: {name}"))
+}
+
+fn eval_vm(src: &str, call_expr: &str, tier: ExecutionTier) -> Value {
+    let full = format!("{src}\n{call_expr};\n");
+    let engine = Engine::builder()
+        .execution_tier(tier)
+        .instruction_budget(20_000_000)
+        .build();
+    let mut ctx = engine.create_context().expect("context");
+    let nbc = engine.compile_to_nbc(&full).expect("compile");
+    let verified = engine.load_nbc(&nbc).expect("verify");
+    let prog = engine.install_module(&mut ctx, verified).expect("install");
+    engine.invoke(&mut ctx, prog).expect("invoke")
+}
+
+fn min_budget_for_call(src: &str, call_expr: &str, tier: ExecutionTier) -> usize {
+    let full = format!("{src}\n{call_expr};\n");
+    let probe = Engine::builder()
+        .execution_tier(tier)
+        .instruction_budget(500_000)
+        .build();
+    let nbc = probe.compile_to_nbc(&full).expect("compile");
+    let verified = probe.load_nbc(&nbc).expect("verify");
+
+    let mut lo = 1usize;
+    let mut hi = 200_000usize;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let engine = Engine::builder()
+            .execution_tier(tier)
+            .instruction_budget(mid)
+            .build();
+        let mut ctx = engine.create_context().expect("context");
+        let prog = engine
+            .install_module(&mut ctx, verified.clone())
+            .expect("install");
+        match engine.invoke(&mut ctx, prog) {
+            Ok(_) => hi = mid,
+            Err(Error::BudgetExceeded) => lo = mid + 1,
+            Err(other) => panic!("error inesperado en búsqueda de presupuesto: {other:?}"),
+        }
+    }
+    lo
+}
+
+fn run_jit_call(
+    jit: &mut JitEngine,
+    module: &VerifiedModule,
+    fn_idx: u32,
+    args: &[Value],
+    budget: u64,
+    interrupt: Option<&AtomicBool>,
+    use_cranelift: Option<&str>,
+) -> (negu_jit::CompiledFnId, JitOutcome, Vec<u64>, u64, u64) {
+    let fd = &module.functions()[fn_idx as usize];
+    let id = match use_cranelift {
+        None => jit.compile_function(module, fn_idx).expect("compile jit"),
+        Some(opt) => {
+            #[cfg(feature = "cranelift-bench")]
+            {
+                jit.compile_function_cranelift(module, fn_idx, opt)
+                    .expect("compile cranelift")
+            }
+            #[cfg(not(feature = "cranelift-bench"))]
+            {
+                let _ = opt;
+                unreachable!("cranelift-bench no habilitado")
+            }
+        }
+    };
+    let mut regs = vec![Value::UNDEFINED.raw_bits(); fd.frame_size as usize];
+    for (i, &arg) in args.iter().enumerate() {
+        regs[i] = arg.raw_bits();
+    }
+    let mut acc = Value::UNDEFINED.raw_bits();
+    let mut rem = budget;
+    let out = jit
+        .execute(id, &mut regs, &mut acc, &mut rem, interrupt)
+        .expect("execute");
+    (id, out, regs, acc, rem)
+}
+
+fn assert_pilot_parity(use_cranelift: Option<&str>, expected_backend: JitBackendKind) {
+    let module = compile_verified(PILOT_JS);
+    let cases: &[(&str, &[Value], &str)] = &[
+        ("add1", &[Value::from_int32(41)], "add1(41)"),
+        ("add1", &[Value::from_int32(-10)], "add1(-10)"),
+        ("sumLoop", &[Value::from_int32(100)], "sumLoop(100)"),
+        ("sumLoop", &[Value::from_int32(0)], "sumLoop(0)"),
+        (
+            "gcd",
+            &[Value::from_int32(1071), Value::from_int32(462)],
+            "gcd(1071, 462)",
+        ),
+        ("collatz", &[Value::from_int32(27)], "collatz(27)"),
+        (
+            "arithMix",
+            &[Value::from_int32(12345), Value::from_int32(6789)],
+            "arithMix(12345, 6789)",
+        ),
+        ("incDecTest", &[Value::from_int32(7)], "incDecTest(7)"),
+        (
+            "shiftTest",
+            &[Value::from_int32(123), Value::from_int32(2)],
+            "shiftTest(123, 2)",
+        ),
+        ("nullishTest", &[Value::NULL], "nullishTest(null)"),
+        ("nullishTest", &[Value::UNDEFINED], "nullishTest(undefined)"),
+        ("nullishTest", &[Value::from_int32(7)], "nullishTest(7)"),
+        ("condTest", &[Value::from_int32(0)], "condTest(0)"),
+        ("condTest", &[Value::from_int32(5)], "condTest(5)"),
+        ("condTest", &[Value::TRUE], "condTest(true)"),
+        ("condTest", &[Value::FALSE], "condTest(false)"),
+        ("condTest", &[Value::NULL], "condTest(null)"),
+    ];
+
+    let mut jit = JitEngine::new(JitConfig {
+        enabled: true,
+        ..JitConfig::default()
+    });
+    for &(name, args, expr) in cases {
+        let fn_idx = find_fn_idx(&module, name);
+        let t0_val = eval_vm(PILOT_JS, expr, ExecutionTier::T0);
+        let t1_val = eval_vm(PILOT_JS, expr, ExecutionTier::T1);
+        assert_eq!(t0_val.raw_bits(), t1_val.raw_bits(), "T0!=T1 en {expr}");
+
+        let (id, out, _regs, _acc, rem) = run_jit_call(
+            &mut jit,
+            &module,
+            fn_idx,
+            args,
+            1_000_000,
+            None,
+            use_cranelift,
+        );
+        match out {
+            JitOutcome::Return(v) => {
+                assert_eq!(
+                    v.raw_bits(),
+                    t0_val.raw_bits(),
+                    "divergencia en {expr}: jit={v:?} t0={t0_val:?}"
+                );
+                assert!(rem < 1_000_000, "no se cobró presupuesto en {expr}");
+            }
+            other => panic!("salida inesperada en {expr}: {other:?}"),
+        }
+        assert_eq!(jit.compiled_backend(id), Some(expected_backend));
+    }
+    assert!(jit.stats().native_entries >= cases.len() as u64);
+    assert_eq!(jit.stats().deopt_exits, 0);
+    assert_eq!(jit.stats().interrupt_exits, 0);
+
+    // Comprobar delta exacto de presupuesto en bucle frente a T0.
+    let fn_sum = find_fn_idx(&module, "sumLoop");
+    let (_, _, _, _, rem_10) = run_jit_call(
+        &mut jit,
+        &module,
+        fn_sum,
+        &[Value::from_int32(10)],
+        100_000,
+        None,
+        use_cranelift,
+    );
+    let (_, _, _, _, rem_20) = run_jit_call(
+        &mut jit,
+        &module,
+        fn_sum,
+        &[Value::from_int32(20)],
+        100_000,
+        None,
+        use_cranelift,
+    );
+    let jit_delta = (100_000 - rem_20) - (100_000 - rem_10);
+    let vm_delta = (min_budget_for_call(PILOT_JS, "sumLoop(20)", ExecutionTier::T0)
+        - min_budget_for_call(PILOT_JS, "sumLoop(10)", ExecutionTier::T0))
+        as u64;
+    assert_eq!(
+        jit_delta, vm_delta,
+        "delta de presupuesto distinto en sumLoop ({expected_backend:?})"
+    );
+}
+
+#[test]
+fn baseline_x64_executes_natively_and_matches_t0_t1() {
+    assert_pilot_parity(None, JitBackendKind::BaselineX64);
+}
+
+#[cfg(feature = "cranelift-bench")]
+#[test]
+fn cranelift_inproc_matches_t0_t1() {
+    assert_pilot_parity(Some("none"), JitBackendKind::CraneliftInProc);
+    assert_pilot_parity(Some("speed"), JitBackendKind::CraneliftInProc);
+}
+
+#[test]
+fn deopt_guards_preserve_exact_pc_regs_and_budget() {
+    let src = r#"
+function addOne(x) { return x + 1; }
+function mulPair(a, b) { return a * b; }
+function negOne(x) { return -x; }
+function remPair(a, b) { return a % b; }
+function divPair(a, b) { return a / b; }
+function ushrPair(a, b) { return a >>> b; }
+function incOne(x) { return x++; }
+function sumLoop(n) {
+    let i = 0;
+    let s = 0;
+    while (i < n) {
+        s = s + i;
+        i = i + 1;
+    }
+    return s;
+}
+"#;
+    let m = compile_verified(src);
+    let mut jit = JitEngine::new(JitConfig {
+        enabled: true,
+        ..JitConfig::default()
+    });
+
+    // `"4"` simulado como etiqueta string (no i32) debe hacer deopt sin mutar `r0`.
+    let fake_str = Value::from_string(negu_runtime::StringHandle(7)).raw_bits();
+    let f_add = find_fn_idx(&m, "addOne");
+    let (_, out, regs, acc, rem) = run_jit_call(
+        &mut jit,
+        &m,
+        f_add,
+        &[Value::from_raw_bits_internal(fake_str)],
+        1000,
+        None,
+        None,
+    );
+    assert!(
+        matches!(out, JitOutcome::Deopt { pc } if pc > 0),
+        "out={out:?}"
+    );
+    assert_eq!(regs[0], fake_str);
+    assert_eq!(acc, fake_str);
+    assert!(rem < 1000 && rem > 990, "rem={rem}");
+
+    // Overflow i32: 2147483647 + 1.
+    let (_, out, _, _, _) = run_jit_call(
+        &mut jit,
+        &m,
+        f_add,
+        &[Value::from_int32(i32::MAX)],
+        1000,
+        None,
+        None,
+    );
+    assert!(matches!(out, JitOutcome::Deopt { .. }));
+
+    // `-0.0` en `0 * -1`, `-0`, `-4 % 2`.
+    let f_mul = find_fn_idx(&m, "mulPair");
+    let (_, out, _, _, _) = run_jit_call(
+        &mut jit,
+        &m,
+        f_mul,
+        &[Value::from_int32(0), Value::from_int32(-1)],
+        1000,
+        None,
+        None,
+    );
+    assert!(matches!(out, JitOutcome::Deopt { .. }));
+
+    let f_neg = find_fn_idx(&m, "negOne");
+    let (_, out, _, _, _) = run_jit_call(
+        &mut jit,
+        &m,
+        f_neg,
+        &[Value::from_int32(0)],
+        1000,
+        None,
+        None,
+    );
+    assert!(matches!(out, JitOutcome::Deopt { .. }));
+
+    let f_rem = find_fn_idx(&m, "remPair");
+    let (_, out, _, _, _) = run_jit_call(
+        &mut jit,
+        &m,
+        f_rem,
+        &[Value::from_int32(-4), Value::from_int32(2)],
+        1000,
+        None,
+        None,
+    );
+    assert!(matches!(out, JitOutcome::Deopt { .. }));
+
+    // División no exacta `5 / 2`.
+    let f_div = find_fn_idx(&m, "divPair");
+    let (_, out, _, _, _) = run_jit_call(
+        &mut jit,
+        &m,
+        f_div,
+        &[Value::from_int32(5), Value::from_int32(2)],
+        1000,
+        None,
+        None,
+    );
+    assert!(matches!(out, JitOutcome::Deopt { .. }));
+
+    // `USHR` con bit 31 activo: `-1 >>> 0`.
+    let f_ushr = find_fn_idx(&m, "ushrPair");
+    let (_, out, _, _, _) = run_jit_call(
+        &mut jit,
+        &m,
+        f_ushr,
+        &[Value::from_int32(-1), Value::from_int32(0)],
+        1000,
+        None,
+        None,
+    );
+    assert!(matches!(out, JitOutcome::Deopt { .. }));
+
+    // `INC` en overflow no debe mutar `regs[r]` antes de hacer deopt.
+    let f_inc = find_fn_idx(&m, "incOne");
+    let (_, out, regs_inc, _, _) = run_jit_call(
+        &mut jit,
+        &m,
+        f_inc,
+        &[Value::from_int32(i32::MAX)],
+        1000,
+        None,
+        None,
+    );
+    assert!(matches!(out, JitOutcome::Deopt { .. }));
+    assert_eq!(regs_inc[0], Value::from_int32(i32::MAX).raw_bits());
+
+    // Presupuesto insuficiente en medio de bucle -> deopt al inicio de un bloque.
+    let f_sum = find_fn_idx(&m, "sumLoop");
+    let (_, out, _, _, rem_bud) = run_jit_call(
+        &mut jit,
+        &m,
+        f_sum,
+        &[Value::from_int32(100)],
+        12,
+        None,
+        None,
+    );
+    assert!(matches!(out, JitOutcome::Deopt { .. }));
+    assert!(rem_bud < 12);
+
+    // Interrupción cooperativa en back-edge.
+    let flag = AtomicBool::new(true);
+    let (_, out, _, _, _) = run_jit_call(
+        &mut jit,
+        &m,
+        f_sum,
+        &[Value::from_int32(100)],
+        100_000,
+        Some(&flag),
+        None,
+    );
+    assert!(matches!(out, JitOutcome::Interrupt { .. }), "out={out:?}");
+    assert_eq!(jit.stats().interrupt_exits, 1);
+}
+
+#[test]
+fn enforces_jit_config_limits() {
+    let m = compile_verified("function add1(x) { return x + 1; } add1(1);");
+    let f = find_fn_idx(&m, "add1");
+
+    let mut disabled = JitEngine::new(JitConfig::default());
+    assert_eq!(disabled.compile_function(&m, f), Err(JitError::Disabled));
+
+    let mut one_fn = JitEngine::new(JitConfig {
+        enabled: true,
+        max_compiled_functions: 1,
+        ..JitConfig::default()
+    });
+    assert!(one_fn.compile_function(&m, f).is_ok());
+    assert_eq!(
+        one_fn.compile_function(&m, f),
+        Err(JitError::FunctionLimitExceeded)
+    );
+
+    let mut tiny_code = JitEngine::new(JitConfig {
+        enabled: true,
+        max_code_bytes: 1024,
+        ..JitConfig::default()
+    });
+    assert_eq!(
+        tiny_code.compile_function(&m, f),
+        Err(JitError::CodeBudgetExceeded)
+    );
+}
+
+#[test]
+fn reports_eligibility_on_real_workloads() {
+    let base = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../../benchmarks/workloads"
+    );
+    for name in [
+        "arithmetic-loop.js",
+        "fibonacci.js",
+        "closures.js",
+        "app-bundle.js",
+    ] {
+        let src = fs::read_to_string(format!("{base}/{name}")).expect("read workload");
+        let m = compile_verified(&src);
+        let report = analyze_module_eligibility(&m, JitConfig::default().limits());
+        assert!(report.total_fns >= 1, "{name}");
+        assert_eq!(
+            report.total_fns,
+            report.eligible_fns + report.ineligible_fns
+        );
+        let pct = report.eligible_percent();
+        assert!((0.0..=100.0).contains(&pct), "{name}: {pct}");
+        eprintln!(
+            "eligibility {name}: {}/{} ({pct:.1}%) reasons={:?}",
+            report.eligible_fns, report.total_fns, report.by_reason
+        );
+    }
+}
