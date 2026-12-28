@@ -12,7 +12,97 @@ pub mod span;
 pub use codegen::CompileOptions;
 pub use error::{CompileError, CompileErrorKind};
 
-use negu_bytecode::{VerifiedModule, decode_and_verify};
+use std::time::Instant;
+
+use negu_bytecode::{VerifiedModule, decode_and_verify, op, opcodes};
+
+/// Métricas por etapa de compilación (`E1`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CompileStageMetrics {
+    pub parse_ns: u64,
+    pub hir_ns: u64,
+    pub codegen_ns: u64,
+    pub total_ns: u64,
+    pub nbc_bytes: usize,
+    pub atom_count: usize,
+    pub const_count: usize,
+    pub fn_count: usize,
+    pub max_frame_size: u16,
+    pub total_insns: usize,
+    pub wide_insns: usize,
+}
+
+/// Compila código fuente ECMAScript y devuelve el contenedor `.nbc` junto con
+/// métricas de tiempo por fase y tamaño del bytecode producido.
+pub fn compile_with_metrics(
+    source: &str,
+    opts: CompileOptions,
+    is_module: bool,
+) -> Result<(Vec<u8>, CompileStageMetrics), CompileError> {
+    let t0 = Instant::now();
+    let mut parser = parser::Parser::new(source)?;
+    let script = if is_module {
+        parser.parse_module()?
+    } else {
+        parser.parse_script()?
+    };
+    let t1 = Instant::now();
+    let analysis = hir::analyze_script(&script);
+    let t2 = Instant::now();
+    let bytes = codegen::compile_inner(source, &script, analysis, opts, is_module, None)?;
+    let t3 = Instant::now();
+
+    let mut metrics = CompileStageMetrics {
+        parse_ns: (t1 - t0).as_nanos() as u64,
+        hir_ns: (t2 - t1).as_nanos() as u64,
+        codegen_ns: (t3 - t2).as_nanos() as u64,
+        total_ns: (t3 - t0).as_nanos() as u64,
+        nbc_bytes: bytes.len(),
+        ..CompileStageMetrics::default()
+    };
+    if let Ok(v) = decode_and_verify(&bytes) {
+        metrics.atom_count = v.atoms().len();
+        metrics.const_count = v.constants().len();
+        metrics.fn_count = v.functions().len();
+        for f in v.functions() {
+            if f.frame_size > metrics.max_frame_size {
+                metrics.max_frame_size = f.frame_size;
+            }
+            let code = &v.code()[f.code_offset as usize..(f.code_offset + f.code_len) as usize];
+            let mut pc = 0usize;
+            while pc < code.len() {
+                let first = code[pc];
+                pc += 1;
+                let (opcode, wide) = if first == op::WIDE {
+                    let n = code[pc];
+                    pc += 1;
+                    metrics.wide_insns += 1;
+                    (n, true)
+                } else {
+                    (first, false)
+                };
+                metrics.total_insns += 1;
+                if let Some(s) = opcodes::spec(opcode) {
+                    pc += opcodes::operands_len(s, wide);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    Ok((bytes, metrics))
+}
+
+/// Variante de referencia sin plegado de constantes para validación diferencial (`E3`).
+pub fn compile_to_nbc_reference(
+    source: &str,
+    opts: CompileOptions,
+) -> Result<Vec<u8>, CompileError> {
+    let mut parser = parser::Parser::new(source)?;
+    let script = parser.parse_script()?;
+    let analysis = hir::analyze_script(&script);
+    codegen::compile_inner_opt(source, &script, analysis, opts, false, None, false)
+}
 
 /// Compila código fuente ECMAScript a un contenedor binario `.nbc` v1.2.
 pub fn compile_to_nbc(source: &str, opts: CompileOptions) -> Result<Vec<u8>, CompileError> {

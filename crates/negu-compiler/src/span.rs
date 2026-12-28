@@ -39,6 +39,10 @@ pub struct LineIndex {
 }
 
 impl LineIndex {
+    pub fn empty() -> Self {
+        Self { starts: Vec::new() }
+    }
+
     pub fn new(source: &str) -> Self {
         let mut starts = vec![0u32];
         let bytes = source.as_bytes();
@@ -64,6 +68,9 @@ impl LineIndex {
     }
 
     pub fn line_col(&self, offset: u32) -> (u32, u32) {
+        if self.starts.is_empty() {
+            return (1, 1);
+        }
         let line_idx = match self.starts.binary_search(&offset) {
             Ok(i) => i,
             Err(i) => i.saturating_sub(1),

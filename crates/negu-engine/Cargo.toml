@@ -53,3 +53,7 @@ required-features = ["compiler"]
 [[example]]
 name = "fixed_nano_sweep"
 required-features = ["fixed-handles", "compiler"]
+
+[[example]]
+name = "compile_profile"
+required-features = ["compiler"]

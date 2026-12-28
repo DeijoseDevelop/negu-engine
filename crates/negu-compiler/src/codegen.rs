@@ -353,34 +353,55 @@ impl FnBuilder {
 
 struct AtomPool {
     entries: Vec<AtomEntry>,
-    map: BTreeMap<Vec<u16>, u32>,
+    latin1_map: BTreeMap<Box<[u8]>, u32>,
+    utf16_map: BTreeMap<Vec<u16>, u32>,
 }
 
 impl AtomPool {
     fn new() -> Self {
         Self {
             entries: Vec::new(),
-            map: BTreeMap::new(),
+            latin1_map: BTreeMap::new(),
+            utf16_map: BTreeMap::new(),
         }
     }
 
-    fn intern_utf16(&mut self, units: &[u16]) -> Result<u32, CompileError> {
-        if let Some(&id) = self.map.get(units) {
+    fn intern_latin1_bytes(&mut self, bytes: &[u8]) -> Result<u32, CompileError> {
+        if let Some(&id) = self.latin1_map.get(bytes) {
             return Ok(id);
         }
         let id = u32::try_from(self.entries.len())
             .map_err(|_| CompileError::resource(Span::default(), "tabla de átomos llena"))?;
-        let entry = if units.iter().all(|&u| u <= 0xFF) {
-            AtomEntry::Latin1(units.iter().map(|&u| u as u8).collect())
-        } else {
-            AtomEntry::Utf16(units.to_vec().into_boxed_slice())
-        };
-        self.entries.push(entry);
-        self.map.insert(units.to_vec(), id);
+        let owned: Box<[u8]> = Box::from(bytes);
+        self.entries.push(AtomEntry::Latin1(owned.clone()));
+        self.latin1_map.insert(owned, id);
+        Ok(id)
+    }
+
+    fn intern_utf16(&mut self, units: &[u16]) -> Result<u32, CompileError> {
+        if units.iter().all(|&u| u <= 0xFF) {
+            let bytes: Vec<u8> = units.iter().map(|&u| u as u8).collect();
+            return self.intern_latin1_bytes(&bytes);
+        }
+        if let Some(&id) = self.utf16_map.get(units) {
+            return Ok(id);
+        }
+        let id = u32::try_from(self.entries.len())
+            .map_err(|_| CompileError::resource(Span::default(), "tabla de átomos llena"))?;
+        let owned: Box<[u16]> = Box::from(units);
+        self.entries.push(AtomEntry::Utf16(owned));
+        self.utf16_map.insert(units.to_vec(), id);
         Ok(id)
     }
 
     fn intern_str(&mut self, s: &str) -> Result<u32, CompileError> {
+        if s.is_ascii() {
+            return self.intern_latin1_bytes(s.as_bytes());
+        }
+        if s.chars().all(|c| (c as u32) <= 0xFF) {
+            let bytes: Vec<u8> = s.chars().map(|c| c as u8).collect();
+            return self.intern_latin1_bytes(&bytes);
+        }
         let units: Vec<u16> = s.encode_utf16().collect();
         self.intern_utf16(&units)
     }
@@ -548,9 +569,21 @@ pub(crate) fn compile_inner(
     analysis: ScopeAnalysis,
     opts: CompileOptions,
     is_module: bool,
-    mut locals: Option<&mut crate::LocalNames>,
+    locals: Option<&mut crate::LocalNames>,
 ) -> Result<Vec<u8>, CompileError> {
-    let lines = LineIndex::new(source);
+    compile_inner_opt(source, script, analysis, opts, is_module, locals, true)
+}
+
+pub(crate) fn compile_inner_opt(
+    source: &str,
+    script: &Script,
+    analysis: ScopeAnalysis,
+    opts: CompileOptions,
+    is_module: bool,
+    mut locals: Option<&mut crate::LocalNames>,
+    optimize: bool,
+) -> Result<Vec<u8>, CompileError> {
+    let lines = opts.emit_debug.then(|| LineIndex::new(source));
     let mut exported_locals: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut root_cap = analysis.root.captured;
     let root_captures_this = analysis.root.captures_this;
@@ -562,7 +595,7 @@ pub(crate) fn compile_inner(
         consts: ConstPool::new(),
         fns: Vec::new(),
         fn_analyses: analysis.by_span,
-        lines: if opts.emit_debug { Some(lines) } else { None },
+        lines,
         imports: Vec::new(),
         exports: Vec::new(),
         exported_locals,
@@ -574,6 +607,7 @@ pub(crate) fn compile_inner(
         expr_depth: 0,
         fn_depth: 0,
         pattern_depth: 0,
+        optimize,
     };
 
     compiler.fns.push(FnBuilder::new(
@@ -705,6 +739,263 @@ struct Compiler {
     expr_depth: usize,
     fn_depth: usize,
     pattern_depth: usize,
+    optimize: bool,
+}
+
+#[derive(Clone, Debug)]
+enum ConstVal {
+    Undefined,
+    Null,
+    Bool(bool),
+    Number(f64),
+    String(Vec<u16>),
+}
+
+impl ConstVal {
+    fn to_number(&self) -> f64 {
+        match self {
+            Self::Undefined => f64::NAN,
+            Self::Null => 0.0,
+            Self::Bool(b) => {
+                if *b {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            Self::Number(n) => *n,
+            Self::String(_) => f64::NAN,
+        }
+    }
+
+    fn to_bool(&self) -> bool {
+        match self {
+            Self::Undefined | Self::Null => false,
+            Self::Bool(b) => *b,
+            Self::Number(n) => *n != 0.0 && !n.is_nan(),
+            Self::String(u) => !u.is_empty(),
+        }
+    }
+}
+
+fn js_to_uint32(n: f64) -> u32 {
+    if !n.is_finite() || n == 0.0 {
+        return 0;
+    }
+    let t = n.trunc().rem_euclid(4_294_967_296.0);
+    t as u32
+}
+
+fn js_to_int32(n: f64) -> i32 {
+    js_to_uint32(n) as i32
+}
+
+fn stmt_has_hoisted(stmt: &Stmt) -> bool {
+    let (v, f) = hir::collect_hoisted_vars(core::slice::from_ref(stmt));
+    !v.is_empty() || !f.is_empty()
+}
+
+fn try_eval_const_expr(expr: &Expr, depth: usize) -> Option<ConstVal> {
+    if depth > 64 {
+        return None;
+    }
+    match &expr.kind {
+        ExprKind::Undefined => Some(ConstVal::Undefined),
+        ExprKind::Null => Some(ConstVal::Null),
+        ExprKind::Bool(b) => Some(ConstVal::Bool(*b)),
+        ExprKind::Number(n) => Some(ConstVal::Number(*n)),
+        ExprKind::String(s) => Some(ConstVal::String(s.0.clone())),
+        ExprKind::Unary { op, arg } => {
+            let v = try_eval_const_expr(arg, depth + 1)?;
+            match op {
+                UnaryOp::Not => Some(ConstVal::Bool(!v.to_bool())),
+                UnaryOp::Void => Some(ConstVal::Undefined),
+                UnaryOp::Typeof => {
+                    let tag = match v {
+                        ConstVal::Undefined => "undefined",
+                        ConstVal::Null => "object",
+                        ConstVal::Bool(_) => "boolean",
+                        ConstVal::Number(_) => "number",
+                        ConstVal::String(_) => "string",
+                    };
+                    Some(ConstVal::String(tag.encode_utf16().collect()))
+                }
+                UnaryOp::Pos if !matches!(v, ConstVal::String(_)) => {
+                    Some(ConstVal::Number(v.to_number()))
+                }
+                UnaryOp::Neg if !matches!(v, ConstVal::String(_)) => {
+                    Some(ConstVal::Number(-v.to_number()))
+                }
+                UnaryOp::BitNot if !matches!(v, ConstVal::String(_)) => {
+                    Some(ConstVal::Number((!js_to_int32(v.to_number())) as f64))
+                }
+                _ => None,
+            }
+        }
+        ExprKind::Binary { op, left, right } => {
+            let l = try_eval_const_expr(left, depth + 1)?;
+            let r = try_eval_const_expr(right, depth + 1)?;
+            match op {
+                BinaryOp::Add => match (l, r) {
+                    (ConstVal::String(mut a), ConstVal::String(b))
+                        if a.len().saturating_add(b.len()) <= 256 =>
+                    {
+                        a.extend_from_slice(&b);
+                        Some(ConstVal::String(a))
+                    }
+                    (ConstVal::String(_), _) | (_, ConstVal::String(_)) => None,
+                    (lv, rv) => Some(ConstVal::Number(lv.to_number() + rv.to_number())),
+                },
+                BinaryOp::Sub
+                    if !matches!(l, ConstVal::String(_)) && !matches!(r, ConstVal::String(_)) =>
+                {
+                    Some(ConstVal::Number(l.to_number() - r.to_number()))
+                }
+                BinaryOp::Mul
+                    if !matches!(l, ConstVal::String(_)) && !matches!(r, ConstVal::String(_)) =>
+                {
+                    Some(ConstVal::Number(l.to_number() * r.to_number()))
+                }
+                BinaryOp::Div
+                    if !matches!(l, ConstVal::String(_)) && !matches!(r, ConstVal::String(_)) =>
+                {
+                    Some(ConstVal::Number(l.to_number() / r.to_number()))
+                }
+                BinaryOp::Rem
+                    if !matches!(l, ConstVal::String(_)) && !matches!(r, ConstVal::String(_)) =>
+                {
+                    Some(ConstVal::Number(l.to_number() % r.to_number()))
+                }
+                BinaryOp::Pow
+                    if !matches!(l, ConstVal::String(_)) && !matches!(r, ConstVal::String(_)) =>
+                {
+                    let a = l.to_number();
+                    let b = r.to_number();
+                    let out = if b == 0.0 {
+                        1.0
+                    } else if b.is_nan() || (b.is_infinite() && a.abs() == 1.0) {
+                        f64::NAN
+                    } else {
+                        a.powf(b)
+                    };
+                    Some(ConstVal::Number(out))
+                }
+                BinaryOp::BitAnd
+                    if !matches!(l, ConstVal::String(_)) && !matches!(r, ConstVal::String(_)) =>
+                {
+                    Some(ConstVal::Number(
+                        (js_to_int32(l.to_number()) & js_to_int32(r.to_number())) as f64,
+                    ))
+                }
+                BinaryOp::BitOr
+                    if !matches!(l, ConstVal::String(_)) && !matches!(r, ConstVal::String(_)) =>
+                {
+                    Some(ConstVal::Number(
+                        (js_to_int32(l.to_number()) | js_to_int32(r.to_number())) as f64,
+                    ))
+                }
+                BinaryOp::BitXor
+                    if !matches!(l, ConstVal::String(_)) && !matches!(r, ConstVal::String(_)) =>
+                {
+                    Some(ConstVal::Number(
+                        (js_to_int32(l.to_number()) ^ js_to_int32(r.to_number())) as f64,
+                    ))
+                }
+                BinaryOp::Shl
+                    if !matches!(l, ConstVal::String(_)) && !matches!(r, ConstVal::String(_)) =>
+                {
+                    let sh = js_to_uint32(r.to_number()) & 31;
+                    Some(ConstVal::Number(
+                        js_to_int32(l.to_number()).wrapping_shl(sh) as f64,
+                    ))
+                }
+                BinaryOp::Shr
+                    if !matches!(l, ConstVal::String(_)) && !matches!(r, ConstVal::String(_)) =>
+                {
+                    let sh = js_to_uint32(r.to_number()) & 31;
+                    Some(ConstVal::Number(
+                        js_to_int32(l.to_number()).wrapping_shr(sh) as f64,
+                    ))
+                }
+                BinaryOp::Ushr
+                    if !matches!(l, ConstVal::String(_)) && !matches!(r, ConstVal::String(_)) =>
+                {
+                    let sh = js_to_uint32(r.to_number()) & 31;
+                    Some(ConstVal::Number(
+                        js_to_uint32(l.to_number()).wrapping_shr(sh) as f64,
+                    ))
+                }
+                BinaryOp::StrictEq | BinaryOp::StrictNe => {
+                    let eq = match (&l, &r) {
+                        (ConstVal::Undefined, ConstVal::Undefined)
+                        | (ConstVal::Null, ConstVal::Null) => true,
+                        (ConstVal::Bool(a), ConstVal::Bool(b)) => a == b,
+                        (ConstVal::Number(a), ConstVal::Number(b)) => a == b,
+                        (ConstVal::String(a), ConstVal::String(b)) => a == b,
+                        _ => false,
+                    };
+                    Some(ConstVal::Bool(if matches!(op, BinaryOp::StrictEq) {
+                        eq
+                    } else {
+                        !eq
+                    }))
+                }
+                BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
+                    if !matches!(l, ConstVal::String(_)) && !matches!(r, ConstVal::String(_)) =>
+                {
+                    let a = l.to_number();
+                    let b = r.to_number();
+                    let res = match op {
+                        BinaryOp::Lt => a < b,
+                        BinaryOp::Le => a <= b,
+                        BinaryOp::Gt => a > b,
+                        _ => a >= b,
+                    };
+                    Some(ConstVal::Bool(res))
+                }
+                _ => None,
+            }
+        }
+        ExprKind::Logical { op, left, right } => {
+            let l = try_eval_const_expr(left, depth + 1)?;
+            match op {
+                LogicalOp::And => {
+                    if !l.to_bool() {
+                        Some(l)
+                    } else {
+                        try_eval_const_expr(right, depth + 1)
+                    }
+                }
+                LogicalOp::Or => {
+                    if l.to_bool() {
+                        Some(l)
+                    } else {
+                        try_eval_const_expr(right, depth + 1)
+                    }
+                }
+                LogicalOp::Nullish => {
+                    if !matches!(l, ConstVal::Undefined | ConstVal::Null) {
+                        Some(l)
+                    } else {
+                        try_eval_const_expr(right, depth + 1)
+                    }
+                }
+            }
+        }
+        ExprKind::Conditional {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            let c = try_eval_const_expr(cond, depth + 1)?;
+            if c.to_bool() {
+                try_eval_const_expr(then_expr, depth + 1)
+            } else {
+                try_eval_const_expr(else_expr, depth + 1)
+            }
+        }
+        _ => None,
+    }
 }
 
 impl Compiler {
@@ -1906,6 +2197,21 @@ impl Compiler {
                 then_branch,
                 else_branch,
             } => {
+                if self.optimize
+                    && let Some(cv) = try_eval_const_expr(cond, 0)
+                {
+                    if cv.to_bool() {
+                        if !else_branch.as_deref().is_some_and(stmt_has_hoisted) {
+                            self.emit_stmt(fn_idx, then_branch, is_script)?;
+                            return Ok(());
+                        }
+                    } else if !stmt_has_hoisted(then_branch) {
+                        if let Some(else_b) = else_branch {
+                            self.emit_stmt(fn_idx, else_b, is_script)?;
+                        }
+                        return Ok(());
+                    }
+                }
                 let jmp_else = self.emit_false_branch(fn_idx, cond)?;
                 self.emit_stmt(fn_idx, then_branch, is_script)?;
                 if let Some(else_b) = else_branch {
@@ -2756,10 +3062,39 @@ impl Compiler {
         Ok(self.fns[idx].emit_jump(op::JMP_FALSE))
     }
 
+    fn emit_const_val(&mut self, fn_idx: usize, cv: ConstVal) -> Result<(), CompileError> {
+        match cv {
+            ConstVal::Undefined => self.fns[fn_idx].emit_op(op::LD_UNDEF),
+            ConstVal::Null => self.fns[fn_idx].emit_op(op::LD_NULL),
+            ConstVal::Bool(b) => {
+                self.fns[fn_idx].emit_op(if b { op::LD_TRUE } else { op::LD_FALSE })
+            }
+            ConstVal::Number(n) => self.fns[fn_idx].emit_number(n, &mut self.consts)?,
+            ConstVal::String(u) => {
+                let atom = self.atoms.intern_utf16(&u)?;
+                let k = self.consts.intern(Constant::String(atom))?;
+                self.fns[fn_idx].emit_u16_idx_op(op::LDK, k);
+            }
+        }
+        Ok(())
+    }
+
     fn emit_expr(&mut self, fn_idx: usize, expr: &Expr) -> Result<(), CompileError> {
         const MAX_CODEGEN_DEPTH: usize = 256;
         if self.expr_depth >= MAX_CODEGEN_DEPTH {
             return Err(CompileError::recursion(expr.span));
+        }
+        if self.optimize
+            && matches!(
+                expr.kind,
+                ExprKind::Unary { .. }
+                    | ExprKind::Binary { .. }
+                    | ExprKind::Logical { .. }
+                    | ExprKind::Conditional { .. }
+            )
+            && let Some(cv) = try_eval_const_expr(expr, 0)
+        {
+            return self.emit_const_val(fn_idx, cv);
         }
         self.expr_depth += 1;
         let res = self.emit_expr_inner(fn_idx, expr);
@@ -3660,6 +3995,14 @@ impl Compiler {
                 then_expr,
                 else_expr,
             } => {
+                if self.optimize
+                    && let Some(cv) = try_eval_const_expr(cond, 0)
+                {
+                    if cv.to_bool() {
+                        return self.emit_expr(fn_idx, then_expr);
+                    }
+                    return self.emit_expr(fn_idx, else_expr);
+                }
                 let jmp_else = self.emit_false_branch(fn_idx, cond)?;
                 self.emit_expr(fn_idx, then_expr)?;
                 let jmp_end = self.fns[fn_idx].emit_jump(op::JMP);

@@ -1061,6 +1061,11 @@ impl<'a> Lexer<'a> {
             }
             has_escape = true;
             self.read_ident_unicode_escape(start)?
+        } else if let Some(b) = self.peek()
+            && b < 0x80
+        {
+            self.pos += 1;
+            b as char
         } else {
             let Some(ch) = self.peek_char() else {
                 return Err(CompileError::syntax(
@@ -1081,7 +1086,12 @@ impl<'a> Lexer<'a> {
             decoded.push(first);
         }
         while let Some(b) = self.peek() {
-            if b == b'\\' {
+            if b.is_ascii_alphanumeric() || b == b'_' || b == b'$' {
+                self.pos += 1;
+                if has_escape {
+                    decoded.push(b as char);
+                }
+            } else if b == b'\\' {
                 if self.peek_at(1) != Some(b'u') {
                     break;
                 }
@@ -1097,6 +1107,8 @@ impl<'a> Lexer<'a> {
                     ));
                 }
                 decoded.push(ch);
+            } else if b < 0x80 {
+                break;
             } else if let Some(ch) = self.peek_char()
                 && is_ident_continue(ch)
             {
