@@ -83,13 +83,20 @@ y verificador `.nbc`, incluyendo verificación sin `compiler` y target
 80/80 series y validación cruzada 10/10 en los 4 motores (incl. `richards` y
 `deltablue` standalone de Octane aisladas en `benchmarks/workloads/`), corrida real `tc39/test262`
 (`3bdf15a6e251`, incl. `flags: [async]` y `flags: [module]`):
-Nano 11884 aprobadas de 16220 ejecutadas en los 17 directorios base.
-Core 20177 aprobadas y 10034 fallidas en la base. Core y Full 23048 aprobadas,
-14100 fallidas y 1052 omitidas en los 31 directorios ampliados. Cero crashes.
-La lista de regresión Test262 (`conformance/regression_passlist.txt`) verifica
-23048/23048 tras ampliar iteradores, Promise, RegExp y Set (ADR-0058).
+Nano 12 812 aprobadas de 16 224 ejecutadas en los 17 directorios base (`conformance/nano_passlist.txt`, 19 falsos positivos pre-AU retirados, `ADR-0067`).
+Core 20 177 aprobadas y 10 034 fallidas en la referencia base previa. Core y Full 25 051 aprobadas,
+12 097 fallidas y 1 052 omitidas en los 31 directorios ampliados (0 crashes).
+La lista histórica de regresión Test262 (`conformance/regression_passlist.txt`) verifica
+23 048/23 048 tanto en Core como en Full (`ADR-0067`).
 Corpus diferencial de tres vías (`quickjs-ng v0.19.0`, `negu run` y
-`negu build --target native`, `tests/differential/corpus.js`, 68 salidas, diff 0 B),
+`negu build --target native`, `tests/differential/corpus.js`, 73 salidas, diff 0 B),
+corpus independiente AU4 (`tests/libraries/`, `13/17` frente a `qjs v0.19.0` local, `14/17` en `TZ=UTC`, `ADR-0066`),
+`Math.random` inyectado por host, `String.prototype.substr` (Annex B), `String.prototype.normalize` (Unicode 16.0.0 en capa 2, ausente en Nano),
+`for..in` con prototipos/sombreado/`Proxy`, `def_native` y `.constructor` no enumerables, `JSON.parse` con `SyntaxError` real, iteración Unicode de strings (`ADR-0065`),
+`new.target` y subclases de `Array`/`Map`/`Set`/`Error` (`ADR-0064`),
+flechas con rest/coma final, `of`/`static` contextuales, `{__proto__: x}` y profundidad iterativa segura en pila de 1 MiB (`ADR-0063`),
+continuaciones `await` trazables por GC (3×100k en 64 MiB + 100k en 256 MiB) y ráfaga de 5 000 promesas en CLI (`ADR-0062`),
+`array.length`, `LOAD_GLOBAL`/`TYPEOF_GLOBAL` con `ReferenceError` e iteradores reales en `Array.from` (`ADR-0061`),
 shapes diccionario *in-place* (8 000 `var` globales en `0.03 s`), alcance correcto de
 `var` en bloques/`for`/`catch` (Annex B.3.5)/`static {}`, predeclaración de
 patrones sin clobbering, opcodes `COPY_DATA_PROPS`/`CHECK_OBJ_COERCIBLE`/
@@ -108,9 +115,10 @@ opcional aislado `backends/negu-aot/` únicamente en
 `crates/negu-aot-rt/src/abi.rs`), medición de RSS vía `rss-run` (incluyendo
 estudio multi-instancia en `ADR-0018`, comparativa AOT en `ADR-0034` y
 re-medición `20261226T142608Z` en `ADR-0051` y ampliación `20261226T145700Z` en `ADR-0052`), y decisiones
-`ADR-0001`..`ADR-0060`.
+`ADR-0001`..`ADR-0068`.
 
-[Perfiles](docs/perfiles.md) formalizados en ADR-0054. Core predeterminado,
+[Perfiles](docs/perfiles.md) formalizados en ADR-0054 y ampliados con `FixedHeapStatus`, `CompiledCapabilities` y `ContextCapabilities` en `ADR-0068`.
+`minimal_host` (`release-size`): Nano `730 280 B`, `runtime-only` `1 161 168 B`, Core `1 562 136 B`, Full `1 564 232 B`. Core predeterminado,
 Nano T0 con estado moderno ausente y presupuesto opcional para handles, shapes
 y marcado, Full con mapas v3 externos y locales por ámbito de PC. ADR-0060 separa las reservas de Nano y verifica
 la reanudación en T0 con GC e interrupciones. Performance

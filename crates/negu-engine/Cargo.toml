@@ -42,3 +42,6 @@ required-features = ["compiler", "nano", "gc-timing"]
 [[example]]
 name = "phase_bench"
 required-features = ["compiler", "nano"]
+
+[[example]]
+name = "minimal_host"

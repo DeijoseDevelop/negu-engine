@@ -365,8 +365,51 @@ impl VmContext {
         self.clock.as_ref().map_or(0.0, |c| c())
     }
 
+    pub fn has_clock(&self) -> bool {
+        self.clock.is_some()
+    }
+
     pub fn set_random(&mut self, rng: Rc<dyn Fn() -> f64>) {
         self.rng = Some(rng);
+    }
+
+    pub fn has_random(&self) -> bool {
+        self.rng.is_some()
+    }
+
+    pub fn has_debug_hook(&self) -> bool {
+        #[cfg(feature = "debug")]
+        {
+            self.debug_hook.is_some()
+        }
+        #[cfg(not(feature = "debug"))]
+        {
+            false
+        }
+    }
+
+    pub fn has_observer(&self) -> bool {
+        self.observer.is_some()
+    }
+
+    pub fn execution_tier(&self) -> ExecutionTier {
+        self.tier1.tier()
+    }
+
+    pub fn ic_budget_bytes(&self) -> usize {
+        self.tier1.ic_budget_bytes()
+    }
+
+    pub fn heap_limit_bytes(&self) -> usize {
+        self.heap.config().heap_limit_bytes
+    }
+
+    pub fn max_jobs(&self) -> usize {
+        self.max_jobs
+    }
+
+    pub fn max_modules(&self) -> usize {
+        self.max_modules
     }
 
     pub fn next_random(&self) -> Option<f64> {

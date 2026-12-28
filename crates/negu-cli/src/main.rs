@@ -1098,10 +1098,12 @@ fn run() -> Result<(), String> {
     match parse_args(&args)? {
         CliCmd::Profiles => {
             let active = Engine::new(0).profile();
+            let caps = negu_engine::compiled_capabilities();
+            println!("Contratos de producto:");
             for profile in negu_engine::Profile::all() {
                 let spec = profile.spec();
                 println!(
-                    "{} {} ({}) — {}",
+                    "{} {} ({}) — {} [jit={}]",
                     if profile == active {
                         "* activo"
                     } else {
@@ -1109,9 +1111,28 @@ fn run() -> Result<(), String> {
                     },
                     spec.name,
                     spec.status,
-                    spec.ecmascript_scope
+                    spec.ecmascript_scope,
+                    if spec.supports_jit {
+                        "disponible"
+                    } else {
+                        "no"
+                    }
                 );
             }
+            println!(
+                "Capacidades compiladas: default={:?} compiler={} nano={} full={} debug={} intl={} fixed_handles={} aot_hooks={} t1={} jit={} fixed_heap={:?}",
+                caps.default_profile,
+                caps.has_compiler,
+                caps.has_nano,
+                caps.has_full,
+                caps.has_debug,
+                caps.has_intl,
+                caps.has_fixed_handles,
+                caps.has_aot_hooks,
+                caps.has_t1,
+                caps.has_jit,
+                caps.fixed_heap_status,
+            );
         }
         CliCmd::Help => println!("{USAGE}"),
         CliCmd::Version => println!("negu {}", env!("CARGO_PKG_VERSION")),

@@ -187,6 +187,72 @@ pub struct ProfileSpec {
     pub supports_jit: bool,
     pub ecmascript_scope: &'static str,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FixedHeapStatus {
+    DynamicOnly,
+    FixedHandleTablesOnly,
+    FullFixedBuffer,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompiledCapabilities {
+    pub default_profile: Profile,
+    pub has_compiler: bool,
+    pub has_nano: bool,
+    pub has_full: bool,
+    pub has_debug: bool,
+    pub has_intl: bool,
+    pub has_fixed_handles: bool,
+    pub has_aot_hooks: bool,
+    pub has_t1: bool,
+    pub has_jit: bool,
+    pub fixed_heap_status: FixedHeapStatus,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContextCapabilities {
+    pub profile: Profile,
+    pub execution_tier: ExecutionTier,
+    pub modern_stdlib: bool,
+    pub has_compiler_eval: bool,
+    pub has_modules: bool,
+    pub has_intl: bool,
+    pub has_debug_hook: bool,
+    pub has_observer: bool,
+    pub has_clock: bool,
+    pub has_random: bool,
+    pub fixed_heap_status: FixedHeapStatus,
+    pub ic_budget_bytes: usize,
+    pub heap_limit_bytes: usize,
+    pub max_jobs: usize,
+    pub max_modules: usize,
+}
+
+pub const fn compiled_capabilities() -> CompiledCapabilities {
+    CompiledCapabilities {
+        default_profile: if cfg!(feature = "full") {
+            Profile::Full
+        } else {
+            Profile::Core
+        },
+        has_compiler: cfg!(feature = "compiler"),
+        has_nano: cfg!(feature = "nano"),
+        has_full: cfg!(feature = "full"),
+        has_debug: cfg!(feature = "debug"),
+        has_intl: cfg!(feature = "intl"),
+        has_fixed_handles: cfg!(feature = "fixed-handles"),
+        has_aot_hooks: cfg!(feature = "aot-hooks"),
+        has_t1: true,
+        has_jit: false,
+        fixed_heap_status: if cfg!(feature = "fixed-handles") {
+            FixedHeapStatus::FixedHandleTablesOnly
+        } else {
+            FixedHeapStatus::DynamicOnly
+        },
+    }
+}
+
 impl Profile {
     pub const fn all() -> [Self; 4] {
         [Self::Nano, Self::Core, Self::Full, Self::Performance]
@@ -305,6 +371,37 @@ impl Engine {
     }
     pub const fn profile_spec(&self) -> &'static ProfileSpec {
         self.profile().spec()
+    }
+
+    pub fn context_capabilities(&self, ctx: &VmContext) -> ContextCapabilities {
+        let modern = ctx.modern().is_some();
+        let profile = if modern {
+            self.profile()
+        } else {
+            Profile::Nano
+        };
+        let fixed_heap_status = if !modern && cfg!(feature = "fixed-handles") {
+            FixedHeapStatus::FixedHandleTablesOnly
+        } else {
+            FixedHeapStatus::DynamicOnly
+        };
+        ContextCapabilities {
+            profile,
+            execution_tier: ctx.execution_tier(),
+            modern_stdlib: modern,
+            has_compiler_eval: modern && ctx.has_eval_compiler(),
+            has_modules: modern,
+            has_intl: modern && cfg!(feature = "intl"),
+            has_debug_hook: ctx.has_debug_hook(),
+            has_observer: ctx.has_observer(),
+            has_clock: ctx.has_clock(),
+            has_random: ctx.has_random(),
+            fixed_heap_status,
+            ic_budget_bytes: ctx.ic_budget_bytes(),
+            heap_limit_bytes: ctx.heap_limit_bytes(),
+            max_jobs: ctx.max_jobs(),
+            max_modules: ctx.max_modules(),
+        }
     }
 
     pub fn new(instruction_budget: usize) -> Self {
@@ -659,6 +756,30 @@ impl Nano {
 
     pub fn heap_diagnostics(&self) -> HeapDiagnostics {
         Engine::heap_diagnostics(&self.ctx)
+    }
+
+    pub fn capabilities(&self) -> ContextCapabilities {
+        ContextCapabilities {
+            profile: Profile::Nano,
+            execution_tier: ExecutionTier::T0,
+            modern_stdlib: false,
+            has_compiler_eval: false,
+            has_modules: false,
+            has_intl: false,
+            has_debug_hook: false,
+            has_observer: self.ctx.has_observer(),
+            has_clock: self.ctx.has_clock(),
+            has_random: self.ctx.has_random(),
+            fixed_heap_status: if cfg!(feature = "fixed-handles") {
+                FixedHeapStatus::FixedHandleTablesOnly
+            } else {
+                FixedHeapStatus::DynamicOnly
+            },
+            ic_budget_bytes: 0,
+            heap_limit_bytes: self.ctx.heap_limit_bytes(),
+            max_jobs: self.ctx.max_jobs(),
+            max_modules: self.ctx.max_modules(),
+        }
     }
 }
 

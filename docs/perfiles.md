@@ -127,11 +127,15 @@ siguen vivas. Reintentar un programa puede repetir efectos ya ejecutados.
 
 ## Contrato público y presupuesto
 
-`negu --profiles` enumera los cuatro contratos de `Profile::all()` y marca el
-perfil activo. `Engine::profile_spec()` describe Core o Full según la compilación.
-`Nano::profile_spec()` describe el constructor T0 independiente. Las capacidades
-opcionales requieren las features correspondientes. Performance está reservado
-para la fase 7 y aún carece de backend JIT.
+`negu --profiles` enumera los cuatro contratos de `Profile::all()`, marca el
+perfil activo y muestra las capacidades compiladas (`compiled_capabilities()`,
+incluido `FixedHeapStatus`: `DynamicOnly`, `FixedHandleTablesOnly` o
+`FullFixedBuffer`). `Engine::context_capabilities(&ctx)` y
+`Nano::capabilities()` reportan la configuración efectiva del contexto (nivel,
+biblioteca moderna, `eval`, módulos, `intl`, `debug_hook`, `observer`, reloj,
+RNG, presupuestos y estado de heap fijo). `Engine::profile_spec()` y
+`Nano::profile_spec()` se mantienen sin cambios incompatibles. Performance
+sigue reservado para la fase 7 y aún carece de backend JIT (`has_jit = false`).
 
 Con `fixed-handles`, `Nano::with_fixed_budget(10000, Default::default(), 512, 512, 1024)`
 limita objetos, cadenas y shapes, incluyendo el arranque. `fixed_storage_bytes()`
@@ -146,8 +150,26 @@ modernos. Core es el valor por defecto. Los denominadores difieren.
 
 | Serie | Aprobadas y tasa | Fallidas | Omitidas | Crashes |
 |---|---:|---:|---:|---:|
-| Nano, 17 directorios | 11 884 (`73.3%`) | 4 336 | 15 042 | **0** |
-| Core, 17 directorios | 20 177 (`66.8%`) | 10 034 | 1 051 | **0** |
+| Nano, 17 directorios (post-AU, `conformance/nano_passlist.txt`) | 12 812 (`79.0%`) | 3 412 | 15 038 | **0** |
+| Core, 17 directorios (referencia previa) | 20 177 (`66.8%`) | 10 034 | 1 051 | **0** |
+| Core, 31 directorios ampliados (post-AU) | 25 051 (`67.4%`) | 12 097 | 1 052 | **0** |
+| Full, 31 directorios ampliados (post-AU) | 25 051 (`67.4%`) | 12 097 | 1 052 | **0** |
+
+## Costes marginales con `minimal_host` (`release-size`, Linux x86-64)
+
+`crates/negu-engine/examples/minimal_host.rs` ofrece un mismo host mínimo
+compilable con cualquier combinación de features (`benchmarks/results/b4-profile-costs/sizes.json`):
+
+| Variante | Tamaño | Delta vs base |
+|---|---:|---:|
+| `nano` (`--no-default-features --features nano`) | 730 280 B | base Nano |
+| `nano-fixed-handles` (`--no-default-features --features fixed-handles`) | 730 280 B | +0 B |
+| `runtime-only` (`--no-default-features`) | 1 161 168 B | base Core sin compilador |
+| `core` (predeterminado) | 1 562 136 B | +400 968 B vs `runtime-only` |
+| `core-intl` (`--features intl`) | 1 587 496 B | +25 360 B vs `core` |
+| `full` (`--features full`) | 1 564 232 B | +2 096 B vs `core` |
+| `full-intl` (`--features full,intl`) | 1 589 624 B | +25 392 B vs `full` |
+| `core-aot-hooks` (`--features aot-hooks`) | 1 590 320 B | +28 184 B vs `core` |
 | Core y Full, 31 directorios | 23 048 (`62.0%`) | 14 100 | 1 052 | **0** |
 
 Las tasas excluyen las omisiones. La tabla de [ADR-0058](adr/0058-conformidad-fase5-objetos-destructuring-promise-regexp-set.md)

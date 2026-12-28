@@ -1,3 +1,4 @@
+#![cfg(feature = "compiler")]
 use negu_engine::Engine;
 
 fn eval_with_zeal(src: &str, zeal: u32) -> (String, u64) {

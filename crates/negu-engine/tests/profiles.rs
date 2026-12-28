@@ -139,7 +139,7 @@ fn context_size() {
 }
 #[test]
 fn contracts() {
-    use negu_engine::Profile::*;
+    use negu_engine::{ExecutionTier, FixedHeapStatus, Profile::*, compiled_capabilities};
     assert_eq!(negu_engine::Profile::all(), [Nano, Core, Full, Performance]);
     assert_eq!(
         Engine::new(1).profile(),
@@ -153,6 +153,56 @@ fn contracts() {
             .modern()
             .is_none()
     );
+
+    let cc = compiled_capabilities();
+    assert_eq!(cc.has_compiler, cfg!(feature = "compiler"));
+    assert_eq!(cc.has_nano, cfg!(feature = "nano"));
+    assert_eq!(cc.has_full, cfg!(feature = "full"));
+    assert_eq!(cc.has_debug, cfg!(feature = "debug"));
+    assert_eq!(cc.has_intl, cfg!(feature = "intl"));
+    assert_eq!(cc.has_fixed_handles, cfg!(feature = "fixed-handles"));
+    assert_eq!(cc.has_aot_hooks, cfg!(feature = "aot-hooks"));
+    assert!(cc.has_t1);
+    assert!(!cc.has_jit);
+    assert_eq!(
+        cc.fixed_heap_status,
+        if cfg!(feature = "fixed-handles") {
+            FixedHeapStatus::FixedHandleTablesOnly
+        } else {
+            FixedHeapStatus::DynamicOnly
+        }
+    );
+
+    let engine = Engine::builder()
+        .execution_tier(ExecutionTier::T1)
+        .instruction_budget(10_000)
+        .build();
+    let mut ctx = engine.create_context().unwrap();
+    let core_caps = engine.context_capabilities(&ctx);
+    assert_eq!(core_caps.profile, engine.profile());
+    assert_eq!(core_caps.execution_tier, ExecutionTier::T1);
+    assert!(core_caps.modern_stdlib);
+    assert!(core_caps.has_modules);
+    assert_eq!(core_caps.has_intl, cfg!(feature = "intl"));
+    assert!(!core_caps.has_clock);
+    assert!(!core_caps.has_random);
+    assert_eq!(core_caps.fixed_heap_status, FixedHeapStatus::DynamicOnly);
+    ctx.set_clock(std::rc::Rc::new(|| 0.0));
+    ctx.set_random(std::rc::Rc::new(|| 0.5));
+    let core_caps2 = engine.context_capabilities(&ctx);
+    assert!(core_caps2.has_clock);
+    assert!(core_caps2.has_random);
+
+    let nano = negu_engine::Nano::new(10_000, Default::default()).unwrap();
+    let nano_caps = nano.capabilities();
+    assert_eq!(nano_caps.profile, Nano);
+    assert_eq!(nano_caps.execution_tier, ExecutionTier::T0);
+    assert!(!nano_caps.modern_stdlib);
+    assert!(!nano_caps.has_compiler_eval);
+    assert!(!nano_caps.has_modules);
+    assert!(!nano_caps.has_intl);
+    assert_eq!(nano_caps.ic_budget_bytes, 0);
+    assert_eq!(nano_caps.fixed_heap_status, cc.fixed_heap_status);
 }
 
 #[test]
