@@ -122,7 +122,21 @@ impl AtomTable {
         self.get(id).map(JsString::to_utf8_lossy)
     }
 
+    fn lookup_ascii(&self, bytes: &[u8]) -> Option<AtomId> {
+        let hash = fnv1a_bytes(bytes);
+        let bucket = self.by_hash.get(&hash)?;
+        bucket.iter().copied().find(|&id| {
+            !self.is_symbol_atom(id)
+                && matches!(&self.entries[id.0 as usize], JsString::Latin1(b) if b.as_slice() == bytes)
+        })
+    }
+
     pub fn intern_str(&mut self, text: &str) -> AtomId {
+        if text.is_ascii()
+            && let Some(id) = self.lookup_ascii(text.as_bytes())
+        {
+            return id;
+        }
         self.intern_js(JsString::from_utf8(text))
     }
 
@@ -180,6 +194,9 @@ impl AtomTable {
     }
 
     pub fn lookup_str(&self, text: &str) -> Option<AtomId> {
+        if text.is_ascii() {
+            return self.lookup_ascii(text.as_bytes());
+        }
         let needle = JsString::from_utf8(text);
         self.lookup_js(&needle)
     }
@@ -220,5 +237,16 @@ mod tests {
         let lo = atoms.intern_js(JsString::from_utf16(&[0xDC00]));
         assert_ne!(hi, lo);
         assert_eq!(atoms.intern_js(JsString::from_utf16(&[0xD800])), hi);
+    }
+
+    #[test]
+    fn ascii_lookup_and_intern_hit_without_allocating_duplicates() {
+        let mut atoms = AtomTable::with_builtins();
+        let before = atoms.len();
+        let id = atoms.intern_str("customKey");
+        assert_eq!(atoms.lookup_str("customKey"), Some(id));
+        assert_eq!(atoms.intern_str("customKey"), id);
+        assert_eq!(atoms.lookup_str("missingKey"), None);
+        assert_eq!(atoms.len(), before + 1);
     }
 }

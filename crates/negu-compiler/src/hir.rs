@@ -425,7 +425,7 @@ impl Analyzer {
                 if let Some(n) = &f.name {
                     self.declare(n);
                 }
-                self.visit_function(f);
+                self.visit_function(f, false);
             }
             StmtKind::ClassDecl(c) => {
                 if let Some(n) = &c.name {
@@ -582,14 +582,14 @@ impl Analyzer {
                     }
                 }
                 ExportKind::DefaultExpr(e) => self.visit_expr(e),
-                ExportKind::DefaultFn(f) => self.visit_function(f),
+                ExportKind::DefaultFn(f) => self.visit_function(f, false),
                 ExportKind::AllFrom(_) => {}
             },
         }
     }
 
-    fn visit_function(&mut self, f: &Function) {
-        self.visit_function_with_fields(f, &[], false);
+    fn visit_function(&mut self, f: &Function, bind_self_name: bool) {
+        self.visit_function_with_fields(f, &[], false, bind_self_name);
     }
 
     fn visit_function_with_fields(
@@ -597,9 +597,10 @@ impl Analyzer {
         f: &Function,
         instance_fields: &[&ClassField],
         has_super: bool,
+        bind_self_name: bool,
     ) {
         self.push_fn(true, f.is_arrow);
-        if let Some(n) = &f.name {
+        if bind_self_name && let Some(n) = &f.name {
             self.declare(n);
         }
         for p in &f.params {
@@ -655,7 +656,12 @@ impl Analyzer {
             self.declare_lex("\0super_proto");
         }
         if let Some(ctor) = c.methods.iter().find(|m| m.is_constructor) {
-            self.visit_function_with_fields(&ctor.func, &instance_fields, c.super_class.is_some());
+            self.visit_function_with_fields(
+                &ctor.func,
+                &instance_fields,
+                c.super_class.is_some(),
+                false,
+            );
         } else if !instance_fields.is_empty() || c.super_class.is_some() {
             // Analiza el constructor sintético bajo `(c.span.start, c.span.end)`
             // para que `this` en campos de clase capture correctamente en arrows.
@@ -679,7 +685,7 @@ impl Analyzer {
             if let PropKey::Computed(e) = &m.key {
                 self.visit_expr(e);
             }
-            self.visit_function(&m.func);
+            self.visit_function(&m.func, false);
         }
         for blk in &c.static_blocks {
             self.push_lex();
@@ -754,7 +760,7 @@ impl Analyzer {
                         }
                     }
                 }
-                ExprKind::Function(f) => self.visit_function(f),
+                ExprKind::Function(f) => self.visit_function(f, true),
                 ExprKind::Class(c) => self.visit_class(c),
                 ExprKind::Template { exprs, .. } | ExprKind::Sequence(exprs) => {
                     for e in exprs.iter().rev() {

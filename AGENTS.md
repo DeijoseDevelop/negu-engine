@@ -90,7 +90,7 @@ La lista histórica de regresión Test262 (`conformance/regression_passlist.txt`
 23 048/23 048 tanto en Core como en Full (`ADR-0067`).
 Corpus diferencial de tres vías (`quickjs-ng v0.19.0`, `negu run` y
 `negu build --target native`, `tests/differential/corpus.js`, 73 salidas, diff 0 B),
-corpus independiente AU4 (`tests/libraries/`, `13/17` frente a `qjs v0.19.0` local, `14/17` en `TZ=UTC`, `ADR-0066`),
+corpus independiente AU4 (`tests/libraries/`, `16/17` frente a `qjs v0.19.0` local, `17/17` en `TZ=UTC`, `ADR-0066`, `ADR-0076`),
 `Math.random` inyectado por host, `String.prototype.substr` (Annex B), `String.prototype.normalize` (Unicode 16.0.0 en capa 2, ausente en Nano),
 `for..in` con prototipos/sombreado/`Proxy`, `def_native` y `.constructor` no enumerables, `JSON.parse` con `SyntaxError` real, iteración Unicode de strings (`ADR-0065`),
 `new.target` y subclases de `Array`/`Map`/`Set`/`Error` (`ADR-0064`),
@@ -115,11 +115,11 @@ opcional aislado `backends/negu-aot/` únicamente en
 `crates/negu-aot-rt/src/abi.rs`), medición de RSS vía `rss-run` (incluyendo
 estudio multi-instancia en `ADR-0018`, comparativa AOT en `ADR-0034` y
 re-medición `20261226T142608Z` en `ADR-0051` y ampliación `20261226T145700Z` en `ADR-0052`), y decisiones
-`ADR-0001`..`ADR-0075`.
+`ADR-0001`..`ADR-0076`.
 
 [Perfiles](docs/perfiles.md) formalizados en ADR-0054 y ampliados con `FixedHeapStatus`, `CompiledCapabilities`, `ContextCapabilities` (`ADR-0068`) y `fixed_nano_capabilities` (`ADR-0072`).
 `minimal_host` (`release-size`): Nano `730 280 B`, `runtime-only` `1 161 168 B`, Core `1 562 136 B`, Full `1 564 232 B`. Core predeterminado,
-Nano T0 con estado moderno ausente, ruta fija `FixedNano` con verificación prestada `verify_borrowed` y `0` asignaciones globales (`FullFixedBuffer`, `ADR-0069`, `ADR-0071`, `ADR-0072`; medidas de escritorio sin certificar placas embebidas concretas), GC compartido con bitsets `u64`, recorte de cola y política adaptativa opt-in (`ADR-0070`), `InstalledProgram` generacional, `ProgramKind` y enlace ES en dos fases (`ADR-0071`), `.nbc` v1.2 compacto sin `Modules` vacío y con `Constant::Int32` preservando `-0.0`, compilador instrumentado con `latin1_map`, `LineIndex` diferido y plegado puro IEEE 754 (`ADR-0073`), T0/Nano con pools acotados (`512`/`64`), `code` elevada y fast-paths `Int32` sin tablas (`ADR-0074`), T1 con slots SoA `<= 48 B`, `proto_poly`, `Megamorphic`, reserva tardía (`0 B` en reposo, `-224.00 KiB/ctx` en 100 Core vacíos), `Tier1Stats` opt-in e inlining `release` verificado (`ADR-0075`), y Full con mapas v3 externos y locales por ámbito de PC. ADR-0060 separa las reservas de Nano y verifica
+Nano T0 con estado moderno ausente, ruta fija `FixedNano` con verificación prestada `verify_borrowed` y `0` asignaciones globales (`FullFixedBuffer`, `ADR-0069`, `ADR-0071`, `ADR-0072`; medidas de escritorio sin certificar placas embebidas concretas), GC compartido con bitsets `u64`, recorte de cola y política adaptativa opt-in (`ADR-0070`), `InstalledProgram` generacional, `ProgramKind` y enlace ES en dos fases (`ADR-0071`), `.nbc` v1.2 compacto sin `Modules` vacío y con `Constant::Int32` preservando `-0.0`, compilador instrumentado con `latin1_map`, `LineIndex` diferido y plegado puro IEEE 754 (`ADR-0073`), T0/Nano con pools acotados (`512`/`64`), `code` elevada y fast-paths `Int32` sin tablas (`ADR-0074`), T1 con slots SoA `<= 48 B`, `proto_poly`, `Megamorphic`, reserva tardía (`0 B` en reposo, `-224.00 KiB/ctx` en 100 Core vacíos), `Tier1Stats` opt-in e inlining `release` verificado (`ADR-0075`), runtime/biblioteca `H1`–`H6` con `proto_roots` en `try_set_prototype`, `lookup_ascii`, autorreferencia de `FunctionDecl`, escapes Annex B en `RegExp` e `in`/`instanceof` atrapables con `Symbol.hasInstance` (`ADR-0076`), y Full con mapas v3 externos y locales por ámbito de PC. ADR-0060 separa las reservas de Nano y verifica
 la reanudación en T0 con GC e interrupciones. Performance
 reservado para Fase 7.
 T1 valida escrituras por época (ADR-0055). La capa esencial amplía Object, Error,

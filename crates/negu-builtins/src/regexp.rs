@@ -152,9 +152,49 @@ struct Parser<'a> {
     units: &'a [u16],
     pos: usize,
     captures: usize,
+    total_captures: usize,
     group_names: Vec<(String, usize)>,
     depth: usize,
+    unicode: bool,
     unicode_sets: bool,
+}
+
+fn count_captures(pattern: &[u16]) -> usize {
+    let mut i = 0;
+    let mut in_class = false;
+    let mut count = 0;
+    while i < pattern.len() {
+        let u = pattern[i];
+        if u == b'\\' as u16 {
+            i += 2;
+            continue;
+        }
+        if in_class {
+            if u == b']' as u16 {
+                in_class = false;
+            }
+            i += 1;
+            continue;
+        }
+        if u == b'[' as u16 {
+            in_class = true;
+            i += 1;
+            continue;
+        }
+        if u == b'(' as u16 {
+            if pattern.get(i + 1).copied() == Some(b'?' as u16) {
+                if pattern.get(i + 2).copied() == Some(b'<' as u16)
+                    && !matches!(pattern.get(i + 3).copied(), Some(x) if x == b'=' as u16 || x == b'!' as u16)
+                {
+                    count += 1;
+                }
+            } else {
+                count += 1;
+            }
+        }
+        i += 1;
+    }
+    count
 }
 
 impl<'a> Parser<'a> {
@@ -357,7 +397,19 @@ impl<'a> Parser<'a> {
             x if x == b't' as u16 => Ok(Node::Literal(b'\t' as u16)),
             x if x == b'f' as u16 => Ok(Node::Literal(0x0C)),
             x if x == b'v' as u16 => Ok(Node::Literal(0x0B)),
-            x if x == b'0' as u16 => Ok(Node::Literal(0)),
+            x if x == b'0' as u16 => {
+                if self
+                    .peek()
+                    .is_some_and(|d| (b'0' as u16..=b'9' as u16).contains(&d))
+                {
+                    if self.unicode || self.unicode_sets {
+                        return Err(RegexError::Syntax("escape octal inválido en modo Unicode"));
+                    }
+                    Ok(Node::Literal(self.parse_legacy_octal(x)))
+                } else {
+                    Ok(Node::Literal(0))
+                }
+            }
             x if x == b'p' as u16 || x == b'P' as u16 => Ok(Node::Unicode {
                 prop: self.parse_unicode_prop()?,
                 negated: x == b'P' as u16,
@@ -373,7 +425,31 @@ impl<'a> Parser<'a> {
                 Ok(Node::Backref(*idx))
             }
             x if (b'1' as u16..=b'9' as u16).contains(&x) => {
-                Ok(Node::Backref((x - b'0' as u16) as usize))
+                let saved = self.pos;
+                let mut n = (x - b'0' as u16) as usize;
+                while let Some(d) = self
+                    .peek()
+                    .filter(|u| (b'0' as u16..=b'9' as u16).contains(u))
+                {
+                    n = n
+                        .saturating_mul(10)
+                        .saturating_add((d - b'0' as u16) as usize);
+                    self.pos += 1;
+                }
+                if n <= self.total_captures {
+                    return Ok(Node::Backref(n));
+                }
+                self.pos = saved;
+                if self.unicode || self.unicode_sets {
+                    return Err(RegexError::Syntax(
+                        "escape decimal inválido en modo Unicode",
+                    ));
+                }
+                if (b'1' as u16..=b'7' as u16).contains(&x) {
+                    Ok(Node::Literal(self.parse_legacy_octal(x)))
+                } else {
+                    Ok(Node::Literal(x))
+                }
             }
             x if x == b'x' as u16 => Ok(Node::Literal(self.read_hex(2)?)),
             x if x == b'u' as u16 => Ok(Node::Literal(self.read_hex(4)?)),
@@ -428,6 +504,33 @@ impl<'a> Parser<'a> {
             x if x == b'n' as u16 => Ok(ClassItem::Single(b'\n' as u16)),
             x if x == b'r' as u16 => Ok(ClassItem::Single(b'\r' as u16)),
             x if x == b't' as u16 => Ok(ClassItem::Single(b'\t' as u16)),
+            x if x == b'0' as u16 => {
+                if self
+                    .peek()
+                    .is_some_and(|d| (b'0' as u16..=b'9' as u16).contains(&d))
+                {
+                    if self.unicode || self.unicode_sets {
+                        return Err(RegexError::Syntax("escape octal inválido en modo Unicode"));
+                    }
+                    Ok(ClassItem::Single(self.parse_legacy_octal(x)))
+                } else {
+                    Ok(ClassItem::Single(0))
+                }
+            }
+            x if (b'1' as u16..=b'7' as u16).contains(&x) => {
+                if self.unicode || self.unicode_sets {
+                    return Err(RegexError::Syntax("escape octal inválido en modo Unicode"));
+                }
+                Ok(ClassItem::Single(self.parse_legacy_octal(x)))
+            }
+            x if x == b'8' as u16 || x == b'9' as u16 => {
+                if self.unicode || self.unicode_sets {
+                    return Err(RegexError::Syntax(
+                        "escape decimal inválido en modo Unicode",
+                    ));
+                }
+                Ok(ClassItem::Single(x))
+            }
             x if x == b'x' as u16 => Ok(ClassItem::Single(self.read_hex(2)?)),
             x if x == b'u' as u16 => Ok(ClassItem::Single(self.read_hex(4)?)),
             other => Ok(ClassItem::Single(other)),
@@ -534,6 +637,22 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn parse_legacy_octal(&mut self, first: u16) -> u16 {
+        let mut val = first - b'0' as u16;
+        let max_digits = if first <= b'3' as u16 { 3 } else { 2 };
+        let mut count = 1;
+        while count < max_digits
+            && let Some(d) = self
+                .peek()
+                .filter(|u| (b'0' as u16..=b'7' as u16).contains(u))
+        {
+            self.pos += 1;
+            val = val * 8 + (d - b'0' as u16);
+            count += 1;
+        }
+        val
+    }
+
     fn parse_decimal(&mut self) -> Option<usize> {
         let mut val = 0usize;
         let mut any = false;
@@ -558,8 +677,10 @@ pub fn compile(pattern: &[u16], raw_flags: &str) -> Result<CompiledRegex, RegexE
         units: pattern,
         pos: 0,
         captures: 0,
+        total_captures: count_captures(pattern),
         group_names: Vec::new(),
         depth: 0,
+        unicode: flags.unicode,
         unicode_sets: flags.unicode_sets,
     };
     let root = parser.parse_alt()?;
@@ -1087,6 +1208,41 @@ mod tests {
             .find(&to_u16(&"a".repeat(5_000)), 0, &mut big_budget, &no_int)
             .unwrap()
             .unwrap();
-        assert_eq!((m2.start, m2.end), (0, 5_000));
+        assert_eq!(m2.start, 0);
+        assert_eq!(m2.end, 5_000);
+    }
+
+    #[test]
+    fn handles_annex_b_decimal_and_octal_escapes() {
+        let no_int = AtomicBool::new(false);
+        let mut budget = 10_000;
+        let r1 = compile(&to_u16(r"\1"), "").unwrap();
+        assert!(
+            r1.find(&to_u16("sec"), 0, &mut budget, &no_int)
+                .unwrap()
+                .is_none()
+        );
+        let m = r1
+            .find(&to_u16("a\u{0001}b"), 0, &mut budget, &no_int)
+            .unwrap()
+            .unwrap();
+        assert_eq!((m.start, m.end), (1, 2));
+
+        let r2 = compile(&to_u16(r"(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)\10"), "").unwrap();
+        assert!(
+            r2.find(&to_u16("abcdefghijj"), 0, &mut budget, &no_int)
+                .unwrap()
+                .is_some()
+        );
+        assert!(compile(&to_u16(r"\1"), "u").is_err());
+        assert!(compile(&to_u16(r"[\1]"), "u").is_err());
+        assert!(compile(&to_u16(r"\00"), "u").is_err());
+        let r_cls = compile(&to_u16(r"[\01]"), "").unwrap();
+        assert!(
+            r_cls
+                .find(&to_u16("\u{0001}"), 0, &mut budget, &no_int)
+                .unwrap()
+                .is_some()
+        );
     }
 }

@@ -5663,6 +5663,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
         self.ctx.roots.push(Value::from_object(holder));
         self.ctx.roots.push(val);
         let res = (|| -> Result<Option<String>, VmError> {
+            self.check_interrupt()?;
             if self.budget == 0 {
                 return Err(VmError::BudgetExceeded);
             }

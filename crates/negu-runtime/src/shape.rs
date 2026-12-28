@@ -235,10 +235,13 @@ impl ShapeTable {
         id: ShapeId,
         prototype: Option<ObjectHandle>,
     ) -> Option<ShapeId> {
-        if let Some(s) = self.shapes.get(id.0 as usize)
-            && s.prototype == prototype
-        {
-            return Some(id);
+        if let Some(s) = self.shapes.get(id.0 as usize) {
+            if s.prototype == prototype {
+                return Some(id);
+            }
+            if s.properties.is_empty() && !s.is_dictionary {
+                return self.try_create_with_proto(prototype);
+            }
         }
         let mut cloned = self.get(id)?.clone();
         cloned.prototype = prototype;
@@ -373,6 +376,18 @@ mod tests {
         let s3 = table.try_create_with_proto(p2).unwrap();
         assert_eq!(s1, s2);
         assert_ne!(s1, s3);
+    }
+
+    #[test]
+    fn try_set_prototype_reuses_proto_root_for_empty_shape() {
+        let mut table = ShapeTable::new();
+        let root = table.root();
+        let p = Some(ObjectHandle(42));
+        let a = table.try_set_prototype(root, p).unwrap();
+        let b = table.try_set_prototype(root, p).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(table.try_create_with_proto(p).unwrap(), a);
+        assert_eq!(table.len(), 2);
     }
 
     #[test]
