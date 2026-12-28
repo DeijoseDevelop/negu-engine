@@ -24,7 +24,7 @@ pub use negu_vm::debug::{DebugFrame, DebugLocalInfo, LocalVarSpan, OriginalLocat
 pub use negu_vm::deopt;
 pub use negu_vm::{
     DEFAULT_IC_BUDGET_BYTES, ExecutionTier, HostCallback, InstalledProgram, InterruptHandle, Job,
-    ModuleEvalRecord, Observer, VmContext, VmError,
+    ModuleEvalRecord, Observer, Tier1Stats, VmContext, VmError,
 };
 #[cfg(feature = "fixed-handles")]
 pub use negu_vm::{

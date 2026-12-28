@@ -673,7 +673,7 @@ pub fn load_global(
         return AotCallOutcome::MotorErr(VmError::InvalidBytecode);
     };
     let g_oh = ctx.intrinsics.global_obj;
-    if ctx.tier1.is_enabled()
+    if ctx.tier1.has_ic_capacity()
         && let Ok(obj) = ctx.heap.get_object(g_oh)
         && let Some(hit) =
             ctx.tier1
@@ -718,7 +718,7 @@ fn try_set_prop_ic(
     atom: negu_runtime::AtomId,
     val: Value,
 ) -> bool {
-    if !ctx.tier1.is_enabled() || ctx.atoms.is_private_atom(atom) {
+    if !ctx.tier1.has_ic_capacity() || ctx.atoms.is_private_atom(atom) {
         return false;
     }
     let (recv_shape, is_fast_kind, is_proto, extensible, is_arr_len) =
@@ -933,7 +933,7 @@ pub fn get_prop(
             return AotCallOutcome::Ok(Value::from_int32(len as i32));
         }
     }
-    if ctx.tier1.is_enabled()
+    if ctx.tier1.has_ic_capacity()
         && atom != well_known::LENGTH
         && !ctx.atoms.is_private_atom(atom)
         && let Some(oh) = obj_val.as_object()

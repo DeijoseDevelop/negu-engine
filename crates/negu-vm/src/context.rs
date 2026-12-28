@@ -554,6 +554,14 @@ impl VmContext {
         self.tier1.ic_budget_bytes()
     }
 
+    pub fn tier1_stats(&self) -> crate::tier1::Tier1Stats {
+        self.tier1.stats()
+    }
+
+    pub fn set_tier1_counters_enabled(&mut self, enabled: bool) {
+        self.tier1.set_counters_enabled(enabled);
+    }
+
     pub fn heap_limit_bytes(&self) -> usize {
         self.heap.config().heap_limit_bytes
     }
@@ -1069,9 +1077,13 @@ mod tier_tests {
             (ExecutionTier::T1, 0, false),
             (ExecutionTier::T1, 4096, true),
         ] {
-            let ctx = VmContext::new_with_tier(HeapConfig::default(), tier, budget).unwrap();
+            let mut ctx = VmContext::new_with_tier(HeapConfig::default(), tier, budget).unwrap();
             assert_eq!(ctx.tier1.tier(), tier);
             assert_eq!(ctx.tier1.ic_budget_bytes(), budget);
+            // Reserva tardía (G2): 0 B en reposo antes de grabar ninguna IC.
+            assert_eq!(ctx.tier1.ic_table_bytes(), 0);
+            ctx.tier1
+                .record_get_own(0, 0, 1, negu_runtime::ShapeId(1), 0, 0);
             assert_eq!(ctx.tier1.ic_table_bytes() > 0, enabled);
             assert!(ctx.tier1.ic_table_bytes() <= budget);
         }

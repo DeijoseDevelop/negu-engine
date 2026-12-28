@@ -167,3 +167,124 @@ fn dictionary_epoch() {
     e.eval_in(&mut ctx, "delete globalThis.temp55").unwrap();
     assert!(ctx.heap.proto_epoch() > before);
 }
+
+#[test]
+fn g1_g6_lazy_ic_hits_megamorphic_and_exact_t0_parity() {
+    let eng_t1 = Engine::builder()
+        .instruction_budget(500_000)
+        .execution_tier(ExecutionTier::T1)
+        .ic_budget_bytes(256 * 1024)
+        .build();
+    let mut ctx_t1 = eng_t1.create_context().unwrap();
+    // G2: 0 B en reposo antes de la primera grabación de IC (contadores opt-in).
+    assert_eq!(ctx_t1.tier1_stats().ic_table_bytes, 0);
+    ctx_t1.set_tier1_counters_enabled(true);
+
+    let src = r#"
+        var log = [];
+        function getX(o) { return o.x; }
+        function setX(o, v) { o.x = v; }
+        function getP(o) { return o.p; }
+
+        // 1, 2, 4 y 8 receptores propios.
+        var s8 = [
+            { x: 1 },
+            { a: 0, x: 2 },
+            { b: 0, c: 0, x: 3 },
+            { d: 0, e: 0, f: 0, x: 4 },
+            { g: 0, h: 0, i: 0, j: 0, x: 5 },
+            { k: 0, l: 0, m: 0, n: 0, o: 0, x: 6 },
+            { q: 0, r: 0, s: 0, t: 0, u: 0, v: 0, x: 7 },
+            { w: 0, y: 0, z: 0, aa: 0, ab: 0, ac: 0, ad: 0, x: 8 }
+        ];
+        var sum = 0;
+        for (var k = 0; k < 20; k++) {
+            for (var i = 0; i < s8.length; i++) {
+                setX(s8[i], getX(s8[i]) + 1);
+                sum += getX(s8[i]);
+            }
+        }
+
+        // 4 receptores heredados.
+        var proto = { p: 10 };
+        var p1 = Object.create(proto); p1.a = 1;
+        var p2 = Object.create(proto); p2.b = 2;
+        var p3 = Object.create(proto); p3.c = 3;
+        var p4 = Object.create(proto); p4.d = 4;
+        var psum = 0;
+        for (var j = 0; j < 20; j++) {
+            psum += getP(p1) + getP(p2) + getP(p3) + getP(p4);
+        }
+
+        // Getter observable: una guarda fallida no debe repetir la lectura.
+        var reads = 0;
+        var getterObj = {};
+        Object.defineProperty(getterObj, "x", {
+            get: function() { reads++; return 77; },
+            enumerable: true,
+            configurable: true
+        });
+        var gv = getX(getterObj);
+
+        // Proxy y cambio de forma en callback.
+        var proxy = new Proxy({ x: 9 }, {
+            get: function(t, prop) { log.push("pg:" + prop); return t[prop]; }
+        });
+        var pv = getX(proxy);
+        var holder = { x: 1 };
+        Object.defineProperty(holder, "t", {
+            get: function() { holder.extra = 42; return 5; },
+            configurable: true
+        });
+        var tv = holder.t + holder.x;
+
+        // Mezcla propio + heredado + read-only + delete.
+        var ro = {};
+        Object.defineProperty(ro, "x", { value: 3, writable: false, configurable: true });
+        setX(ro, 99);
+        var mix = getX(p1) + getX({ x: 2 });
+        delete p1.a;
+        for (var i = 0; i < s8.length; i++) { sum += getX(s8[i]); }
+
+        JSON.stringify([sum, psum, reads, gv, pv, tv, ro.x, mix, log.join(",")]);
+    "#;
+
+    let out_t1 = eng_t1.eval_in(&mut ctx_t1, src).unwrap();
+    let st = ctx_t1.tier1_stats();
+    assert!(st.ic_table_bytes > 0 && st.ic_table_bytes <= 256 * 1024);
+    assert!(st.get_hits > 0, "expected get_hits > 0, got {st:?}");
+    assert!(st.set_hits > 0, "expected set_hits > 0, got {st:?}");
+    assert!(st.proto_hits > 0, "expected proto_hits > 0, got {st:?}");
+    assert!(
+        st.megamorphic_sites > 0,
+        "expected megamorphic_sites > 0, got {st:?}"
+    );
+    let b_t1 = ctx_t1.last_budget_left;
+
+    let eng_t0 = Engine::builder()
+        .instruction_budget(500_000)
+        .execution_tier(ExecutionTier::T0)
+        .build();
+    let mut ctx_t0 = eng_t0.create_context().unwrap();
+    let out_t0 = eng_t0.eval_in(&mut ctx_t0, src).unwrap();
+    let b_t0 = ctx_t0.last_budget_left;
+
+    let s_t1 = ctx_t1.format_value(out_t1);
+    let s_t0 = ctx_t0.format_value(out_t0);
+    assert_eq!(s_t1, s_t0);
+    assert_eq!(b_t1, b_t0, "presupuesto divergente T1 vs T0");
+    assert!(s_t1.contains(",1,77,9,6,3,"));
+    let _ = ctx_t1.collect_garbage();
+    let _ = ctx_t0.collect_garbage();
+
+    // Con contadores desactivados (por defecto), las ICs siguen activas y en 0 B al inicio.
+    let mut ctx_default = eng_t1.create_context().unwrap();
+    assert_eq!(ctx_default.tier1_stats().ic_table_bytes, 0);
+    let out_def = eng_t1.eval_in(&mut ctx_default, src).unwrap();
+    let st_def = ctx_default.tier1_stats();
+    assert!(st_def.ic_table_bytes > 0 && st_def.ic_table_bytes <= 256 * 1024);
+    assert_eq!(st_def.get_hits, 0);
+    assert_eq!(st_def.set_hits, 0);
+    assert_eq!(st_def.proto_hits, 0);
+    assert_eq!(ctx_default.format_value(out_def), s_t0);
+}

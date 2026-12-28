@@ -47,7 +47,7 @@ pub use fixed::{
     FixedNanoConfig, FixedProgram,
 };
 use frame::{CallFrame, IterState, PendingCompletion, VmRoots};
-pub use tier1::{DEFAULT_IC_BUDGET_BYTES, ExecutionTier};
+pub use tier1::{DEFAULT_IC_BUDGET_BYTES, ExecutionTier, Tier1Stats};
 
 #[inline]
 fn fast_to_bool(v: Value) -> Option<bool> {
@@ -2666,7 +2666,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
         if self.is_proxy(oh) {
             return self.proxy_get(oh, atom, obj_val, stop_depth);
         }
-        if !NANO && self.ctx.tier1.is_enabled() {
+        if !NANO && self.ctx.tier1.has_ic_capacity() {
             let obj = self.ctx.heap.get_object(oh)?;
             let is_fast_kind = matches!(
                 obj.kind,
@@ -2839,7 +2839,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             .is_some_and(|s| s.is_dictionary);
         let epoch = self.ctx.heap.proto_epoch();
         if !NANO
-            && self.ctx.tier1.is_enabled()
+            && self.ctx.tier1.has_ic_capacity()
             && let Some(hit) = self
                 .ctx
                 .tier1
@@ -2892,7 +2892,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     return Ok(Value::UNDEFINED);
                 }
                 if !NANO
-                    && self.ctx.tier1.is_enabled()
+                    && self.ctx.tier1.has_ic_capacity()
                     && let Ok(slot_u16) = u16::try_from(desc.slot)
                 {
                     if h == g_oh {
@@ -3049,7 +3049,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             }
             return Ok(());
         }
-        if !NANO && self.ctx.tier1.is_enabled() {
+        if !NANO && self.ctx.tier1.has_ic_capacity() {
             let (recv_shape, is_fast_kind, is_proto, extensible) = {
                 let o = self.ctx.heap.get_object(obj)?;
                 let fast = matches!(
