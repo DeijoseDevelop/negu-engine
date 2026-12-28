@@ -8,8 +8,6 @@
 //! - `r13`: `budget: u64`
 //! - `r14`: `TAG_INT32` (`0xfff9_0000_0000_0000`)
 
-use std::collections::BTreeMap;
-
 use negu_bytecode::op;
 use negu_jit_mir::{JitInst, JitMirFunction, JitOperands};
 
@@ -64,7 +62,7 @@ struct X64Asm {
 impl X64Asm {
     fn new() -> Self {
         Self {
-            code: Vec::with_capacity(256),
+            code: Vec::new(),
             patches: Vec::new(),
         }
     }
@@ -890,14 +888,50 @@ impl X64Asm {
     }
 }
 
+const CODE_PER_INST: usize = 1024;
+const FIXED_CODE: usize = 512;
+const PATCHES_PER_INST: usize = 32;
+
+/// Cota conservadora de la suma de reservas, incluidos los mapas que
+/// pasan al presupuesto permanente tras publicar. No mide RSS.
+pub(crate) fn scratch_bound(len: usize) -> usize {
+    const PER_BYTE: usize = negu_jit_mir::MIR_BYTES_PER_INPUT
+        + CODE_PER_INST
+        + PATCHES_PER_INST * size_of::<JumpPatch>()
+        + size_of::<usize>()
+        + size_of::<PcMapEntry>()
+        + size_of::<SafepointDesc>()
+        + size_of::<Option<(usize, u32)>>()
+        + size_of::<Option<usize>>();
+    len.saturating_mul(PER_BYTE).saturating_add(FIXED_CODE)
+}
+
 /// Compila una `JitMirFunction` validada a código máquina x86-64 System V.
 pub fn compile_baseline_x64(mir: &JitMirFunction) -> Result<CompiledBuffer, JitError> {
     mir.validate().map_err(JitError::Ineligible)?;
 
+    fn reserved<T>(count: usize) -> Result<Vec<T>, JitError> {
+        let mut v = Vec::new();
+        v.try_reserve_exact(count)
+            .map_err(|_| JitError::MemoryAllocFailed)?;
+        Ok(v)
+    }
+    let count = mir.inst_count();
+    // Incluye guardas, saltos, stubs y trampolines. Sin crecimiento
+    // geométrico de vectores durante la emisión.
     let mut asm = X64Asm::new();
-    let mut block_offsets = vec![0usize; mir.blocks.len()];
-    let mut pc_map = Vec::with_capacity(mir.inst_count());
-    let mut safepoints = Vec::new();
+    asm.code = reserved(CODE_PER_INST * count + FIXED_CODE)?;
+    asm.patches = reserved(PATCHES_PER_INST * count)?;
+    let mut block_offsets = reserved(mir.blocks.len())?;
+    block_offsets.resize(mir.blocks.len(), 0usize);
+    let mut pc_map = reserved(count)?;
+    let mut safepoints = reserved(
+        mir.blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|i| i.is_safepoint)
+            .count(),
+    )?;
 
     asm.emit_prologue();
 
@@ -917,6 +951,8 @@ pub fn compile_baseline_x64(mir: &JitMirFunction) -> Result<CompiledBuffer, JitE
         for inst in &block.insts {
             let native_offset = asm.pos() as u32;
             pc_map.push(PcMapEntry {
+                completed_in_block: inst.idx_in_block,
+                live_regs_mask: mir.live_regs_mask,
                 bc_pc: inst.pc,
                 native_offset,
             });
@@ -960,8 +996,11 @@ pub fn compile_baseline_x64(mir: &JitMirFunction) -> Result<CompiledBuffer, JitE
     asm.emit_epilogue();
 
     // Trampolines fríos deduplicados por `(bc_pc, charged)` y `target_pc`.
-    let mut deopt_tramps: BTreeMap<(u32, u32), usize> = BTreeMap::new();
-    let mut int_tramps: BTreeMap<u32, usize> = BTreeMap::new();
+    // Un PC pertenece a un único bloque, con un único coste previo.
+    let mut deopt_tramps = reserved(mir.code_len as usize)?;
+    let mut int_tramps = reserved(mir.code_len as usize)?;
+    deopt_tramps.resize(mir.code_len as usize, None);
+    int_tramps.resize(mir.code_len as usize, None);
 
     let patch_count = asm.patches.len();
     for i in 0..patch_count {
@@ -969,7 +1008,8 @@ pub fn compile_baseline_x64(mir: &JitMirFunction) -> Result<CompiledBuffer, JitE
             PatchTarget::Local => continue,
             PatchTarget::Block(bid) => block_offsets[bid as usize],
             PatchTarget::Deopt { bc_pc, charged } => {
-                if let Some(&pos) = deopt_tramps.get(&(bc_pc, charged)) {
+                if let Some((pos, prior)) = deopt_tramps[bc_pc as usize] {
+                    debug_assert_eq!(prior, charged);
                     pos
                 } else {
                     let pos = asm.pos();
@@ -981,12 +1021,12 @@ pub fn compile_baseline_x64(mir: &JitMirFunction) -> Result<CompiledBuffer, JitE
                     })?;
                     asm.emit_u8(0xE9);
                     asm.emit_u32(rel32 as u32);
-                    deopt_tramps.insert((bc_pc, charged), pos);
+                    deopt_tramps[bc_pc as usize] = Some((pos, charged));
                     pos
                 }
             }
             PatchTarget::Interrupt { target_pc } => {
-                if let Some(&pos) = int_tramps.get(&target_pc) {
+                if let Some(pos) = int_tramps[target_pc as usize] {
                     pos
                 } else {
                     let pos = asm.pos();
@@ -997,7 +1037,7 @@ pub fn compile_baseline_x64(mir: &JitMirFunction) -> Result<CompiledBuffer, JitE
                     })?;
                     asm.emit_u8(0xE9);
                     asm.emit_u32(rel32 as u32);
-                    int_tramps.insert(target_pc, pos);
+                    int_tramps[target_pc as usize] = Some(pos);
                     pos
                 }
             }
@@ -1008,10 +1048,32 @@ pub fn compile_baseline_x64(mir: &JitMirFunction) -> Result<CompiledBuffer, JitE
     // Validación básica de tamaño del `JitExecState` esperado por este backend.
     debug_assert_eq!(core::mem::size_of::<JitExecState>(), 48);
 
+    if asm.code.capacity() > CODE_PER_INST * count + FIXED_CODE
+        || asm.patches.capacity() > PATCHES_PER_INST * count
+    {
+        return Err(JitError::ScratchBudgetExceeded);
+    }
     Ok(CompiledBuffer {
         code: asm.code,
         pc_map,
         safepoints,
         backend: JitBackendKind::BaselineX64,
     })
+}
+
+#[test]
+fn system_v_leaf_balances_stack_and_saved_registers() {
+    let mut asm = X64Asm::new();
+    asm.emit_prologue();
+    // RBX, RBP, R12, R13, R14. R15 no se usa en el emisor.
+    let saves = [0x53, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56];
+    assert!(asm.code.starts_with(&saves));
+    let pushes = saves.iter().filter(|&&byte| byte != 0x41).count();
+    assert_eq!((8 + 8 * pushes) % 16, 0);
+    let end = asm.pos();
+    asm.emit_epilogue();
+    assert_eq!(
+        &asm.code[end..],
+        &[0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5d, 0x5b, 0xc3]
+    );
 }

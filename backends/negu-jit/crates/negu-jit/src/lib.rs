@@ -4,16 +4,36 @@
 //! crate y `negu-jit-mir` prohíben `unsafe`.
 
 pub mod abi;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+))]
 pub mod baseline_x64;
 pub mod config;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+))]
 #[cfg(feature = "cranelift-bench")]
 pub mod cranelift_bench;
-pub mod wx_mem;
+mod wx_mem;
 
 use core::sync::atomic::AtomicBool;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+))]
 use std::time::Instant;
 
 use negu_bytecode::VerifiedModule;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+))]
 use negu_jit_mir::{JitEligibility, lower_function};
 use negu_runtime::Value;
 
@@ -30,7 +50,22 @@ use wx_mem::ExecutableCode;
 
 /// Identificador opaco de una función publicada dentro de un `JitEngine`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct CompiledFnId(usize);
+pub struct CompiledFnId {
+    slot: usize,
+    serial: usize,
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+))]
+fn next_serial() -> Result<usize, JitError> {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
+    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |x| x.checked_add(1))
+        .map_err(|_| JitError::FunctionLimitExceeded)
+}
 
 /// Resultado devuelto por la invocación nativa de una función T2.
 #[derive(Clone, Copy, Debug)]
@@ -41,12 +76,12 @@ pub enum JitOutcome {
 }
 
 struct CompiledEntry {
+    serial: usize,
     exec: ExecutableCode,
     frame_size: usize,
     pc_map: Vec<PcMapEntry>,
     safepoints: Vec<SafepointDesc>,
     backend: JitBackendKind,
-    metadata_bytes: usize,
 }
 
 /// Motor experimental T2 aislado, con activación explícita y presupuestos por
@@ -54,7 +89,8 @@ struct CompiledEntry {
 pub struct JitEngine {
     config: JitConfig,
     stats: JitStats,
-    entries: Vec<Option<CompiledEntry>>,
+    entries: Vec<CompiledEntry>,
+    blocked: Option<JitError>,
 }
 
 impl JitEngine {
@@ -63,6 +99,7 @@ impl JitEngine {
             config,
             stats: JitStats::default(),
             entries: Vec::new(),
+            blocked: None,
         }
     }
 
@@ -74,42 +111,53 @@ impl JitEngine {
         &self.stats
     }
 
+    fn entry(&self, id: CompiledFnId) -> Option<&CompiledEntry> {
+        self.entries
+            .get(id.slot)
+            .filter(|entry| entry.serial == id.serial)
+    }
+
+    /// Comprueba que el piloto realmente entró en código nativo.
+    pub fn require_native_entry(&self) -> Result<(), JitError> {
+        if self.stats.native_entries > 0 {
+            Ok(())
+        } else if !self.config.enabled {
+            Err(JitError::Disabled)
+        } else {
+            Err(self.blocked.clone().unwrap_or(JitError::NeverEntered))
+        }
+    }
+
     pub fn compiled_backend(&self, id: CompiledFnId) -> Option<JitBackendKind> {
-        self.entries.get(id.0)?.as_ref().map(|e| e.backend)
+        Some(self.entry(id)?.backend)
     }
-
     pub fn compiled_code_len(&self, id: CompiledFnId) -> Option<usize> {
-        self.entries.get(id.0)?.as_ref().map(|e| e.exec.code_len())
+        Some(self.entry(id)?.exec.code_len())
     }
-
     pub fn compiled_mapped_len(&self, id: CompiledFnId) -> Option<usize> {
-        self.entries
-            .get(id.0)?
-            .as_ref()
-            .map(|e| e.exec.mapped_len())
+        Some(self.entry(id)?.exec.mapped_len())
     }
-
     pub fn pc_map(&self, id: CompiledFnId) -> Option<&[PcMapEntry]> {
-        self.entries
-            .get(id.0)?
-            .as_ref()
-            .map(|e| e.pc_map.as_slice())
+        Some(&self.entry(id)?.pc_map)
     }
-
     pub fn safepoints(&self, id: CompiledFnId) -> Option<&[SafepointDesc]> {
-        self.entries
-            .get(id.0)?
-            .as_ref()
-            .map(|e| e.safepoints.as_slice())
+        Some(&self.entry(id)?.safepoints)
     }
 
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64"
+    ))]
     fn publish_buffer(
         &mut self,
         buf: CompiledBuffer,
         frame_size: usize,
         compile_ns: u64,
     ) -> Result<CompiledFnId, JitError> {
-        let meta_bytes = buf.metadata_bytes();
+        let meta_bytes = buf
+            .metadata_bytes()
+            .saturating_add(size_of::<CompiledEntry>());
         let next_meta = self
             .stats
             .metadata_bytes_used
@@ -135,25 +183,37 @@ impl JitEngine {
             return Err(JitError::CodeBudgetExceeded);
         }
 
+        let serial = next_serial()?;
         let exec = ExecutableCode::publish(&buf.code)?;
+        self.entries
+            .try_reserve_exact(1)
+            .map_err(|_| JitError::MemoryAllocFailed)?;
         let mapped_len = exec.mapped_len();
         self.stats.compiled_fns += 1;
         self.stats.code_bytes_used += mapped_len;
         self.stats.metadata_bytes_used += meta_bytes;
         self.stats.compile_time_ns = self.stats.compile_time_ns.saturating_add(compile_ns);
 
-        let id = CompiledFnId(self.entries.len());
-        self.entries.push(Some(CompiledEntry {
+        let id = CompiledFnId {
+            slot: self.entries.len(),
+            serial,
+        };
+        self.entries.push(CompiledEntry {
+            serial,
             exec,
             frame_size,
             pc_map: buf.pc_map,
             safepoints: buf.safepoints,
             backend: buf.backend,
-            metadata_bytes: meta_bytes,
-        }));
+        });
         Ok(id)
     }
 
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64"
+    ))]
     fn prepare_fn(
         &mut self,
         module: &VerifiedModule,
@@ -165,12 +225,33 @@ impl JitEngine {
         if self.stats.compiled_fns >= self.config.max_compiled_functions {
             return Err(JitError::FunctionLimitExceeded);
         }
+        if let Some(error) = &self.blocked {
+            return Err(error.clone());
+        }
         let mir = lower_function(module, fn_idx, self.config.limits());
         if let JitEligibility::Ineligible(reason) = mir.eligibility {
+            if reason == IneligibleReason::MemoryAllocFailed {
+                return Err(JitError::MemoryAllocFailed);
+            }
             self.stats.ineligible_fns += 1;
             return Err(JitError::Ineligible(reason));
         }
         Ok(mir)
+    }
+
+    /// Selecciona el intérprete del host solo si la compilación falla antes
+    /// de entrar. El host recibe el motivo incluso si el fallback tiene éxito.
+    pub fn compile_or_fallback<T>(
+        &mut self,
+        module: &VerifiedModule,
+        fn_idx: u32,
+        native: impl FnOnce(&mut Self, CompiledFnId) -> T,
+        interpreter: impl FnOnce(JitError) -> T,
+    ) -> T {
+        match self.compile_function(module, fn_idx) {
+            Ok(id) => native(self, id),
+            Err(reason) => interpreter(reason),
+        }
     }
 
     /// Compila una sola función mediante el emisor `baseline-x64`.
@@ -179,15 +260,81 @@ impl JitEngine {
         module: &VerifiedModule,
         fn_idx: u32,
     ) -> Result<CompiledFnId, JitError> {
+        if !self.config.enabled {
+            return Err(JitError::Disabled);
+        }
+        #[cfg(not(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            target_pointer_width = "64"
+        )))]
+        {
+            let _ = (module, fn_idx);
+            self.blocked = Some(JitError::UnsupportedPlatform);
+            Err(JitError::UnsupportedPlatform)
+        }
+        #[cfg(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            target_pointer_width = "64"
+        ))]
+        {
+            if let Some(error) = &self.blocked {
+                return Err(error.clone());
+            }
+            let result = self.compile_baseline(module, fn_idx);
+            if let Err(
+                error @ (JitError::MemoryAllocFailed
+                | JitError::MemoryProtectFailed
+                | JitError::CodeBudgetExceeded
+                | JitError::MetadataBudgetExceeded
+                | JitError::ScratchBudgetExceeded),
+            ) = &result
+            {
+                self.blocked = Some(error.clone());
+            }
+            result
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64"
+    ))]
+    fn compile_baseline(
+        &mut self,
+        module: &VerifiedModule,
+        fn_idx: u32,
+    ) -> Result<CompiledFnId, JitError> {
         let t0 = Instant::now();
+        let len = module
+            .functions()
+            .get(fn_idx as usize)
+            .map_or(0, |fd| fd.code_len);
+        if len <= self.config.max_fn_bytecode_bytes {
+            // Reserva conservadora por byte de entrada para MIR, parches y emisión.
+            let scratch = baseline_x64::scratch_bound(len as usize);
+            if scratch > self.config.max_scratch_bytes {
+                return Err(JitError::ScratchBudgetExceeded);
+            }
+            self.stats.peak_scratch_estimate = self.stats.peak_scratch_estimate.max(scratch);
+        }
+        self.stats.compile_attempts += 1;
         let mir = self.prepare_fn(module, fn_idx)?;
         let buf = baseline_x64::compile_baseline_x64(&mir)?;
         let frame_size = mir.frame_size as usize;
+        drop(mir);
         let compile_ns = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         self.publish_buffer(buf, frame_size, compile_ns)
     }
 
     /// Compila una sola función mediante Cranelift en proceso (`M2`).
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64"
+    ))]
     #[cfg(feature = "cranelift-bench")]
     pub fn compile_function_cranelift(
         &mut self,
@@ -214,8 +361,8 @@ impl JitEngine {
     ) -> Result<JitOutcome, JitError> {
         let entry = self
             .entries
-            .get(id.0)
-            .and_then(Option::as_ref)
+            .get(id.slot)
+            .filter(|e| e.serial == id.serial)
             .ok_or(JitError::InvalidFunctionId)?;
         if regs.len() < entry.frame_size {
             return Err(JitError::RegsTooSmall {
@@ -255,25 +402,11 @@ impl JitEngine {
 
     /// Retira y libera todas las páginas ejecutables y metadatos retenidos.
     pub fn retire_all(&mut self) {
-        for slot in &mut self.entries {
-            if let Some(entry) = slot.take() {
-                self.stats.compiled_fns = self.stats.compiled_fns.saturating_sub(1);
-                self.stats.code_bytes_used = self
-                    .stats
-                    .code_bytes_used
-                    .saturating_sub(entry.exec.mapped_len());
-                self.stats.metadata_bytes_used = self
-                    .stats
-                    .metadata_bytes_used
-                    .saturating_sub(entry.metadata_bytes);
-            }
-        }
-        self.entries.clear();
-    }
-}
-
-impl Drop for JitEngine {
-    fn drop(&mut self) {
-        self.retire_all();
+        // El préstamo exclusivo impide retirar mientras execute mantiene un marco.
+        drop(core::mem::take(&mut self.entries));
+        self.stats.compiled_fns = 0;
+        self.stats.code_bytes_used = 0;
+        self.stats.metadata_bytes_used = 0;
+        self.blocked = None;
     }
 }

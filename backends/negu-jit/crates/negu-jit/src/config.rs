@@ -13,6 +13,7 @@ pub struct JitConfig {
     pub max_compiled_functions: usize,
     pub max_fn_bytecode_bytes: u32,
     pub max_fn_regs: u16,
+    pub max_scratch_bytes: usize,
     pub max_metadata_bytes: usize,
 }
 
@@ -24,6 +25,7 @@ impl Default for JitConfig {
             max_compiled_functions: 256,
             max_fn_bytecode_bytes: 4096,
             max_fn_regs: HARD_MAX_FN_REGS,
+            max_scratch_bytes: 4096 * 4096 + 8192,
             max_metadata_bytes: 4 * 1024 * 1024,
         }
     }
@@ -40,6 +42,8 @@ impl JitConfig {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct JitStats {
+    pub compile_attempts: u64,
+    pub peak_scratch_estimate: usize,
     pub native_entries: u64,
     pub deopt_exits: u64,
     pub interrupt_exits: u64,
@@ -53,6 +57,8 @@ pub struct JitStats {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JitError {
     Disabled,
+    NeverEntered,
+    ScratchBudgetExceeded,
     UnsupportedPlatform,
     Ineligible(IneligibleReason),
     CodeBudgetExceeded,
@@ -68,6 +74,10 @@ pub enum JitError {
 impl fmt::Display for JitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::NeverEntered => write!(f, "T2 no llegó a ejecutar código nativo"),
+            Self::ScratchBudgetExceeded => {
+                write!(f, "presupuesto temporal de compilación T2 excedido")
+            }
             Self::Disabled => write!(f, "T2 JIT desactivado por configuración"),
             Self::UnsupportedPlatform => write!(f, "plataforma no habilitada para T2 JIT"),
             Self::Ineligible(r) => write!(f, "función no elegible para T2: {}", r.detail()),

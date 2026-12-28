@@ -521,3 +521,135 @@ fn reports_eligibility_on_real_workloads() {
         );
     }
 }
+
+#[test]
+fn retired_and_foreign_ids_never_alias_live_code() {
+    let module = compile_verified(PILOT_JS);
+    let idx = find_fn_idx(&module, "add1");
+    let config = JitConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    let mut jit = JitEngine::new(config);
+    let stale = jit.compile_function(&module, idx).unwrap();
+    jit.retire_all();
+    let live = jit.compile_function(&module, idx).unwrap();
+    let foreign = JitEngine::new(config)
+        .compile_function(&module, idx)
+        .unwrap();
+    for id in [stale, foreign] {
+        assert_ne!(id, live);
+        assert!(jit.pc_map(id).is_none());
+        assert!(matches!(
+            jit.execute(id, &mut [0; 64], &mut 0, &mut 50, None),
+            Err(JitError::InvalidFunctionId)
+        ));
+    }
+}
+
+#[test]
+fn publication_pressure_and_maps() {
+    let module = compile_verified(PILOT_JS);
+    let idx = find_fn_idx(&module, "sumLoop");
+    let config = JitConfig {
+        enabled: true,
+        max_compiled_functions: 1,
+        ..Default::default()
+    };
+    let mir = negu_jit_mir::lower_function(&module, idx, config.limits());
+    let mut jit = JitEngine::new(config);
+    for cycle in 0..128 {
+        let id = jit.compile_function(&module, idx).unwrap();
+        if cycle == 0 {
+            assert_eq!(jit.require_native_entry(), Err(JitError::NeverEntered));
+        }
+        let map = jit.pc_map(id).unwrap();
+        if cycle == 0 {
+            let points = jit.safepoints(id).unwrap().len();
+            let old_payload = 8 * map.len() + std::mem::size_of_val(jit.safepoints(id).unwrap());
+            eprintln!(
+                "sumLoop pc={} points={} previous_payload={} retained={} mapped={} scratch_bound={}",
+                map.len(),
+                points,
+                old_payload,
+                jit.stats().metadata_bytes_used,
+                jit.stats().code_bytes_used,
+                jit.stats().peak_scratch_estimate
+            );
+        }
+        assert_eq!(map.len(), mir.inst_count());
+        assert!(
+            map.windows(2)
+                .all(|w| w[0].native_offset < w[1].native_offset)
+        );
+        for (entry, inst) in map.iter().zip(mir.blocks.iter().flat_map(|b| &b.insts)) {
+            assert!((entry.native_offset as usize) < jit.compiled_code_len(id).unwrap());
+            assert_eq!(
+                (entry.bc_pc, entry.completed_in_block, entry.live_regs_mask),
+                (inst.pc, inst.idx_in_block, mir.live_regs_mask)
+            );
+        }
+        assert_eq!(
+            jit.compile_function(&module, idx),
+            Err(JitError::FunctionLimitExceeded)
+        );
+        let mut regs = [Value::UNDEFINED.raw_bits(); 64];
+        regs[0] = Value::from_int32(10).raw_bits();
+        assert!(
+            matches!(jit.execute(id,&mut regs,&mut 0,&mut 500,None),Ok(JitOutcome::Return(v)) if v.raw_bits()==Value::from_int32(45).raw_bits())
+        );
+        jit.require_native_entry().unwrap();
+        jit.retire_all();
+        let stats = jit.stats();
+        assert_eq!(
+            (
+                stats.compiled_fns,
+                stats.code_bytes_used,
+                stats.metadata_bytes_used
+            ),
+            (0, 0, 0)
+        );
+    }
+    assert_eq!(jit.stats().native_entries, 128);
+}
+
+#[test]
+fn optional_budget_failures_stop_retries() {
+    let module = compile_verified(PILOT_JS);
+    let idx = find_fn_idx(&module, "add1");
+    let base = JitConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    for (config, err) in [
+        (
+            JitConfig {
+                max_code_bytes: 1,
+                ..base
+            },
+            JitError::CodeBudgetExceeded,
+        ),
+        (
+            JitConfig {
+                max_metadata_bytes: 1,
+                ..base
+            },
+            JitError::MetadataBudgetExceeded,
+        ),
+        (
+            JitConfig {
+                max_scratch_bytes: 1,
+                ..base
+            },
+            JitError::ScratchBudgetExceeded,
+        ),
+    ] {
+        let mut jit = JitEngine::new(config);
+        for _ in 0..20 {
+            assert_eq!(jit.compile_function(&module, idx), Err(err.clone()));
+        }
+        assert_eq!(jit.require_native_entry(), Err(err));
+        assert!(jit.stats().compile_attempts <= 1);
+        assert_eq!(jit.stats().compiled_fns, 0);
+    }
+}

@@ -42,6 +42,7 @@ pub struct JitExecState {
     pub exit_pc: u32,
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: () = {
     assert!(core::mem::size_of::<JitExecState>() == 48);
     assert!(OFF_REGS == 0);
@@ -71,6 +72,10 @@ impl JitBackendKind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PcMapEntry {
+    /// Instrucciones completadas en el bloque antes de este PC.
+    pub completed_in_block: u32,
+    /// Máscara conservadora de las ranuras del marco, relativas a RBP.
+    pub live_regs_mask: u64,
     pub bc_pc: u32,
     pub native_offset: u32,
 }
@@ -94,7 +99,7 @@ pub struct CompiledBuffer {
 
 impl CompiledBuffer {
     pub fn metadata_bytes(&self) -> usize {
-        self.pc_map.len() * core::mem::size_of::<PcMapEntry>()
-            + self.safepoints.len() * core::mem::size_of::<SafepointDesc>()
+        self.pc_map.capacity() * core::mem::size_of::<PcMapEntry>()
+            + self.safepoints.capacity() * core::mem::size_of::<SafepointDesc>()
     }
 }

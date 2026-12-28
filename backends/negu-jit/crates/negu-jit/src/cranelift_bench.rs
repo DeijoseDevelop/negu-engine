@@ -346,6 +346,8 @@ pub fn compile_cranelift_inproc(
             let mut terminated = false;
             for inst in &block.insts {
                 pc_map.push(PcMapEntry {
+                    completed_in_block: inst.idx_in_block,
+                    live_regs_mask: mir.live_regs_mask,
                     bc_pc: inst.pc,
                     native_offset: 0,
                 });

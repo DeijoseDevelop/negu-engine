@@ -7,9 +7,18 @@
 #![allow(unsafe_code)]
 
 use crate::abi::JitExecState;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+))]
 use crate::config::JitError;
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+))]
 mod imp {
     use super::*;
     use core::ptr;
@@ -23,6 +32,7 @@ mod imp {
     const MAP_FAILED: *mut u8 = usize::MAX as *mut u8;
 
     unsafe extern "C" {
+        fn personality(persona: core::ffi::c_ulong) -> i32;
         fn mmap(
             addr: *mut u8,
             len: usize,
@@ -57,6 +67,12 @@ mod imp {
             if code.is_empty() {
                 return Err(JitError::EmitError(String::from("búfer de código vacío")));
             }
+            // SAFETY: consulta sin modificar la personalidad del hilo. Con
+            // READ_IMPLIES_EXEC incluso el mmap inicial RW podría ser ejecutable.
+            let flags = unsafe { personality(0xffff_ffff) };
+            if flags < 0 || flags & 0x0040_0000 != 0 {
+                return Err(JitError::MemoryProtectFailed);
+            }
             let ps = page_size();
             let mapped_len = code
                 .len()
@@ -76,9 +92,21 @@ mod imp {
                     0,
                 )
             };
-            if ptr.is_null() || ptr == MAP_FAILED {
+            if ptr == MAP_FAILED {
                 return Err(JitError::MemoryAllocFailed);
             }
+
+            // Desde aquí cualquier error parcial libera también la reserva RW.
+            let owner = Self {
+                ptr,
+                mapped_len,
+                code_len: code.len(),
+            };
+            if ptr.is_null() {
+                return Err(JitError::MemoryAllocFailed);
+            }
+            #[cfg(test)]
+            observe_mapping(ptr, "rw-p")?;
 
             // SAFETY: `ptr` apunta a `mapped_len` bytes recién mapeados como RW
             // y exclusivos de este propietario; `code.len() <= mapped_len`.
@@ -92,19 +120,11 @@ mod imp {
             // garantizada por hardware.
             let rc = unsafe { mprotect(ptr, mapped_len, PROT_READ | PROT_EXEC) };
             if rc != 0 {
-                // SAFETY: `ptr` y `mapped_len` provienen del `mmap` anterior y
-                // no han sido publicados ni liberados.
-                unsafe {
-                    let _ = munmap(ptr, mapped_len);
-                }
                 return Err(JitError::MemoryProtectFailed);
             }
-
-            Ok(Self {
-                ptr,
-                mapped_len,
-                code_len: code.len(),
-            })
+            #[cfg(test)]
+            observe_mapping(ptr, "r-xp")?;
+            Ok(owner)
         }
 
         pub fn call(&self, state: &mut JitExecState) -> u32 {
@@ -126,6 +146,96 @@ mod imp {
         }
     }
 
+    #[cfg(test)]
+    std::thread_local! {
+        static FAIL_AT: core::cell::Cell<&'static str> = const { core::cell::Cell::new("") };
+        static LAST: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    }
+
+    #[cfg(test)]
+    fn permissions(addr: usize) -> Option<String> {
+        std::fs::read_to_string("/proc/self/maps")
+            .unwrap()
+            .lines()
+            .find_map(|line| {
+                let mut fields = line.split_whitespace();
+                let (start, end) = fields.next()?.split_once('-')?;
+                let range =
+                    usize::from_str_radix(start, 16).ok()?..usize::from_str_radix(end, 16).ok()?;
+                range
+                    .contains(&addr)
+                    .then(|| fields.next().unwrap().to_owned())
+            })
+    }
+
+    #[cfg(test)]
+    fn observe_mapping(ptr: *mut u8, expected: &str) -> Result<(), JitError> {
+        LAST.set(ptr.addr());
+        assert_eq!(permissions(ptr.addr()).as_deref(), Some(expected));
+        if FAIL_AT.get() == expected {
+            return Err(JitError::MemoryProtectFailed);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn partial_failures_and_drop_release_pages() {
+        for phase in ["rw-p", "r-xp", ""] {
+            FAIL_AT.set(phase);
+            let result = ExecutableCode::publish(&[0xc3]);
+            if phase.is_empty() {
+                drop(result.unwrap());
+            } else {
+                assert!(matches!(result, Err(JitError::MemoryProtectFailed)));
+            }
+            assert_ne!(LAST.get(), 0);
+            assert_eq!(permissions(LAST.get()), None);
+        }
+    }
+
+    #[test]
+    fn denial_before_entry_uses_host_once() {
+        use crate::{JitConfig, JitEngine};
+        use negu_compiler::{CompileOptions, compile_to_nbc};
+        let bytes = compile_to_nbc(
+            "function inc(x){return x+1;} inc(2);",
+            CompileOptions { emit_debug: false },
+        )
+        .unwrap();
+        let module = negu_bytecode::decode_and_verify(&bytes).unwrap();
+        let mut jit = JitEngine::new(JitConfig {
+            enabled: true,
+            ..Default::default()
+        });
+        FAIL_AT.set("rw-p");
+        for _ in 0..3 {
+            let result = jit.compile_or_fallback(
+                &module,
+                1,
+                |_, _| panic!("entrada inesperada"),
+                |reason| {
+                    assert_eq!(reason, JitError::MemoryProtectFailed);
+                    let engine = negu_engine::Engine::builder().build();
+                    let mut ctx = engine.create_context().unwrap();
+                    let program = engine
+                        .install_module(&mut ctx, engine.load_nbc(&bytes).unwrap())
+                        .unwrap();
+                    engine.invoke(&mut ctx, program).unwrap()
+                },
+            );
+            FAIL_AT.set("");
+            assert_eq!(
+                result.raw_bits(),
+                negu_runtime::Value::from_int32(3).raw_bits()
+            );
+        }
+        assert_eq!(jit.stats().compile_attempts, 1);
+        assert_eq!(
+            jit.require_native_entry(),
+            Err(JitError::MemoryProtectFailed)
+        );
+    }
+
     impl Drop for ExecutableCode {
         fn drop(&mut self) {
             // SAFETY: `self` es dueño único del mapeo y nadie puede seguir
@@ -137,21 +247,17 @@ mod imp {
     }
 }
 
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(not(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+)))]
 mod imp {
     use super::*;
 
-    pub fn page_size() -> usize {
-        4096
-    }
-
-    pub struct ExecutableCode;
+    pub enum ExecutableCode {}
 
     impl ExecutableCode {
-        pub fn publish(_code: &[u8]) -> Result<Self, JitError> {
-            Err(JitError::UnsupportedPlatform)
-        }
-
         pub fn call(&self, _state: &mut JitExecState) -> u32 {
             unreachable!("ExecutableCode no se construye en esta plataforma")
         }
@@ -166,4 +272,10 @@ mod imp {
     }
 }
 
-pub use imp::{ExecutableCode, page_size};
+pub use imp::ExecutableCode;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+))]
+pub use imp::page_size;

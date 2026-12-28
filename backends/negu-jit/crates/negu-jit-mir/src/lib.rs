@@ -3,7 +3,7 @@
 //! `VerifiedModule` (`.nbc` v1.2) sin recorrer el módulo completo.
 //! Cero dependencias externas y cero `unsafe`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use negu_bytecode::{Constant, OperandKind, VerifiedModule, fn_flags, op, spec};
 use negu_runtime::Value;
@@ -30,6 +30,7 @@ impl Default for JitLimits {
 /// Motivo exacto por el cual una función queda en el intérprete.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IneligibleReason {
+    MemoryAllocFailed,
     FunctionOutOfRange,
     Generator,
     Async,
@@ -47,6 +48,7 @@ pub enum IneligibleReason {
 impl IneligibleReason {
     pub fn code(&self) -> &'static str {
         match self {
+            Self::MemoryAllocFailed => "memory_alloc_failed",
             Self::FunctionOutOfRange => "function_out_of_range",
             Self::Generator => "generator",
             Self::Async => "async",
@@ -133,7 +135,7 @@ pub struct JitMirFunction {
     pub code_len: u32,
     pub eligibility: JitEligibility,
     pub blocks: Vec<JitBlock>,
-    pub pc_to_block: BTreeMap<u32, u32>,
+    pub pc_to_block: Vec<Option<u32>>,
     pub live_regs_mask: u64,
 }
 
@@ -154,7 +156,7 @@ impl JitMirFunction {
             code_len,
             eligibility: JitEligibility::Ineligible(reason),
             blocks: Vec::new(),
-            pc_to_block: BTreeMap::new(),
+            pc_to_block: Vec::new(),
             live_regs_mask: 0,
         }
     }
@@ -500,11 +502,25 @@ pub fn lower_function(module: &VerifiedModule, fn_idx: u32, limits: JitLimits) -
         return rej(IneligibleReason::InvalidBytecode);
     }
 
+    // Cada byte inicia como máximo una instrucción y un bloque. Las
+    // tablas densas permiten reservar de forma falible antes de decodificar.
+    let n = fn_code.len();
     let mut raw_insts = Vec::new();
-    let mut leaders = BTreeSet::new();
-    let mut loop_headers = BTreeSet::new();
+    let mut leaders = Vec::new();
+    let mut loop_headers = Vec::new();
+    let mut pc_to_block = Vec::new();
+    if raw_insts.try_reserve_exact(n).is_err()
+        || leaders.try_reserve_exact(n).is_err()
+        || loop_headers.try_reserve_exact(n).is_err()
+        || pc_to_block.try_reserve_exact(n).is_err()
+    {
+        return rej(IneligibleReason::MemoryAllocFailed);
+    }
+    leaders.resize(n, false);
+    loop_headers.resize(n, false);
+    pc_to_block.resize(n, None);
     let mut live_regs_mask = 0u64;
-    leaders.insert(0u32);
+    leaders[0] = true;
 
     let constants = module.constants();
     let mut pc = 0usize;
@@ -580,9 +596,9 @@ pub fn lower_function(module: &VerifiedModule, fn_idx: u32, limits: JitLimits) -
                 if (target as usize) >= fn_code.len() {
                     return rej(IneligibleReason::InvalidBytecode);
                 }
-                leaders.insert(target);
+                leaders[target as usize] = true;
                 if target <= inst_pc {
-                    loop_headers.insert(target);
+                    loop_headers[target as usize] = true;
                 }
                 RawOperands::Jump(target)
             }
@@ -600,9 +616,9 @@ pub fn lower_function(module: &VerifiedModule, fn_idx: u32, limits: JitLimits) -
                     return rej(IneligibleReason::InvalidBytecode);
                 }
                 live_regs_mask |= 1u64 << r;
-                leaders.insert(target);
+                leaders[target as usize] = true;
                 if target <= inst_pc {
-                    loop_headers.insert(target);
+                    loop_headers[target as usize] = true;
                 }
                 RawOperands::RegJump(r, target)
             }
@@ -613,7 +629,7 @@ pub fn lower_function(module: &VerifiedModule, fn_idx: u32, limits: JitLimits) -
             return rej(IneligibleReason::InvalidBytecode);
         };
         if is_branch_or_terminator(opcode) && pc < fn_code.len() {
-            leaders.insert(next_pc);
+            leaders[pc] = true;
         }
         raw_insts.push(RawInst {
             pc: inst_pc,
@@ -628,29 +644,29 @@ pub fn lower_function(module: &VerifiedModule, fn_idx: u32, limits: JitLimits) -
         return rej(IneligibleReason::InvalidBytecode);
     }
 
-    let mut start_to_block = BTreeMap::new();
-    let mut blocks_order = Vec::with_capacity(leaders.len());
-    for &start_pc in &leaders {
-        let Ok(bid) = u32::try_from(blocks_order.len()) else {
-            return rej(IneligibleReason::InvalidBytecode);
-        };
-        start_to_block.insert(start_pc, bid);
-        blocks_order.push(start_pc);
+    let mut count = 0;
+    for raw in &raw_insts {
+        if leaders[raw.pc as usize] {
+            count += 1;
+        }
+        pc_to_block[raw.pc as usize] = Some(count - 1);
     }
-
-    let mut blocks: Vec<JitBlock> = Vec::with_capacity(blocks_order.len());
-    let mut pc_to_block = BTreeMap::new();
+    let mut blocks: Vec<JitBlock> = Vec::new();
+    if blocks.try_reserve_exact(count as usize).is_err() {
+        return rej(IneligibleReason::MemoryAllocFailed);
+    }
+    let target_block_at = |pc: u32| pc_to_block[pc as usize].filter(|_| leaders[pc as usize]);
     let mut cur_block_idx = 0usize;
     let mut cur_insts: Vec<JitInst> = Vec::new();
     let mut cur_start_pc = 0u32;
 
     for (raw_i, raw) in raw_insts.iter().enumerate() {
-        if raw_i > 0 && leaders.contains(&raw.pc) {
+        if raw_i > 0 && leaders[raw.pc as usize] {
             let prev = &raw_insts[raw_i - 1];
             let fallthrough = if is_uncond_terminator(prev.opcode) {
                 None
             } else {
-                start_to_block.get(&raw.pc).copied()
+                target_block_at(raw.pc)
             };
             let Ok(budget_cost) = u32::try_from(cur_insts.len()) else {
                 return rej(IneligibleReason::InvalidBytecode);
@@ -660,7 +676,7 @@ pub fn lower_function(module: &VerifiedModule, fn_idx: u32, limits: JitLimits) -
                 start_pc: cur_start_pc,
                 end_pc: raw.pc,
                 budget_cost,
-                is_loop_header: loop_headers.contains(&cur_start_pc),
+                is_loop_header: loop_headers[cur_start_pc as usize],
                 insts: cur_insts,
                 fallthrough,
             });
@@ -669,10 +685,15 @@ pub fn lower_function(module: &VerifiedModule, fn_idx: u32, limits: JitLimits) -
             cur_start_pc = raw.pc;
         }
 
-        let Some(&bid) = start_to_block.get(&cur_start_pc) else {
-            return rej(IneligibleReason::InvalidBytecode);
-        };
-        pc_to_block.insert(raw.pc, bid);
+        if cur_insts.is_empty() {
+            let len = 1 + raw_insts[raw_i + 1..]
+                .iter()
+                .take_while(|next| !leaders[next.pc as usize])
+                .count();
+            if cur_insts.try_reserve_exact(len).is_err() {
+                return rej(IneligibleReason::MemoryAllocFailed);
+            }
+        }
 
         let (operands, is_back_edge) = match raw.operands {
             RawOperands::None => (JitOperands::None, false),
@@ -681,7 +702,7 @@ pub fn lower_function(module: &VerifiedModule, fn_idx: u32, limits: JitLimits) -
             RawOperands::RegReg(a, b) => (JitOperands::RegReg(a, b), false),
             RawOperands::ConstBits(bits) => (JitOperands::ConstBits(bits), false),
             RawOperands::Jump(target_pc) => {
-                let Some(&target_block) = start_to_block.get(&target_pc) else {
+                let Some(target_block) = target_block_at(target_pc) else {
                     return rej(IneligibleReason::InvalidBytecode);
                 };
                 let back = target_pc <= raw.pc;
@@ -695,7 +716,7 @@ pub fn lower_function(module: &VerifiedModule, fn_idx: u32, limits: JitLimits) -
                 )
             }
             RawOperands::RegJump(reg, target_pc) => {
-                let Some(&target_block) = start_to_block.get(&target_pc) else {
+                let Some(target_block) = target_block_at(target_pc) else {
                     return rej(IneligibleReason::InvalidBytecode);
                 };
                 let back = target_pc <= raw.pc;
@@ -735,7 +756,7 @@ pub fn lower_function(module: &VerifiedModule, fn_idx: u32, limits: JitLimits) -
             start_pc: cur_start_pc,
             end_pc: code_len,
             budget_cost,
-            is_loop_header: loop_headers.contains(&cur_start_pc),
+            is_loop_header: loop_headers[cur_start_pc as usize],
             insts: cur_insts,
             fallthrough: None,
         });
@@ -789,6 +810,14 @@ pub fn analyze_module_eligibility(
         per_fn,
     }
 }
+
+/// Límite de almacenamiento solicitado por byte de entrada. Una instrucción
+/// ocupa al menos un byte y cada bloque contiene al menos una instrucción.
+pub const MIR_BYTES_PER_INPUT: usize = size_of::<RawInst>()
+    + 2 * size_of::<bool>()
+    + size_of::<Option<u32>>()
+    + size_of::<JitBlock>()
+    + size_of::<JitInst>();
 
 #[cfg(test)]
 mod tests {
