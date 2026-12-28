@@ -89,9 +89,19 @@ diferentes. Sus tamaños no miden el coste marginal de la biblioteca.
 
 ## Puertas para la Fase 7
 
+[`ADR-0080`](adr/0080-dictamen-apertura-fase-7-y-piloto-t2.md) emite el dictamen
+**favorable (condicionado por plataforma)** de la Etapa `L` sobre `cca0f11`,
+auditando las siete condiciones (`AU1`–`AU4`, conformidad Test262, memoria y
+perfiles, variaciones históricas `A4`, brecha T1 vs. nativo, contrato de
+reanudación T0/T1 y aislamiento) y fijando el presupuesto del piloto T2 en
+`backends/negu-jit/` para **Linux x86-64**. Nano, Core y Full conservan
+`has_jit = false` y cero dependencias JIT. Las otras cinco plataformas
+(`Linux ARM64`, `Windows x86-64`, `Windows ARM64`, `macOS ARM64`,
+`macOS x86-64`) permanecen pendientes de hardware nativo hasta la Etapa `Q`.
+
 [ADR-0059](laboratorio-0059.md) mide los perfiles, Boa, XS, el resto de
-referencias y AOT en Linux. Quedan la réplica en plataformas P0 y el
-aislamiento de las regresiones de rendimiento observadas.
+referencias y AOT en Linux. Quedan la réplica física en el resto de plataformas
+P0 y la evaluación empírica de T2 (`M`–`Q`).
 
 [ADR-0060](adr/0060-contrato-desoptimizacion-safepoints-y-puerta-fase-7.md)
 define con `debug` el contrato de captura sobre un contexto T0 exclusivo.
@@ -166,10 +176,10 @@ modernos. Core es el valor por defecto. Los denominadores difieren.
 
 | Serie | Aprobadas y tasa | Fallidas | Omitidas | Crashes |
 |---|---:|---:|---:|---:|
-| Nano, 17 directorios (post-AU, `conformance/nano_passlist.txt`) | 12 812 (`79.0%`) | 3 412 | 15 038 | **0** |
+| Nano, 17 directorios (`ADR-0077`, `conformance/nano_passlist.txt`) | 13 247 (`81.7%`) | 2 977 | 15 038 | **0** |
 | Core, 17 directorios (referencia previa) | 20 177 (`66.8%`) | 10 034 | 1 051 | **0** |
-| Core, 31 directorios ampliados (post-AU) | 25 051 (`67.4%`) | 12 097 | 1 052 | **0** |
-| Full, 31 directorios ampliados (post-AU) | 25 051 (`67.4%`) | 12 097 | 1 052 | **0** |
+| Core, 31 directorios ampliados (`ADR-0077`, `conformance/regression_passlist.txt`) | 27 773 (`74.8%`) | 9 375 | 1 052 | **0** |
+| Full, 31 directorios ampliados (`ADR-0077`, `conformance/regression_passlist.txt`) | 27 773 (`74.8%`) | 9 375 | 1 052 | **0** |
 
 ## Costes marginales con `minimal_host` (`release-size`, Linux x86-64)
 
