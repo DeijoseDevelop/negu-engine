@@ -38,6 +38,17 @@ Los cinco destinos pendientes carecen de informe nativo de T2. El backend actual
 | Windows Server 2025, 10.0.26100 | x86_64-pc-windows-msvc | [Verificado](https://github.com/DeijoseDevelop/negu-engine/actions/runs/52381299045/job/162022264980) | Pendiente |
 | Windows 11, 10.0.26200 | aarch64-pc-windows-msvc | [Verificado](https://github.com/DeijoseDevelop/negu-engine/actions/runs/52381299045/job/162022264700) | Pendiente |
 
+## Permisos y retorno al intérprete
+
+La [corrida de Q1](https://github.com/DeijoseDevelop/negu-engine/actions/runs/52384286453) del 2026-12-28 sobre bdeb94de83fd84ada5af5f2a1e1733589aee6bf7 verificó 128 ciclos de reserva RW, transición a RX, sincronización y liberación por destino. La prueba de permisos no ejecuta instrucciones en esas páginas. En los cuatro destinos se comprobó una ejecución en T1 con JIT desactivado. En los tres destinos sin emisor habilitado se comprobó además el rechazo explícito al solicitarlo, sin entradas nativas ni bytes de código retenidos.
+
+| Registro nativo | Permisos | Motivos comprobados |
+|---|---|---|
+| [Linux x86-64](https://github.com/DeijoseDevelop/negu-engine/actions/runs/52384286453/job/162032456114) | 128/128 | Disabled |
+| [Linux ARM64](https://github.com/DeijoseDevelop/negu-engine/actions/runs/52384286453/job/162032456089) | 128/128 | Disabled, UnsupportedPlatform |
+| [Windows x86-64](https://github.com/DeijoseDevelop/negu-engine/actions/runs/52384286453/job/162032456156) | 128/128 | Disabled, UnsupportedPlatform |
+| [Windows ARM64](https://github.com/DeijoseDevelop/negu-engine/actions/runs/52384286453/job/162032456027) | 128/128 | Disabled, UnsupportedPlatform |
+
 ## Reproducción desde el repositorio
 
 En Linux x86-64 con Rust 1.97.1, clang, compiladores C y C++, CMake y pkg-config, desde la raíz ejecutar:
