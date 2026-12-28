@@ -59,6 +59,8 @@ forma transparente mediante el intérprete embebido de `negu-vm` en
 `libnegu_aot_rt.a`, compartiendo heap, GC (`AotRootTracer`) y presupuesto de
 instrucciones.
 
+El [ADR-0084 propuesto](../../docs/adr/0084-presupuesto-aot-por-pc.md) ajusta el presupuesto de LLVM y Cranelift por PC ejecutado. Recompilar los ejecutables para adoptar el cambio. La [prueba de cuota exacta](../negu-jit/README.md#diferencial-de-presupuesto) requiere ambos workspaces.
+
 ## Pruebas y comparativa
 
 ```sh

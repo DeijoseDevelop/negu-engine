@@ -243,7 +243,10 @@ fn cancellation_at_native_back_edge_bypasses_catch() {
                     )
                     .unwrap();
                 assert!(matches!(outcome, JitOutcome::Interrupt { .. }));
-                assert!(leaf.budget < before);
+                let charged = before - leaf.budget;
+                // Antes del primer retroceso cada PC se visita como máximo una vez.
+                assert!((1..=jit.pc_map(id).unwrap().len() as u64).contains(&charged));
+                eprintln!("instrucciones hasta cancelar: {charged}");
                 LeafExit::Interrupt
             });
             assert!(matches!(result, Err(VmError::Interrupted)));
@@ -254,4 +257,167 @@ fn cancellation_at_native_back_edge_bypasses_catch() {
             ));
         },
     );
+}
+
+/// Ejecutar tras compilar negu-aot y su runtime en release. El binario AOT
+/// recibe exactamente los bytes verificados por las tres rutas de la VM.
+#[test]
+#[ignore = "requiere el workspace AOT en release y clang"]
+fn differential_same_image_and_budget() {
+    use std::{
+        fs,
+        path::Path,
+        process::Command,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
+    let aot = root.join("backends/negu-aot/target/release");
+    let dir = root.join("benchmarks/results").join(format!(
+        "o5-{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let mut report = String::from("case\tbackend\tbudget\ttrace\n");
+    for (i, arg) in [
+        "4",
+        "'4'",
+        "2147483647",
+        "null",
+        "true",
+        "-1/0",
+        "0/0",
+        "1/0",
+        "-0",
+        "loop",
+        "mixed",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let src=match *arg {
+            "loop"=>"function inc(x){while(x>0){x=x-1;} return x;} let t='A'; let v=inc(9); t+='B'; t+'|'+v;".to_owned(),
+            "mixed"=>"function inc(x){return x+1;} let t='A'; let v=inc(3); t+=v; v=inc('4'); t+='B'; t+'|'+v;".to_owned(),
+            _=>format!(
+            "function inc(x){{let y=x; return y+1;}} let t='A'; let v=inc({arg}); t+='B'; t+'|'+typeof v+'|'+v+'|'+(1/({arg}));"
+        ),
+        };
+        let engine = Engine::builder()
+            .execution_tier(ExecutionTier::T0)
+            .instruction_budget(10000)
+            .build();
+        let bytes = engine.compile_to_nbc(&src).unwrap();
+        let module = engine.load_nbc(&bytes).unwrap();
+        let mut ctx = engine.create_context().unwrap();
+        let result = engine.run_module(&mut ctx, module.clone()).unwrap();
+        let expected = ctx.format_value(result);
+        let left = ctx.last_budget_left;
+        let cost = 10000 - left;
+        let t1 = Engine::builder()
+            .execution_tier(ExecutionTier::T1)
+            .instruction_budget(10000)
+            .build();
+        let mut other = t1.create_context().unwrap();
+        let result = t1.run_module(&mut other, module.clone()).unwrap();
+        assert_eq!(
+            (other.format_value(result), other.last_budget_left),
+            (expected.clone(), left)
+        );
+        let point = *StackMap::build(&module)
+            .unwrap()
+            .entries()
+            .iter()
+            .find(|p| p.function == 1 && p.pc == 0)
+            .unwrap();
+        let mut ctx = engine.create_context().unwrap();
+        let id = ctx.load_module(module).unwrap();
+        let mut state = capture_deopt_at(&mut ctx, id, point, 10000).unwrap();
+        let mut jit = JitEngine::new(JitConfig {
+            enabled: true,
+            ..Default::default()
+        });
+        enter(&mut state, &mut jit).unwrap();
+        jit.require_native_entry().unwrap();
+        state.collect();
+        let (result, remaining) = execute_from_deopt(state).unwrap();
+        assert_eq!(
+            (ctx.format_value(result), remaining),
+            (expected.clone(), left)
+        );
+        let image = dir.join(format!("{i}.nbc"));
+        fs::write(&image, bytes).unwrap();
+        for backend in ["llvm", "cranelift"] {
+            let bin = dir.join(format!("{i}-{backend}"));
+            let json = bin.with_extension("json");
+            let status = Command::new(aot.join("negu-aot"))
+                .arg("build")
+                .arg(&image)
+                .arg("-o")
+                .arg(&bin)
+                .args(["--backend", backend, "--opt", "2", "--rt-lib"])
+                .arg(aot.join("libnegu_aot_rt.a"))
+                .arg("--report-json")
+                .arg(&json)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let eligibility = fs::read_to_string(json).unwrap();
+            assert!(
+                eligibility
+                    .lines()
+                    .any(|l| l.contains("\"fn_idx\":1,") && l.contains("\"eligible\":true")),
+                "{eligibility}"
+            );
+            let run = |budget: usize| {
+                Command::new(&bin)
+                    .arg("--budget")
+                    .arg(budget.to_string())
+                    .output()
+                    .unwrap()
+            };
+            let exact = run(cost);
+            assert!(
+                exact.status.success(),
+                "{arg} {backend} {cost}: {}",
+                String::from_utf8_lossy(&exact.stderr)
+            );
+            assert_eq!(
+                String::from_utf8(exact.stdout).unwrap().trim_end(),
+                expected
+            );
+            let short = run(cost - 1);
+            assert!(
+                !short.status.success()
+                    && String::from_utf8_lossy(&short.stderr)
+                        .contains("presupuesto de instrucciones agotado"),
+                "{arg} {backend} {cost}: {short:?}"
+            );
+            report.push_str(&format!("{arg}\t{backend}\t{cost}\t{expected}\n"));
+            fs::remove_file(bin).unwrap();
+        }
+    }
+    fs::write(dir.join("results.tsv"), report).unwrap();
+    eprintln!("Evidencia en {}", dir.display());
+}
+
+#[test]
+fn allocations_and_calls_keep_the_interpreted_frame() {
+    for body in ["return {v:x}.v;", "return Math.abs(x);"] {
+        let src = format!("function f(x){{{body}}} f(42);");
+        with_leaf(&src, |mut state, _| {
+            let mut jit = JitEngine::new(JitConfig {
+                enabled: true,
+                ..Default::default()
+            });
+            let before = state.budget_left();
+            enter(&mut state, &mut jit).unwrap();
+            assert_eq!(jit.stats().native_entries, 0);
+            assert_eq!(jit.stats().ineligible_fns, 1);
+            assert_eq!(state.budget_left(), before);
+            state.collect();
+            assert_eq!(execute_from_deopt(state).unwrap().0.as_number(), Some(42.0));
+        });
+    }
 }

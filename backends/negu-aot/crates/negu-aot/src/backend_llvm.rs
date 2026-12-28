@@ -448,7 +448,7 @@ impl<'a> FnEmitter<'a> {
         b
     }
 
-    fn emit_inst(&mut self, inst: &MirInst, block_cost: u32) {
+    fn emit_inst(&mut self, inst: &MirInst) {
         let fn_idx = self.func.fn_idx;
         let pc = inst.pc;
         match inst.opcode {
@@ -1601,12 +1601,12 @@ impl<'a> FnEmitter<'a> {
             op::JMP => {
                 if let MirOperands::Jump {
                     target_block,
-                    is_back_edge,
+                    target_pc,
                     ..
                 } = inst.operands
                 {
-                    if is_back_edge {
-                        self.emit_budget_check(block_cost.max(1), pc);
+                    if target_pc == 0 {
+                        self.emit_budget_check(1, target_pc);
                     }
                     writeln!(self.out, "  br label %bb{target_block}").ok();
                     self.cur_terminated = true;
@@ -1615,7 +1615,7 @@ impl<'a> FnEmitter<'a> {
             op::JMP_FALSE | op::JMP_TRUE => {
                 if let MirOperands::Jump {
                     target_block,
-                    is_back_edge,
+                    target_pc,
                     ..
                 } = inst.operands
                 {
@@ -1629,7 +1629,7 @@ impl<'a> FnEmitter<'a> {
                         inv
                     };
                     let fall = self.tmp("fall");
-                    if is_back_edge {
+                    if target_pc == 0 {
                         let taken = self.tmp("tk");
                         writeln!(
                             self.out,
@@ -1639,7 +1639,7 @@ impl<'a> FnEmitter<'a> {
                         )
                         .ok();
                         writeln!(self.out, "{}:", &taken[1..]).ok();
-                        self.emit_budget_check(block_cost.max(1), pc);
+                        self.emit_budget_check(1, target_pc);
                         writeln!(self.out, "  br label %bb{target_block}").ok();
                     } else {
                         writeln!(
@@ -1655,7 +1655,7 @@ impl<'a> FnEmitter<'a> {
             op::JMP_NULLISH => {
                 if let MirOperands::Jump {
                     target_block,
-                    is_back_edge,
+                    target_pc,
                     ..
                 } = inst.operands
                 {
@@ -1667,7 +1667,7 @@ impl<'a> FnEmitter<'a> {
                     writeln!(self.out, "  {iu} = icmp eq i64 {v}, {VAL_UNDEFINED}").ok();
                     writeln!(self.out, "  {in_} = icmp eq i64 {v}, {VAL_NULL}").ok();
                     writeln!(self.out, "  {nul} = or i1 {iu}, {in_}").ok();
-                    if is_back_edge {
+                    if target_pc == 0 {
                         let tk = self.tmp("tk");
                         writeln!(
                             self.out,
@@ -1677,7 +1677,7 @@ impl<'a> FnEmitter<'a> {
                         )
                         .ok();
                         writeln!(self.out, "{}:", &tk[1..]).ok();
-                        self.emit_budget_check(block_cost.max(1), pc);
+                        self.emit_budget_check(1, target_pc);
                         writeln!(self.out, "  br label %bb{target_block}").ok();
                     } else {
                         writeln!(
@@ -1862,11 +1862,14 @@ fn emit_function(
     for blk in &func.blocks {
         writeln!(em.out, "bb{}:", blk.id).ok();
         em.cur_terminated = false;
-        for inst in &blk.insts {
+        for (inst, charge) in blk.charged_instructions() {
             if em.cur_terminated {
                 break;
             }
-            em.emit_inst(inst, blk.budget_cost);
+            if charge {
+                em.emit_budget_check(1, inst.pc);
+            }
+            em.emit_inst(inst);
         }
         if !em.cur_terminated {
             if let Some(ft) = blk.fallthrough {

@@ -623,7 +623,7 @@ impl<'a, 'b> ClEmitter<'a, 'b> {
         self.b.block_params(b_end)[0]
     }
 
-    fn emit_inst(&mut self, inst: &MirInst, block_cost: u32) {
+    fn emit_inst(&mut self, inst: &MirInst) {
         let fn_idx = self.b.ins().iconst(types::I32, self.func.fn_idx as i64);
         let pc_val = self.b.ins().iconst(types::I32, inst.pc as i64);
         let pc = inst.pc;
@@ -1550,12 +1550,12 @@ impl<'a, 'b> ClEmitter<'a, 'b> {
             op::JMP => {
                 if let MirOperands::Jump {
                     target_block,
-                    is_back_edge,
+                    target_pc,
                     ..
                 } = inst.operands
                 {
-                    if is_back_edge {
-                        self.emit_budget_check(block_cost.max(1), pc);
+                    if target_pc == 0 {
+                        self.emit_budget_check(1, target_pc);
                     }
                     self.b.ins().jump(self.blocks[target_block as usize], &[]);
                     self.cur_terminated = true;
@@ -1564,7 +1564,7 @@ impl<'a, 'b> ClEmitter<'a, 'b> {
             op::JMP_FALSE | op::JMP_TRUE => {
                 if let MirOperands::Jump {
                     target_block,
-                    is_back_edge,
+                    target_pc,
                     ..
                 } = inst.operands
                 {
@@ -1578,11 +1578,11 @@ impl<'a, 'b> ClEmitter<'a, 'b> {
                         let z = self.b.ins().iconst(types::I8, 0);
                         self.b.ins().icmp(IntCC::Equal, is_t, z)
                     };
-                    if is_back_edge {
+                    if target_pc == 0 {
                         let tk = self.b.create_block();
                         self.b.ins().brif(take, tk, &[], fall, &[]);
                         self.b.switch_to_block(tk);
-                        self.emit_budget_check(block_cost.max(1), pc);
+                        self.emit_budget_check(1, target_pc);
                         self.b.ins().jump(target, &[]);
                     } else {
                         self.b.ins().brif(take, target, &[], fall, &[]);
@@ -1593,7 +1593,7 @@ impl<'a, 'b> ClEmitter<'a, 'b> {
             op::JMP_NULLISH => {
                 if let MirOperands::Jump {
                     target_block,
-                    is_back_edge,
+                    target_pc,
                     ..
                 } = inst.operands
                 {
@@ -1603,11 +1603,11 @@ impl<'a, 'b> ClEmitter<'a, 'b> {
                     let nul = self.b.ins().bor(iu, in_);
                     let fall = self.b.create_block();
                     let target = self.blocks[target_block as usize];
-                    if is_back_edge {
+                    if target_pc == 0 {
                         let tk = self.b.create_block();
                         self.b.ins().brif(nul, tk, &[], fall, &[]);
                         self.b.switch_to_block(tk);
-                        self.emit_budget_check(block_cost.max(1), pc);
+                        self.emit_budget_check(1, target_pc);
                         self.b.ins().jump(target, &[]);
                     } else {
                         self.b.ins().brif(nul, target, &[], fall, &[]);
@@ -1748,11 +1748,14 @@ fn compile_function(
     for (bi, blk) in func.blocks.iter().enumerate() {
         em.b.switch_to_block(em.blocks[bi]);
         em.cur_terminated = false;
-        for inst in &blk.insts {
+        for (inst, charge) in blk.charged_instructions() {
             if em.cur_terminated {
                 break;
             }
-            em.emit_inst(inst, blk.budget_cost);
+            if charge {
+                em.emit_budget_check(1, inst.pc);
+            }
+            em.emit_inst(inst);
         }
         if !em.cur_terminated {
             if let Some(ft) = blk.fallthrough {

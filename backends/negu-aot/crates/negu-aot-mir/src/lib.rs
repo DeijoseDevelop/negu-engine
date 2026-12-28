@@ -84,6 +84,20 @@ pub struct BasicBlock {
     pub fallthrough: Option<u32>,
 }
 
+impl BasicBlock {
+    /// Cada PC se cobra una vez aunque se expanda a varias operaciones MIR.
+    /// frame_enter paga el PC cero y los saltos que vuelven a él lo vuelven
+    /// a pagar únicamente cuando se toman.
+    pub fn charged_instructions(&self) -> impl Iterator<Item = (&MirInst, bool)> {
+        let mut previous = Some(0);
+        self.insts.iter().map(move |inst| {
+            let charge = previous != Some(inst.pc);
+            previous = Some(inst.pc);
+            (inst, charge)
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MirHandler {
     pub try_start: u32,

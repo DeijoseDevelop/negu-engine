@@ -908,6 +908,17 @@ pub(crate) fn scratch_bound(len: usize) -> usize {
 
 /// Compila una `JitMirFunction` validada a código máquina x86-64 System V.
 pub fn compile_baseline_x64(mir: &JitMirFunction) -> Result<CompiledBuffer, JitError> {
+    emit_function(
+        mir,
+        #[cfg(test)]
+        None,
+    )
+}
+
+pub(super) fn emit_function(
+    mir: &JitMirFunction,
+    #[cfg(test)] stop: Option<u32>,
+) -> Result<CompiledBuffer, JitError> {
     mir.validate().map_err(JitError::Ineligible)?;
 
     fn reserved<T>(count: usize) -> Result<Vec<T>, JitError> {
@@ -957,6 +968,14 @@ pub fn compile_baseline_x64(mir: &JitMirFunction) -> Result<CompiledBuffer, JitE
                 native_offset,
             });
             if inst.is_safepoint {
+                // El ensayo sale por el mismo trampolín que una guarda fallida.
+                #[cfg(test)]
+                if stop == Some(inst.pc) {
+                    asm.jmp_to(PatchTarget::Deopt {
+                        bc_pc: inst.pc,
+                        charged: inst.idx_in_block,
+                    });
+                }
                 safepoints.push(SafepointDesc {
                     bc_pc: inst.pc,
                     native_offset,

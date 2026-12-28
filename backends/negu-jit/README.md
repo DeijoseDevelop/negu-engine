@@ -102,7 +102,7 @@ Todas las filas corresponden a la base anterior. El rendimiento de estos cambios
 
 | Destino | Construcción y prueba | Próxima evidencia |
 |---|---|---|
-| Linux x86-64 | Piloto nativo, controles N y transición parcial O | Completar O y medir P |
+| Linux x86-64 | Piloto nativo, controles N y O en hojas | Medir P |
 | Linux ARM64 | Pendiente | Emisor AArch64, permisos y coherencia de caché en hardware |
 | Windows x86-64 | Comprobación cruzada con emisor excluido | ABI MSVC, permisos y ejecución local |
 | Windows ARM64 | Pendiente | Emisor y ejecución ARM64 en Windows |
@@ -110,3 +110,17 @@ Todas las filas corresponden a la base anterior. El rendimiento de estos cambios
 | macOS x86-64 | Pendiente | Ejecución Intel y denegación de permisos |
 
 Las cinco filas restantes requieren ejecutores nativos. Se conserva la ruta interpretada. Véanse [ADR-0082](../../docs/adr/0082-publicacion-y-retirada-t2.md) y [ADR-0083](../../docs/adr/0083-reanudacion-hojas-t2.md), ambos propuestos.
+
+## Diferencial de presupuesto
+
+En la base `3a1e31f` con los cambios de [ADR-0084](../../docs/adr/0084-presupuesto-aot-por-pc.md), el piloto de Linux x86-64 compara 11 imágenes, cada una con idénticos bytes para T0, T1, T2 forzado y AOT LLVM y Cranelift. Las 22 ejecuciones AOT coinciden en salida, orden de efectos y cuota. Cada una agota el presupuesto al quitar una instrucción. La evidencia local de esta corrida está en `benchmarks/results/o5-1798467024809006594/results.tsv`. En la imagen con dos llamadas, solo la primera pasa por la captura T2. La entrada de cadena se fuerza por separado en su propia imagen.
+
+La [inyección de salidas](crates/negu-jit/src/safepoints.rs) solo se compila en pruebas. T0 visitó cinco de los seis puntos emitidos del bucle de suma. En cada uno se materializó el estado antes de la operación y se forzó GC, seguido de reanudación o cancelación. Las llamadas y asignaciones de heap se mantienen interpretadas. La hoja consulta la bandera en cada retroceso tomado. Entre dos controles o hasta salir, el PC solo avanza y el límite es el número de instrucciones de la función, a lo sumo 4 096 con la configuración predeterminada. La prueba de cancelación consumió seis instrucciones hasta el primer retroceso. Es un límite en instrucciones, independiente del tiempo de pared.
+
+Desde la raíz, cada comando se ejecuta por separado.
+
+```sh
+scripts/limit-load.sh cargo build --offline --release --manifest-path backends/negu-aot/Cargo.toml
+scripts/limit-load.sh cargo test --offline --manifest-path backends/negu-jit/Cargo.toml -p negu-jit --lib safepoints -- --nocapture
+scripts/limit-load.sh cargo test --offline --manifest-path backends/negu-jit/Cargo.toml --test transition -- --include-ignored --nocapture
+```
