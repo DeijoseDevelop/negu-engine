@@ -73,6 +73,8 @@ enum ClassKind {
 
 #[derive(Clone, Copy, Debug)]
 enum UnicodeProp {
+    Any,
+    Assigned,
     Ascii,
     Letter,
     Lower,
@@ -82,6 +84,14 @@ enum UnicodeProp {
     WhiteSpace,
     HexDigit,
     Punct,
+    Symbol,
+    Separator,
+    SpaceSeparator,
+    Control,
+    Mark,
+    Other,
+    IdStart,
+    IdContinue,
     ScriptLatin,
 }
 
@@ -356,16 +366,30 @@ impl<'a> Parser<'a> {
         let mut spec = String::new();
         while let Some(u) = self.bump() {
             if u == b'}' as u16 {
-                return match spec.as_str() {
+                let s = spec
+                    .strip_prefix("General_Category=")
+                    .or_else(|| spec.strip_prefix("gc="))
+                    .unwrap_or(spec.as_str());
+                return match s {
+                    "Any" => Ok(UnicodeProp::Any),
+                    "Assigned" => Ok(UnicodeProp::Assigned),
                     "ASCII" => Ok(UnicodeProp::Ascii),
-                    "Letter" | "L" => Ok(UnicodeProp::Letter),
-                    "Lowercase_Letter" | "Ll" => Ok(UnicodeProp::Lower),
-                    "Uppercase_Letter" | "Lu" => Ok(UnicodeProp::Upper),
+                    "Letter" | "L" | "Alphabetic" | "Alpha" => Ok(UnicodeProp::Letter),
+                    "Lowercase_Letter" | "Ll" | "Lowercase" | "Lower" => Ok(UnicodeProp::Lower),
+                    "Uppercase_Letter" | "Lu" | "Uppercase" | "Upper" => Ok(UnicodeProp::Upper),
                     "Decimal_Number" | "Nd" => Ok(UnicodeProp::DecimalNumber),
                     "Number" | "N" => Ok(UnicodeProp::Number),
-                    "White_Space" | "space" => Ok(UnicodeProp::WhiteSpace),
-                    "Hex_Digit" | "AHex" => Ok(UnicodeProp::HexDigit),
+                    "White_Space" | "space" | "WSpace" => Ok(UnicodeProp::WhiteSpace),
+                    "Hex_Digit" | "AHex" | "ASCII_Hex_Digit" => Ok(UnicodeProp::HexDigit),
                     "Punctuation" | "P" => Ok(UnicodeProp::Punct),
+                    "Symbol" | "S" => Ok(UnicodeProp::Symbol),
+                    "Separator" | "Z" => Ok(UnicodeProp::Separator),
+                    "Space_Separator" | "Zs" => Ok(UnicodeProp::SpaceSeparator),
+                    "Control" | "Cc" => Ok(UnicodeProp::Control),
+                    "Mark" | "M" => Ok(UnicodeProp::Mark),
+                    "Other" | "C" => Ok(UnicodeProp::Other),
+                    "ID_Start" | "IDS" => Ok(UnicodeProp::IdStart),
+                    "ID_Continue" | "IDC" => Ok(UnicodeProp::IdContinue),
                     "Script=Latin" | "sc=Latin" | "Script_Extensions=Latin" => {
                         Ok(UnicodeProp::ScriptLatin)
                     }
@@ -759,15 +783,113 @@ fn match_unicode_prop(prop: UnicodeProp, u: u16) -> bool {
         return false;
     };
     match prop {
+        UnicodeProp::Any => true,
+        UnicodeProp::Assigned => !(0xFDD0..=0xFDEF).contains(&u) && u != 0xFFFE && u != 0xFFFF,
         UnicodeProp::Ascii => u <= 0x7F,
         UnicodeProp::Letter => ch.is_alphabetic(),
         UnicodeProp::Lower => ch.is_lowercase(),
         UnicodeProp::Upper => ch.is_uppercase(),
         UnicodeProp::DecimalNumber => ch.is_ascii_digit(),
         UnicodeProp::Number => ch.is_numeric(),
-        UnicodeProp::WhiteSpace => is_space(u),
+        UnicodeProp::WhiteSpace => is_space(u) || ch.is_whitespace(),
         UnicodeProp::HexDigit => ch.is_ascii_hexdigit(),
-        UnicodeProp::Punct => ch.is_ascii_punctuation(),
+        UnicodeProp::Punct => {
+            ch.is_ascii_punctuation()
+                || matches!(
+                    u,
+                    0x00A1
+                        | 0x00A7
+                        | 0x00AB
+                        | 0x00B6..=0x00B7
+                        | 0x00BB
+                        | 0x00BF
+                        | 0x2010..=0x2027
+                        | 0x2030..=0x205E
+                        | 0x3001..=0x3003
+                        | 0x3008..=0x3011
+                        | 0x3014..=0x301F
+                        | 0xFE50..=0xFE6B
+                        | 0xFF01..=0xFF0F
+                        | 0xFF1A..=0xFF20
+                        | 0xFF3B..=0xFF40
+                        | 0xFF5B..=0xFF65
+                )
+        }
+        UnicodeProp::Symbol => matches!(
+            u,
+            0x0024
+                | 0x002B
+                | 0x003C..=0x003E
+                | 0x005E
+                | 0x0060
+                | 0x007C
+                | 0x007E
+                | 0x00A2..=0x00A6
+                | 0x00A8..=0x00A9
+                | 0x00AC
+                | 0x00AE..=0x00B1
+                | 0x00B4
+                | 0x00B8
+                | 0x00D7
+                | 0x00F7
+                | 0x20AC
+                | 0x2100..=0x214F
+                | 0x2190..=0x2BFF
+                | 0xFF04
+                | 0xFF0B
+                | 0xFF1C..=0xFF1E
+                | 0xFF3E
+                | 0xFF40
+                | 0xFF5C
+                | 0xFF5E
+        ),
+        UnicodeProp::Separator => matches!(
+            u,
+            0x0020 | 0x00A0 | 0x1680 | 0x2000..=0x200A | 0x2028 | 0x2029 | 0x202F | 0x205F | 0x3000
+        ),
+        UnicodeProp::SpaceSeparator => matches!(
+            u,
+            0x0020 | 0x00A0 | 0x1680 | 0x2000..=0x200A | 0x202F | 0x205F | 0x3000
+        ),
+        UnicodeProp::Control => ch.is_control(),
+        UnicodeProp::Mark => matches!(
+            u,
+            0x0300..=0x036F
+                | 0x1AB0..=0x1AFF
+                | 0x1DC0..=0x1DFF
+                | 0x20D0..=0x20FF
+                | 0xFE20..=0xFE2F
+        ),
+        UnicodeProp::Other => {
+            ch.is_control()
+                || (0x200B..=0x200F).contains(&u)
+                || (0x202A..=0x202E).contains(&u)
+                || (0x2060..=0x206F).contains(&u)
+                || u == 0xFEFF
+        }
+        UnicodeProp::IdStart => {
+            ch.is_alphabetic() || matches!(u, 0x1885 | 0x1886 | 0x2118 | 0x212E | 0x309B | 0x309C)
+        }
+        UnicodeProp::IdContinue => {
+            ch.is_alphanumeric()
+                || u == b'_' as u16
+                || matches!(
+                    u,
+                    0x00B7
+                        | 0x0387
+                        | 0x1369..=0x1371
+                        | 0x1885
+                        | 0x1886
+                        | 0x19DA
+                        | 0x200C
+                        | 0x200D
+                        | 0x2118
+                        | 0x212E
+                        | 0x309B
+                        | 0x309C
+                        | 0x0300..=0x036F
+                )
+        }
         UnicodeProp::ScriptLatin => {
             ch.is_ascii_alphabetic()
                 || (0x00C0..=0x024F).contains(&u)

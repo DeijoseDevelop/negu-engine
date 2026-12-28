@@ -85,6 +85,7 @@ fn read_ta_elem(bytes: &[u8], kind: TypedArrayKind, byte_offset: usize) -> Optio
         TypedArrayKind::Float64 => Value::from_f64(f64::from_le_bytes([
             s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
         ])),
+        TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64 => Value::UNDEFINED,
     })
 }
 
@@ -111,6 +112,7 @@ fn write_ta_elem(bytes: &mut [u8], kind: TypedArrayKind, byte_offset: usize, n: 
         }
         TypedArrayKind::Float32 => s.copy_from_slice(&(n as f32).to_le_bytes()),
         TypedArrayKind::Float64 => s.copy_from_slice(&n.to_le_bytes()),
+        TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64 => return false,
     }
     true
 }
@@ -484,7 +486,77 @@ impl<const NANO: bool> Runner<'_, NANO> {
         }
     }
 
-    pub(crate) fn typed_array_get(&self, oh: ObjectHandle, idx: usize) -> Result<Value, VmError> {
+    fn read_ta_value(&mut self, bytes: &[u8], kind: TypedArrayKind) -> Result<Value, VmError> {
+        match kind {
+            TypedArrayKind::BigInt64 => {
+                if bytes.len() < 8 {
+                    return Ok(Value::UNDEFINED);
+                }
+                let v = i64::from_le_bytes([
+                    bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                ]);
+                let bh = self
+                    .ctx
+                    .heap
+                    .alloc_bigint(JsBigInt::from_i64(v), &roots!(self))?;
+                Ok(Value::from_bigint(bh))
+            }
+            TypedArrayKind::BigUint64 => {
+                if bytes.len() < 8 {
+                    return Ok(Value::UNDEFINED);
+                }
+                let v = u64::from_le_bytes([
+                    bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                ]);
+                let bh = self
+                    .ctx
+                    .heap
+                    .alloc_bigint(JsBigInt::from_u64(v), &roots!(self))?;
+                Ok(Value::from_bigint(bh))
+            }
+            _ => Ok(read_ta_elem(bytes, kind, 0).unwrap_or(Value::UNDEFINED)),
+        }
+    }
+
+    fn value_to_bigint_le(
+        &mut self,
+        val: Value,
+        stop_depth: usize,
+    ) -> Result<Option<[u8; 8]>, VmError> {
+        if let Some(bh) = val.as_bigint() {
+            let bits = self.ctx.heap.get_bigint(bh)?.to_u64_wrapping();
+            return Ok(Some(bits.to_le_bytes()));
+        }
+        if let Some(b) = val.as_bool() {
+            return Ok(Some(u64::from(b).to_le_bytes()));
+        }
+        if let Some(sh) = val.as_string() {
+            let text = self.ctx.heap.get_string(sh)?.to_utf8_lossy();
+            return match JsBigInt::parse_str(&text) {
+                Some(bi) => Ok(Some(bi.to_u64_wrapping().to_le_bytes())),
+                None => {
+                    self.throw_new_error(
+                        JsErrorKind::SyntaxError,
+                        "cadena inválida para BigInt",
+                        stop_depth,
+                    )?;
+                    Ok(None)
+                }
+            };
+        }
+        self.throw_new_error(
+            JsErrorKind::TypeError,
+            "Cannot convert value to a BigInt",
+            stop_depth,
+        )?;
+        Ok(None)
+    }
+
+    pub(crate) fn typed_array_get(
+        &mut self,
+        oh: ObjectHandle,
+        idx: usize,
+    ) -> Result<Value, VmError> {
         let ObjectKind::TypedArray(ta) = &self.ctx.heap.get_object(oh)?.kind else {
             return Ok(Value::UNDEFINED);
         };
@@ -494,22 +566,25 @@ impl<const NANO: bool> Runner<'_, NANO> {
         }
         let w = kind.byte_width();
         let start = byte_offset + idx * w;
+        let mut tmp = [0u8; 8];
         match &self.ctx.heap.get_object(buffer)?.kind {
             ObjectKind::ArrayBuffer(bytes) => {
-                Ok(read_ta_elem(bytes, kind, start).unwrap_or(Value::UNDEFINED))
+                let Some(slice) = bytes.get(start..start + w) else {
+                    return Ok(Value::UNDEFINED);
+                };
+                tmp[..w].copy_from_slice(slice);
             }
             ObjectKind::SharedArrayBuffer(bytes) => {
-                let mut tmp = [0u8; 8];
                 if start + w > bytes.len() {
                     return Ok(Value::UNDEFINED);
                 }
                 for (i, slot) in tmp[..w].iter_mut().enumerate() {
                     *slot = bytes[start + i].load(core::sync::atomic::Ordering::SeqCst);
                 }
-                Ok(read_ta_elem(&tmp[..w], kind, 0).unwrap_or(Value::UNDEFINED))
             }
-            _ => Ok(Value::UNDEFINED),
+            _ => return Ok(Value::UNDEFINED),
         }
+        self.read_ta_value(&tmp[..w], kind)
     }
 
     pub(crate) fn typed_array_set(
@@ -517,24 +592,42 @@ impl<const NANO: bool> Runner<'_, NANO> {
         oh: ObjectHandle,
         idx: usize,
         val: Value,
+        stop_depth: usize,
     ) -> Result<bool, VmError> {
         let ObjectKind::TypedArray(ta) = &self.ctx.heap.get_object(oh)?.kind else {
             return Ok(false);
         };
         let (buffer, kind, byte_offset, length) = (ta.buffer, ta.kind, ta.byte_offset, ta.length);
+        let w = kind.byte_width();
+        let mut tmp = [0u8; 8];
+        if kind.is_bigint() {
+            let Some(bytes) = self.value_to_bigint_le(val, stop_depth)? else {
+                return Ok(false);
+            };
+            tmp = bytes;
+        } else {
+            if val.is_bigint() {
+                self.throw_new_error(
+                    JsErrorKind::TypeError,
+                    "Cannot convert a BigInt value to a number",
+                    stop_depth,
+                )?;
+                return Ok(false);
+            }
+            let n = ops::to_number(&self.ctx.heap, val);
+            let _ = write_ta_elem(&mut tmp[..w], kind, 0, n);
+        }
         if idx >= length {
             return Ok(true);
         }
-        let n = ops::to_number(&self.ctx.heap, val);
-        let w = kind.byte_width();
         let start = byte_offset + idx * w;
         match &mut self.ctx.heap.get_object_mut(buffer)?.kind {
             ObjectKind::ArrayBuffer(bytes) => {
-                let _ = write_ta_elem(bytes, kind, start, n);
+                if let Some(dst) = bytes.get_mut(start..start + w) {
+                    dst.copy_from_slice(&tmp[..w]);
+                }
             }
             ObjectKind::SharedArrayBuffer(bytes) if start + w <= bytes.len() => {
-                let mut tmp = [0u8; 8];
-                let _ = write_ta_elem(&mut tmp[..w], kind, 0, n);
                 for (i, &b) in tmp[..w].iter().enumerate() {
                     bytes[start + i].store(b, core::sync::atomic::Ordering::SeqCst);
                 }
@@ -1377,8 +1470,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 _ => self.sequence_method(*method, this_val, args, true, stop_depth),
             });
         }
-        if (native::TYPED_ARRAY_CTOR_BASE..native::TYPED_ARRAY_CTOR_BASE + 9).contains(&id.0) {
-            let idx = (id.0 - native::TYPED_ARRAY_CTOR_BASE) as usize;
+        if let Some(idx) = negu_builtins::layer2::typed_array_ctor_index(id) {
             return Some(self.typed_array_ctor(idx, arg0, arg1, arg2, stop_depth));
         }
 
@@ -1595,15 +1687,29 @@ impl<const NANO: bool> Runner<'_, NANO> {
             native::VIEW_BYTE_OFFSET => self.view_prop(this_val, 1),
             native::VIEW_BUFFER => self.view_prop(this_val, 2),
             native::DV_GET_I8 => self.dv_get(this_val, arg0, TypedArrayKind::Int8, true),
-            native::DV_SET_I8 => self.dv_set(this_val, arg0, arg1, TypedArrayKind::Int8, true),
+            native::DV_SET_I8 => {
+                self.dv_set(this_val, arg0, arg1, TypedArrayKind::Int8, true, stop_depth)
+            }
             native::DV_GET_U8 => self.dv_get(this_val, arg0, TypedArrayKind::Uint8, true),
-            native::DV_SET_U8 => self.dv_set(this_val, arg0, arg1, TypedArrayKind::Uint8, true),
+            native::DV_SET_U8 => self.dv_set(
+                this_val,
+                arg0,
+                arg1,
+                TypedArrayKind::Uint8,
+                true,
+                stop_depth,
+            ),
             native::DV_GET_I16 => {
                 self.dv_get(this_val, arg0, TypedArrayKind::Int16, arg1_bool(arg1))
             }
-            native::DV_SET_I16 => {
-                self.dv_set(this_val, arg0, arg1, TypedArrayKind::Int16, arg1_bool(arg2))
-            }
+            native::DV_SET_I16 => self.dv_set(
+                this_val,
+                arg0,
+                arg1,
+                TypedArrayKind::Int16,
+                arg1_bool(arg2),
+                stop_depth,
+            ),
             native::DV_GET_U16 => {
                 self.dv_get(this_val, arg0, TypedArrayKind::Uint16, arg1_bool(arg1))
             }
@@ -1613,13 +1719,19 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 arg1,
                 TypedArrayKind::Uint16,
                 arg1_bool(arg2),
+                stop_depth,
             ),
             native::DV_GET_I32 => {
                 self.dv_get(this_val, arg0, TypedArrayKind::Int32, arg1_bool(arg1))
             }
-            native::DV_SET_I32 => {
-                self.dv_set(this_val, arg0, arg1, TypedArrayKind::Int32, arg1_bool(arg2))
-            }
+            native::DV_SET_I32 => self.dv_set(
+                this_val,
+                arg0,
+                arg1,
+                TypedArrayKind::Int32,
+                arg1_bool(arg2),
+                stop_depth,
+            ),
             native::DV_GET_U32 => {
                 self.dv_get(this_val, arg0, TypedArrayKind::Uint32, arg1_bool(arg1))
             }
@@ -1629,6 +1741,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 arg1,
                 TypedArrayKind::Uint32,
                 arg1_bool(arg2),
+                stop_depth,
             ),
             native::DV_GET_F32 => {
                 self.dv_get(this_val, arg0, TypedArrayKind::Float32, arg1_bool(arg1))
@@ -1639,6 +1752,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 arg1,
                 TypedArrayKind::Float32,
                 arg1_bool(arg2),
+                stop_depth,
             ),
             native::DV_GET_F64 => {
                 self.dv_get(this_val, arg0, TypedArrayKind::Float64, arg1_bool(arg1))
@@ -1649,6 +1763,29 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 arg1,
                 TypedArrayKind::Float64,
                 arg1_bool(arg2),
+                stop_depth,
+            ),
+            native::DV_GET_BIGI64 => {
+                self.dv_get(this_val, arg0, TypedArrayKind::BigInt64, arg1_bool(arg1))
+            }
+            native::DV_SET_BIGI64 => self.dv_set(
+                this_val,
+                arg0,
+                arg1,
+                TypedArrayKind::BigInt64,
+                arg1_bool(arg2),
+                stop_depth,
+            ),
+            native::DV_GET_BIGU64 => {
+                self.dv_get(this_val, arg0, TypedArrayKind::BigUint64, arg1_bool(arg1))
+            }
+            native::DV_SET_BIGU64 => self.dv_set(
+                this_val,
+                arg0,
+                arg1,
+                TypedArrayKind::BigUint64,
+                arg1_bool(arg2),
+                stop_depth,
             ),
             native::TA_LENGTH => self.view_prop(this_val, 3),
             native::TA_SUBARRAY => self.ta_subarray(this_val, arg0, arg1, stop_depth),
@@ -3737,7 +3874,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
     }
 
     fn dv_get(
-        &self,
+        &mut self,
         this_val: Value,
         off_v: Value,
         kind: TypedArrayKind,
@@ -3782,7 +3919,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
             }
             _ => return Err(VmError::TypeError),
         }
-        Ok(read_ta_elem(&le_buf, kind, 0).unwrap_or(Value::UNDEFINED))
+        self.read_ta_value(&le_buf[..w], kind)
     }
 
     fn dv_set(
@@ -3792,6 +3929,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
         val: Value,
         kind: TypedArrayKind,
         little_endian: bool,
+        stop_depth: usize,
     ) -> Result<Value, VmError> {
         let Some(oh) = this_val.as_object() else {
             return Err(VmError::TypeError);
@@ -3805,9 +3943,24 @@ impl<const NANO: bool> Runner<'_, NANO> {
         if rel.saturating_add(w) > byte_length {
             return Err(VmError::TypeError);
         }
-        let n = ops::to_number(&self.ctx.heap, val);
         let mut le_buf = [0u8; 8];
-        let _ = write_ta_elem(&mut le_buf, kind, 0, n);
+        if kind.is_bigint() {
+            let Some(bytes) = self.value_to_bigint_le(val, stop_depth)? else {
+                return Ok(Value::UNDEFINED);
+            };
+            le_buf = bytes;
+        } else {
+            if val.is_bigint() {
+                self.throw_new_error(
+                    JsErrorKind::TypeError,
+                    "Cannot convert a BigInt value to a number",
+                    stop_depth,
+                )?;
+                return Ok(Value::UNDEFINED);
+            }
+            let n = ops::to_number(&self.ctx.heap, val);
+            let _ = write_ta_elem(&mut le_buf, kind, 0, n);
+        }
         match &mut self.ctx.heap.get_object_mut(buffer)?.kind {
             ObjectKind::ArrayBuffer(bytes) => {
                 let dst = &mut bytes[byte_offset + rel..byte_offset + rel + w];
@@ -3939,7 +4092,9 @@ impl<const NANO: bool> Runner<'_, NANO> {
                     self.ctx.roots.push(Value::from_object(ta));
                     for i in 0..len {
                         let v = self.ctx.heap.array_get(oh, i)?;
-                        self.typed_array_set(ta, i, v)?;
+                        if !self.typed_array_set(ta, i, v, stop_depth)? {
+                            return Ok(Value::UNDEFINED);
+                        }
                     }
                     return Ok(Value::from_object(ta));
                 }
@@ -4076,7 +4231,9 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 self.ctx.roots.push(Value::from_object(target));
                 for i in 0..count {
                     let v = self.typed_array_get(oh, s + i)?;
-                    self.typed_array_set(target, i, v)?;
+                    if !self.typed_array_set(target, i, v, stop_depth)? {
+                        return Ok(Value::UNDEFINED);
+                    }
                 }
                 return Ok(Value::from_object(target));
             }
@@ -4171,7 +4328,9 @@ impl<const NANO: bool> Runner<'_, NANO> {
                         tmp.push(self.typed_array_get(src, i)?);
                     }
                     for (i, v) in tmp.into_iter().enumerate() {
-                        self.typed_array_set(oh, offset + i, v)?;
+                        if !self.typed_array_set(oh, offset + i, v, stop_depth)? {
+                            return Ok(Value::UNDEFINED);
+                        }
                     }
                 } else {
                     let is_arr =
@@ -4207,7 +4366,9 @@ impl<const NANO: bool> Runner<'_, NANO> {
                             let a = self.ctx.atoms.intern_str(&alloc::format!("{i}"));
                             self.read_prop_value(src_v, a, stop_depth)?
                         };
-                        self.typed_array_set(oh, offset + i, v)?;
+                        if !self.typed_array_set(oh, offset + i, v, stop_depth)? {
+                            return Ok(Value::UNDEFINED);
+                        }
                     }
                 }
             }
@@ -4240,8 +4401,21 @@ impl<const NANO: bool> Runner<'_, NANO> {
             return Ok(Value::UNDEFINED);
         };
         let length = ta.length;
+        let is_bi = ta.kind.is_bigint();
         let val = args.first().copied().unwrap_or(Value::UNDEFINED);
-        let num_val = Value::from_f64(ops::to_number(&self.ctx.heap, val));
+        let fill_val = if is_bi {
+            val
+        } else {
+            if val.is_bigint() {
+                self.throw_new_error(
+                    JsErrorKind::TypeError,
+                    "Cannot convert a BigInt value to a number",
+                    stop_depth,
+                )?;
+                return Ok(Value::UNDEFINED);
+            }
+            Value::from_f64(ops::to_number(&self.ctx.heap, val))
+        };
         let start = args
             .get(1)
             .copied()
@@ -4254,12 +4428,14 @@ impl<const NANO: bool> Runner<'_, NANO> {
             .map(|v| self.to_relative_index(v, length))
             .unwrap_or(length);
         for i in start..end {
-            self.typed_array_set(oh, i, num_val)?;
+            if !self.typed_array_set(oh, i, fill_val, stop_depth)? {
+                return Ok(Value::UNDEFINED);
+            }
         }
         Ok(this_val)
     }
 
-    fn ta_at(&self, this_val: Value, idx_v: Value) -> Result<Value, VmError> {
+    fn ta_at(&mut self, this_val: Value, idx_v: Value) -> Result<Value, VmError> {
         let Some(oh) = this_val.as_object() else {
             return Err(VmError::TypeError);
         };
@@ -5249,7 +5425,11 @@ impl<const NANO: bool> Runner<'_, NANO> {
         };
         if matches!(
             kind,
-            TypedArrayKind::Uint8Clamped | TypedArrayKind::Float32 | TypedArrayKind::Float64
+            TypedArrayKind::Uint8Clamped
+                | TypedArrayKind::Float32
+                | TypedArrayKind::Float64
+                | TypedArrayKind::BigInt64
+                | TypedArrayKind::BigUint64
         ) {
             self.throw_new_error(
                 JsErrorKind::TypeError,

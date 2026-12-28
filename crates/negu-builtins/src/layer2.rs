@@ -28,7 +28,7 @@ pub mod sym {
     pub const FIRST_USER: u32 = 12;
 }
 
-pub const TYPED_ARRAY_KINDS: [TypedArrayKind; 9] = [
+pub const TYPED_ARRAY_KINDS: [TypedArrayKind; 11] = [
     TypedArrayKind::Int8,
     TypedArrayKind::Uint8,
     TypedArrayKind::Uint8Clamped,
@@ -38,7 +38,32 @@ pub const TYPED_ARRAY_KINDS: [TypedArrayKind; 9] = [
     TypedArrayKind::Uint32,
     TypedArrayKind::Float32,
     TypedArrayKind::Float64,
+    TypedArrayKind::BigInt64,
+    TypedArrayKind::BigUint64,
 ];
+
+#[inline]
+pub const fn typed_array_ctor_id(idx: usize) -> NativeFnId {
+    match idx {
+        0..=8 => NativeFnId(native::TYPED_ARRAY_CTOR_BASE + idx as u16),
+        9 => native::BIGINT64_ARRAY_CTOR,
+        10 => native::BIGUINT64_ARRAY_CTOR,
+        _ => native::TYPED_ARRAY_BASE_CTOR,
+    }
+}
+
+#[inline]
+pub const fn typed_array_ctor_index(id: NativeFnId) -> Option<usize> {
+    if id.0 >= native::TYPED_ARRAY_CTOR_BASE && id.0 < native::TYPED_ARRAY_CTOR_BASE + 9 {
+        Some((id.0 - native::TYPED_ARRAY_CTOR_BASE) as usize)
+    } else if id.0 == native::BIGINT64_ARRAY_CTOR.0 {
+        Some(9)
+    } else if id.0 == native::BIGUINT64_ARRAY_CTOR.0 {
+        Some(10)
+    } else {
+        None
+    }
+}
 
 pub const TA_METHODS: &[(&str, NativeFnId, u8)] = &[
     ("forEach", native::ARRAY_FOR_EACH, 1),
@@ -592,6 +617,10 @@ pub fn bootstrap_layer2(
         ("setFloat32", native::DV_SET_F32, 2),
         ("getFloat64", native::DV_GET_F64, 1),
         ("setFloat64", native::DV_SET_F64, 2),
+        ("getBigInt64", native::DV_GET_BIGI64, 1),
+        ("setBigInt64", native::DV_SET_BIGI64, 2),
+        ("getBigUint64", native::DV_GET_BIGU64, 1),
+        ("setBigUint64", native::DV_SET_BIGU64, 2),
     ] {
         def_native(
             heap,
@@ -605,7 +634,7 @@ pub fn bootstrap_layer2(
     }
     heap.set_property(global_obj, a_dv, Value::from_object(dv_ctor), intrinsics)?;
 
-    // Vistas `TypedArray` (9 tipos).
+    // Vistas `TypedArray` (11 tipos, incl. BigInt64Array/BigUint64Array).
     let ta_base = modern.typed_array_base_proto;
     let ta_ctor = alloc_native_fn(
         heap,
@@ -733,7 +762,7 @@ pub fn bootstrap_layer2(
             atoms,
             intrinsics,
             kind.name(),
-            NativeFnId(native::TYPED_ARRAY_CTOR_BASE + idx as u16),
+            typed_array_ctor_id(idx),
             3,
         )?;
         heap.set_property(ctor, a_proto, Value::from_object(proto), intrinsics)?;

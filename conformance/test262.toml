@@ -80,3 +80,8 @@ dirs_split = [
 dirs_aggregate = [
     "built-ins/AggregateError",
 ]
+
+# Medición adicional de módulos ES sin alterar los 31 directorios históricos.
+dirs_module_code = [
+    "language/module-code",
+]

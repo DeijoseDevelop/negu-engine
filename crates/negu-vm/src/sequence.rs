@@ -108,7 +108,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
         match &self.ctx.heap.get_object(h)?.kind {
             ObjectKind::Array(_) => self.ctx.heap.array_set(h, i, v, &vm_roots!(self))?,
             ObjectKind::TypedArray(_) if !NANO => {
-                self.typed_array_set(h, i, v)?;
+                let _ = self.typed_array_set(h, i, v, depth)?;
             }
             _ => {
                 let k = self.ctx.atoms.intern_str(&i.to_string());
@@ -172,11 +172,8 @@ impl<const NANO: bool> Runner<'_, NANO> {
         let FunctionTarget::Native(ctor) = f.target else {
             return Err(VmError::TypeError);
         };
-        let index = ctor
-            .0
-            .checked_sub(TYPED_ARRAY_CTOR_BASE)
-            .filter(|i| *i < 9)
-            .ok_or(VmError::TypeError)?;
+        let index =
+            negu_builtins::layer2::typed_array_ctor_index(ctor).ok_or(VmError::TypeError)?;
         let scope = self.ctx.roots.open_scope();
         let res = (|| {
             let out = self.sequence_array()?;
@@ -227,7 +224,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 }
             }
             self.typed_array_ctor(
-                index as usize,
+                index,
                 Value::from_object(out),
                 Value::UNDEFINED,
                 Value::UNDEFINED,
@@ -575,7 +572,9 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 self.ctx.roots.push(Value::from_object(target));
                 for i in 0..count {
                     let v = self.ctx.heap.array_get(out, i)?;
-                    self.typed_array_set(target, i, v)?;
+                    if !self.typed_array_set(target, i, v, depth)? {
+                        return Ok(Value::UNDEFINED);
+                    }
                 }
                 return Ok(Value::from_object(target));
             }

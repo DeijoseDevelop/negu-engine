@@ -2009,6 +2009,7 @@ impl Compiler {
         key_expr: &Expr,
         val_reg: u16,
         acc_kind: u8,
+        enumerable: bool,
     ) -> Result<(), CompileError> {
         let obj_ctor_r = self.fns[fn_idx].alloc_reg()?;
         let def_prop_r = self.fns[fn_idx].alloc_reg()?;
@@ -2033,10 +2034,57 @@ impl Compiler {
         self.fns[fn_idx].emit_reg_atom(op::SET_PROP, desc_r, a_acc);
         let a_enum = self.atoms.intern_str("enumerable")?;
         let a_cfg = self.atoms.intern_str("configurable")?;
-        self.fns[fn_idx].emit_op(op::LD_TRUE);
+        self.fns[fn_idx].emit_op(if enumerable {
+            op::LD_TRUE
+        } else {
+            op::LD_FALSE
+        });
         self.fns[fn_idx].emit_reg_atom(op::SET_PROP, desc_r, a_enum);
         self.fns[fn_idx].emit_op(op::LD_TRUE);
         self.fns[fn_idx].emit_reg_atom(op::SET_PROP, desc_r, a_cfg);
+        self.fns[fn_idx].emit_reg_op(op::LDA, desc_r);
+        self.fns[fn_idx].emit_reg_op(op::STA, args_base + 2);
+        self.fns[fn_idx].free_to(desc_r);
+        self.fns[fn_idx].emit_reg_reg_cnt(op::CALL_METHOD, def_prop_r, obj_ctor_r, 3);
+        self.fns[fn_idx].free_to(obj_ctor_r);
+        Ok(())
+    }
+
+    fn emit_define_computed_method(
+        &mut self,
+        fn_idx: usize,
+        obj_reg: u16,
+        key_expr: &Expr,
+        val_reg: u16,
+    ) -> Result<(), CompileError> {
+        let obj_ctor_r = self.fns[fn_idx].alloc_reg()?;
+        let def_prop_r = self.fns[fn_idx].alloc_reg()?;
+        let args_base = self.fns[fn_idx].alloc_contiguous(3)?;
+        let a_obj = self.atoms.intern_str("Object")?;
+        let a_def = self.atoms.intern_str("defineProperty")?;
+        self.fns[fn_idx].emit_u16_idx_op(op::LOAD_GLOBAL, a_obj);
+        self.fns[fn_idx].emit_reg_op(op::STA, obj_ctor_r);
+        self.fns[fn_idx].emit_u16_idx_op(op::GET_PROP, a_def);
+        self.fns[fn_idx].emit_reg_op(op::STA, def_prop_r);
+        self.fns[fn_idx].emit_reg_op(op::LDA, obj_reg);
+        self.fns[fn_idx].emit_reg_op(op::STA, args_base);
+        self.emit_expr(fn_idx, key_expr)?;
+        self.fns[fn_idx].emit_reg_op(op::STA, args_base + 1);
+        let desc_r = self.fns[fn_idx].alloc_reg()?;
+        self.fns[fn_idx].emit_op(op::NEW_OBJ);
+        self.fns[fn_idx].emit_reg_op(op::STA, desc_r);
+        let a_val = self.atoms.intern_str("value")?;
+        let a_w = self.atoms.intern_str("writable")?;
+        let a_e = self.atoms.intern_str("enumerable")?;
+        let a_c = self.atoms.intern_str("configurable")?;
+        self.fns[fn_idx].emit_reg_op(op::LDA, val_reg);
+        self.fns[fn_idx].emit_reg_atom(op::SET_PROP, desc_r, a_val);
+        self.fns[fn_idx].emit_op(op::LD_TRUE);
+        self.fns[fn_idx].emit_reg_atom(op::SET_PROP, desc_r, a_w);
+        self.fns[fn_idx].emit_op(op::LD_FALSE);
+        self.fns[fn_idx].emit_reg_atom(op::SET_PROP, desc_r, a_e);
+        self.fns[fn_idx].emit_op(op::LD_TRUE);
+        self.fns[fn_idx].emit_reg_atom(op::SET_PROP, desc_r, a_c);
         self.fns[fn_idx].emit_reg_op(op::LDA, desc_r);
         self.fns[fn_idx].emit_reg_op(op::STA, args_base + 2);
         self.fns[fn_idx].free_to(desc_r);
@@ -2831,14 +2879,15 @@ impl Compiler {
                     self.fns[fn_idx].emit_def_method(target, atom, flag);
                 }
             } else if m.accessor_kind == 1 || m.accessor_kind == 2 {
+                let flag = if m.accessor_kind == 1 { 4 } else { 5 };
                 match &m.key {
                     PropKey::Ident(n) => {
                         let atom = self.atoms.intern_str(n)?;
-                        self.fns[fn_idx].emit_def_method(target, atom, m.accessor_kind);
+                        self.fns[fn_idx].emit_def_method(target, atom, flag);
                     }
                     PropKey::String(s) => {
                         let atom = self.atoms.intern_utf16(&s.0)?;
-                        self.fns[fn_idx].emit_def_method(target, atom, m.accessor_kind);
+                        self.fns[fn_idx].emit_def_method(target, atom, flag);
                     }
                     PropKey::Number(n) => {
                         let s = if *n == 0.0 {
@@ -2847,7 +2896,7 @@ impl Compiler {
                             format!("{n}")
                         };
                         let atom = self.atoms.intern_str(&s)?;
-                        self.fns[fn_idx].emit_def_method(target, atom, m.accessor_kind);
+                        self.fns[fn_idx].emit_def_method(target, atom, flag);
                     }
                     PropKey::Computed(ke) => {
                         let v_reg = self.fns[fn_idx].alloc_reg()?;
@@ -2858,6 +2907,7 @@ impl Compiler {
                             ke,
                             v_reg,
                             m.accessor_kind,
+                            false,
                         )?;
                         self.fns[fn_idx].free_to(v_reg);
                     }
@@ -2866,31 +2916,26 @@ impl Compiler {
                 match &m.key {
                     PropKey::Ident(n) => {
                         let atom = self.atoms.intern_str(n)?;
-                        self.fns[fn_idx].emit_reg_atom(op::SET_PROP, target, atom);
+                        self.fns[fn_idx].emit_def_method(target, atom, 6);
                     }
                     PropKey::String(s) => {
                         let atom = self.atoms.intern_utf16(&s.0)?;
-                        self.fns[fn_idx].emit_reg_atom(op::SET_PROP, target, atom);
+                        self.fns[fn_idx].emit_def_method(target, atom, 6);
                     }
                     PropKey::Number(n) => {
-                        let m_reg = self.fns[fn_idx].alloc_reg()?;
-                        self.fns[fn_idx].emit_reg_op(op::STA, m_reg);
-                        let k_reg = self.fns[fn_idx].alloc_reg()?;
-                        self.fns[fn_idx].emit_number(*n, &mut self.consts)?;
-                        self.fns[fn_idx].emit_reg_op(op::STA, k_reg);
-                        self.fns[fn_idx].emit_reg_op(op::LDA, m_reg);
-                        self.fns[fn_idx].emit_reg_reg(op::SET_ELEM, target, k_reg);
-                        self.fns[fn_idx].free_to(m_reg);
+                        let s = if *n == 0.0 {
+                            String::from("0")
+                        } else {
+                            format!("{n}")
+                        };
+                        let atom = self.atoms.intern_str(&s)?;
+                        self.fns[fn_idx].emit_def_method(target, atom, 6);
                     }
                     PropKey::Computed(e) => {
-                        let m_reg = self.fns[fn_idx].alloc_reg()?;
-                        self.fns[fn_idx].emit_reg_op(op::STA, m_reg);
-                        let k_reg = self.fns[fn_idx].alloc_reg()?;
-                        self.emit_expr(fn_idx, e)?;
-                        self.fns[fn_idx].emit_reg_op(op::STA, k_reg);
-                        self.fns[fn_idx].emit_reg_op(op::LDA, m_reg);
-                        self.fns[fn_idx].emit_reg_reg(op::SET_ELEM, target, k_reg);
-                        self.fns[fn_idx].free_to(m_reg);
+                        let v_reg = self.fns[fn_idx].alloc_reg()?;
+                        self.fns[fn_idx].emit_reg_op(op::STA, v_reg);
+                        self.emit_define_computed_method(fn_idx, target, e, v_reg)?;
+                        self.fns[fn_idx].free_to(v_reg);
                     }
                 }
             }
@@ -2991,15 +3036,11 @@ impl Compiler {
             self.emit_load_binding(fn_idx, name)?;
             let fb = &mut self.fns[fn_idx];
             let reg = fb.alloc_reg()?;
-            fb.emit_op(op::POS);
-            fb.emit_reg_op(op::STA, reg);
-            fb.emit_op(op::LDI8);
-            fb.emit_u8(1);
             fb.emit_reg_op(
                 if *up == UpdateOp::Inc {
-                    op::ADD
+                    op::INC
                 } else {
-                    op::SUB
+                    op::DEC
                 },
                 reg,
             );
@@ -3362,6 +3403,7 @@ impl Compiler {
                                     ke,
                                     v_reg,
                                     p.accessor_kind,
+                                    true,
                                 )?;
                                 self.fns[fn_idx].free_to(v_reg);
                             } else {

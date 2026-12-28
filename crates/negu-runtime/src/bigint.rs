@@ -57,6 +57,13 @@ impl JsBigInt {
         }
     }
 
+    pub fn to_u64_wrapping(&self) -> u64 {
+        let u = self.as_uint_n(64);
+        let lo = u.digits.first().copied().unwrap_or(0) as u64;
+        let hi = u.digits.get(1).copied().unwrap_or(0) as u64;
+        lo | (hi << 32)
+    }
+
     pub fn is_zero(&self) -> bool {
         self.digits.is_empty()
     }

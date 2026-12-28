@@ -460,6 +460,13 @@ pub mod native {
     pub const MATH_RANDOM: NativeFnId = NativeFnId(568);
     pub const STRING_SUBSTR: NativeFnId = NativeFnId(569);
     pub const STRING_NORMALIZE: NativeFnId = NativeFnId(570);
+    pub const OBJECT_STATIC_HAS_OWN: NativeFnId = NativeFnId(571);
+    pub const BIGINT64_ARRAY_CTOR: NativeFnId = NativeFnId(572);
+    pub const BIGUINT64_ARRAY_CTOR: NativeFnId = NativeFnId(573);
+    pub const DV_GET_BIGI64: NativeFnId = NativeFnId(574);
+    pub const DV_SET_BIGI64: NativeFnId = NativeFnId(575);
+    pub const DV_GET_BIGU64: NativeFnId = NativeFnId(576);
+    pub const DV_SET_BIGU64: NativeFnId = NativeFnId(577);
     pub const FUNCTION_TO_STRING: NativeFnId = NativeFnId(477);
 }
 
@@ -512,7 +519,7 @@ pub struct ModernIntrinsics {
     pub data_view_proto: ObjectHandle,
     pub typed_array_ctor: ObjectHandle,
     pub typed_array_base_proto: ObjectHandle,
-    pub typed_array_protos: [ObjectHandle; 9],
+    pub typed_array_protos: [ObjectHandle; 11],
     pub regexp_proto: ObjectHandle,
     pub promise_proto: ObjectHandle,
     pub generator_proto: ObjectHandle,
@@ -728,6 +735,8 @@ pub fn bootstrap_with_library<const MODERN: bool>(
         let data_view_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
         let typed_array_base_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
         let typed_array_protos = [
+            heap.alloc_ordinary(Some(typed_array_base_proto), &empty_roots)?,
+            heap.alloc_ordinary(Some(typed_array_base_proto), &empty_roots)?,
             heap.alloc_ordinary(Some(typed_array_base_proto), &empty_roots)?,
             heap.alloc_ordinary(Some(typed_array_base_proto), &empty_roots)?,
             heap.alloc_ordinary(Some(typed_array_base_proto), &empty_roots)?,
@@ -958,6 +967,7 @@ pub fn bootstrap_with_library<const MODERN: bool>(
         ),
         ("getPrototypeOf", native::OBJECT_GET_PROTO, 1),
         ("setPrototypeOf", native::OBJECT_SET_PROTO, 2),
+        ("hasOwn", native::OBJECT_STATIC_HAS_OWN, 2),
         ("defineProperty", native::OBJECT_DEFINE_PROPERTY, 3),
         ("defineProperties", native::OBJECT_DEFINE_PROPERTIES, 2),
         (

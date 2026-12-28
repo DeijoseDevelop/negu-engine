@@ -3,7 +3,7 @@
 //! skipped / crashed` desglosados por directorio.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -157,12 +157,61 @@ fn is_falsy_done_arg(ctx: &negu_engine::VmContext, err: Value) -> bool {
         || (err.is_string() && ctx.format_value(err).is_empty())
 }
 
-fn match_negative(fm: &Frontmatter, err: Error) -> bool {
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TestOutcome {
+    Pass,
+    Fail { category: String, detail: String },
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn normalize_detail(s: &str) -> String {
+    s.lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(120)
+        .collect()
+}
+
+fn classify_error(err: &Error) -> (String, String) {
+    match err {
+        Error::SyntaxError(msg) => ("syntax_error".into(), normalize_detail(msg)),
+        Error::UncaughtException { name, message, .. } => {
+            (format!("uncaught:{name}"), normalize_detail(message))
+        }
+        Error::BudgetExceeded => ("budget_exceeded".into(), String::new()),
+        Error::StackOverflow => ("stack_overflow".into(), String::new()),
+        Error::OutOfMemory => ("oom".into(), String::new()),
+        Error::TypeError => ("vm_type_error".into(), String::new()),
+        other => (
+            "other_error".into(),
+            normalize_detail(&format!("{other:?}")),
+        ),
+    }
+}
+
+fn match_negative(fm: &Frontmatter, err: &Error) -> bool {
     match (&fm.neg_phase, &fm.neg_type) {
         (Some(phase), Some(ty)) => match phase.as_str() {
             "parse" | "resolution" => matches!(err, Error::SyntaxError(_)),
             "runtime" => match err {
-                Error::UncaughtException { ref name, .. } => name == ty,
+                Error::UncaughtException { name, .. } => name == ty,
                 Error::TypeError => ty == "TypeError",
                 Error::StackOverflow => ty == "RangeError",
                 _ => false,
@@ -171,6 +220,125 @@ fn match_negative(fm: &Frontmatter, err: Error) -> bool {
         },
         (Some(_), None) => true,
         _ => false,
+    }
+}
+
+fn classify_failure(fm: &Frontmatter, err: Option<&Error>) -> TestOutcome {
+    match (&fm.neg_phase, err) {
+        (None, Some(e)) => {
+            let (category, detail) = classify_error(e);
+            TestOutcome::Fail { category, detail }
+        }
+        (Some(_), None) => TestOutcome::Fail {
+            category: "expected_negative_succeeded".into(),
+            detail: format!(
+                "{}:{}",
+                fm.neg_phase.as_deref().unwrap_or("?"),
+                fm.neg_type.as_deref().unwrap_or("*")
+            ),
+        },
+        (Some(_), Some(e)) => {
+            let expected = format!(
+                "{}:{}",
+                fm.neg_phase.as_deref().unwrap_or("?"),
+                fm.neg_type.as_deref().unwrap_or("*")
+            );
+            let (got_cat, got_msg) = classify_error(e);
+            TestOutcome::Fail {
+                category: "wrong_negative_error".into(),
+                detail: format!("expected {expected}, got {got_cat} ({got_msg})"),
+            }
+        }
+        (None, None) => TestOutcome::Fail {
+            category: "other_error".into(),
+            detail: String::new(),
+        },
+    }
+}
+
+#[derive(Default)]
+struct FailureReport {
+    total_failed: usize,
+    by_category: BTreeMap<String, usize>,
+    by_flags: BTreeMap<String, usize>,
+    by_feature: BTreeMap<String, usize>,
+    by_dir_category: BTreeMap<String, usize>,
+    messages: BTreeMap<String, (usize, Vec<String>)>,
+}
+
+impl FailureReport {
+    fn record(&mut self, dir: &str, rel: &str, fm: &Frontmatter, category: String, detail: String) {
+        self.total_failed += 1;
+        *self.by_category.entry(category.clone()).or_insert(0) += 1;
+        *self
+            .by_dir_category
+            .entry(format!("{dir}|{category}"))
+            .or_insert(0) += 1;
+        let is_strict = fm.flags.iter().any(|f| f == "onlyStrict");
+        let is_module = fm.flags.iter().any(|f| f == "module");
+        let is_async = fm.flags.iter().any(|f| f == "async");
+        let is_raw = fm.flags.iter().any(|f| f == "raw");
+        if is_strict {
+            *self.by_flags.entry("strict".into()).or_insert(0) += 1;
+        } else {
+            *self.by_flags.entry("sloppy".into()).or_insert(0) += 1;
+        }
+        if is_module {
+            *self.by_flags.entry("module".into()).or_insert(0) += 1;
+        }
+        if is_async {
+            *self.by_flags.entry("async".into()).or_insert(0) += 1;
+        }
+        if is_raw {
+            *self.by_flags.entry("raw".into()).or_insert(0) += 1;
+        }
+        for feat in &fm.features {
+            *self.by_feature.entry(feat.clone()).or_insert(0) += 1;
+        }
+        let key = if detail.is_empty() {
+            category
+        } else {
+            format!("{category}: {detail}")
+        };
+        let entry = self.messages.entry(key).or_insert((0, Vec::new()));
+        entry.0 += 1;
+        if entry.1.len() < 3 {
+            entry.1.push(rel.to_string());
+        }
+    }
+
+    fn to_json(&self) -> String {
+        fn write_map(out: &mut String, name: &str, map: &BTreeMap<String, usize>, comma: bool) {
+            out.push_str(&format!("  \"{name}\": {{\n"));
+            for (i, (k, v)) in map.iter().enumerate() {
+                let c = if i + 1 == map.len() { "" } else { "," };
+                out.push_str(&format!("    \"{}\": {v}{c}\n", json_escape(k)));
+            }
+            out.push_str(if comma { "  },\n" } else { "  }\n" });
+        }
+        let mut out = format!("{{\n  \"total_failed\": {},\n", self.total_failed);
+        write_map(&mut out, "by_category", &self.by_category, true);
+        write_map(&mut out, "by_flags", &self.by_flags, true);
+        write_map(&mut out, "by_feature", &self.by_feature, true);
+        write_map(&mut out, "by_dir_category", &self.by_dir_category, true);
+        let mut top: Vec<(&String, &(usize, Vec<String>))> = self.messages.iter().collect();
+        top.sort_by(|a, b| b.1.0.cmp(&a.1.0).then_with(|| a.0.cmp(b.0)));
+        top.truncate(60);
+        out.push_str("  \"top_messages\": [\n");
+        for (i, (k, (cnt, samples))) in top.iter().enumerate() {
+            let c = if i + 1 == top.len() { "" } else { "," };
+            let samp = samples
+                .iter()
+                .map(|s| format!("\"{}\"", json_escape(s)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!(
+                "    {{\"key\": \"{}\", \"count\": {cnt}, \"samples\": [{samp}]}}{c}\n",
+                json_escape(k)
+            ));
+        }
+        out.push_str("  ]\n}\n");
+        out
     }
 }
 
@@ -197,7 +365,7 @@ fn run_single_test(
     is_async: bool,
     is_module: bool,
     fm: &Frontmatter,
-) -> Result<bool, ()> {
+) -> Result<TestOutcome, ()> {
     if is_module {
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             let mut ctx = engine.create_context()?;
@@ -253,9 +421,20 @@ fn run_single_test(
             return Err(());
         };
         return match (&fm.neg_phase, final_res) {
-            (None, Ok(())) => Ok(!is_async || matches!(done, Some(None))),
-            (Some(_), Err(err)) => Ok(match_negative(fm, err)),
-            _ => Ok(false),
+            (None, Ok(())) if !is_async || matches!(done, Some(None)) => Ok(TestOutcome::Pass),
+            (None, Ok(())) => Ok(match done {
+                Some(Some(msg)) => TestOutcome::Fail {
+                    category: "async_rejected".into(),
+                    detail: normalize_detail(&msg),
+                },
+                _ => TestOutcome::Fail {
+                    category: "async_not_settled".into(),
+                    detail: String::new(),
+                },
+            }),
+            (Some(_), Err(err)) if match_negative(fm, &err) => Ok(TestOutcome::Pass),
+            (_, Err(err)) => Ok(classify_failure(fm, Some(&err))),
+            (Some(_), Ok(())) => Ok(classify_failure(fm, None)),
         };
     }
 
@@ -308,9 +487,20 @@ fn run_single_test(
             return Err(());
         };
         return match (&fm.neg_phase, final_res) {
-            (None, Ok(())) => Ok(matches!(done, Some(None))),
-            (Some(_), Err(err)) => Ok(match_negative(fm, err)),
-            _ => Ok(false),
+            (None, Ok(())) if matches!(done, Some(None)) => Ok(TestOutcome::Pass),
+            (None, Ok(())) => Ok(match done {
+                Some(Some(msg)) => TestOutcome::Fail {
+                    category: "async_rejected".into(),
+                    detail: normalize_detail(&msg),
+                },
+                _ => TestOutcome::Fail {
+                    category: "async_not_settled".into(),
+                    detail: String::new(),
+                },
+            }),
+            (Some(_), Err(err)) if match_negative(fm, &err) => Ok(TestOutcome::Pass),
+            (_, Err(err)) => Ok(classify_failure(fm, Some(&err))),
+            (Some(_), Ok(())) => Ok(classify_failure(fm, None)),
         };
     }
 
@@ -330,9 +520,10 @@ fn run_single_test(
     };
 
     match (&fm.neg_phase, res) {
-        (None, Ok(_)) => Ok(true),
-        (Some(_), Err(err)) => Ok(match_negative(fm, err)),
-        _ => Ok(false),
+        (None, Ok(_)) => Ok(TestOutcome::Pass),
+        (Some(_), Err(err)) if match_negative(fm, &err) => Ok(TestOutcome::Pass),
+        (_, Err(err)) => Ok(classify_failure(fm, Some(&err))),
+        (Some(_), Ok(_)) => Ok(classify_failure(fm, None)),
     }
 }
 
@@ -447,7 +638,7 @@ fn run_nano(
     harness: &str,
     strict: bool,
     fm: &Frontmatter,
-) -> Option<Result<bool, ()>> {
+) -> Option<Result<TestOutcome, ()>> {
     let result = catch_unwind(AssertUnwindSafe(|| -> Result<Option<Value>, Error> {
         let directive = if strict { "\"use strict\";\n" } else { "" };
         let bytes = engine.compile_to_nbc_compact(&format!("{directive}{harness}\n{src}"))?;
@@ -466,8 +657,10 @@ fn run_nano(
     }));
     match result {
         Ok(Ok(None)) => None,
-        Ok(Ok(Some(_))) => Some(Ok(fm.neg_phase.is_none())),
-        Ok(Err(e)) => Some(Ok(match_negative(fm, e))),
+        Ok(Ok(Some(_))) if fm.neg_phase.is_none() => Some(Ok(TestOutcome::Pass)),
+        Ok(Ok(Some(_))) => Some(Ok(classify_failure(fm, None))),
+        Ok(Err(e)) if match_negative(fm, &e) => Some(Ok(TestOutcome::Pass)),
+        Ok(Err(e)) => Some(Ok(classify_failure(fm, Some(&e)))),
         Err(_) => Some(Err(())),
     }
 }
@@ -478,6 +671,8 @@ fn cmd_run(
     filter: Option<&str>,
     json_out: Option<&str>,
     write_passlist: Option<&str>,
+    failures_json: Option<&str>,
+    compare_passlist: Option<&str>,
 ) -> Result<(), String> {
     let vendor = PathBuf::from("conformance/vendor/test262");
     if !vendor.join("test").exists() {
@@ -502,7 +697,9 @@ fn cmd_run(
     let mut by_dir: BTreeMap<String, Stats> = BTreeMap::new();
     let mut total = Stats::default();
     let mut passed_rel: Vec<String> = Vec::new();
+    let mut failure_report = FailureReport::default();
     let test_root = vendor.join("test");
+    let track_passed = write_passlist.is_some() || compare_passlist.is_some();
 
     for d in dirs {
         if let Some(f) = filter
@@ -513,6 +710,7 @@ fn cmd_run(
         let mut files = Vec::new();
         collect_js_files(&vendor.join("test").join(&d), &mut files);
         files.sort();
+        let dir_name = d.clone();
         let st = by_dir.entry(d).or_default();
         for path in files {
             let Ok(src) = fs::read_to_string(&path) else {
@@ -560,23 +758,32 @@ fn cmd_run(
                     &engine, &vendor, &path, &src, &h, strict, is_async, is_module, &fm,
                 )
             };
+            let rel = path
+                .strip_prefix(&test_root)
+                .ok()
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
             match result {
-                Ok(true) => {
+                Ok(TestOutcome::Pass) => {
                     st.passed += 1;
                     total.passed += 1;
-                    if write_passlist.is_some()
-                        && let Ok(rel) = path.strip_prefix(&test_root)
-                    {
-                        passed_rel.push(rel.to_string_lossy().replace('\\', "/"));
+                    if track_passed && !rel.is_empty() {
+                        passed_rel.push(rel);
                     }
                 }
-                Ok(false) => {
+                Ok(TestOutcome::Fail { category, detail }) => {
                     st.failed += 1;
                     total.failed += 1;
+                    if failures_json.is_some() {
+                        failure_report.record(&dir_name, &rel, &fm, category, detail);
+                    }
                 }
                 Err(()) => {
                     st.crashed += 1;
                     total.crashed += 1;
+                    if failures_json.is_some() {
+                        failure_report.record(&dir_name, &rel, &fm, "crash".into(), String::new());
+                    }
                 }
             }
         }
@@ -631,6 +838,40 @@ fn cmd_run(
             "Passlist escrita: {pl_path} ({} pruebas aprobadas)",
             passed_rel.len()
         );
+    }
+
+    if let Some(fail_path) = failures_json {
+        if let Some(parent) = Path::new(fail_path).parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        fs::write(fail_path, failure_report.to_json()).map_err(|e| e.to_string())?;
+    }
+
+    if let Some(old_path) = compare_passlist {
+        let old_text = fs::read_to_string(old_path).map_err(|e| format!("{old_path}: {e}"))?;
+        let old_set: BTreeSet<String> = old_text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(str::to_string)
+            .collect();
+        let new_set: BTreeSet<String> = passed_rel.iter().cloned().collect();
+        let common = old_set.intersection(&new_set).count();
+        let gained: Vec<&String> = new_set.difference(&old_set).collect();
+        let lost: Vec<&String> = old_set.difference(&new_set).collect();
+        println!(
+            "Compare vs {old_path}: common={common} gained={} lost={}",
+            gained.len(),
+            lost.len()
+        );
+        for g in gained.iter().take(20) {
+            println!("  GAINED: {g}");
+        }
+        for l in lost.iter().take(20) {
+            println!("  LOST: {l}");
+        }
     }
 
     Ok(())
@@ -722,8 +963,8 @@ fn cmd_check_passlist(profile: TestProfile, passlist_path: &str) -> Result<(), S
             )
         };
         match res {
-            Ok(true) => passed += 1,
-            Ok(false) => regressions.push(format!("FAIL: {rel}")),
+            Ok(TestOutcome::Pass) => passed += 1,
+            Ok(TestOutcome::Fail { .. }) => regressions.push(format!("FAIL: {rel}")),
             Err(()) => regressions.push(format!("CRASH: {rel}")),
         }
     }
@@ -762,6 +1003,8 @@ fn main() -> ExitCode {
         let mut json_out: Option<&str> = None;
         let mut write_passlist: Option<&str> = None;
         let mut check_passlist: Option<&str> = None;
+        let mut failures_json: Option<&str> = None;
+        let mut compare_passlist: Option<&str> = None;
         let mut i = 1;
         let mut parse_err = None;
         while i < args.len() {
@@ -836,6 +1079,26 @@ fn main() -> ExitCode {
                         break;
                     }
                 },
+                "--failures-json" => match args.get(i + 1) {
+                    Some(o) => {
+                        failures_json = Some(o.as_str());
+                        i += 2;
+                    }
+                    None => {
+                        parse_err = Some("falta valor para --failures-json".to_string());
+                        break;
+                    }
+                },
+                "--compare-passlist" => match args.get(i + 1) {
+                    Some(o) => {
+                        compare_passlist = Some(o.as_str());
+                        i += 2;
+                    }
+                    None => {
+                        parse_err = Some("falta valor para --compare-passlist".to_string());
+                        break;
+                    }
+                },
                 other => {
                     parse_err = Some(format!("opción desconocida: {other}"));
                     break;
@@ -853,11 +1116,13 @@ fn main() -> ExitCode {
                 filter,
                 json_out,
                 write_passlist,
+                failures_json,
+                compare_passlist,
             )
         }
     } else {
         Err(
-            "uso: negu-test262 <setup|run [--profile nano|core|full] [--expanded] [--dirs-key <clave>] [--filter <dir>] [--json <out.json>] [--write-passlist <file>] [--check-passlist <file>]>"
+            "uso: negu-test262 <setup|run [--profile nano|core|full] [--expanded] [--dirs-key <clave>] [--filter <dir>] [--json <out.json>] [--write-passlist <file>] [--check-passlist <file>] [--failures-json <file>] [--compare-passlist <file>]>"
                 .into(),
         )
     };
@@ -913,5 +1178,42 @@ mod tests {
             assert!(parse_profile("full").is_err());
         }
         assert!(parse_profile("invalid").is_err());
+    }
+
+    #[test]
+    fn classifies_failures_and_escapes_json() {
+        let mut fm = Frontmatter::default();
+        let err = Error::UncaughtException {
+            name: "TypeError".into(),
+            message: "bad \"msg\"\nline2".into(),
+            stack: String::new(),
+        };
+        assert_eq!(
+            classify_failure(&fm, Some(&err)),
+            TestOutcome::Fail {
+                category: "uncaught:TypeError".into(),
+                detail: "bad \"msg\"".into(),
+            }
+        );
+        fm.neg_phase = Some("parse".into());
+        fm.neg_type = Some("SyntaxError".into());
+        assert_eq!(
+            classify_failure(&fm, None),
+            TestOutcome::Fail {
+                category: "expected_negative_succeeded".into(),
+                detail: "parse:SyntaxError".into(),
+            }
+        );
+        let mut rep = FailureReport::default();
+        rep.record(
+            "language/statements",
+            "language/statements/a.js",
+            &fm,
+            "syntax_error".into(),
+            "bad \"tok\"\t\x01".into(),
+        );
+        let j = rep.to_json();
+        assert!(j.contains("\"total_failed\": 1"));
+        assert!(j.contains("bad \\\"tok\\\"\\t\\u0001"));
     }
 }

@@ -1276,17 +1276,10 @@ impl<'a, 'buf, 'img> FixedVm<'a, 'buf, 'img> {
             && atom == well_known::PROTOTYPE
             && self.arena.find_own_prop(obj, atom).is_none()
         {
-            let proto_obj = self
-                .arena
-                .alloc_object(Some(self.arena.object_proto), FixedObjKind::Ordinary)?;
-            let _ = self.arena.set_own_prop(
-                obj,
-                atom,
-                Value::from_object(proto_obj),
-                PropertyAttrs::DATA_DEFAULT,
-                true,
-            )?;
-            return Ok(Value::from_object(proto_obj));
+            if let Some(proto_obj) = self.ensure_fn_prototype(obj)? {
+                return Ok(Value::from_object(proto_obj));
+            }
+            return Ok(Value::UNDEFINED);
         }
         let mut cur = Some(obj);
         let mut hops = 0usize;
@@ -1419,6 +1412,12 @@ impl<'a, 'buf, 'img> FixedVm<'a, 'buf, 'img> {
             if self.arena.find_own_prop(h, atom).is_some() {
                 return true;
             }
+            if self.arena.obj_kind(h) == FixedObjKind::Function
+                && atom == well_known::PROTOTYPE
+                && !self.is_arrow_fn(h)
+            {
+                return true;
+            }
             let rom_id = self.arena.obj_rom_id(h);
             if rom_id != NONE_U32
                 && (lookup_rom_member(rom_id, atom).is_some()
@@ -1431,6 +1430,59 @@ impl<'a, 'buf, 'img> FixedVm<'a, 'buf, 'img> {
             cur = self.arena.obj_proto(h);
         }
         false
+    }
+
+    pub(crate) fn is_arrow_fn(&self, obj: ObjectHandle) -> bool {
+        if self.arena.obj_kind(obj) != FixedObjKind::Function {
+            return false;
+        }
+        let off = self.arena.obj_off(obj);
+        let mod_id = rd_u32(self.arena.buf, off + OFF_KIND_A) as usize;
+        let fn_idx = rd_u32(self.arena.buf, off + OFF_KIND_B);
+        self.sources
+            .get(mod_id)
+            .and_then(|s| s.func_desc(fn_idx))
+            .is_some_and(|fd| (fd.flags & fn_flags::ARROW) != 0)
+    }
+
+    pub(crate) fn ensure_fn_prototype(
+        &mut self,
+        fn_obj: ObjectHandle,
+    ) -> Result<Option<ObjectHandle>, FixedError> {
+        if self.arena.obj_kind(fn_obj) != FixedObjKind::Function {
+            return Ok(None);
+        }
+        if let Some((_, _, v)) = self.arena.find_own_prop(fn_obj, well_known::PROTOTYPE) {
+            return Ok(v.as_object());
+        }
+        if self.is_arrow_fn(fn_obj) {
+            return Ok(None);
+        }
+        let mark = self.arena.root_len;
+        self.arena.push_root(Value::from_object(fn_obj))?;
+        let res = (|| -> Result<ObjectHandle, FixedError> {
+            let proto_obj = self
+                .arena
+                .alloc_object(Some(self.arena.object_proto), FixedObjKind::Ordinary)?;
+            self.arena.push_root(Value::from_object(proto_obj))?;
+            let _ = self.arena.set_own_prop(
+                proto_obj,
+                well_known::CONSTRUCTOR,
+                Value::from_object(fn_obj),
+                PropertyAttrs::NON_ENUM,
+                true,
+            )?;
+            let _ = self.arena.set_own_prop(
+                fn_obj,
+                well_known::PROTOTYPE,
+                Value::from_object(proto_obj),
+                PropertyAttrs(PropertyAttrs::WRITABLE),
+                true,
+            )?;
+            Ok(proto_obj)
+        })();
+        self.arena.truncate_roots(mark);
+        res.map(Some)
     }
 
     fn is_instanceof(&self, lhs: Value, rhs: Value) -> bool {
@@ -1595,13 +1647,9 @@ impl<'a, 'buf, 'img> FixedVm<'a, 'buf, 'img> {
                     if is_derived {
                         Value::HOLE
                     } else {
-                        let proto = if let Some((_, _, pv)) =
-                            self.arena.find_own_prop(oh, well_known::PROTOTYPE)
-                        {
-                            pv.as_object().unwrap_or(self.arena.object_proto)
-                        } else {
-                            self.arena.object_proto
-                        };
+                        let proto = self
+                            .ensure_fn_prototype(oh)?
+                            .unwrap_or(self.arena.object_proto);
                         let inst = self
                             .arena
                             .alloc_object(Some(proto), FixedObjKind::Ordinary)?;
@@ -2294,7 +2342,9 @@ impl<'a, 'buf, 'img> FixedVm<'a, 'buf, 'img> {
                     let atom = self.mod_atom(mod_id, a_idx)?;
                     if let Some(oh) = self.arena.get_reg(r_obj).as_object() {
                         let val = self.arena.acc;
-                        if flags == 1 || flags == 2 {
+                        if flags == 1 || flags == 2 || flags == 4 || flags == 5 {
+                            let is_private_acc = flags == 4 || flags == 5;
+                            let is_getter = flags == 1 || flags == 4;
                             let existing =
                                 self.arena.find_own_prop(oh, atom).and_then(|(_, a, v)| {
                                     if a.is_accessor() { v.as_object() } else { None }
@@ -2305,20 +2355,31 @@ impl<'a, 'buf, 'img> FixedVm<'a, 'buf, 'img> {
                                 self.arena.alloc_object(None, FixedObjKind::Accessor)?
                             };
                             let aoff = self.arena.obj_off(acc);
-                            if flags == 1 {
+                            if is_getter {
                                 wr_val(self.arena.buf, aoff + OFF_VAL0, val);
                             } else {
                                 wr_val(self.arena.buf, aoff + OFF_VAL1, val);
                             }
+                            let attr_bits = if is_private_acc {
+                                PropertyAttrs::ACCESSOR | PropertyAttrs::CONFIGURABLE
+                            } else {
+                                PropertyAttrs::ACCESSOR
+                                    | PropertyAttrs::ENUMERABLE
+                                    | PropertyAttrs::CONFIGURABLE
+                            };
                             let _ = self.arena.set_own_prop(
                                 oh,
                                 atom,
                                 Value::from_object(acc),
-                                PropertyAttrs(
-                                    PropertyAttrs::ACCESSOR
-                                        | PropertyAttrs::ENUMERABLE
-                                        | PropertyAttrs::CONFIGURABLE,
-                                ),
+                                PropertyAttrs(attr_bits),
+                                true,
+                            )?;
+                        } else if flags == 6 {
+                            let _ = self.arena.set_own_prop(
+                                oh,
+                                atom,
+                                val,
+                                PropertyAttrs::NON_ENUM,
                                 true,
                             )?;
                         } else {

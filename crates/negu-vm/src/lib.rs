@@ -2041,9 +2041,22 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 self.ctx.heap.set_prototype(obj, arg1.as_object())?;
                 Ok(arg0)
             }
-            native::OBJECT_HAS_OWN => {
-                let obj = self.require_object_this(this_val)?;
-                let atom = self.descriptor_key(arg0, _stop_depth)?;
+            native::OBJECT_HAS_OWN | native::OBJECT_STATIC_HAS_OWN => {
+                let (target, key_v) = if id == native::OBJECT_STATIC_HAS_OWN {
+                    if arg0.is_null() || arg0.is_undefined() {
+                        self.throw_new_error(
+                            JsErrorKind::TypeError,
+                            "Cannot convert undefined or null to object",
+                            _stop_depth,
+                        )?;
+                        return Ok(Value::UNDEFINED);
+                    }
+                    (arg0, arg1)
+                } else {
+                    (this_val, arg0)
+                };
+                let obj = self.require_object_this(target)?;
+                let atom = self.descriptor_key(key_v, _stop_depth)?;
                 let index = parse_canonical_index(&self.ctx.atoms, atom);
                 let present = match &self.ctx.heap.get_object(obj)?.kind {
                     ObjectKind::Array(a) => {
@@ -4718,7 +4731,9 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             && n >= 0.0
             && negu_builtins::math::trunc(n) == n
         {
-            let _ = self.typed_array_set(obj, n as usize, val)?;
+            if !self.typed_array_set(obj, n as usize, val, stop_depth)? {
+                return Ok(());
+            }
         } else {
             let atom = self.key_to_atom(key);
             if atom == well_known::LENGTH
@@ -5275,6 +5290,14 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                         negu_runtime::PropertyAttrs(negu_runtime::PropertyAttrs::WRITABLE),
                         &vm_roots!(self),
                     )?;
+                } else if flags == 6 {
+                    let _ = self.ctx.heap.define_property(
+                        obj,
+                        atom,
+                        self.acc,
+                        negu_runtime::PropertyAttrs::NON_ENUM,
+                        &vm_roots!(self),
+                    )?;
                 } else {
                     self.ctx
                         .heap
@@ -5545,7 +5568,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             }
             op::MAKE_CLOSURE => {
                 let child_fn = read_u32w(self.ctx, pc)?;
-                let (name_atom, arity, upvals_desc) = {
+                let (name_atom, arity, c_flags, upvals_desc) = {
                     let loaded = &self.ctx.modules[s.mod_id as usize];
                     let fd = &loaded.module.functions()[child_fn as usize];
                     let name = if fd.name_atom == negu_bytecode::NO_ATOM {
@@ -5556,7 +5579,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     let uvs = loaded.module.upvalues()[fd.upval_offset as usize
                         ..(fd.upval_offset + fd.upvalue_count as u32) as usize]
                         .to_vec();
-                    (name, fd.arity as u8, uvs)
+                    (name, fd.arity as u8, fd.flags, uvs)
                 };
                 let scope = self.ctx.roots.open_scope();
                 let res = (|| {
@@ -5608,17 +5631,29 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                         negu_runtime::PropertyAttrs(negu_runtime::PropertyAttrs::CONFIGURABLE),
                         &vm_roots!(self),
                     )?;
-                    let proto_obj = self
-                        .ctx
-                        .heap
-                        .alloc_ordinary(Some(self.ctx.intrinsics.object_proto), &vm_roots!(self))?;
-                    self.ctx.roots.push(Value::from_object(proto_obj));
-                    self.ctx.heap.set_property(
-                        fn_obj,
-                        well_known::PROTOTYPE,
-                        Value::from_object(proto_obj),
-                        &vm_roots!(self),
-                    )?;
+                    if (c_flags & fn_flags::ARROW) == 0 {
+                        let proto_obj = self.ctx.heap.alloc_ordinary(
+                            Some(self.ctx.intrinsics.object_proto),
+                            &vm_roots!(self),
+                        )?;
+                        self.ctx.roots.push(Value::from_object(proto_obj));
+                        if (c_flags & fn_flags::GENERATOR) == 0 {
+                            let _ = self.ctx.heap.define_property(
+                                proto_obj,
+                                well_known::CONSTRUCTOR,
+                                Value::from_object(fn_obj),
+                                negu_runtime::PropertyAttrs::NON_ENUM,
+                                &vm_roots!(self),
+                            )?;
+                        }
+                        let _ = self.ctx.heap.define_property(
+                            fn_obj,
+                            well_known::PROTOTYPE,
+                            Value::from_object(proto_obj),
+                            negu_runtime::PropertyAttrs(negu_runtime::PropertyAttrs::WRITABLE),
+                            &vm_roots!(self),
+                        )?;
+                    }
                     Ok::<_, VmError>(Value::from_object(fn_obj))
                 })();
                 self.ctx.roots.close_scope(scope);

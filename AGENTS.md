@@ -59,8 +59,8 @@ no capturable (`InterruptHandle`), cola FIFO de jobs controlada por el host
 (`enqueue_job`/`poll_jobs`), reentrada recursiva GC-safe (`Rc<dyn Fn>` +
 `HostCallGuard`), biblioteca moderna de capa 2 (`Symbol`, `Map`, `Set`,
 `WeakMap`/`WeakSet` con *ephemerons*, `WeakRef`/`FinalizationRegistry`,
-`BigInt`, `ArrayBuffer`/`SharedArrayBuffer`/`Atomics`/`DataView`/9
-`TypedArray`, `Proxy`/`Reflect`, `RegExp` acotado con `d`/`v`/grupos
+`BigInt`, `ArrayBuffer`/`SharedArrayBuffer`/`Atomics`/`DataView`/11
+`TypedArray` (incl. `BigInt64Array`/`BigUint64Array`), `Proxy`/`Reflect`, `RegExp` acotado con `d`/`v`/grupos
 nombrados/lookbehind/`\p{...}`/índices, `Promise`, generadores síncronos y
 asíncronos, `async`/`await`, `for await..of`, `eval`/`new Function` con
 `EvalCompiler` opcional, clases con `#privados` y `static {}`, módulos ES con
@@ -83,11 +83,12 @@ y verificador `.nbc`, incluyendo verificación sin `compiler` y target
 80/80 series y validación cruzada 10/10 en los 4 motores (incl. `richards` y
 `deltablue` standalone de Octane aisladas en `benchmarks/workloads/`), corrida real `tc39/test262`
 (`3bdf15a6e251`, incl. `flags: [async]` y `flags: [module]`):
-Nano 12 812 aprobadas de 16 224 ejecutadas en los 17 directorios base (`conformance/nano_passlist.txt`, 19 falsos positivos pre-AU retirados, `ADR-0067`).
-Core 20 177 aprobadas y 10 034 fallidas en la referencia base previa. Core y Full 25 051 aprobadas,
-12 097 fallidas y 1 052 omitidas en los 31 directorios ampliados (0 crashes).
+Nano 13 247 aprobadas de 16 224 ejecutadas en los 17 directorios base (`conformance/nano_passlist.txt`, sobre 12 812 históricas y 12 819 post-H, `ADR-0067`, `ADR-0077`).
+Core 20 177 aprobadas y 10 034 fallidas en la referencia base previa. Core y Full 27 773 aprobadas,
+9 375 fallidas y 1 052 omitidas en los 31 directorios ampliados (0 crashes; `ADR-0077`, +2 705 sobre 25 068 post-H).
 La lista histórica de regresión Test262 (`conformance/regression_passlist.txt`) verifica
-23 048/23 048 tanto en Core como en Full (`ADR-0067`).
+23 048/23 048 históricos sin pérdidas y queda ampliada a 27 773/27 773 tanto en Core como en Full (`ADR-0077`).
+Cobertura adicional `I6` con denominadores separados: `built-ins/AggregateError` `21/4/0/0` y `language/module-code` `114/220/267/0` en Core y Full (`ADR-0077`).
 Corpus diferencial de tres vías (`quickjs-ng v0.19.0`, `negu run` y
 `negu build --target native`, `tests/differential/corpus.js`, 73 salidas, diff 0 B),
 corpus independiente AU4 (`tests/libraries/`, `16/17` frente a `qjs v0.19.0` local, `17/17` en `TZ=UTC`, `ADR-0066`, `ADR-0076`),
@@ -115,7 +116,7 @@ opcional aislado `backends/negu-aot/` únicamente en
 `crates/negu-aot-rt/src/abi.rs`), medición de RSS vía `rss-run` (incluyendo
 estudio multi-instancia en `ADR-0018`, comparativa AOT en `ADR-0034` y
 re-medición `20261226T142608Z` en `ADR-0051` y ampliación `20261226T145700Z` en `ADR-0052`), y decisiones
-`ADR-0001`..`ADR-0076`.
+`ADR-0001`..`ADR-0077`.
 
 [Perfiles](docs/perfiles.md) formalizados en ADR-0054 y ampliados con `FixedHeapStatus`, `CompiledCapabilities`, `ContextCapabilities` (`ADR-0068`) y `fixed_nano_capabilities` (`ADR-0072`).
 `minimal_host` (`release-size`): Nano `730 280 B`, `runtime-only` `1 161 168 B`, Core `1 562 136 B`, Full `1 564 232 B`. Core predeterminado,

@@ -108,7 +108,7 @@ const OBJECT_CTOR_METHODS: &[RomMethod] = &[
     },
     RomMethod {
         name: "hasOwn",
-        id: native::OBJECT_HAS_OWN,
+        id: native::OBJECT_STATIC_HAS_OWN,
         arity: 2,
     },
     RomMethod {
@@ -1612,19 +1612,17 @@ pub fn call_native(
             vm.arena.set_obj_proto(h, proto);
             Ok(a0)
         }
-        native::OBJECT_HAS_OWN => {
-            let obj = if id == native::OBJECT_HAS_OWN
-                && args.len() >= 2
-                && this_val.as_object() == Some(vm.arena.object_ctor)
-            {
-                a0
+        native::OBJECT_HAS_OWN | native::OBJECT_STATIC_HAS_OWN => {
+            let (obj, key_v) = if id == native::OBJECT_STATIC_HAS_OWN {
+                if a0.is_null() || a0.is_undefined() {
+                    return Err(vm.throw_error(
+                        JsErrorKind::TypeError,
+                        "Cannot convert undefined or null to object",
+                    ));
+                }
+                (a0, a1)
             } else {
-                this_val
-            };
-            let key_v = if this_val.as_object() == Some(vm.arena.object_ctor) && args.len() >= 2 {
-                a1
-            } else {
-                a0
+                (this_val, a0)
             };
             let Some(h) = obj.as_object() else {
                 return Ok(Value::FALSE);
@@ -1637,6 +1635,12 @@ pub fn call_native(
                 if let Some(i) = vm.parse_atom_index(atom) {
                     return Ok(Value::from_bool(vm.arena.array_has(h, i)));
                 }
+            }
+            if vm.arena.obj_kind(h) == FixedObjKind::Function
+                && atom == negu_runtime::atom::well_known::PROTOTYPE
+                && !vm.is_arrow_fn(h)
+            {
+                return Ok(Value::TRUE);
             }
             Ok(Value::from_bool(vm.arena.find_own_prop(h, atom).is_some()))
         }
@@ -1807,6 +1811,11 @@ pub fn call_native(
                 return Ok(Value::UNDEFINED);
             };
             let atom = vm.to_prop_key(a1)?;
+            if atom == negu_runtime::atom::well_known::PROTOTYPE
+                && vm.arena.obj_kind(obj) == FixedObjKind::Function
+            {
+                let _ = vm.ensure_fn_prototype(obj)?;
+            }
             let Some((_, attrs, val)) = vm.arena.find_own_prop(obj, atom) else {
                 return Ok(Value::UNDEFINED);
             };

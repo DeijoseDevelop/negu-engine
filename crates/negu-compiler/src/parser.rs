@@ -95,7 +95,7 @@ impl<'a> Parser<'a> {
         let tok = self.bump()?;
         self.check_escaped_ident(&tok)?;
         let name = match &tok.kind {
-            TokenKind::Ident(s) => s.clone(),
+            TokenKind::Ident(s) if s != "import" && s != "export" => s.clone(),
             TokenKind::Of => String::from("of"),
             TokenKind::Static if !self.is_strict => String::from("static"),
             other => {
@@ -306,6 +306,7 @@ impl<'a> Parser<'a> {
             TokenKind::Class => Ok("class".into()),
             TokenKind::Extends => Ok("extends".into()),
             TokenKind::Static => Ok("static".into()),
+            TokenKind::Enum => Ok("enum".into()),
             TokenKind::Super => Ok("super".into()),
             TokenKind::Debugger => Ok("debugger".into()),
             other => Err(CompileError::syntax(

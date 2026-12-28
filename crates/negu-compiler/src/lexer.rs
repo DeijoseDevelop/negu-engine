@@ -52,6 +52,7 @@ pub enum TokenKind {
     Class,
     Extends,
     Static,
+    Enum,
     Debugger,
     // Puntuación y operadores
     LParen,
@@ -1159,6 +1160,7 @@ impl<'a> Lexer<'a> {
             "class" => TokenKind::Class,
             "extends" => TokenKind::Extends,
             "static" => TokenKind::Static,
+            "enum" => TokenKind::Enum,
             "debugger" => TokenKind::Debugger,
             _ => TokenKind::Ident(text.to_string()),
         };
@@ -1168,13 +1170,26 @@ impl<'a> Lexer<'a> {
 
 #[inline]
 fn is_ident_start(ch: char) -> bool {
-    ch != '\u{2E2F}' && (ch == '_' || ch == '$' || ch.is_alphabetic())
+    ch != '\u{2E2F}'
+        && (ch == '_'
+            || ch == '$'
+            || ch.is_alphabetic()
+            || matches!(
+                ch,
+                '\u{1885}' | '\u{1886}' | '\u{2118}' | '\u{212E}' | '\u{309B}' | '\u{309C}'
+            ))
 }
 
 #[inline]
 fn is_ident_continue(ch: char) -> bool {
     ch != '\u{2E2F}'
-        && (ch == '_' || ch == '$' || ch.is_alphanumeric() || ch == '\u{200C}' || ch == '\u{200D}')
+        && (is_ident_start(ch)
+            || ch.is_alphanumeric()
+            || matches!(
+                ch,
+                '\u{00B7}' | '\u{0387}' | '\u{1369}'
+                    ..='\u{1371}' | '\u{19DA}' | '\u{200C}' | '\u{200D}'
+            ))
 }
 
 #[inline]

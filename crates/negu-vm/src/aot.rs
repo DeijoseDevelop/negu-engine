@@ -1251,7 +1251,7 @@ pub fn make_closure(
     closure: Option<ObjectHandle>,
     caller_regs: &[u64],
 ) -> AotCallOutcome {
-    let (name_atom, arity, upvals_desc) = {
+    let (name_atom, arity, c_flags, upvals_desc) = {
         let Some(loaded) = ctx.modules.get(mod_id as usize) else {
             return AotCallOutcome::MotorErr(VmError::InvalidBytecode);
         };
@@ -1266,7 +1266,7 @@ pub fn make_closure(
         let uvs = loaded.module.upvalues()
             [fd.upval_offset as usize..(fd.upval_offset + fd.upvalue_count as u32) as usize]
             .to_vec();
-        (name, fd.arity as u8, uvs)
+        (name, fd.arity as u8, fd.flags, uvs)
     };
     let mut captured = Vec::with_capacity(upvals_desc.len());
     for u in upvals_desc {
@@ -1339,20 +1339,33 @@ pub fn make_closure(
                 &roots,
             )?;
         }
-        let proto_obj = {
-            let op = Some(ctx.intrinsics.object_proto);
-            let roots = ctx_roots!(ctx);
-            ctx.heap.alloc_ordinary(op, &roots)?
-        };
-        ctx.roots.push(Value::from_object(proto_obj));
-        {
-            let roots = ctx_roots!(ctx);
-            ctx.heap.set_property(
-                fn_obj,
-                well_known::PROTOTYPE,
-                Value::from_object(proto_obj),
-                &roots,
-            )?;
+        if (c_flags & negu_bytecode::fn_flags::ARROW) == 0 {
+            let proto_obj = {
+                let op = Some(ctx.intrinsics.object_proto);
+                let roots = ctx_roots!(ctx);
+                ctx.heap.alloc_ordinary(op, &roots)?
+            };
+            ctx.roots.push(Value::from_object(proto_obj));
+            if (c_flags & negu_bytecode::fn_flags::GENERATOR) == 0 {
+                let roots = ctx_roots!(ctx);
+                ctx.heap.define_property(
+                    proto_obj,
+                    well_known::CONSTRUCTOR,
+                    Value::from_object(fn_obj),
+                    negu_runtime::PropertyAttrs::NON_ENUM,
+                    &roots,
+                )?;
+            }
+            {
+                let roots = ctx_roots!(ctx);
+                ctx.heap.define_property(
+                    fn_obj,
+                    well_known::PROTOTYPE,
+                    Value::from_object(proto_obj),
+                    negu_runtime::PropertyAttrs(negu_runtime::PropertyAttrs::WRITABLE),
+                    &roots,
+                )?;
+            }
         }
         Ok(Value::from_object(fn_obj))
     })();
