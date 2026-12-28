@@ -19,13 +19,22 @@ La revisión inicial de referencia es 03ae3cc0c86eba58dc0f5b57d4b98bb945a0eb44. 
 | Sistema | Ejecutor previsto | Compilación T2 | Prueba nativa y corrección | Rendimiento | Restricción y evidencia |
 |---|---|---|---|---|---|
 | Linux x86-64 | ubuntu-latest | release local | Piloto local, W^X, ABI System V y transición | Solo suma repetida | Una hoja por instancia, ADR-0088 |
-| Linux ARM64 | ubuntu-24.04-arm | Emisor ARM64, pruebas emuladas | Pendiente de hardware | Sin medir | ADR-0090 |
+| Linux ARM64 | ubuntu-24.04-arm | release ee074c3 | AAPCS64, W^X, transición, ABI instalada | Sumas y llamadas pequeñas | [Resultados y límites](#piloto-nativo-en-linux-arm64) |
 | Windows x86-64 | windows-latest | Pendiente | Pendiente | Sin medir | Falta ABI MSVC, permisos y sincronización |
 | Windows ARM64 | windows-11-arm | Pendiente | Pendiente | Sin medir | Falta emisor, ABI, retirada y cancelación en ARM64 |
 | macOS ARM64 | macos-15 | Pendiente | Pendiente | Sin medir | Falta emisor, firma y protección de escritura por hilo |
 | macOS x86-64 | macos-15-intel | Pendiente | Pendiente | Sin medir | Falta publicación y prueba de política restrictiva en Intel |
 
 Los emisores se limitan a Linux x86-64 y ARM64. Windows y macOS conservan el rechazo de T2. El flujo Release comprueba la arquitectura del ejecutor, el host de rustc, las dependencias y la ABI instalada de los paquetes ordinarios. Solo la opción manual pilot solicita además la prueba de Linux x86-64. El archivo experimental queda fuera de dist y de la publicación.
+
+## Piloto nativo en Linux ARM64
+
+[GitHub Actions, corrida 52389968011](https://github.com/DeijoseDevelop/negu-engine/actions/runs/52389968011) sobre ee074c32b223a6584b9fb46c057fbe5fe8e9a584, el 2026-12-28. Ubuntu 24.04.5 LTS en aarch64-unknown-linux-gnu, kernel 7.0.0-1020-azure, glibc 2.39, CPU 0x41/0xd49 revisión 0, Rust 1.97.1 y clang 18.1.3. La ejecución release siguió el [protocolo de ADR-0087](adr/0087-coste-y-amortizacion-t2.md), con 75 % de un núcleo, 2 GiB de presión, 3 GiB máximos, sin swap y un trabajador.
+
+- Se comprobaron 128 ciclos de permisos y 128 alternancias de hojas con resultados distintos. Pasaron los siete casos de transición, incluida la comparación de once imágenes frente a ambos emisores AOT. El paquete extraído devolvió 42 con cero entradas en T1 y una en T2 sin desoptimización. Pasaron ABI C, cliente heredado, pkg-config y CMake.
+- El [informe de siete cargas](../benchmarks/q-linux-arm64.md) conserva las curvas, memoria y dispersión. Hubo 408 procesos medidos y 102 AOT separados. El ahorro mediano automático fue 69,85 % [69,47 %, 70,05 %] en arithmetic-calls y 8,66 % [1,06 %, 12,80 %] en tiny-calls. Los cruces confirmados fueron las llamadas 33 y 1899.
+- En type-switch, dos salidas en 996 entradas retiraron 4432 bytes. El tiempo automático aumentó 4,61 % [0,41 %, 7,31 %]. El control con T2 apagado en arithmetic-calls tardó 160,89 % más y registró una pausa de 25,76 ms. La medición incluye planificación y cuotas de CPU. No permite aislar la causa. Se mantiene la activación experimental.
+- El artefacto evidencia-linux-arm64 contiene los CSV por proceso, entorno, barrido de 20 combinaciones, resultados diferenciales y resumen. Para repetirlo usar el [flujo del piloto](../.github/workflows/arm64-pilot.yml) en un ejecutor ARM64 nativo. La tabla de permisos de Q1 más abajo refleja la revisión anterior al emisor.
 
 ## Verificación de paquetes en GitHub Actions
 
