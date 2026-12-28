@@ -43,7 +43,7 @@ extern "C" {
 #endif
 
 #define NEGU_ABI_VERSION_MAJOR 1u
-#define NEGU_ABI_VERSION_MINOR 1u
+#define NEGU_ABI_VERSION_MINOR 2u
 #define NEGU_ABI_VERSION_PATCH 0u
 #define NEGU_ABI_VERSION                                                       \
     ((NEGU_ABI_VERSION_MAJOR << 24) | (NEGU_ABI_VERSION_MINOR << 16) |         \
@@ -90,8 +90,31 @@ typedef enum NeguStatus {
     NEGU_ERR_COMPILER_DISABLED = 12,
     NEGU_ERR_TYPE = 13,
     NEGU_ERR_REENTRANT_FREE = 14,
+    NEGU_ERR_NON_RESUMABLE = 15,
+    NEGU_ERR_INVALID_PROGRAM = 16,
     NEGU_ERR_PANIC = 255
 } NeguStatus;
+
+#define NEGU_PROFILE_NANO 0u
+#define NEGU_PROFILE_CORE 1u
+#define NEGU_PROFILE_FULL 2u
+#define NEGU_PROFILE_PERFORMANCE 3u
+
+#define NEGU_FIXED_HEAP_DYNAMIC_ONLY 0u
+#define NEGU_FIXED_HEAP_HANDLES_ONLY 1u
+#define NEGU_FIXED_HEAP_FULL_BUFFER 2u
+
+#define NEGU_ERROR_KIND_NONE 0u
+#define NEGU_ERROR_KIND_SYNTAX 1u
+#define NEGU_ERROR_KIND_VERIFY 2u
+#define NEGU_ERROR_KIND_EXCEPTION 3u
+#define NEGU_ERROR_KIND_RESOURCE 4u
+#define NEGU_ERROR_KIND_INTERRUPTED 5u
+#define NEGU_ERROR_KIND_NON_RESUMABLE 6u
+#define NEGU_ERROR_KIND_INVALID_PROGRAM 7u
+#define NEGU_ERROR_KIND_INVALID_ARG 8u
+#define NEGU_ERROR_KIND_TYPE 9u
+#define NEGU_ERROR_KIND_PANIC 255u
 
 /* Buffer propiedad del llamador; liberar siempre con `negu_free_buffer`.
  * Los buffers de texto UTF-8 garantizan `data[len] == '\0'` y `cap >= len + 1`.
@@ -131,6 +154,69 @@ typedef struct NeguHeapStats {
     size_t handle_capacity;
     size_t free_handles;
 } NeguHeapStats;
+
+/* ABI 1.2.0: capacidades compiladas del artefacto `libnegu`.
+ * Establecer `struct_size = sizeof(NeguCompiledCapabilities)`. */
+typedef struct NeguCompiledCapabilities {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    uint32_t default_profile;
+    uint32_t fixed_heap_status;
+    bool has_compiler;
+    bool has_nano;
+    bool has_full;
+    bool has_debug;
+    bool has_intl;
+    bool has_fixed_handles;
+    bool has_aot_hooks;
+    bool has_t1;
+    bool has_jit;
+    uint8_t reserved[7];
+} NeguCompiledCapabilities;
+
+/* ABI 1.2.0: capacidades efectivas y presupuestos de un `NeguContext`.
+ * Establecer `struct_size = sizeof(NeguContextCapabilities)`. */
+typedef struct NeguContextCapabilities {
+    uint32_t struct_size;
+    uint32_t profile;
+    uint32_t execution_tier;
+    uint32_t fixed_heap_status;
+    bool modern_stdlib;
+    bool has_compiler_eval;
+    bool has_modules;
+    bool has_intl;
+    bool has_debug_hook;
+    bool has_observer;
+    bool has_clock;
+    bool has_random;
+    size_t instruction_budget;
+    size_t last_budget_left;
+    size_t ic_budget_bytes;
+    size_t heap_limit_bytes;
+    size_t stack_limit;
+    size_t max_jobs;
+    size_t max_modules;
+    size_t installed_programs;
+} NeguContextCapabilities;
+
+/* ABI 1.2.0: handle generacional por valor de un programa instalado.
+ * Nunca expone direcciones físicas y queda invalidado al desinstalar o destruir. */
+typedef struct NeguInstalledProgram {
+    uint64_t context_id;
+    uint32_t slot;
+    uint32_t generation;
+} NeguInstalledProgram;
+
+/* ABI 1.2.0: detalle estructurado del último error del contexto.
+ * Establecer `struct_size = sizeof(NeguErrorInfo)` y liberar `message` con
+ * `negu_free_buffer`. */
+typedef struct NeguErrorInfo {
+    uint32_t struct_size;
+    uint32_t status;
+    uint32_t kind;
+    uint32_t resumable;
+    NeguBuffer message;
+} NeguErrorInfo;
 
 /* Callback nativo invocado desde JS. Puede reentrar en `ctx` (p. ej. `negu_call`,
  * `negu_gc_collect`), pero nunca liberar `ctx` mientras se ejecuta. */
@@ -258,6 +344,28 @@ NEGU_API NeguStatus negu_value_to_string(
 
 /* --- Liberación de memoria propiedad de Negu --- */
 NEGU_API void negu_free_buffer(NeguBuffer buffer);
+
+/* --- ABI 1.2.0: capacidades, programas instalados y errores estructurados --- */
+NEGU_API NeguStatus negu_compiled_capabilities(NeguCompiledCapabilities *out_caps);
+NEGU_API NeguStatus negu_context_capabilities(
+    const NeguContext *ctx,
+    NeguContextCapabilities *out_caps);
+NEGU_API NeguStatus negu_module_ref_count(const NeguModule *module, size_t *out_refs);
+NEGU_API NeguStatus negu_module_install(
+    NeguContext *ctx,
+    const NeguModule *module,
+    NeguInstalledProgram *out_program);
+NEGU_API NeguStatus negu_program_invoke(
+    NeguContext *ctx,
+    NeguInstalledProgram program,
+    NeguValue *out_result);
+NEGU_API NeguStatus negu_program_uninstall(
+    NeguContext *ctx,
+    NeguInstalledProgram program);
+NEGU_API NeguStatus negu_context_last_error_info(
+    const NeguContext *ctx,
+    NeguErrorInfo *out_info);
+NEGU_API NeguStatus negu_context_clear_error(NeguContext *ctx);
 
 #ifdef __cplusplus
 }

@@ -24,6 +24,7 @@ try {
     (Join-Path $PkgRoot "bin"), `
     (Join-Path $PkgRoot "lib\cmake\Negu"), `
     (Join-Path $PkgRoot "include"), `
+    (Join-Path $PkgRoot "share\negu\examples"), `
     $OutDir | Out-Null
 
   Copy-Item (Join-Path $BuildDir "negu.exe") (Join-Path $PkgRoot "bin\negu.exe")
@@ -31,6 +32,9 @@ try {
   Copy-Item (Join-Path $BuildDir "negu.dll.lib") (Join-Path $PkgRoot "lib\negu.dll.lib")
   Copy-Item (Join-Path $BuildDir "negu.lib") (Join-Path $PkgRoot "lib\negu.lib")
   Copy-Item (Join-Path $RepoRoot "crates\negu-ffi\include\negu.h") (Join-Path $PkgRoot "include\negu.h")
+  Copy-Item (Join-Path $RepoRoot "sdk\cpp\include\negu.hpp") (Join-Path $PkgRoot "include\negu.hpp")
+  Copy-Item (Join-Path $RepoRoot "sdk\c\examples\lifecycle.c") (Join-Path $PkgRoot "share\negu\examples\lifecycle.c")
+  Copy-Item (Join-Path $RepoRoot "sdk\cpp\examples\lifecycle.cpp") (Join-Path $PkgRoot "share\negu\examples\lifecycle.cpp")
   Copy-Item (Join-Path $RepoRoot "platforms\cmake\NeguConfig.cmake") (Join-Path $PkgRoot "lib\cmake\Negu\NeguConfig.cmake")
   Copy-Item (Join-Path $RepoRoot "README.md") (Join-Path $PkgRoot "README.md")
 

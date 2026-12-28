@@ -25,12 +25,19 @@ fn host_triple(clang: &str) -> Option<String> {
     if s.is_empty() { None } else { Some(s) }
 }
 
-pub fn compile_ir_to_object(ll_path: &Path, obj_path: &Path, opt: OptLevel) -> Result<(), String> {
+pub fn compile_ir_to_object(
+    ll_path: &Path,
+    obj_path: &Path,
+    opt: OptLevel,
+    gc_sections: bool,
+) -> Result<(), String> {
     let clang = std::env::var("CLANG").unwrap_or_else(|_| String::from("clang"));
     let mut cmd = Command::new(&clang);
-    cmd.arg(opt.as_clang_flag())
-        .arg("-Wno-override-module")
-        .arg("-c")
+    cmd.arg(opt.as_clang_flag()).arg("-Wno-override-module");
+    if gc_sections {
+        cmd.arg("-ffunction-sections").arg("-fdata-sections");
+    }
+    cmd.arg("-c")
         .arg("-x")
         .arg("ir")
         .arg(ll_path)
@@ -122,7 +129,7 @@ pub fn emit_llvm_ir(
     .ok();
     writeln!(
         out,
-        "declare i32 @negu_aot_rt_eq(ptr, i8, i64, i64, ptr) cold"
+        "declare i32 @negu_aot_rt_eq(ptr, i32, i32, i8, i64, i64, ptr) cold"
     )
     .ok();
     writeln!(
@@ -142,7 +149,7 @@ pub fn emit_llvm_ir(
     .ok();
     writeln!(
         out,
-        "declare i32 @negu_aot_rt_instanceof(ptr, i64, i64, ptr) cold"
+        "declare i32 @negu_aot_rt_instanceof(ptr, i32, i32, i64, i64, ptr) cold"
     )
     .ok();
     writeln!(
@@ -156,7 +163,11 @@ pub fn emit_llvm_ir(
     )
     .ok();
     writeln!(out, "declare i32 @negu_aot_rt_decl_global(ptr, i32)").ok();
-    writeln!(out, "declare i32 @negu_aot_rt_typeof_global(ptr, i32, ptr)").ok();
+    writeln!(
+        out,
+        "declare i32 @negu_aot_rt_typeof_global(ptr, i32, i32, i32, ptr)"
+    )
+    .ok();
     writeln!(
         out,
         "declare i32 @negu_aot_rt_get_prop(ptr, i32, i32, i64, i32, ptr)"
@@ -937,7 +948,7 @@ impl<'a> FnEmitter<'a> {
                     let st = self.tmp("st");
                     writeln!(
                         self.out,
-                        "  {st} = call i32 @negu_aot_rt_eq(ptr %rt, i8 {}, i64 {lhs}, i64 {rhs}, ptr %acc)",
+                        "  {st} = call i32 @negu_aot_rt_eq(ptr %rt, i32 {fn_idx}, i32 {pc}, i8 {}, i64 {lhs}, i64 {rhs}, ptr %acc)",
                         inst.opcode
                     )
                     .ok();
@@ -1160,7 +1171,7 @@ impl<'a> FnEmitter<'a> {
                     let st = self.tmp("st");
                     writeln!(
                         self.out,
-                        "  {st} = call i32 @negu_aot_rt_instanceof(ptr %rt, i64 {lhs}, i64 {ctor}, ptr %acc)"
+                        "  {st} = call i32 @negu_aot_rt_instanceof(ptr %rt, i32 {fn_idx}, i32 {pc}, i64 {lhs}, i64 {ctor}, ptr %acc)"
                     )
                     .ok();
                     self.emit_check_status(&st, pc);
@@ -1353,7 +1364,7 @@ impl<'a> FnEmitter<'a> {
                     let st = self.tmp("st");
                     writeln!(
                         self.out,
-                        "  {st} = call i32 @negu_aot_rt_typeof_global(ptr %rt, i32 {a}, ptr %acc)"
+                        "  {st} = call i32 @negu_aot_rt_typeof_global(ptr %rt, i32 {fn_idx}, i32 {pc}, i32 {a}, ptr %acc)"
                     )
                     .ok();
                     self.emit_check_status(&st, pc);

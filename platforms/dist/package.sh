@@ -43,12 +43,15 @@ STAGE_DIR="$(mktemp -d)"
 trap 'rm -rf "$STAGE_DIR"' EXIT
 PKG_ROOT="$STAGE_DIR/$PKG_NAME"
 
-mkdir -p "$PKG_ROOT/bin" "$PKG_ROOT/lib/pkgconfig" "$PKG_ROOT/lib/cmake/Negu" "$PKG_ROOT/include" "$OUT_DIR"
+mkdir -p "$PKG_ROOT/bin" "$PKG_ROOT/lib/pkgconfig" "$PKG_ROOT/lib/cmake/Negu" "$PKG_ROOT/include" "$PKG_ROOT/share/negu/examples" "$OUT_DIR"
 
 cp "$BUILD_DIR/negu" "$PKG_ROOT/bin/negu"
 cp "$BUILD_DIR/libnegu.${SHARED_EXT}" "$PKG_ROOT/lib/libnegu.${SHARED_EXT}"
 cp "$BUILD_DIR/libnegu.a" "$PKG_ROOT/lib/libnegu.a"
 cp "$REPO_ROOT/crates/negu-ffi/include/negu.h" "$PKG_ROOT/include/negu.h"
+cp "$REPO_ROOT/sdk/cpp/include/negu.hpp" "$PKG_ROOT/include/negu.hpp"
+cp "$REPO_ROOT/sdk/c/examples/lifecycle.c" "$PKG_ROOT/share/negu/examples/lifecycle.c"
+cp "$REPO_ROOT/sdk/cpp/examples/lifecycle.cpp" "$PKG_ROOT/share/negu/examples/lifecycle.cpp"
 cp "$REPO_ROOT/platforms/cmake/NeguConfig.cmake" "$PKG_ROOT/lib/cmake/Negu/NeguConfig.cmake"
 cp "$REPO_ROOT/README.md" "$PKG_ROOT/README.md"
 

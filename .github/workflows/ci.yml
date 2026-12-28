@@ -76,12 +76,18 @@ jobs:
           python3 tests/libraries/setup.py --fast
           python3 tests/libraries/run_libraries.py --fast --no-qjs --require-all-pass --negu ./target/release/negu --tier t1
 
-      - name: ABI C (dinámica y estática)
+      - name: ABI C (dinámica, estática y cliente heredado 1.0/1.1)
         run: |
           cc -Wall -Wextra -Werror -std=c11 -Icrates/negu-ffi/include crates/negu-ffi/tests/c_abi.c -Ltarget/release -Wl,-rpath,"$PWD/target/release" -lnegu -lpthread -lm -o /tmp/c_abi_dyn
           /tmp/c_abi_dyn
           cc -Wall -Wextra -Werror -std=c11 -DNEGU_STATIC -Icrates/negu-ffi/include crates/negu-ffi/tests/c_abi.c target/release/libnegu.a -lpthread -ldl -lm -o /tmp/c_abi_static
           /tmp/c_abi_static
+          cc -Wall -Wextra -Werror -std=c11 crates/negu-ffi/tests/legacy_abi_client.c -Ltarget/release -Wl,-rpath,"$PWD/target/release" -lnegu -lpthread -lm -o /tmp/legacy_abi_dyn
+          /tmp/legacy_abi_dyn
+          cc -Wall -Wextra -Werror -std=c11 crates/negu-ffi/tests/legacy_abi_client.c target/release/libnegu.a -lpthread -ldl -lm -o /tmp/legacy_abi_static
+          /tmp/legacy_abi_static
+          cc -Wall -Wextra -Werror -std=c11 -Icrates/negu-ffi/include sdk/c/examples/lifecycle.c -Ltarget/release -Wl,-rpath,"$PWD/target/release" -lnegu -lpthread -lm -o /tmp/c_lifecycle
+          /tmp/c_lifecycle
 
       - name: SDKs oficiales C++17 y Python 3
         run: |
@@ -89,18 +95,15 @@ jobs:
           /tmp/cpp_sdk_dyn
           g++ -Wall -Wextra -Werror -std=c++17 -DNEGU_STATIC -Icrates/negu-ffi/include -Isdk/cpp/include sdk/cpp/tests/cpp_sdk_test.cpp target/release/libnegu.a -lpthread -ldl -lm -o /tmp/cpp_sdk_static
           /tmp/cpp_sdk_static
+          g++ -Wall -Wextra -Werror -std=c++17 -Icrates/negu-ffi/include -Isdk/cpp/include sdk/cpp/examples/lifecycle.cpp -Ltarget/release -Wl,-rpath,"$PWD/target/release" -lnegu -lpthread -lm -o /tmp/cpp_lifecycle
+          /tmp/cpp_lifecycle
           NEGU_LIB_PATH="$PWD/target/release/libnegu.so" python3 -m unittest discover -s sdk/python/tests -v
+          NEGU_LIB_PATH="$PWD/target/release/libnegu.so" python3 sdk/python/examples/lifecycle.py
 
-      - name: Empaquetado y verificación del tarball
+      - name: Empaquetado y verificación fuera del árbol
         run: |
           ./platforms/dist/package.sh target/release /tmp/negu-dist
-          (cd /tmp/negu-dist && sha256sum -c SHA256SUMS.txt)
-          mkdir -p /tmp/negu-unpack
-          tar -xzf /tmp/negu-dist/negu-*.tar.gz -C /tmp/negu-unpack
-          PREFIX="$(echo /tmp/negu-unpack/negu-*)"
-          PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig" pkg-config --define-variable=prefix="$PREFIX" --cflags --libs negu
-          cc -Wall -Wextra -Werror -std=c11 -I"$PREFIX/include" crates/negu-ffi/tests/c_abi.c -L"$PREFIX/lib" -Wl,-rpath,"$PREFIX/lib" -lnegu -lpthread -lm -o /tmp/c_abi_pkg
-          /tmp/c_abi_pkg
+          ./platforms/dist/verify-package.sh /tmp/negu-dist/negu-*.tar.gz crates/negu-ffi/tests/legacy_abi_client.c
 
   verify-windows:
     name: P0 Windows (x86_64 MSVC) — verificación y paquete
@@ -164,12 +167,15 @@ jobs:
 
       - run: cargo build --release -p negu-ffi
 
-      - name: Ejecutar pruebas de sdk/go
+      - name: Ejecutar pruebas y ejemplo de sdk/go
         working-directory: sdk/go
         run: |
           CGO_CFLAGS="-I$GITHUB_WORKSPACE/crates/negu-ffi/include" \
           CGO_LDFLAGS="-L$GITHUB_WORKSPACE/target/release -Wl,-rpath,$GITHUB_WORKSPACE/target/release -lnegu -lpthread -lm" \
             go test -v ./...
+          CGO_CFLAGS="-I$GITHUB_WORKSPACE/crates/negu-ffi/include" \
+          CGO_LDFLAGS="-L$GITHUB_WORKSPACE/target/release -Wl,-rpath,$GITHUB_WORKSPACE/target/release -lnegu -lpthread -lm" \
+            go run ./examples/lifecycle
 
   verify-miri:
     name: Miri (runtime, bytecode y GC)

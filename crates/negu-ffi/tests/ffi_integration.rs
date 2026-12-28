@@ -111,7 +111,93 @@ fn reentrant_generator_returns_js_error_across_c_abi() {
     negu_engine_free(engine);
 }
 
-#[cfg(not(feature = "compiler"))]
+#[test]
+fn ffi_guard_contains_panics_and_finalizer_panics() {
+    let fallback = negu::state::ffi_guard(NeguStatus::Panic, || -> NeguStatus {
+        panic!("panico simulado en frontera FFI");
+    });
+    assert_eq!(fallback, NeguStatus::Panic);
+
+    let eng = std::sync::Arc::new(negu_engine::Engine::builder().build());
+    // Un pánico en un finalizador Rust registrado en ContextHandle debe quedar contenido en Drop.
+    let vm = eng.create_context().unwrap();
+    let handle = negu::state::ContextHandle::new(std::sync::Arc::clone(&eng), vm);
+    handle.push_finalizer(Box::new(|| panic!("panico simulado en finalizador")));
+    drop(handle);
+}
+
+#[test]
+fn abi_1_2_capabilities_and_installed_program_work_in_all_feature_modes() {
+    let mut bad_cc = negu::NeguCompiledCapabilities {
+        struct_size: 4,
+        abi_version: 0,
+        default_profile: 0,
+        fixed_heap_status: 0,
+        has_compiler: false,
+        has_nano: false,
+        has_full: false,
+        has_debug: false,
+        has_intl: false,
+        has_fixed_handles: false,
+        has_aot_hooks: false,
+        has_t1: false,
+        has_jit: false,
+        reserved: [0; 7],
+    };
+    assert_eq!(
+        negu::negu_compiled_capabilities(&mut bad_cc),
+        NeguStatus::InvalidArg
+    );
+    bad_cc.struct_size = core::mem::size_of::<negu::NeguCompiledCapabilities>() as u32;
+    assert_eq!(
+        negu::negu_compiled_capabilities(&mut bad_cc),
+        NeguStatus::Ok
+    );
+    assert_eq!(bad_cc.abi_version, ABI_VERSION);
+    assert_eq!(bad_cc.has_compiler, cfg!(feature = "compiler"));
+    assert_eq!(bad_cc.has_intl, cfg!(feature = "intl"));
+
+    let mut cfg = negu_config_default();
+    cfg.instruction_budget = 10_000;
+    let mut engine = ptr::null_mut();
+    assert_eq!(negu_engine_new(&cfg, &mut engine), NeguStatus::Ok);
+    let mut ctx = ptr::null_mut();
+    assert_eq!(negu_context_new(engine, &mut ctx), NeguStatus::Ok);
+
+    let nbc_bytes = include_bytes_minimal_add();
+
+    let mut module = ptr::null_mut();
+    assert_eq!(
+        negu_module_load_nbc(engine, nbc_bytes.as_ptr(), nbc_bytes.len(), &mut module),
+        NeguStatus::Ok
+    );
+    let mut prog = negu::NeguInstalledProgram {
+        context_id: 0,
+        slot: 0,
+        generation: 0,
+    };
+    assert_eq!(
+        negu::negu_module_install(ctx, module, &mut prog),
+        NeguStatus::Ok
+    );
+    negu_module_free(module);
+    let mut out = NeguValue::UNDEFINED;
+    assert_eq!(
+        negu::negu_program_invoke(ctx, prog, &mut out),
+        NeguStatus::Ok
+    );
+    let mut num = 0.0;
+    assert_eq!(negu_value_as_number(out, &mut num), NeguStatus::Ok);
+    assert_eq!(num, 3.0);
+    assert_eq!(negu::negu_program_uninstall(ctx, prog), NeguStatus::Ok);
+    assert_eq!(
+        negu::negu_program_invoke(ctx, prog, &mut out),
+        NeguStatus::InvalidProgram
+    );
+    assert_eq!(negu_context_free(ctx), NeguStatus::Ok);
+    negu_engine_free(engine);
+}
+
 fn include_bytes_minimal_add() -> Vec<u8> {
     use negu_bytecode::{AtomEntry, FunctionDesc, Module, NO_ATOM, NO_PARENT_FN, encode, op};
     let code = vec![op::LDI8, 1, op::STA, 0, op::LDI8, 2, op::ADD, 0, op::RET];

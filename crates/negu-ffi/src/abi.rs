@@ -11,11 +11,14 @@ use core::slice;
 use std::cell::Cell;
 use std::sync::Arc;
 
-use negu_engine::{Engine, Error, Value, VmContext, disassemble};
+use negu_engine::{Engine, Error, InstalledProgram, Value, VmContext, disassemble};
 
+#[cfg(not(feature = "compiler"))]
+use crate::state::ERROR_KIND_VERIFY;
 use crate::state::{
     ABI_VERSION, ContextHandle, EngineHandle, InterruptHandleWrapper, ModuleHandle, NeguBuffer,
-    NeguEngineConfig, NeguEngineConfigV10, NeguHeapStats, NeguStatus, NeguValue, NeguValueKind,
+    NeguCompiledCapabilities, NeguContextCapabilities, NeguEngineConfig, NeguEngineConfigV10,
+    NeguErrorInfo, NeguHeapStats, NeguInstalledProgram, NeguStatus, NeguValue, NeguValueKind,
     VERSION_CSTR, ffi_guard, map_error, status_to_vm_error,
 };
 
@@ -498,7 +501,12 @@ pub extern "C" fn negu_eval(
         #[cfg(not(feature = "compiler"))]
         {
             let _ = (src, out_result);
-            handle.set_last_error(String::from("libnegu compilado sin la feature `compiler`."));
+            handle.set_last_error(
+                NeguStatus::CompilerDisabled,
+                ERROR_KIND_VERIFY,
+                true,
+                String::from("libnegu compilado sin la feature `compiler`."),
+            );
             NeguStatus::CompilerDisabled
         }
     })
@@ -1099,4 +1107,217 @@ pub extern "C" fn negu_free_buffer(buffer: NeguBuffer) {
             unsafe { drop(Vec::from_raw_parts(buffer.data, safe_len, buffer.cap)) };
         }
     });
+}
+
+// --- ABI 1.2.0: capacidades, programas instalados y errores estructurados ---
+
+#[unsafe(no_mangle)]
+pub extern "C" fn negu_compiled_capabilities(
+    out_caps: *mut NeguCompiledCapabilities,
+) -> NeguStatus {
+    ffi_guard(NeguStatus::Panic, || {
+        if out_caps.is_null() {
+            return NeguStatus::InvalidArg;
+        }
+        // SAFETY: `out_caps` no es nulo; comprobamos `struct_size` antes de escribir.
+        let struct_size = unsafe { ptr::read(out_caps.cast::<u32>()) } as usize;
+        if struct_size != core::mem::size_of::<NeguCompiledCapabilities>() {
+            return NeguStatus::InvalidArg;
+        }
+        let caps = NeguCompiledCapabilities::from_engine(negu_engine::compiled_capabilities());
+        let _ = write_out(out_caps, caps);
+        NeguStatus::Ok
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn negu_context_capabilities(
+    ctx: *const ContextHandle,
+    out_caps: *mut NeguContextCapabilities,
+) -> NeguStatus {
+    ffi_guard(NeguStatus::Panic, || {
+        if ctx.is_null() || out_caps.is_null() {
+            return NeguStatus::InvalidArg;
+        }
+        // SAFETY: `out_caps` no es nulo; validamos `struct_size` exacto.
+        let struct_size = unsafe { ptr::read(out_caps.cast::<u32>()) } as usize;
+        if struct_size != core::mem::size_of::<NeguContextCapabilities>() {
+            return NeguStatus::InvalidArg;
+        }
+        // SAFETY: `ctx` no es nulo y solo se obtiene `&ContextHandle`.
+        let handle = unsafe { &*ctx };
+        match with_vm(handle, |vm| {
+            let caps = handle.engine.context_capabilities(vm);
+            Ok(NeguContextCapabilities::from_engine(
+                caps,
+                handle.engine.instruction_budget(),
+                vm.last_budget_left,
+                handle.engine.stack_limit(),
+                vm.installed_program_count(),
+            ))
+        }) {
+            Ok(out) => {
+                let _ = write_out(out_caps, out);
+                NeguStatus::Ok
+            }
+            Err(status) => status,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn negu_module_ref_count(
+    module: *const ModuleHandle,
+    out_refs: *mut usize,
+) -> NeguStatus {
+    ffi_guard(NeguStatus::Panic, || {
+        if module.is_null() || out_refs.is_null() {
+            return NeguStatus::InvalidArg;
+        }
+        // SAFETY: `module` no es nulo e inmutable (`Send + Sync`).
+        let handle = unsafe { &*module };
+        let _ = write_out(out_refs, Arc::strong_count(&handle.module));
+        NeguStatus::Ok
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn negu_module_install(
+    ctx: *mut ContextHandle,
+    module: *const ModuleHandle,
+    out_program: *mut NeguInstalledProgram,
+) -> NeguStatus {
+    ffi_guard(NeguStatus::Panic, || {
+        if ctx.is_null() || module.is_null() || out_program.is_null() {
+            return NeguStatus::InvalidArg;
+        }
+        // SAFETY: `ctx` y `module` no son nulos; `ContextHandle` se lee por `&`.
+        let handle = unsafe { &*ctx };
+        let mod_handle = unsafe { &*module };
+        if let Err(status) = handle.check_thread() {
+            return status;
+        }
+        handle.clear_last_error();
+        match with_vm(handle, |vm| {
+            handle
+                .engine
+                .install_module(vm, Arc::clone(&mod_handle.module))
+                .map_err(|err| map_error(handle, err))
+        }) {
+            Ok(prog) => {
+                let _ = write_out(
+                    out_program,
+                    NeguInstalledProgram {
+                        context_id: prog.context_id(),
+                        slot: prog.slot(),
+                        generation: prog.generation(),
+                    },
+                );
+                NeguStatus::Ok
+            }
+            Err(status) => status,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn negu_program_invoke(
+    ctx: *mut ContextHandle,
+    program: NeguInstalledProgram,
+    out_result: *mut NeguValue,
+) -> NeguStatus {
+    ffi_guard(NeguStatus::Panic, || {
+        if ctx.is_null() {
+            return NeguStatus::InvalidArg;
+        }
+        // SAFETY: `ctx` no es nulo y solo se obtiene `&ContextHandle`.
+        let handle = unsafe { &*ctx };
+        if let Err(status) = handle.check_thread() {
+            return status;
+        }
+        handle.clear_last_error();
+        let prog = InstalledProgram::from_raw(program.context_id, program.slot, program.generation);
+        match with_vm(handle, |vm| {
+            handle
+                .engine
+                .invoke(vm, prog)
+                .map_err(|err| map_error(handle, err))
+        }) {
+            Ok(val) => {
+                if !out_result.is_null() {
+                    let _ = write_out(out_result, NeguValue::from_value(val));
+                }
+                NeguStatus::Ok
+            }
+            Err(status) => status,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn negu_program_uninstall(
+    ctx: *mut ContextHandle,
+    program: NeguInstalledProgram,
+) -> NeguStatus {
+    ffi_guard(NeguStatus::Panic, || {
+        if ctx.is_null() {
+            return NeguStatus::InvalidArg;
+        }
+        // SAFETY: `ctx` no es nulo y solo se obtiene `&ContextHandle`.
+        let handle = unsafe { &*ctx };
+        if let Err(status) = handle.check_thread() {
+            return status;
+        }
+        handle.clear_last_error();
+        let prog = InstalledProgram::from_raw(program.context_id, program.slot, program.generation);
+        match with_vm(handle, |vm| {
+            handle
+                .engine
+                .uninstall(vm, prog)
+                .map_err(|err| map_error(handle, err))
+        }) {
+            Ok(()) => NeguStatus::Ok,
+            Err(status) => status,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn negu_context_last_error_info(
+    ctx: *const ContextHandle,
+    out_info: *mut NeguErrorInfo,
+) -> NeguStatus {
+    ffi_guard(NeguStatus::Panic, || {
+        if ctx.is_null() || out_info.is_null() {
+            return NeguStatus::InvalidArg;
+        }
+        // SAFETY: `out_info` no es nulo; comprobamos `struct_size` exacto.
+        let struct_size = unsafe { ptr::read(out_info.cast::<u32>()) } as usize;
+        if struct_size != core::mem::size_of::<NeguErrorInfo>() {
+            return NeguStatus::InvalidArg;
+        }
+        // SAFETY: `ctx` no es nulo y solo se obtiene `&ContextHandle`.
+        let handle = unsafe { &*ctx };
+        if let Err(status) = handle.check_thread() {
+            return status;
+        }
+        let _ = write_out(out_info, handle.last_error_info());
+        NeguStatus::Ok
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn negu_context_clear_error(ctx: *mut ContextHandle) -> NeguStatus {
+    ffi_guard(NeguStatus::Panic, || {
+        if ctx.is_null() {
+            return NeguStatus::InvalidArg;
+        }
+        // SAFETY: `ctx` no es nulo y solo se obtiene `&ContextHandle`.
+        let handle = unsafe { &*ctx };
+        if let Err(status) = handle.check_thread() {
+            return status;
+        }
+        handle.clear_last_error();
+        NeguStatus::Ok
+    })
 }

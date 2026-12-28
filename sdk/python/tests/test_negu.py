@@ -10,8 +10,12 @@ from negu import Engine, ExecutionTier, NeguError, Status, ValueKind  # noqa: E4
 class TestNeguPythonSdk(unittest.TestCase):
     def test_eval_bigint_and_nbc_roundtrip(self) -> None:
         with Engine(instruction_budget=500_000, execution_tier=ExecutionTier.T1) as eng:
-            self.assertEqual(eng.abi_version(), (1 << 24) | (1 << 16))
+            self.assertEqual(eng.abi_version(), (1 << 24) | (2 << 16))
+            self.assertTrue(eng.supports_abi_1_2())
             self.assertTrue(eng.has_compiler())
+            cc = eng.compiled_capabilities()
+            self.assertTrue(cc.has_t1)
+            self.assertFalse(cc.has_jit)
             with eng.create_context() as ctx:
                 v = ctx.eval("20 + 22;")
                 self.assertEqual(v.kind, ValueKind.NUMBER)
@@ -57,11 +61,33 @@ class TestNeguPythonSdk(unittest.TestCase):
                     ctx.eval("while (true) {}")
                 self.assertEqual(caught.exception.status, Status.BUDGET_EXCEEDED)
 
-        with Engine(instruction_budget=500_000, heap_limit_bytes=64 * 1024) as eng:
+        with Engine(instruction_budget=500_000, heap_limit_bytes=128 * 1024) as eng:
             with eng.create_context() as ctx:
                 with self.assertRaises(NeguError) as caught:
                     ctx.eval("var a = []; while (true) { a.push({ k: 'payload-grande' }); }")
                 self.assertEqual(caught.exception.status, Status.OOM)
+
+    def test_abi_1_2_installed_program_and_error_info(self) -> None:
+        with Engine(instruction_budget=500_000) as eng:
+            nbc = eng.compile_nbc("globalThis.n = (globalThis.n || 0) + 21; globalThis.n;", strip_debug=True)
+            with eng.create_context() as ctx:
+                ctxc = ctx.capabilities()
+                self.assertTrue(ctxc.modern_stdlib)
+                self.assertEqual(ctxc.installed_programs, 0)
+                mod = eng.load_nbc(nbc)
+                prog = ctx.install_module(mod)
+                mod.close()
+                self.assertEqual(ctx.invoke(prog).as_number(), 21.0)
+                self.assertEqual(ctx.invoke(prog).as_number(), 42.0)
+                ctx.uninstall(prog)
+                with self.assertRaises(NeguError) as caught:
+                    ctx.invoke(prog)
+                self.assertEqual(caught.exception.status, Status.INVALID_PROGRAM)
+                info = ctx.last_error_info()
+                self.assertEqual(info.status, Status.INVALID_PROGRAM)
+                self.assertTrue(info.resumable)
+                ctx.clear_error()
+                self.assertEqual(ctx.last_error_info().status, Status.OK)
 
 
 if __name__ == "__main__":

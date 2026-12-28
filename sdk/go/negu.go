@@ -1,5 +1,5 @@
 // Package negu proporciona enlaces oficiales en Go (cgo) sobre la ABI C estable
-// `libnegu` (`negu.h` v1.1.0).
+// `libnegu` (`negu.h` v1.2.0).
 //
 // Afinidad de hilo: cada Context queda vinculado al hilo del SO que lo creó.
 // Las goroutines que creen y operen un Context deben invocar runtime.LockOSThread()
@@ -115,6 +115,94 @@ type HeapStats struct {
 // AbiVersion devuelve la versión empaquetada de la ABI C.
 func AbiVersion() uint32 {
 	return uint32(C.negu_abi_version())
+}
+
+// SupportsAbi12 indica si la biblioteca cargada expone los símbolos ABI 1.2.0.
+func SupportsAbi12() bool {
+	v := AbiVersion()
+	major := v >> 24
+	minor := (v >> 16) & 0xff
+	return major > 1 || (major == 1 && minor >= 2)
+}
+
+// CompiledCapabilities refleja las capacidades compiladas en `libnegu` (ABI 1.2.0).
+type CompiledCapabilities struct {
+	AbiVersion      uint32
+	DefaultProfile  uint32
+	FixedHeapStatus uint32
+	HasCompiler     bool
+	HasNano         bool
+	HasFull         bool
+	HasDebug        bool
+	HasIntl         bool
+	HasFixedHandles bool
+	HasAotHooks     bool
+	HasT1           bool
+	HasJit          bool
+}
+
+// ContextCapabilities refleja capacidades efectivas y presupuestos de un Context (ABI 1.2.0).
+type ContextCapabilities struct {
+	Profile           uint32
+	ExecutionTier     ExecutionTier
+	FixedHeapStatus   uint32
+	ModernStdlib      bool
+	HasCompilerEval   bool
+	HasModules        bool
+	HasIntl           bool
+	HasDebugHook      bool
+	HasObserver       bool
+	HasClock          bool
+	HasRandom         bool
+	InstructionBudget uint64
+	LastBudgetLeft    uint64
+	IcBudgetBytes     uint64
+	HeapLimitBytes    uint64
+	StackLimit        uint64
+	MaxJobs           uint64
+	MaxModules        uint64
+	InstalledPrograms uint64
+}
+
+// InstalledProgram es un handle generacional por valor de un programa instalado.
+type InstalledProgram struct {
+	ContextID  uint64
+	Slot       uint32
+	Generation uint32
+}
+
+// ErrorInfo describe estructuradamente el último error del contexto (ABI 1.2.0).
+type ErrorInfo struct {
+	Status    int
+	Kind      uint32
+	Resumable bool
+	Message   string
+}
+
+// GetCompiledCapabilities consulta las capacidades compiladas de `libnegu`.
+func GetCompiledCapabilities() (CompiledCapabilities, error) {
+	if !SupportsAbi12() {
+		return CompiledCapabilities{}, errors.New("negu: libnegu no expone ABI 1.2.0")
+	}
+	var raw C.NeguCompiledCapabilities
+	raw.struct_size = C.uint32_t(unsafe.Sizeof(raw))
+	if err := statusErr(C.negu_compiled_capabilities(&raw), nil); err != nil {
+		return CompiledCapabilities{}, err
+	}
+	return CompiledCapabilities{
+		AbiVersion:      uint32(raw.abi_version),
+		DefaultProfile:  uint32(raw.default_profile),
+		FixedHeapStatus: uint32(raw.fixed_heap_status),
+		HasCompiler:     bool(raw.has_compiler),
+		HasNano:         bool(raw.has_nano),
+		HasFull:         bool(raw.has_full),
+		HasDebug:        bool(raw.has_debug),
+		HasIntl:         bool(raw.has_intl),
+		HasFixedHandles: bool(raw.has_fixed_handles),
+		HasAotHooks:     bool(raw.has_aot_hooks),
+		HasT1:           bool(raw.has_t1),
+		HasJit:          bool(raw.has_jit),
+	}, nil
 }
 
 // Version devuelve la versión textual del motor.
@@ -529,4 +617,120 @@ func (c *Context) NewInterruptHandle() (*InterruptHandle, error) {
 		return nil, err
 	}
 	return &InterruptHandle{ptr: out}, nil
+}
+
+// Capabilities consulta capacidades efectivas y presupuestos del Context (ABI 1.2.0).
+func (c *Context) Capabilities() (ContextCapabilities, error) {
+	if c == nil || c.ptr == nil {
+		return ContextCapabilities{}, errors.New("negu: Context cerrado")
+	}
+	if !SupportsAbi12() {
+		return ContextCapabilities{}, errors.New("negu: libnegu no expone ABI 1.2.0")
+	}
+	var raw C.NeguContextCapabilities
+	raw.struct_size = C.uint32_t(unsafe.Sizeof(raw))
+	if err := statusErr(C.negu_context_capabilities(c.ptr, &raw), c.ptr); err != nil {
+		return ContextCapabilities{}, err
+	}
+	return ContextCapabilities{
+		Profile:           uint32(raw.profile),
+		ExecutionTier:     ExecutionTier(raw.execution_tier),
+		FixedHeapStatus:   uint32(raw.fixed_heap_status),
+		ModernStdlib:      bool(raw.modern_stdlib),
+		HasCompilerEval:   bool(raw.has_compiler_eval),
+		HasModules:        bool(raw.has_modules),
+		HasIntl:           bool(raw.has_intl),
+		HasDebugHook:      bool(raw.has_debug_hook),
+		HasObserver:       bool(raw.has_observer),
+		HasClock:          bool(raw.has_clock),
+		HasRandom:         bool(raw.has_random),
+		InstructionBudget: uint64(raw.instruction_budget),
+		LastBudgetLeft:    uint64(raw.last_budget_left),
+		IcBudgetBytes:     uint64(raw.ic_budget_bytes),
+		HeapLimitBytes:    uint64(raw.heap_limit_bytes),
+		StackLimit:        uint64(raw.stack_limit),
+		MaxJobs:           uint64(raw.max_jobs),
+		MaxModules:        uint64(raw.max_modules),
+		InstalledPrograms: uint64(raw.installed_programs),
+	}, nil
+}
+
+// InstallModule instala un Module en el Context y devuelve un handle generacional (ABI 1.2.0).
+func (c *Context) InstallModule(mod *Module) (InstalledProgram, error) {
+	if c == nil || c.ptr == nil || mod == nil || mod.ptr == nil {
+		return InstalledProgram{}, errors.New("negu: Context o Module cerrado")
+	}
+	if !SupportsAbi12() {
+		return InstalledProgram{}, errors.New("negu: libnegu no expone ABI 1.2.0")
+	}
+	var raw C.NeguInstalledProgram
+	if err := statusErr(C.negu_module_install(c.ptr, mod.ptr, &raw), c.ptr); err != nil {
+		return InstalledProgram{}, err
+	}
+	return InstalledProgram{
+		ContextID:  uint64(raw.context_id),
+		Slot:       uint32(raw.slot),
+		Generation: uint32(raw.generation),
+	}, nil
+}
+
+// Invoke ejecuta un InstalledProgram previamente instalado (ABI 1.2.0).
+func (c *Context) Invoke(prog InstalledProgram) (Value, error) {
+	if c == nil || c.ptr == nil {
+		return Undefined(), errors.New("negu: Context cerrado")
+	}
+	raw := C.NeguInstalledProgram{
+		context_id: C.uint64_t(prog.ContextID),
+		slot:       C.uint32_t(prog.Slot),
+		generation: C.uint32_t(prog.Generation),
+	}
+	var out C.NeguValue
+	if err := statusErr(C.negu_program_invoke(c.ptr, raw, &out), c.ptr); err != nil {
+		return Undefined(), err
+	}
+	return Value{raw: out}, nil
+}
+
+// Uninstall desinstala un InstalledProgram previamente instalado (ABI 1.2.0).
+func (c *Context) Uninstall(prog InstalledProgram) error {
+	if c == nil || c.ptr == nil {
+		return errors.New("negu: Context cerrado")
+	}
+	raw := C.NeguInstalledProgram{
+		context_id: C.uint64_t(prog.ContextID),
+		slot:       C.uint32_t(prog.Slot),
+		generation: C.uint32_t(prog.Generation),
+	}
+	return statusErr(C.negu_program_uninstall(c.ptr, raw), c.ptr)
+}
+
+// LastErrorInfo devuelve el detalle estructurado del último error (ABI 1.2.0).
+func (c *Context) LastErrorInfo() (ErrorInfo, error) {
+	if c == nil || c.ptr == nil {
+		return ErrorInfo{}, errors.New("negu: Context cerrado")
+	}
+	var raw C.NeguErrorInfo
+	raw.struct_size = C.uint32_t(unsafe.Sizeof(raw))
+	if err := statusErr(C.negu_context_last_error_info(c.ptr, &raw), c.ptr); err != nil {
+		return ErrorInfo{}, err
+	}
+	msg := ""
+	if raw.message.data != nil {
+		msg = C.GoStringN((*C.char)(unsafe.Pointer(raw.message.data)), C.int(raw.message.len))
+		C.negu_free_buffer(raw.message)
+	}
+	return ErrorInfo{
+		Status:    int(raw.status),
+		Kind:      uint32(raw.kind),
+		Resumable: raw.resumable != 0,
+		Message:   msg,
+	}, nil
+}
+
+// ClearError limpia el registro de error estructurado del Context (ABI 1.2.0).
+func (c *Context) ClearError() error {
+	if c == nil || c.ptr == nil {
+		return errors.New("negu: Context cerrado")
+	}
+	return statusErr(C.negu_context_clear_error(c.ptr), c.ptr)
 }

@@ -42,10 +42,21 @@ pub fn locate_rt_lib(explicit: Option<&Path>) -> Result<PathBuf, String> {
     Err("no se encontró libnegu_aot_rt.a; compila con `cargo build --release --manifest-path backends/negu-aot/Cargo.toml` o pasa --rt-lib".into())
 }
 
-pub fn link_executable(obj_path: &Path, rt_lib: &Path, output: &Path) -> Result<(), String> {
+pub fn link_executable(
+    obj_path: &Path,
+    rt_lib: &Path,
+    output: &Path,
+    gc_sections: bool,
+) -> Result<(), String> {
     let cc = env::var("CC").unwrap_or_else(|_| String::from("cc"));
     let mut cmd = Command::new(&cc);
     cmd.arg(obj_path).arg(rt_lib);
+    if gc_sections {
+        #[cfg(target_os = "linux")]
+        cmd.arg("-Wl,--gc-sections");
+        #[cfg(target_os = "macos")]
+        cmd.arg("-Wl,-dead_strip");
+    }
     #[cfg(target_os = "linux")]
     cmd.args(["-lpthread", "-ldl", "-lm"]);
     #[cfg(target_os = "macos")]

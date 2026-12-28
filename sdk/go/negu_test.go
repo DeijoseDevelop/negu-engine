@@ -10,8 +10,15 @@ func TestEvalBytecodeCallbacksPromisesAndGC(t *testing.T) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	if AbiVersion() != ((1 << 24) | (1 << 16)) {
+	if AbiVersion() != ((1 << 24) | (2 << 16)) {
 		t.Fatalf("ABI inesperada: 0x%x", AbiVersion())
+	}
+	if !SupportsAbi12() {
+		t.Fatalf("se esperaba ABI 1.2.0")
+	}
+	cc, err := GetCompiledCapabilities()
+	if err != nil || !cc.HasT1 || cc.HasJit {
+		t.Fatalf("GetCompiledCapabilities inesperado: %+v (err=%v)", cc, err)
 	}
 	if !HasCompiler() {
 		t.Fatalf("se esperaba compiler habilitado")
@@ -160,5 +167,70 @@ func TestEvalBytecodeCallbacksPromisesAndGC(t *testing.T) {
 	cbMu.Unlock()
 	if leaked != 0 {
 		t.Fatalf("fuga en cbTable tras Close: %d entradas", leaked)
+	}
+}
+
+func TestAbi12CapabilitiesAndInstalledProgram(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	cfg := DefaultConfig()
+	cfg.InstructionBudget = 500_000
+	eng, err := NewEngine(cfg)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer eng.Close()
+	ctx, err := eng.NewContext()
+	if err != nil {
+		t.Fatalf("NewContext: %v", err)
+	}
+	defer ctx.Close()
+
+	ctxc, err := ctx.Capabilities()
+	if err != nil || !ctxc.ModernStdlib || ctxc.InstalledPrograms != 0 {
+		t.Fatalf("Capabilities inesperado: %+v (err=%v)", ctxc, err)
+	}
+	nbc, err := eng.Compile("globalThis.acc = (globalThis.acc || 0) + 21; globalThis.acc;", true)
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	mod, err := eng.LoadNbc(nbc)
+	if err != nil {
+		t.Fatalf("LoadNbc: %v", err)
+	}
+	prog, err := ctx.InstallModule(mod)
+	if err != nil {
+		t.Fatalf("InstallModule: %v", err)
+	}
+	mod.Close()
+	v1, err := ctx.Invoke(prog)
+	if err != nil {
+		t.Fatalf("Invoke 1: %v", err)
+	}
+	v2, err := ctx.Invoke(prog)
+	if err != nil {
+		t.Fatalf("Invoke 2: %v", err)
+	}
+	n1, _ := v1.AsNumber()
+	n2, _ := v2.AsNumber()
+	if n1 != 21 || n2 != 42 {
+		t.Fatalf("esperaba 21/42, recibí %v/%v", n1, n2)
+	}
+	if err := ctx.Uninstall(prog); err != nil {
+		t.Fatalf("Uninstall: %v", err)
+	}
+	if _, err := ctx.Invoke(prog); err == nil {
+		t.Fatalf("se esperaba error al invocar programa desinstalado")
+	}
+	info, err := ctx.LastErrorInfo()
+	if err != nil || info.Status != 16 || !info.Resumable {
+		t.Fatalf("LastErrorInfo inesperado: %+v (err=%v)", info, err)
+	}
+	if err := ctx.ClearError(); err != nil {
+		t.Fatalf("ClearError: %v", err)
+	}
+	if info, err := ctx.LastErrorInfo(); err != nil || info.Status != 0 {
+		t.Fatalf("error no limpio tras ClearError: %+v (err=%v)", info, err)
 	}
 }

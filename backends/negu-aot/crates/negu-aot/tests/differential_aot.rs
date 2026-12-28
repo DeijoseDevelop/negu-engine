@@ -74,6 +74,7 @@ fn differential_t0_vs_cranelift_and_llvm_all_workloads() {
                 emit_ir: None,
                 emit_obj: None,
                 rt_lib: Some(rt.clone()),
+                gc_sections: false,
             })
             .unwrap_or_else(|e| panic!("{tag} falló compilando {name}: {e}"));
 
@@ -85,6 +86,189 @@ fn differential_t0_vs_cranelift_and_llvm_all_workloads() {
             );
         }
     }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn differential_corpus_73_t0_t1_cranelift_llvm() {
+    let dir = temp_dir();
+    let cli = negu_cli_bin();
+    assert!(
+        cli.is_file(),
+        "compila `cargo build --release -p negu-cli` antes de ejecutar pruebas diferenciales"
+    );
+    let rt = rt_lib_path();
+    let corpus =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../tests/differential/corpus.js");
+    assert!(corpus.is_file(), "no existe {}", corpus.display());
+
+    let (t0_ok, t0_out, t0_err) = run_bin(&cli, &["run", corpus.to_str().unwrap(), "--tier", "t0"]);
+    assert!(t0_ok, "T0 falló en corpus.js: {t0_err}");
+    let (t1_ok, t1_out, t1_err) = run_bin(&cli, &["run", corpus.to_str().unwrap(), "--tier", "t1"]);
+    assert!(t1_ok, "T1 falló en corpus.js: {t1_err}");
+    assert_eq!(t1_out, t0_out, "divergencia T1 vs T0 en corpus.js");
+    assert_eq!(
+        t0_out.lines().count(),
+        73,
+        "corpus.js debe producir 73 líneas, produjo {}",
+        t0_out.lines().count()
+    );
+
+    for (tag, backend) in [("cl", AotBackend::Cranelift), ("ll", AotBackend::Llvm)] {
+        let out_bin = dir.join(format!("corpus_{tag}"));
+        let report = build_native(&BuildOptions {
+            input: corpus.clone(),
+            output: out_bin.clone(),
+            backend,
+            opt: OptLevel::O2,
+            emit_ir: None,
+            emit_obj: None,
+            rt_lib: Some(rt.clone()),
+            gc_sections: true,
+        })
+        .unwrap_or_else(|e| panic!("{tag} falló compilando corpus.js: {e}"));
+        assert_eq!(report.native_fns + report.fallback_fns, report.total_fns);
+        assert_eq!(report.functions.len(), report.total_fns);
+        let json = report.to_json(backend, OptLevel::O2, true);
+        assert!(json.contains("\"functions\": ["));
+        assert!(json.contains("\"gc_sections\": true"));
+
+        let (ok, stdout, stderr) = run_bin(&out_bin, &[]);
+        assert!(ok, "{tag} falló ejecutando corpus.js: {stderr}");
+        assert_eq!(stdout, t0_out, "divergencia {tag} vs T0 en corpus.js");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn differential_k1_semantics_and_invalidations() {
+    let dir = temp_dir();
+    let cli = negu_cli_bin();
+    assert!(cli.is_file(), "falta target/release/negu");
+    let rt = rt_lib_path();
+
+    let src = r#"
+print(0 in [10]);
+print(2 in [10]);
+try { print(1 in 5); } catch (e) { print("in-err:" + e.name); }
+const hi = { [Symbol.hasInstance](x) { return x === 7; } };
+print(7 instanceof hi, 8 instanceof hi);
+try { print(({}) instanceof 42); } catch (e) { print("inst-err:" + e.name); }
+function strictThis() { "use strict"; return this === undefined; }
+function sloppyThis() { return this === globalThis; }
+print(strictThis(), sloppyThis());
+for (var k = 0; k < 90; k++) { globalThis["dg" + k] = k; }
+var dgAcc = 0;
+for (var i = 0; i < 10; i++) { dgAcc += dg85; }
+print(dgAcc);
+Object.defineProperty(globalThis, "dg85", { get() { return 3; }, configurable: true });
+print(dg85, typeof dg85);
+Object.defineProperty(globalThis, "dgRo", { value: 4, writable: false, configurable: true });
+dgRo = 99;
+print(dgRo);
+let eqHits = 0;
+const box = { valueOf() { eqHits++; return 5; } };
+print(box == 5, eqHits);
+try { (42).x = 1; print("sloppy-prim:ok"); } catch (e) { print("sloppy-prim:" + e.name); }
+try { (function() { "use strict"; (42).x = 1; })(); } catch (e) { print("strict-prim:" + e.name); }
+const fr = Object.freeze([1, 2]);
+fr[0] = 9;
+print(fr[0]);
+const holeArr = [, 2];
+Array.prototype[0] = 99;
+print(holeArr[0]);
+delete Array.prototype[0];
+try { print(+Symbol("s")); } catch (e) { print("sym-pos:" + e.name); }
+"#;
+    let js = dir.join("k1_sem.js");
+    fs::write(&js, src).unwrap();
+
+    let (t0_ok, t0_out, t0_err) = run_bin(&cli, &["run", js.to_str().unwrap(), "--tier", "t0"]);
+    assert!(t0_ok, "T0 falló en k1_sem.js: {t0_err}");
+    let (t1_ok, t1_out, t1_err) = run_bin(&cli, &["run", js.to_str().unwrap(), "--tier", "t1"]);
+    assert!(t1_ok, "T1 falló en k1_sem.js: {t1_err}");
+    assert_eq!(t1_out, t0_out, "T1 vs T0 en k1_sem.js");
+
+    for (tag, backend) in [("cl", AotBackend::Cranelift), ("ll", AotBackend::Llvm)] {
+        let out_bin = dir.join(format!("k1_sem_{tag}"));
+        build_native(&BuildOptions {
+            input: js.clone(),
+            output: out_bin.clone(),
+            backend,
+            opt: OptLevel::O2,
+            emit_ir: None,
+            emit_obj: None,
+            rt_lib: Some(rt.clone()),
+            gc_sections: false,
+        })
+        .unwrap_or_else(|e| panic!("{tag} falló compilando k1_sem.js: {e}"));
+        let (ok, stdout, stderr) = run_bin(&out_bin, &[]);
+        assert!(ok, "{tag} falló ejecutando k1_sem.js: {stderr}");
+        assert_eq!(stdout, t0_out, "divergencia {tag} vs T0 en k1_sem.js");
+    }
+
+    // Presupuesto en recursión nativa pura (sin bucle) debe cortar la ejecución.
+    let fib_js = dir.join("fib_budget.js");
+    fs::write(
+        &fib_js,
+        "function fib(n){ return n < 2 ? n : fib(n-1) + fib(n-2); } fib(25);",
+    )
+    .unwrap();
+    for (tag, backend) in [("cl", AotBackend::Cranelift), ("ll", AotBackend::Llvm)] {
+        let out_bin = dir.join(format!("fib_budget_{tag}"));
+        build_native(&BuildOptions {
+            input: fib_js.clone(),
+            output: out_bin.clone(),
+            backend,
+            opt: OptLevel::O2,
+            emit_ir: None,
+            emit_obj: None,
+            rt_lib: Some(rt.clone()),
+            gc_sections: false,
+        })
+        .unwrap();
+        let (ok, _, _) = run_bin(&out_bin, &["--budget", "500"]);
+        assert!(
+            !ok,
+            "{tag} debió agotar presupuesto en fib(25) con --budget 500"
+        );
+    }
+
+    // Reporte JSON debe distinguir motivos `generator`, `async` y `unsupported_op`.
+    let fb_js = dir.join("fb_report.js");
+    fs::write(
+        &fb_js,
+        "function* g(){ yield 1; } async function a(){ return await 1; } function f(){ try { 1; } finally { 2; } } 1;",
+    )
+    .unwrap();
+    let fb_bin = dir.join("fb_report_ll");
+    let report = build_native(&BuildOptions {
+        input: fb_js,
+        output: fb_bin,
+        backend: AotBackend::Llvm,
+        opt: OptLevel::O2,
+        emit_ir: None,
+        emit_obj: None,
+        rt_lib: Some(rt),
+        gc_sections: false,
+    })
+    .unwrap();
+    assert!(
+        report.fallback_fns >= 3,
+        "se esperaban >= 3 fallbacks, got {}",
+        report.fallback_fns
+    );
+    let json = report.to_json(AotBackend::Llvm, OptLevel::O2, false);
+    assert!(
+        json.contains("\"generator\""),
+        "falta motivo generator: {json}"
+    );
+    assert!(json.contains("\"async\""), "falta motivo async: {json}");
+    assert!(
+        json.contains("unsupported_op"),
+        "falta motivo unsupported_op: {json}"
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -229,6 +413,7 @@ fn differential_edge_cases_and_interpreter_fallback() {
                 emit_ir: None,
                 emit_obj: None,
                 rt_lib: Some(rt.clone()),
+                gc_sections: false,
             })
             .unwrap_or_else(|e| panic!("{tag} falló compilando {name}: {e}"));
 

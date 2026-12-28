@@ -117,7 +117,14 @@ typedef struct WrongThreadJob {
 static void probe_wrong_thread(void *raw) {
     WrongThreadJob *job = (WrongThreadJob *)raw;
     NeguValue out = negu_value_undefined();
+    NeguContextCapabilities caps = {0};
+    caps.struct_size = (uint32_t)sizeof(caps);
+    NeguErrorInfo einfo = {0};
+    einfo.struct_size = (uint32_t)sizeof(einfo);
     job->eval_status = (int)eval_cstr(job->foreign_ctx, "1 + 1;", &out);
+    CHECK(negu_context_capabilities(job->foreign_ctx, &caps) == NEGU_ERR_WRONG_THREAD);
+    CHECK(negu_context_last_error_info(job->foreign_ctx, &einfo) == NEGU_ERR_WRONG_THREAD);
+    CHECK(negu_context_clear_error(job->foreign_ctx) == NEGU_ERR_WRONG_THREAD);
     job->free_status = (int)negu_context_free(job->foreign_ctx);
 }
 
@@ -190,7 +197,7 @@ static void interrupt_worker(void *raw) {
 int main(void) {
     /* 1. Versión, introspección, configuración por defecto y validación de nulos. */
     CHECK(negu_abi_version() == NEGU_ABI_VERSION);
-    CHECK(negu_abi_version() == ((1u << 24) | (1u << 16) | 0u));
+    CHECK(negu_abi_version() == ((1u << 24) | (2u << 16) | 0u));
     CHECK(negu_version_string() != NULL && strlen(negu_version_string()) > 0);
     CHECK(negu_has_compiler() == true);
     bool has_intl = negu_has_intl();
@@ -408,11 +415,20 @@ int main(void) {
     CHECK(negu_engine_new(&stack_cfg, &engine) == NEGU_OK);
     CHECK(negu_context_new(engine, &ctx) == NEGU_OK);
     CHECK(eval_cstr(ctx, "function r(){ return r(); } r();", &val) == NEGU_ERR_STACK_OVERFLOW);
+    NeguBuffer so_err = {0};
+    CHECK(negu_context_last_error(ctx, &so_err) == NEGU_OK);
+    CHECK(so_err.data != NULL && strstr((const char *)so_err.data, "RangeError") != NULL);
+    negu_free_buffer(so_err);
+    CHECK(eval_cstr(ctx, "try { function r(){ return r(); } r(); } catch (e) { e.name; }", &val) == NEGU_OK);
+    NeguBuffer so_name = {0};
+    CHECK(negu_value_to_string(ctx, val, &so_name) == NEGU_OK);
+    assert_buffer_eq(so_name, "RangeError");
+    negu_free_buffer(so_name);
     CHECK(negu_context_free(ctx) == NEGU_OK);
     negu_engine_free(engine);
 
     NeguEngineConfig oom_cfg = negu_config_default();
-    oom_cfg.heap_limit_bytes = 64u * 1024u;
+    oom_cfg.heap_limit_bytes = 128u * 1024u;
     CHECK(negu_engine_new(&oom_cfg, &engine) == NEGU_OK);
     CHECK(negu_context_new(engine, &ctx) == NEGU_OK);
     CHECK(eval_cstr(ctx, "var a = []; while (true) { a.push({ x: 'payload-grande' }); }", &val) == NEGU_ERR_OOM);
@@ -436,6 +452,89 @@ int main(void) {
     CHECK(negu_poll_jobs(ctx, 100u, &drained) == NEGU_OK && drained >= 1u);
     CHECK(negu_global_get(ctx, "out", &val) == NEGU_OK);
     CHECK(negu_value_as_number(val, &num) == NEGU_OK && num == 42.0);
+    CHECK(negu_context_free(ctx) == NEGU_OK);
+    negu_engine_free(engine);
+
+    /* 10. ABI 1.2.0: capacidades, refcount, programa instalado y errores estructurados. */
+    NeguCompiledCapabilities bad_cc = {0};
+    bad_cc.struct_size = 8u;
+    CHECK(negu_compiled_capabilities(&bad_cc) == NEGU_ERR_INVALID_ARG);
+    NeguCompiledCapabilities cc = {0};
+    cc.struct_size = (uint32_t)sizeof(cc);
+    CHECK(negu_compiled_capabilities(&cc) == NEGU_OK);
+    CHECK(cc.abi_version == NEGU_ABI_VERSION);
+    CHECK(cc.has_compiler == negu_has_compiler());
+    CHECK(cc.has_intl == negu_has_intl());
+    CHECK(cc.has_t1 == true && cc.has_jit == false);
+
+    NeguEngineConfig c12 = negu_config_default();
+    c12.instruction_budget = 200000u;
+    c12.ic_budget_bytes = 8192u;
+    CHECK(negu_engine_new(&c12, &engine) == NEGU_OK);
+    CHECK(negu_context_new(engine, &ctx) == NEGU_OK);
+    NeguContext *ctx2 = NULL;
+    CHECK(negu_context_new(engine, &ctx2) == NEGU_OK);
+
+    NeguContextCapabilities bad_ctxc = {0};
+    bad_ctxc.struct_size = 8u;
+    CHECK(negu_context_capabilities(ctx, &bad_ctxc) == NEGU_ERR_INVALID_ARG);
+    NeguContextCapabilities ctxc = {0};
+    ctxc.struct_size = (uint32_t)sizeof(ctxc);
+    CHECK(negu_context_capabilities(ctx, &ctxc) == NEGU_OK);
+    CHECK(ctxc.modern_stdlib == true && ctxc.has_modules == true);
+    CHECK(ctxc.execution_tier == NEGU_TIER_T1);
+    CHECK(ctxc.instruction_budget == 200000u);
+    CHECK(ctxc.ic_budget_bytes == 8192u);
+    CHECK(ctxc.installed_programs == 0u);
+
+    const char *prog_src = "globalThis.cnt = (globalThis.cnt || 0) + 7; globalThis.cnt;";
+    NeguBuffer pnbc = {0};
+    CHECK(negu_compile_nbc(engine, prog_src, strlen(prog_src), true, &pnbc) == NEGU_OK);
+    NeguModule *pmod = NULL;
+    CHECK(negu_module_load_nbc(engine, pnbc.data, pnbc.len, &pmod) == NEGU_OK);
+    negu_free_buffer(pnbc);
+    size_t refs = 0;
+    CHECK(negu_module_ref_count(pmod, &refs) == NEGU_OK && refs == 1u);
+    NeguModule *pmod2 = negu_module_clone(pmod);
+    CHECK(negu_module_ref_count(pmod, &refs) == NEGU_OK && refs == 2u);
+    negu_module_free(pmod2);
+    CHECK(negu_module_ref_count(pmod, &refs) == NEGU_OK && refs == 1u);
+
+    NeguInstalledProgram prog = {0};
+    CHECK(negu_module_install(ctx, pmod, &prog) == NEGU_OK);
+    negu_module_free(pmod); /* El programa instalado retiene su propia referencia Arc. */
+
+    CHECK(negu_context_capabilities(ctx, &ctxc) == NEGU_OK && ctxc.installed_programs == 1u);
+    CHECK(negu_program_invoke(ctx, prog, &val) == NEGU_OK);
+    CHECK(negu_value_as_number(val, &num) == NEGU_OK && num == 7.0);
+    CHECK(negu_program_invoke(ctx, prog, &val) == NEGU_OK);
+    CHECK(negu_value_as_number(val, &num) == NEGU_OK && num == 14.0);
+    /* Rechazo en otro contexto distinto. */
+    CHECK(negu_program_invoke(ctx2, prog, &val) == NEGU_ERR_INVALID_PROGRAM);
+    NeguErrorInfo bad_ei = {0};
+    bad_ei.struct_size = 8u;
+    CHECK(negu_context_last_error_info(ctx2, &bad_ei) == NEGU_ERR_INVALID_ARG);
+    NeguErrorInfo ei = {0};
+    ei.struct_size = (uint32_t)sizeof(ei);
+    CHECK(negu_context_last_error_info(ctx2, &ei) == NEGU_OK);
+    CHECK(ei.status == (uint32_t)NEGU_ERR_INVALID_PROGRAM);
+    CHECK(ei.kind == NEGU_ERROR_KIND_INVALID_PROGRAM);
+    CHECK(ei.resumable == 1u && ei.message.data != NULL && ei.message.len > 0);
+    negu_free_buffer(ei.message);
+    CHECK(negu_context_clear_error(ctx2) == NEGU_OK);
+    memset(&ei, 0, sizeof(ei));
+    ei.struct_size = (uint32_t)sizeof(ei);
+    CHECK(negu_context_last_error_info(ctx2, &ei) == NEGU_OK);
+    CHECK(ei.status == (uint32_t)NEGU_OK && ei.kind == NEGU_ERROR_KIND_NONE);
+    negu_free_buffer(ei.message);
+
+    /* Desinstalar invalida el handle generacional. */
+    CHECK(negu_program_uninstall(ctx, prog) == NEGU_OK);
+    CHECK(negu_program_invoke(ctx, prog, &val) == NEGU_ERR_INVALID_PROGRAM);
+    CHECK(negu_program_uninstall(ctx, prog) == NEGU_ERR_INVALID_PROGRAM);
+    CHECK(negu_context_capabilities(ctx, &ctxc) == NEGU_OK && ctxc.installed_programs == 0u);
+
+    CHECK(negu_context_free(ctx2) == NEGU_OK);
     CHECK(negu_context_free(ctx) == NEGU_OK);
     negu_engine_free(engine);
 

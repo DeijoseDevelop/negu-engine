@@ -263,6 +263,15 @@ pub struct InstalledProgram {
 
 impl InstalledProgram {
     #[inline]
+    pub const fn from_raw(context_id: u64, slot: u32, generation: u32) -> Self {
+        Self {
+            context_id,
+            slot,
+            generation,
+        }
+    }
+
+    #[inline]
     pub fn context_id(self) -> u64 {
         self.context_id
     }

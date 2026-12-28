@@ -8,7 +8,8 @@
 #include "negu.hpp"
 
 int main() {
-    assert(negu::Engine::abi_version() == ((1u << 24) | (1u << 16) | 0u));
+    assert(negu::Engine::abi_version() == ((1u << 24) | (2u << 16) | 0u));
+    assert(negu::Engine::supports_abi_1_2());
     assert(!negu::Engine::version_string().empty());
     assert(negu::Engine::has_compiler());
     (void)negu::Engine::has_intl();
@@ -82,6 +83,36 @@ int main() {
     assert(interrupted);
     ih.clear();
     assert(ictx.eval("7 * 6;").as_number() == 42.0);
+
+    // ABI 1.2.0: capacidades, instalación de módulos y error estructurado.
+    auto cc = negu::Engine::compiled_capabilities();
+    assert(cc.has_compiler == negu::Engine::has_compiler());
+    assert(cc.has_t1 && !cc.has_jit);
+    auto ctxc = ctx.capabilities();
+    assert(ctxc.modern_stdlib);
+    size_t base_progs = ctxc.installed_programs;
+    auto pnbc = engine.compile_nbc("globalThis.acc = (globalThis.acc || 0) + 21; globalThis.acc;", true);
+    auto pmod = engine.load_nbc(pnbc);
+    auto prog = ctx.install_module(pmod);
+    pmod.reset();
+    assert(ctx.capabilities().installed_programs == base_progs + 1);
+    assert(ctx.invoke(prog).as_number() == 21.0);
+    assert(ctx.invoke(prog).as_number() == 42.0);
+    ctx.uninstall(prog);
+    assert(ctx.capabilities().installed_programs == base_progs);
+    bool stale = false;
+    try {
+        (void)ctx.invoke(prog);
+    } catch (const negu::Error &e) {
+        stale = (e.status() == NEGU_ERR_INVALID_PROGRAM);
+    }
+    assert(stale);
+    auto info = ctx.last_error_info();
+    assert(info.status == NEGU_ERR_INVALID_PROGRAM);
+    assert(info.kind == NEGU_ERROR_KIND_INVALID_PROGRAM);
+    assert(info.resumable && !info.message.empty());
+    ctx.clear_error();
+    assert(ctx.last_error_info().status == NEGU_OK);
 
     std::cout << "cpp_sdk_test: ok\n";
     return 0;

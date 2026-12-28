@@ -18,7 +18,7 @@ use std::slice;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use negu_bytecode::{decode_and_verify, op};
+use negu_bytecode::{decode_and_verify, fn_flags, op};
 use negu_engine::{Engine, Error, ExecutionTier};
 use negu_gc::{FunctionTarget, ObjectKind, Tracer};
 use negu_runtime::{INLINE_SLOTS, JsErrorKind, ObjectHandle, Value, format_number_js};
@@ -158,8 +158,19 @@ unsafe fn refresh_global_header(state: *mut AotState) {
         }
         let ctx = &mut *(*state).ctx;
         let g = ctx.intrinsics.global_obj;
-        if let Ok(obj) = ctx.heap.get_object_mut(g)
-            && obj.shape.0 != 0
+        let fast_global = ctx
+            .heap
+            .get_object(g)
+            .ok()
+            .filter(|o| o.shape.0 != 0)
+            .is_some_and(|o| {
+                ctx.heap
+                    .shapes
+                    .get(o.shape)
+                    .is_some_and(|s| !s.is_dictionary)
+            });
+        if fast_global
+            && let Ok(obj) = ctx.heap.get_object_mut(g)
             && let Some(ovf) = obj.overflow.as_deref_mut()
         {
             (*state).header.global_shape = obj.shape.0;
@@ -202,6 +213,9 @@ unsafe fn populate_global_ic(state: *mut AotState, atom_idx: u32) {
         let Some(shape) = ctx.heap.shapes.get(obj.shape) else {
             return;
         };
+        if shape.is_dictionary {
+            return;
+        }
         let Some(desc) = shape.lookup(atom) else {
             return;
         };
@@ -258,7 +272,13 @@ unsafe fn ctx_mut<'a>(state: *mut AotState) -> &'a mut VmContext {
 
 #[inline]
 unsafe fn val(bits: u64) -> Value {
-    Value::from_raw_bits_checked(bits).unwrap_or(Value::UNDEFINED)
+    if bits == Value::HOLE.raw_bits() {
+        Value::HOLE
+    } else if bits == Value::UNINITIALIZED.raw_bits() {
+        Value::UNINITIALIZED
+    } else {
+        Value::from_raw_bits_checked(bits).unwrap_or(Value::UNDEFINED)
+    }
 }
 
 #[inline]
@@ -630,6 +650,15 @@ pub unsafe extern "C" fn negu_aot_rt_frame_enter(
             (*state).header.budget = b;
             return store_outcome(state, core::ptr::null_mut(), o);
         }
+        if (*state).header.budget == 0 {
+            (*state).last_err = Some(VmError::BudgetExceeded);
+            return AOT_MOTOR_ERR;
+        }
+        if ((*state).header.budget & 1023) == 0 && ctx_mut(state).interrupt.is_interrupted() {
+            (*state).last_err = Some(VmError::Interrupted);
+            return AOT_MOTOR_ERR;
+        }
+        (*state).header.budget -= 1;
         let prev = (*state).header.top_frame.get();
         (*frame) = AotFrame {
             prev,
@@ -822,6 +851,8 @@ def_op_binop_rt!(negu_aot_rt_cmp, cmp);
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn negu_aot_rt_eq(
     state: *mut AotState,
+    fn_idx: u32,
+    pc: u32,
     opcode: u8,
     lhs: u64,
     rhs: u64,
@@ -829,9 +860,26 @@ pub unsafe extern "C" fn negu_aot_rt_eq(
 ) -> i32 {
     // SAFETY: `state` y `out` válidos.
     unsafe {
+        let mod_id = (*state).mod_id;
+        let cl = cur_closure(state);
+        let th = cur_this(state);
+        let mut b = (*state).header.budget;
         let strict = matches!(opcode, op::STRICT_EQ | op::STRICT_NE);
         let negate = matches!(opcode, op::NE | op::STRICT_NE);
-        let o = aot::eq(ctx_mut(state), val(lhs), val(rhs), strict, negate);
+        let o = aot::eq(
+            ctx_mut(state),
+            mod_id,
+            fn_idx,
+            pc as usize,
+            cl,
+            th,
+            val(lhs),
+            val(rhs),
+            strict,
+            negate,
+            &mut b,
+        );
+        (*state).header.budget = b;
         store_outcome(state, out, o)
     }
 }
@@ -936,13 +984,30 @@ pub unsafe extern "C" fn negu_aot_rt_in(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn negu_aot_rt_instanceof(
     state: *mut AotState,
+    fn_idx: u32,
+    pc: u32,
     lhs: u64,
     ctor: u64,
     out: *mut u64,
 ) -> i32 {
     // SAFETY: `state` y `out` válidos.
     unsafe {
-        let o = aot::op_instanceof(ctx_mut(state), val(lhs), val(ctor));
+        let mod_id = (*state).mod_id;
+        let cl = cur_closure(state);
+        let th = cur_this(state);
+        let mut b = (*state).header.budget;
+        let o = aot::op_instanceof(
+            ctx_mut(state),
+            mod_id,
+            fn_idx,
+            pc as usize,
+            cl,
+            th,
+            val(lhs),
+            val(ctor),
+            &mut b,
+        );
+        (*state).header.budget = b;
         store_outcome(state, out, o)
     }
 }
@@ -1028,13 +1093,28 @@ pub unsafe extern "C" fn negu_aot_rt_decl_global(state: *mut AotState, atom_idx:
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn negu_aot_rt_typeof_global(
     state: *mut AotState,
+    fn_idx: u32,
+    pc: u32,
     atom_idx: u32,
     out: *mut u64,
 ) -> i32 {
     // SAFETY: `state` y `out` válidos.
     unsafe {
         let mod_id = (*state).mod_id;
-        let o = aot::typeof_global(ctx_mut(state), mod_id, atom_idx);
+        let cl = cur_closure(state);
+        let th = cur_this(state);
+        let mut b = (*state).header.budget;
+        let o = aot::typeof_global(
+            ctx_mut(state),
+            mod_id,
+            fn_idx,
+            pc as usize,
+            cl,
+            th,
+            atom_idx,
+            &mut b,
+        );
+        (*state).header.budget = b;
         store_outcome(state, out, o)
     }
 }
@@ -1301,7 +1381,7 @@ pub unsafe extern "C" fn negu_aot_rt_call(
     unsafe {
         let callee_val = val(callee_bits);
         let call_this = if this_bits == u64::MAX {
-            Value::from_object(ctx_mut(state).intrinsics.global_obj)
+            Value::UNDEFINED
         } else {
             val(this_bits)
         };
@@ -1321,10 +1401,23 @@ pub unsafe extern "C" fn negu_aot_rt_call(
                 .get(target_fn as usize)
                 .and_then(|o| *o)
         {
+            let target_flags = ctx_mut(state)
+                .modules
+                .get(module_id as usize)
+                .and_then(|m| m.module.functions().get(target_fn as usize))
+                .map(|f| f.flags)
+                .unwrap_or(0);
+            let effective_this = if (target_flags & (fn_flags::STRICT | fn_flags::ARROW)) != 0 {
+                call_this
+            } else if call_this.is_null() || call_this.is_undefined() {
+                Value::from_object(ctx_mut(state).intrinsics.global_obj)
+            } else {
+                call_this
+            };
             return native_fn(
                 state,
                 callee_bits,
-                call_this.raw_bits(),
+                effective_this.raw_bits(),
                 args_ptr,
                 argc,
                 out,

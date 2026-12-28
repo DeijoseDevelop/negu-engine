@@ -1,4 +1,4 @@
-// negu.hpp — SDK oficial C++17 header-only sobre la ABI C estable `negu.h` (v1.1.0).
+// negu.hpp — SDK oficial C++17 header-only sobre la ABI C estable `negu.h` (v1.2.0).
 // Sin dependencias externas más allá de la biblioteca estándar de C++17.
 
 #ifndef NEGU_HPP
@@ -233,9 +233,26 @@ public:
     NeguEngine *raw() const noexcept { return ptr_; }
 
     static uint32_t abi_version() noexcept { return negu_abi_version(); }
+    static bool supports_abi_1_2() noexcept {
+        uint32_t v = negu_abi_version();
+        return (v >> 24) > 1u || ((v >> 24) == 1u && ((v >> 16) & 0xffu) >= 2u);
+    }
     static std::string_view version_string() noexcept { return negu_version_string(); }
     static bool has_compiler() noexcept { return negu_has_compiler(); }
     static bool has_intl() noexcept { return negu_has_intl(); }
+
+#if NEGU_ABI_VERSION >= ((1u << 24) | (2u << 16))
+    static NeguCompiledCapabilities compiled_capabilities() {
+        if (!supports_abi_1_2()) {
+            throw Error(NEGU_ERR_INVALID_ARG, "libnegu no expone ABI 1.2.0");
+        }
+        NeguCompiledCapabilities caps{};
+        caps.struct_size = static_cast<uint32_t>(sizeof(caps));
+        detail::throw_status(negu_compiled_capabilities(&caps), nullptr,
+                             "no se pudieron consultar capacidades compiladas");
+        return caps;
+    }
+#endif
 
     std::vector<uint8_t> compile_nbc(std::string_view source, bool strip_debug = false) const {
         NeguBuffer buf{nullptr, 0, 0};
@@ -391,6 +408,61 @@ public:
         detail::throw_status(negu_context_heap_stats(ptr_, &stats), ptr_);
         return stats;
     }
+
+#if NEGU_ABI_VERSION >= ((1u << 24) | (2u << 16))
+    struct ErrorInfo {
+        NeguStatus status;
+        uint32_t kind;
+        bool resumable;
+        std::string message;
+    };
+
+    NeguContextCapabilities capabilities() const {
+        if (!Engine::supports_abi_1_2()) {
+            throw Error(NEGU_ERR_INVALID_ARG, "libnegu no expone ABI 1.2.0");
+        }
+        NeguContextCapabilities caps{};
+        caps.struct_size = static_cast<uint32_t>(sizeof(caps));
+        detail::throw_status(negu_context_capabilities(ptr_, &caps), ptr_,
+                             "no se pudieron consultar capacidades del contexto");
+        return caps;
+    }
+
+    NeguInstalledProgram install_module(const Module &mod) {
+        if (!Engine::supports_abi_1_2()) {
+            throw Error(NEGU_ERR_INVALID_ARG, "libnegu no expone ABI 1.2.0");
+        }
+        NeguInstalledProgram prog{};
+        detail::throw_status(negu_module_install(ptr_, mod.raw(), &prog), ptr_);
+        return prog;
+    }
+
+    Value invoke(NeguInstalledProgram prog) {
+        NeguValue out = negu_value_undefined();
+        detail::throw_status(negu_program_invoke(ptr_, prog, &out), ptr_);
+        return Value(out);
+    }
+
+    void uninstall(NeguInstalledProgram prog) {
+        detail::throw_status(negu_program_uninstall(ptr_, prog), ptr_);
+    }
+
+    ErrorInfo last_error_info() const {
+        NeguErrorInfo raw{};
+        raw.struct_size = static_cast<uint32_t>(sizeof(raw));
+        detail::throw_status(negu_context_last_error_info(ptr_, &raw), ptr_);
+        return ErrorInfo{
+            static_cast<NeguStatus>(raw.status),
+            raw.kind,
+            raw.resumable != 0,
+            detail::take_buffer_string(raw.message),
+        };
+    }
+
+    void clear_error() {
+        detail::throw_status(negu_context_clear_error(ptr_), ptr_);
+    }
+#endif
 
 private:
     struct NativeHolder {

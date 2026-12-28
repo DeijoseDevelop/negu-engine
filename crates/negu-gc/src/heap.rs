@@ -2709,10 +2709,15 @@ impl Heap {
             return Err(GcError::OutOfMemory);
         }
         self.write_barrier(handle, value);
-        let delta = match &mut self.get_object_mut(handle)?.kind {
+        let obj = self.get_object_mut(handle)?;
+        let is_proto = obj.is_proto();
+        let delta = match &mut obj.kind {
             ObjectKind::Array(arr) => arr.set(index, value)?,
             _ => return Err(GcError::InvalidHandle),
         };
+        if is_proto {
+            self.bump_proto_epoch();
+        }
         self.apply_byte_delta(delta);
         Ok(())
     }

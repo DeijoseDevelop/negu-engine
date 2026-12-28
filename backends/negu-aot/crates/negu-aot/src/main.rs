@@ -6,7 +6,7 @@ use negu_aot::{AotBackend, BuildOptions, OptLevel, build_native};
 
 const USAGE: &str = "\
 Uso:
-  negu-aot build <archivo.js|archivo.nbc> [-o <salida>] [--backend <cranelift|llvm>] [--opt <0|2|3|z>] [--emit-ir <ruta>] [--emit-obj <ruta>] [--rt-lib <libnegu_aot_rt.a>]
+  negu-aot build <archivo.js|archivo.nbc> [-o <salida>] [--backend <cranelift|llvm>] [--opt <0|2|3|z>] [--emit-ir <ruta>] [--emit-obj <ruta>] [--rt-lib <libnegu_aot_rt.a>] [--report-json <ruta>] [--gc-sections]
 ";
 
 fn parse_backend(raw: &str) -> Result<AotBackend, String> {
@@ -45,6 +45,8 @@ fn run() -> Result<(), String> {
     let mut emit_ir = None;
     let mut emit_obj = None;
     let mut rt_lib = None;
+    let mut report_json = None;
+    let mut gc_sections = false;
 
     let mut i = 2usize;
     while i < args.len() {
@@ -79,6 +81,16 @@ fn run() -> Result<(), String> {
                 ));
                 i += 2;
             }
+            "--report-json" => {
+                report_json = Some(PathBuf::from(
+                    args.get(i + 1).ok_or("falta ruta para --report-json")?,
+                ));
+                i += 2;
+            }
+            "--gc-sections" => {
+                gc_sections = true;
+                i += 1;
+            }
             other => return Err(format!("opción desconocida: {other}\n{USAGE}")),
         }
     }
@@ -103,12 +115,18 @@ fn run() -> Result<(), String> {
         emit_ir,
         emit_obj,
         rt_lib,
+        gc_sections,
     })?;
+    if let Some(path) = report_json {
+        let json = report.to_json(backend, opt, gc_sections);
+        std::fs::write(&path, json).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
     eprintln!(
-        "[negu-aot] generado {} ({}/{}) obj={}B nbc={}B",
+        "[negu-aot] generado {} ({}/{}, fallback={}) obj={}B nbc={}B",
         report.output.display(),
         report.native_fns,
         report.total_fns,
+        report.fallback_fns,
         report.object_bytes,
         report.nbc_bytes
     );

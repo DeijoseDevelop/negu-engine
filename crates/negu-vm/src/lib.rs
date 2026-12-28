@@ -4642,6 +4642,152 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
         Ok(())
     }
 
+    pub(crate) fn eval_in(
+        &mut self,
+        key: Value,
+        obj_val: Value,
+        stop_depth: usize,
+    ) -> Result<Option<bool>, VmError> {
+        let atom = self.key_to_atom(key);
+        let Some(obj) = obj_val.as_object() else {
+            self.throw_new_error(
+                JsErrorKind::TypeError,
+                "Cannot use 'in' operator on non-object",
+                stop_depth,
+            )?;
+            return Ok(None);
+        };
+        let top = self.frames.len().saturating_sub(1);
+        let saved_pc = self.frames.get(top).map(|f| f.pc).unwrap_or(0);
+        let has = if self.is_proxy(obj) {
+            let h = self.proxy_has(obj, atom, stop_depth)?;
+            if self.did_unwind(top, saved_pc) {
+                return Ok(None);
+            }
+            h
+        } else if let Some(brand) = self.private_brand_atom(atom) {
+            self.ctx.heap.has_own_property(obj, atom)?
+                || (self.ctx.heap.has_own_property(obj, brand)?
+                    && self.ctx.heap.has_property(obj, atom)?)
+        } else if let Some(i) = parse_canonical_index(&self.ctx.atoms, atom) {
+            let h = self.has_elem(obj, i, stop_depth)?;
+            if self.did_unwind(top, saved_pc) {
+                return Ok(None);
+            }
+            h
+        } else {
+            self.ctx.heap.has_property(obj, atom)?
+        };
+        Ok(Some(has))
+    }
+
+    pub(crate) fn eval_instanceof(
+        &mut self,
+        lhs_val: Value,
+        rhs_val: Value,
+        stop_depth: usize,
+    ) -> Result<Option<bool>, VmError> {
+        let top = self.frames.len().saturating_sub(1);
+        let saved = (self.frames.len(), self.frames[top].pc);
+        let Some(ctor) = rhs_val.as_object() else {
+            self.throw_new_error(
+                JsErrorKind::TypeError,
+                "Right-hand side of 'instanceof' is not an object",
+                stop_depth,
+            )?;
+            return Ok(None);
+        };
+        let scope = self.ctx.roots.open_scope();
+        self.ctx.roots.push(lhs_val);
+        self.ctx.roots.push(rhs_val);
+        let res = (|| -> Result<Option<bool>, VmError> {
+            if !NANO {
+                let a_hi = self
+                    .ctx
+                    .atoms
+                    .intern_symbol(negu_builtins::layer2::sym::HAS_INSTANCE);
+                let inst_fn = self.read_prop_value(rhs_val, a_hi, stop_depth)?;
+                if (self.frames.len(), self.frames.last().map(|f| f.pc)) != (saved.0, Some(saved.1))
+                {
+                    return Ok(None);
+                }
+                if !inst_fn.is_undefined() && !inst_fn.is_null() {
+                    if !async_mod::is_callable(self.ctx, inst_fn) {
+                        self.throw_new_error(
+                            JsErrorKind::TypeError,
+                            "Symbol.hasInstance is not callable",
+                            stop_depth,
+                        )?;
+                        return Ok(None);
+                    }
+                    self.ctx.roots.push(inst_fn);
+                    let r = self.invoke_callback(inst_fn, rhs_val, &[lhs_val]);
+                    let out = self.handle_callback_err(r, stop_depth)?;
+                    if (self.frames.len(), self.frames.last().map(|f| f.pc))
+                        != (saved.0, Some(saved.1))
+                    {
+                        return Ok(None);
+                    }
+                    return Ok(Some(ops::to_boolean(&self.ctx.heap, out)));
+                }
+            }
+            let mut cur = ctor;
+            let mut callable = false;
+            for _ in 0..64 {
+                if cur == self.ctx.intrinsics.function_proto {
+                    callable = true;
+                    break;
+                }
+                let Ok(obj) = self.ctx.heap.get_object(cur) else {
+                    break;
+                };
+                match obj.kind {
+                    ObjectKind::Function(_) | ObjectKind::BoundFunction(_) => {
+                        callable = true;
+                        break;
+                    }
+                    ObjectKind::Proxy {
+                        target,
+                        revoked: false,
+                        ..
+                    } => {
+                        cur = target;
+                    }
+                    _ => break,
+                }
+            }
+            if !callable {
+                self.throw_new_error(
+                    JsErrorKind::TypeError,
+                    "Right-hand side of 'instanceof' is not callable",
+                    stop_depth,
+                )?;
+                return Ok(None);
+            }
+            // ECMA-262 OrdinaryHasInstance: si lhs no es objeto, devuelve false
+            // antes de leer `rhs.prototype`.
+            let Some(o) = lhs_val.as_object() else {
+                return Ok(Some(false));
+            };
+            let proto_val = self.read_prop_value(rhs_val, well_known::PROTOTYPE, stop_depth)?;
+            if (self.frames.len(), self.frames.last().map(|f| f.pc)) != (saved.0, Some(saved.1)) {
+                return Ok(None);
+            }
+            let Some(proto) = proto_val.as_object() else {
+                self.throw_new_error(
+                    JsErrorKind::TypeError,
+                    "Function has non-object prototype in instanceof check",
+                    stop_depth,
+                )?;
+                return Ok(None);
+            };
+            let _ = ctor;
+            Ok(Some(self.ctx.heap.instance_of(o, proto)?))
+        })();
+        self.ctx.roots.close_scope(scope);
+        res
+    }
+
     #[inline(never)]
     fn slow_get_elem(
         &mut self,
@@ -5006,139 +5152,26 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             }
             op::IN => {
                 let r = read_reg(self.ctx, pc)?;
-                let atom = self.key_to_atom(self.regs[r]);
-                let Some(obj) = self.acc.as_object() else {
-                    self.frames[s.top].pc = *pc;
-                    self.throw_new_error(
-                        JsErrorKind::TypeError,
-                        "Cannot use 'in' operator on non-object",
-                        s.stop_depth,
-                    )?;
-                    return Ok(ColdOutcome::Reload);
-                };
+                let key = self.regs[r];
+                let obj_val = self.acc;
                 self.frames[s.top].pc = *pc;
-                let has = if self.is_proxy(obj) {
+                let saved = (self.frames.len(), self.frames[s.top].pc);
+                if let Some(has) = self.eval_in(key, obj_val, s.stop_depth)? {
+                    self.acc = Value::from_bool(has);
+                }
+                if (self.frames.len(), self.frames.last().map(|f| f.pc)) != (saved.0, Some(saved.1))
+                {
                     reload_frame = true;
-                    self.proxy_has(obj, atom, s.stop_depth)?
-                } else if let Some(brand) = self.private_brand_atom(atom) {
-                    self.ctx.heap.has_own_property(obj, atom)?
-                        || (self.ctx.heap.has_own_property(obj, brand)?
-                            && self.ctx.heap.has_property(obj, atom)?)
-                } else if let Some(i) = parse_canonical_index(&self.ctx.atoms, atom) {
-                    self.has_elem(obj, i, s.stop_depth)?
-                } else {
-                    self.ctx.heap.has_property(obj, atom)?
-                };
-                self.acc = Value::from_bool(has);
+                }
             }
             op::INSTANCEOF => {
                 let r = read_reg(self.ctx, pc)?;
                 let lhs_val = self.regs[r];
                 let rhs_val = self.acc;
                 self.frames[s.top].pc = *pc;
-                let saved = (self.frames.len(), self.frames[s.top].pc);
-                let Some(ctor) = rhs_val.as_object() else {
-                    self.throw_new_error(
-                        JsErrorKind::TypeError,
-                        "Right-hand side of 'instanceof' is not an object",
-                        s.stop_depth,
-                    )?;
-                    return Ok(ColdOutcome::Reload);
-                };
-                let scope = self.ctx.roots.open_scope();
-                self.ctx.roots.push(lhs_val);
-                self.ctx.roots.push(rhs_val);
-                let res = (|| -> Result<Option<bool>, VmError> {
-                    if !NANO {
-                        let a_hi = self
-                            .ctx
-                            .atoms
-                            .intern_symbol(negu_builtins::layer2::sym::HAS_INSTANCE);
-                        let inst_fn = self.read_prop_value(rhs_val, a_hi, s.stop_depth)?;
-                        if (self.frames.len(), self.frames.last().map(|f| f.pc))
-                            != (saved.0, Some(saved.1))
-                        {
-                            return Ok(None);
-                        }
-                        if !inst_fn.is_undefined() && !inst_fn.is_null() {
-                            if !async_mod::is_callable(self.ctx, inst_fn) {
-                                self.throw_new_error(
-                                    JsErrorKind::TypeError,
-                                    "Symbol.hasInstance is not callable",
-                                    s.stop_depth,
-                                )?;
-                                return Ok(None);
-                            }
-                            self.ctx.roots.push(inst_fn);
-                            let r = self.invoke_callback(inst_fn, rhs_val, &[lhs_val]);
-                            let out = self.handle_callback_err(r, s.stop_depth)?;
-                            if (self.frames.len(), self.frames.last().map(|f| f.pc))
-                                != (saved.0, Some(saved.1))
-                            {
-                                return Ok(None);
-                            }
-                            return Ok(Some(ops::to_boolean(&self.ctx.heap, out)));
-                        }
-                    }
-                    let mut cur = ctor;
-                    let mut callable = false;
-                    for _ in 0..64 {
-                        if cur == self.ctx.intrinsics.function_proto {
-                            callable = true;
-                            break;
-                        }
-                        let Ok(obj) = self.ctx.heap.get_object(cur) else {
-                            break;
-                        };
-                        match obj.kind {
-                            ObjectKind::Function(_) | ObjectKind::BoundFunction(_) => {
-                                callable = true;
-                                break;
-                            }
-                            ObjectKind::Proxy {
-                                target,
-                                revoked: false,
-                                ..
-                            } => {
-                                cur = target;
-                            }
-                            _ => break,
-                        }
-                    }
-                    if !callable {
-                        self.throw_new_error(
-                            JsErrorKind::TypeError,
-                            "Right-hand side of 'instanceof' is not callable",
-                            s.stop_depth,
-                        )?;
-                        return Ok(None);
-                    }
-                    // ECMA-262 OrdinaryHasInstance: si lhs no es objeto, devuelve false
-                    // antes de leer `rhs.prototype`.
-                    let Some(o) = lhs_val.as_object() else {
-                        return Ok(Some(false));
-                    };
-                    let proto_val =
-                        self.read_prop_value(rhs_val, well_known::PROTOTYPE, s.stop_depth)?;
-                    if (self.frames.len(), self.frames.last().map(|f| f.pc))
-                        != (saved.0, Some(saved.1))
-                    {
-                        return Ok(None);
-                    }
-                    let Some(proto) = proto_val.as_object() else {
-                        self.throw_new_error(
-                            JsErrorKind::TypeError,
-                            "Function has non-object prototype in instanceof check",
-                            s.stop_depth,
-                        )?;
-                        return Ok(None);
-                    };
-                    let _ = ctor;
-                    Ok(Some(self.ctx.heap.instance_of(o, proto)?))
-                })();
-                self.ctx.roots.close_scope(scope);
+                let res = self.eval_instanceof(lhs_val, rhs_val, s.stop_depth)?;
                 reload_frame = true;
-                if let Some(b) = res? {
+                if let Some(b) = res {
                     self.acc = Value::from_bool(b);
                 }
             }

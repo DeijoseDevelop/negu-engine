@@ -16,6 +16,28 @@ pub enum FallbackReason {
     InvalidBytecode,
 }
 
+impl FallbackReason {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Generator => "generator",
+            Self::Async => "async",
+            Self::DerivedCtor => "derived_ctor",
+            Self::UnsupportedOp(_) => "unsupported_op",
+            Self::InvalidBytecode => "invalid_bytecode",
+        }
+    }
+
+    pub fn detail(&self) -> String {
+        match self {
+            Self::Generator => String::from("generator"),
+            Self::Async => String::from("async"),
+            Self::DerivedCtor => String::from("derived_ctor"),
+            Self::UnsupportedOp(op) => format!("unsupported_op:0x{op:02x}"),
+            Self::InvalidBytecode => String::from("invalid_bytecode"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AotEligibility {
     Native,

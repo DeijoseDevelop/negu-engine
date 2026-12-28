@@ -14,13 +14,26 @@ use std::sync::Arc;
 use std::thread::{self, ThreadId};
 
 use negu_engine::{
-    DEFAULT_IC_BUDGET_BYTES, Engine, Error, ExecutionTier, HeapStats, InterruptHandle, Value,
-    VerifiedModule, VmContext,
+    CompiledCapabilities, ContextCapabilities, DEFAULT_IC_BUDGET_BYTES, Engine, Error,
+    ExecutionTier, FixedHeapStatus, HeapStats, InterruptHandle, Profile, Value, VerifiedModule,
+    VmContext,
 };
 
 pub const ABI_VERSION_MAJOR: u32 = 1;
-pub const ABI_VERSION_MINOR: u32 = 1;
+pub const ABI_VERSION_MINOR: u32 = 2;
 pub const ABI_VERSION_PATCH: u32 = 0;
+
+pub const ERROR_KIND_NONE: u32 = 0;
+pub const ERROR_KIND_SYNTAX: u32 = 1;
+pub const ERROR_KIND_VERIFY: u32 = 2;
+pub const ERROR_KIND_EXCEPTION: u32 = 3;
+pub const ERROR_KIND_RESOURCE: u32 = 4;
+pub const ERROR_KIND_INTERRUPTED: u32 = 5;
+pub const ERROR_KIND_NON_RESUMABLE: u32 = 6;
+pub const ERROR_KIND_INVALID_PROGRAM: u32 = 7;
+pub const ERROR_KIND_INVALID_ARG: u32 = 8;
+pub const ERROR_KIND_TYPE: u32 = 9;
+pub const ERROR_KIND_PANIC: u32 = 255;
 pub const ABI_VERSION: u32 =
     (ABI_VERSION_MAJOR << 24) | (ABI_VERSION_MINOR << 16) | ABI_VERSION_PATCH;
 
@@ -107,6 +120,8 @@ pub enum NeguStatus {
     CompilerDisabled = 12,
     Type = 13,
     ReentrantFree = 14,
+    NonResumable = 15,
+    InvalidProgram = 16,
     Panic = 255,
 }
 
@@ -244,6 +259,161 @@ pub struct NeguHeapStats {
     pub free_handles: usize,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct NeguCompiledCapabilities {
+    pub struct_size: u32,
+    pub abi_version: u32,
+    pub default_profile: u32,
+    pub fixed_heap_status: u32,
+    pub has_compiler: bool,
+    pub has_nano: bool,
+    pub has_full: bool,
+    pub has_debug: bool,
+    pub has_intl: bool,
+    pub has_fixed_handles: bool,
+    pub has_aot_hooks: bool,
+    pub has_t1: bool,
+    pub has_jit: bool,
+    pub reserved: [u8; 7],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct NeguContextCapabilities {
+    pub struct_size: u32,
+    pub profile: u32,
+    pub execution_tier: u32,
+    pub fixed_heap_status: u32,
+    pub modern_stdlib: bool,
+    pub has_compiler_eval: bool,
+    pub has_modules: bool,
+    pub has_intl: bool,
+    pub has_debug_hook: bool,
+    pub has_observer: bool,
+    pub has_clock: bool,
+    pub has_random: bool,
+    pub instruction_budget: usize,
+    pub last_budget_left: usize,
+    pub ic_budget_bytes: usize,
+    pub heap_limit_bytes: usize,
+    pub stack_limit: usize,
+    pub max_jobs: usize,
+    pub max_modules: usize,
+    pub installed_programs: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NeguInstalledProgram {
+    pub context_id: u64,
+    pub slot: u32,
+    pub generation: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct NeguErrorInfo {
+    pub struct_size: u32,
+    pub status: u32,
+    pub kind: u32,
+    pub resumable: u32,
+    pub message: NeguBuffer,
+}
+
+fn encode_profile(p: Profile) -> u32 {
+    match p {
+        Profile::Nano => 0,
+        Profile::Core => 1,
+        Profile::Full => 2,
+        Profile::Performance => 3,
+    }
+}
+
+fn encode_fixed_heap_status(s: FixedHeapStatus) -> u32 {
+    match s {
+        FixedHeapStatus::DynamicOnly => 0,
+        FixedHeapStatus::FixedHandleTablesOnly => 1,
+        FixedHeapStatus::FullFixedBuffer => 2,
+    }
+}
+
+impl NeguCompiledCapabilities {
+    pub fn from_engine(caps: CompiledCapabilities) -> Self {
+        Self {
+            struct_size: core::mem::size_of::<Self>() as u32,
+            abi_version: ABI_VERSION,
+            default_profile: encode_profile(caps.default_profile),
+            fixed_heap_status: encode_fixed_heap_status(caps.fixed_heap_status),
+            has_compiler: caps.has_compiler,
+            has_nano: caps.has_nano,
+            has_full: caps.has_full,
+            has_debug: caps.has_debug,
+            has_intl: caps.has_intl,
+            has_fixed_handles: caps.has_fixed_handles,
+            has_aot_hooks: caps.has_aot_hooks,
+            has_t1: caps.has_t1,
+            has_jit: caps.has_jit,
+            reserved: [0; 7],
+        }
+    }
+}
+
+impl NeguContextCapabilities {
+    pub fn from_engine(
+        caps: ContextCapabilities,
+        instruction_budget: usize,
+        last_budget_left: usize,
+        stack_limit: usize,
+        installed_programs: usize,
+    ) -> Self {
+        Self {
+            struct_size: core::mem::size_of::<Self>() as u32,
+            profile: encode_profile(caps.profile),
+            execution_tier: match caps.execution_tier {
+                ExecutionTier::T0 => 0,
+                ExecutionTier::T1 => 1,
+            },
+            fixed_heap_status: encode_fixed_heap_status(caps.fixed_heap_status),
+            modern_stdlib: caps.modern_stdlib,
+            has_compiler_eval: caps.has_compiler_eval,
+            has_modules: caps.has_modules,
+            has_intl: caps.has_intl,
+            has_debug_hook: caps.has_debug_hook,
+            has_observer: caps.has_observer,
+            has_clock: caps.has_clock,
+            has_random: caps.has_random,
+            instruction_budget,
+            last_budget_left,
+            ic_budget_bytes: caps.ic_budget_bytes,
+            heap_limit_bytes: caps.heap_limit_bytes,
+            stack_limit,
+            max_jobs: caps.max_jobs,
+            max_modules: caps.max_modules,
+            installed_programs,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct LastErrorRecord {
+    pub status: NeguStatus,
+    pub kind: u32,
+    pub resumable: bool,
+    pub message: String,
+}
+
+impl Default for LastErrorRecord {
+    fn default() -> Self {
+        Self {
+            status: NeguStatus::Ok,
+            kind: ERROR_KIND_NONE,
+            resumable: true,
+            message: String::new(),
+        }
+    }
+}
+
 impl NeguHeapStats {
     pub fn from_engine(stats: HeapStats) -> Self {
         Self {
@@ -280,7 +450,7 @@ pub struct InterruptHandleWrapper {
 pub struct ContextHandle {
     owner_thread: ThreadId,
     pub engine: Arc<Engine>,
-    last_error: RefCell<String>,
+    last_error: RefCell<LastErrorRecord>,
     finalizers: RefCell<Vec<Box<dyn FnOnce()>>>,
     pub vm: Cell<Option<Box<VmContext>>>,
     pub active_vm: Cell<*mut VmContext>,
@@ -291,7 +461,7 @@ impl ContextHandle {
         Self {
             owner_thread: thread::current().id(),
             engine,
-            last_error: RefCell::new(String::new()),
+            last_error: RefCell::new(LastErrorRecord::default()),
             finalizers: RefCell::new(Vec::new()),
             vm: Cell::new(Some(Box::new(vm))),
             active_vm: Cell::new(ptr::null_mut()),
@@ -307,23 +477,43 @@ impl ContextHandle {
         }
     }
 
-    pub fn set_last_error(&self, msg: String) {
+    pub fn set_last_error(&self, status: NeguStatus, kind: u32, resumable: bool, msg: String) {
         if let Ok(mut slot) = self.last_error.try_borrow_mut() {
-            *slot = msg;
+            *slot = LastErrorRecord {
+                status,
+                kind,
+                resumable,
+                message: msg,
+            };
         }
     }
 
     pub fn clear_last_error(&self) {
         if let Ok(mut slot) = self.last_error.try_borrow_mut() {
-            slot.clear();
+            *slot = LastErrorRecord::default();
         }
     }
 
     pub fn last_error_copy(&self) -> String {
         self.last_error
             .try_borrow()
-            .map(|s| s.clone())
+            .map(|r| r.message.clone())
             .unwrap_or_default()
+    }
+
+    pub fn last_error_info(&self) -> NeguErrorInfo {
+        let rec = self
+            .last_error
+            .try_borrow()
+            .map(|r| r.clone())
+            .unwrap_or_default();
+        NeguErrorInfo {
+            struct_size: core::mem::size_of::<NeguErrorInfo>() as u32,
+            status: rec.status as u32,
+            kind: rec.kind,
+            resumable: u32::from(rec.resumable),
+            message: NeguBuffer::from_utf8_string(&rec.message),
+        }
     }
 
     pub fn push_finalizer(&self, f: Box<dyn FnOnce()>) {
@@ -392,22 +582,32 @@ pub fn format_error(err: &Error) -> String {
 }
 
 pub fn map_error(ctx: &ContextHandle, err: Error) -> NeguStatus {
-    ctx.set_last_error(format_error(&err));
-    match err {
-        Error::SyntaxError(_) => NeguStatus::Syntax,
-        Error::VerifyError(_) | Error::InvalidBytecode | Error::InvalidProgram => {
-            NeguStatus::Verify
+    let msg = format_error(&err);
+    let (status, kind, resumable) = match err {
+        Error::SyntaxError(_) => (NeguStatus::Syntax, ERROR_KIND_SYNTAX, true),
+        Error::VerifyError(_) | Error::InvalidBytecode => {
+            (NeguStatus::Verify, ERROR_KIND_VERIFY, true)
         }
-        Error::BudgetExceeded => NeguStatus::BudgetExceeded,
-        Error::StackOverflow => NeguStatus::StackOverflow,
-        Error::Interrupted => NeguStatus::Interrupted,
-        Error::NonResumable(_) => NeguStatus::Type,
-        Error::JobQueueFull => NeguStatus::JobQueueFull,
-        Error::ModuleLimitExceeded => NeguStatus::ModuleLimit,
-        Error::TypeError => NeguStatus::Type,
-        Error::OutOfMemory => NeguStatus::Oom,
-        Error::UncaughtException { .. } => NeguStatus::Exception,
-    }
+        Error::InvalidProgram => (NeguStatus::InvalidProgram, ERROR_KIND_INVALID_PROGRAM, true),
+        Error::BudgetExceeded => (NeguStatus::BudgetExceeded, ERROR_KIND_RESOURCE, true),
+        Error::StackOverflow => (NeguStatus::StackOverflow, ERROR_KIND_RESOURCE, true),
+        Error::Interrupted => (NeguStatus::Interrupted, ERROR_KIND_INTERRUPTED, true),
+        Error::NonResumable(_) => (NeguStatus::NonResumable, ERROR_KIND_NON_RESUMABLE, false),
+        Error::JobQueueFull => (NeguStatus::JobQueueFull, ERROR_KIND_RESOURCE, true),
+        Error::ModuleLimitExceeded => (NeguStatus::ModuleLimit, ERROR_KIND_RESOURCE, true),
+        Error::TypeError => (NeguStatus::Type, ERROR_KIND_TYPE, true),
+        Error::OutOfMemory => (NeguStatus::Oom, ERROR_KIND_RESOURCE, true),
+        Error::UncaughtException {
+            ref name,
+            ref message,
+            ..
+        } if name == "RangeError" && message == "Maximum call stack size exceeded" => {
+            (NeguStatus::StackOverflow, ERROR_KIND_RESOURCE, true)
+        }
+        Error::UncaughtException { .. } => (NeguStatus::Exception, ERROR_KIND_EXCEPTION, true),
+    };
+    ctx.set_last_error(status, kind, resumable, msg);
+    status
 }
 
 pub fn status_to_vm_error(status: NeguStatus) -> negu_engine::VmError {

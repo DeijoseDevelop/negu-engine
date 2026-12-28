@@ -1,4 +1,4 @@
-"""SDK oficial Python 3 para Negu Engine sobre la ABI C `libnegu` v1.1.0 (`ctypes`).
+"""SDK oficial Python 3 para Negu Engine sobre la ABI C `libnegu` v1.2.0 (`ctypes`).
 
 Sin dependencias externas: usa exclusivamente la biblioteca estándar de Python.
 """
@@ -8,6 +8,7 @@ from __future__ import annotations
 import ctypes
 import os
 import sys
+from dataclasses import dataclass
 from enum import IntEnum
 from pathlib import Path
 from typing import Callable, List, Optional, Sequence
@@ -41,6 +42,8 @@ class Status(IntEnum):
     COMPILER_DISABLED = 12
     TYPE = 13
     REENTRANT_FREE = 14
+    NON_RESUMABLE = 15
+    INVALID_PROGRAM = 16
     PANIC = 255
 
 
@@ -95,6 +98,122 @@ class _NeguHeapStats(ctypes.Structure):
         ("handle_capacity", ctypes.c_size_t),
         ("free_handles", ctypes.c_size_t),
     ]
+
+
+class _NeguCompiledCapabilities(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("abi_version", ctypes.c_uint32),
+        ("default_profile", ctypes.c_uint32),
+        ("fixed_heap_status", ctypes.c_uint32),
+        ("has_compiler", ctypes.c_bool),
+        ("has_nano", ctypes.c_bool),
+        ("has_full", ctypes.c_bool),
+        ("has_debug", ctypes.c_bool),
+        ("has_intl", ctypes.c_bool),
+        ("has_fixed_handles", ctypes.c_bool),
+        ("has_aot_hooks", ctypes.c_bool),
+        ("has_t1", ctypes.c_bool),
+        ("has_jit", ctypes.c_bool),
+        ("reserved", ctypes.c_uint8 * 7),
+    ]
+
+
+class _NeguContextCapabilities(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("profile", ctypes.c_uint32),
+        ("execution_tier", ctypes.c_uint32),
+        ("fixed_heap_status", ctypes.c_uint32),
+        ("modern_stdlib", ctypes.c_bool),
+        ("has_compiler_eval", ctypes.c_bool),
+        ("has_modules", ctypes.c_bool),
+        ("has_intl", ctypes.c_bool),
+        ("has_debug_hook", ctypes.c_bool),
+        ("has_observer", ctypes.c_bool),
+        ("has_clock", ctypes.c_bool),
+        ("has_random", ctypes.c_bool),
+        ("instruction_budget", ctypes.c_size_t),
+        ("last_budget_left", ctypes.c_size_t),
+        ("ic_budget_bytes", ctypes.c_size_t),
+        ("heap_limit_bytes", ctypes.c_size_t),
+        ("stack_limit", ctypes.c_size_t),
+        ("max_jobs", ctypes.c_size_t),
+        ("max_modules", ctypes.c_size_t),
+        ("installed_programs", ctypes.c_size_t),
+    ]
+
+
+class _NeguInstalledProgram(ctypes.Structure):
+    _fields_ = [
+        ("context_id", ctypes.c_uint64),
+        ("slot", ctypes.c_uint32),
+        ("generation", ctypes.c_uint32),
+    ]
+
+
+class _NeguErrorInfo(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("status", ctypes.c_uint32),
+        ("kind", ctypes.c_uint32),
+        ("resumable", ctypes.c_uint32),
+        ("message", _NeguBuffer),
+    ]
+
+
+@dataclass(frozen=True)
+class CompiledCapabilities:
+    abi_version: int
+    default_profile: int
+    fixed_heap_status: int
+    has_compiler: bool
+    has_nano: bool
+    has_full: bool
+    has_debug: bool
+    has_intl: bool
+    has_fixed_handles: bool
+    has_aot_hooks: bool
+    has_t1: bool
+    has_jit: bool
+
+
+@dataclass(frozen=True)
+class ContextCapabilities:
+    profile: int
+    execution_tier: int
+    fixed_heap_status: int
+    modern_stdlib: bool
+    has_compiler_eval: bool
+    has_modules: bool
+    has_intl: bool
+    has_debug_hook: bool
+    has_observer: bool
+    has_clock: bool
+    has_random: bool
+    instruction_budget: int
+    last_budget_left: int
+    ic_budget_bytes: int
+    heap_limit_bytes: int
+    stack_limit: int
+    max_jobs: int
+    max_modules: int
+    installed_programs: int
+
+
+@dataclass(frozen=True)
+class InstalledProgram:
+    context_id: int
+    slot: int
+    generation: int
+
+
+@dataclass(frozen=True)
+class ErrorInfo:
+    status: Status
+    kind: int
+    resumable: bool
+    message: str
 
 
 _NATIVE_FN_TYPE = ctypes.CFUNCTYPE(
@@ -273,6 +392,47 @@ def _load_library(path: Optional[str] = None) -> ctypes.CDLL:
     lib.negu_value_to_string.restype = ctypes.c_int
 
     lib.negu_free_buffer.argtypes = [_NeguBuffer]
+
+    if hasattr(lib, "negu_compiled_capabilities"):
+        lib.negu_compiled_capabilities.argtypes = [
+            ctypes.POINTER(_NeguCompiledCapabilities)
+        ]
+        lib.negu_compiled_capabilities.restype = ctypes.c_int
+        lib.negu_context_capabilities.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(_NeguContextCapabilities),
+        ]
+        lib.negu_context_capabilities.restype = ctypes.c_int
+        lib.negu_module_ref_count.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_size_t),
+        ]
+        lib.negu_module_ref_count.restype = ctypes.c_int
+        lib.negu_module_install.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(_NeguInstalledProgram),
+        ]
+        lib.negu_module_install.restype = ctypes.c_int
+        lib.negu_program_invoke.argtypes = [
+            ctypes.c_void_p,
+            _NeguInstalledProgram,
+            ctypes.POINTER(_NeguValue),
+        ]
+        lib.negu_program_invoke.restype = ctypes.c_int
+        lib.negu_program_uninstall.argtypes = [
+            ctypes.c_void_p,
+            _NeguInstalledProgram,
+        ]
+        lib.negu_program_uninstall.restype = ctypes.c_int
+        lib.negu_context_last_error_info.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(_NeguErrorInfo),
+        ]
+        lib.negu_context_last_error_info.restype = ctypes.c_int
+        lib.negu_context_clear_error.argtypes = [ctypes.c_void_p]
+        lib.negu_context_clear_error.restype = ctypes.c_int
+
     return lib
 
 
@@ -410,6 +570,37 @@ class Engine:
     def abi_version(self) -> int:
         return int(self._lib.negu_abi_version())
 
+    def supports_abi_1_2(self) -> bool:
+        v = self.abi_version()
+        major = v >> 24
+        minor = (v >> 16) & 0xFF
+        return (major > 1 or (major == 1 and minor >= 2)) and hasattr(
+            self._lib, "negu_compiled_capabilities"
+        )
+
+    def compiled_capabilities(self) -> CompiledCapabilities:
+        if not self.supports_abi_1_2():
+            raise NeguError(Status.INVALID_ARG, "libnegu no expone ABI 1.2.0")
+        raw = _NeguCompiledCapabilities()
+        raw.struct_size = ctypes.sizeof(raw)
+        _check_status(
+            self._lib, self._lib.negu_compiled_capabilities(ctypes.byref(raw))
+        )
+        return CompiledCapabilities(
+            abi_version=int(raw.abi_version),
+            default_profile=int(raw.default_profile),
+            fixed_heap_status=int(raw.fixed_heap_status),
+            has_compiler=bool(raw.has_compiler),
+            has_nano=bool(raw.has_nano),
+            has_full=bool(raw.has_full),
+            has_debug=bool(raw.has_debug),
+            has_intl=bool(raw.has_intl),
+            has_fixed_handles=bool(raw.has_fixed_handles),
+            has_aot_hooks=bool(raw.has_aot_hooks),
+            has_t1=bool(raw.has_t1),
+            has_jit=bool(raw.has_jit),
+        )
+
     def version_string(self) -> str:
         return self._lib.negu_version_string().decode("utf-8")
 
@@ -482,6 +673,90 @@ class Context:
             self._ptr,
         )
         return Value(self._lib, out)
+
+    def capabilities(self) -> ContextCapabilities:
+        if not hasattr(self._lib, "negu_context_capabilities"):
+            raise NeguError(Status.INVALID_ARG, "libnegu no expone ABI 1.2.0")
+        raw = _NeguContextCapabilities()
+        raw.struct_size = ctypes.sizeof(raw)
+        _check_status(
+            self._lib,
+            self._lib.negu_context_capabilities(self._ptr, ctypes.byref(raw)),
+            self._ptr,
+        )
+        return ContextCapabilities(
+            profile=int(raw.profile),
+            execution_tier=int(raw.execution_tier),
+            fixed_heap_status=int(raw.fixed_heap_status),
+            modern_stdlib=bool(raw.modern_stdlib),
+            has_compiler_eval=bool(raw.has_compiler_eval),
+            has_modules=bool(raw.has_modules),
+            has_intl=bool(raw.has_intl),
+            has_debug_hook=bool(raw.has_debug_hook),
+            has_observer=bool(raw.has_observer),
+            has_clock=bool(raw.has_clock),
+            has_random=bool(raw.has_random),
+            instruction_budget=int(raw.instruction_budget),
+            last_budget_left=int(raw.last_budget_left),
+            ic_budget_bytes=int(raw.ic_budget_bytes),
+            heap_limit_bytes=int(raw.heap_limit_bytes),
+            stack_limit=int(raw.stack_limit),
+            max_jobs=int(raw.max_jobs),
+            max_modules=int(raw.max_modules),
+            installed_programs=int(raw.installed_programs),
+        )
+
+    def install_module(self, module: Module) -> InstalledProgram:
+        if not hasattr(self._lib, "negu_module_install"):
+            raise NeguError(Status.INVALID_ARG, "libnegu no expone ABI 1.2.0")
+        raw = _NeguInstalledProgram()
+        _check_status(
+            self._lib,
+            self._lib.negu_module_install(self._ptr, module._ptr, ctypes.byref(raw)),
+            self._ptr,
+        )
+        return InstalledProgram(
+            context_id=int(raw.context_id),
+            slot=int(raw.slot),
+            generation=int(raw.generation),
+        )
+
+    def invoke(self, program: InstalledProgram) -> Value:
+        raw = _NeguInstalledProgram(program.context_id, program.slot, program.generation)
+        out = _NeguValue()
+        _check_status(
+            self._lib,
+            self._lib.negu_program_invoke(self._ptr, raw, ctypes.byref(out)),
+            self._ptr,
+        )
+        return Value(self._lib, out)
+
+    def uninstall(self, program: InstalledProgram) -> None:
+        raw = _NeguInstalledProgram(program.context_id, program.slot, program.generation)
+        _check_status(
+            self._lib,
+            self._lib.negu_program_uninstall(self._ptr, raw),
+            self._ptr,
+        )
+
+    def last_error_info(self) -> ErrorInfo:
+        raw = _NeguErrorInfo()
+        raw.struct_size = ctypes.sizeof(raw)
+        _check_status(
+            self._lib,
+            self._lib.negu_context_last_error_info(self._ptr, ctypes.byref(raw)),
+            self._ptr,
+        )
+        msg = _consume_buffer(self._lib, raw.message).decode("utf-8", errors="replace")
+        return ErrorInfo(
+            status=Status(raw.status),
+            kind=int(raw.kind),
+            resumable=bool(raw.resumable),
+            message=msg,
+        )
+
+    def clear_error(self) -> None:
+        _check_status(self._lib, self._lib.negu_context_clear_error(self._ptr), self._ptr)
 
     def to_string(self, value: Value) -> str:
         buf = _NeguBuffer()
@@ -608,9 +883,13 @@ class Context:
 
 
 __all__ = [
+    "CompiledCapabilities",
     "Context",
+    "ContextCapabilities",
     "Engine",
+    "ErrorInfo",
     "ExecutionTier",
+    "InstalledProgram",
     "InterruptHandle",
     "Module",
     "NeguError",

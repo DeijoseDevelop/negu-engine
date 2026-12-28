@@ -353,19 +353,34 @@ pub fn cmp(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn eq(
     ctx: &mut VmContext,
+    mod_id: u32,
+    fn_idx: u32,
+    site_pc: usize,
+    closure: Option<ObjectHandle>,
+    this_val: Value,
     lhs: Value,
     rhs: Value,
     strict: bool,
     negate: bool,
+    budget: &mut usize,
 ) -> AotCallOutcome {
     if !strict && lhs.is_object() != rhs.is_object() {
-        let mut budget = ctx.last_budget_left.max(1);
-        return with_runner_val(ctx, 0, 0, 0, None, Value::UNDEFINED, &mut budget, |r| {
-            let b = r.abstract_eq_eval(lhs, rhs, 0)?;
-            Ok(Value::from_bool(if negate { !b } else { b }))
-        });
+        return with_runner_val(
+            ctx,
+            mod_id,
+            fn_idx,
+            site_pc,
+            closure,
+            this_val,
+            budget,
+            |r| {
+                let b = r.abstract_eq_eval(lhs, rhs, 0)?;
+                Ok(Value::from_bool(if negate { !b } else { b }))
+            },
+        );
     }
     let res = if strict {
         ops::strict_eq(&ctx.heap, lhs, rhs)
@@ -475,6 +490,25 @@ pub fn unary(
                         r.throw_new_error(
                             JsErrorKind::TypeError,
                             "no se puede aplicar + unario a BigInt",
+                            0,
+                        )?;
+                        Ok(Value::UNDEFINED)
+                    },
+                );
+            }
+            if val.is_symbol() {
+                return with_runner_val(
+                    ctx,
+                    mod_id,
+                    fn_idx,
+                    site_pc,
+                    closure,
+                    this_val,
+                    budget,
+                    |r| {
+                        r.throw_new_error(
+                            JsErrorKind::TypeError,
+                            "Cannot convert a Symbol value to a number",
                             0,
                         )?;
                         Ok(Value::UNDEFINED)
@@ -617,40 +651,38 @@ pub fn op_in(
         closure,
         this_val,
         budget,
-        |r| {
-            let atom = r.key_to_atom(key);
-            let obj = obj_val.as_object().ok_or(VmError::TypeError)?;
-            let has = if r.is_proxy(obj) {
-                r.proxy_has(obj, atom, 0)?
-            } else if let Some(brand) = r.private_brand_atom(atom) {
-                r.ctx.heap.has_own_property(obj, atom)?
-                    || (r.ctx.heap.has_own_property(obj, brand)?
-                        && r.ctx.heap.has_property(obj, atom)?)
-            } else {
-                r.ctx.heap.has_property(obj, atom)?
-            };
-            Ok(Value::from_bool(has))
+        |r| match r.eval_in(key, obj_val, 0)? {
+            Some(has) => Ok(Value::from_bool(has)),
+            None => Ok(Value::UNDEFINED),
         },
     )
 }
 
-pub fn op_instanceof(ctx: &VmContext, lhs_val: Value, ctor_val: Value) -> AotCallOutcome {
-    let lhs = lhs_val.as_object();
-    let Some(ctor) = ctor_val.as_object() else {
-        return AotCallOutcome::MotorErr(VmError::TypeError);
-    };
-    let proto = match ctx.heap.get_property(ctor, well_known::PROTOTYPE) {
-        Ok(v) => v.as_object(),
-        Err(e) => return AotCallOutcome::MotorErr(VmError::from(e)),
-    };
-    let res = match (lhs, proto) {
-        (Some(o), Some(p)) => match ctx.heap.instance_of(o, p) {
-            Ok(b) => b,
-            Err(e) => return AotCallOutcome::MotorErr(VmError::from(e)),
+#[allow(clippy::too_many_arguments)]
+pub fn op_instanceof(
+    ctx: &mut VmContext,
+    mod_id: u32,
+    fn_idx: u32,
+    site_pc: usize,
+    closure: Option<ObjectHandle>,
+    this_val: Value,
+    lhs_val: Value,
+    ctor_val: Value,
+    budget: &mut usize,
+) -> AotCallOutcome {
+    with_runner_val(
+        ctx,
+        mod_id,
+        fn_idx,
+        site_pc,
+        closure,
+        this_val,
+        budget,
+        |r| match r.eval_instanceof(lhs_val, ctor_val, 0)? {
+            Some(res) => Ok(Value::from_bool(res)),
+            None => Ok(Value::UNDEFINED),
         },
-        _ => false,
-    };
-    AotCallOutcome::Ok(Value::from_bool(res))
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -862,7 +894,17 @@ pub fn decl_global(ctx: &mut VmContext, mod_id: u32, atom_idx: u32) -> AotCallOu
     }
 }
 
-pub fn typeof_global(ctx: &mut VmContext, mod_id: u32, atom_idx: u32) -> AotCallOutcome {
+#[allow(clippy::too_many_arguments)]
+pub fn typeof_global(
+    ctx: &mut VmContext,
+    mod_id: u32,
+    fn_idx: u32,
+    site_pc: usize,
+    closure: Option<ObjectHandle>,
+    this_val: Value,
+    atom_idx: u32,
+    budget: &mut usize,
+) -> AotCallOutcome {
     let Some(atom) = ctx
         .modules
         .get(mod_id as usize)
@@ -872,13 +914,47 @@ pub fn typeof_global(ctx: &mut VmContext, mod_id: u32, atom_idx: u32) -> AotCall
         return AotCallOutcome::MotorErr(VmError::InvalidBytecode);
     };
     let g = ctx.intrinsics.global_obj;
-    let val = ctx.heap.get_property(g, atom).unwrap_or(Value::UNDEFINED);
-    let t = ops::typeof_str(&ctx.heap, val);
-    let roots = ctx_roots!(ctx);
-    match ctx.heap.alloc_str(t, &roots) {
-        Ok(h) => AotCallOutcome::Ok(Value::from_string(h)),
-        Err(e) => AotCallOutcome::MotorErr(VmError::from(e)),
+    if !ctx.heap.has_property(g, atom).unwrap_or(false) {
+        let roots = ctx_roots!(ctx);
+        return match ctx.heap.alloc_str("undefined", &roots) {
+            Ok(h) => AotCallOutcome::Ok(Value::from_string(h)),
+            Err(e) => AotCallOutcome::MotorErr(VmError::from(e)),
+        };
     }
+    let fast_val = if let Ok(obj) = ctx.heap.get_object(g)
+        && !matches!(obj.kind, ObjectKind::Proxy { .. })
+        && let Some(shape) = ctx.heap.shapes.get(obj.shape)
+        && let Some(desc) = shape.lookup(atom)
+        && !desc.attrs.is_accessor()
+    {
+        Some(obj.get_slot(desc.slot as usize))
+    } else {
+        None
+    };
+    if let Some(val) = fast_val {
+        let t = ops::typeof_str(&ctx.heap, val);
+        let roots = ctx_roots!(ctx);
+        return match ctx.heap.alloc_str(t, &roots) {
+            Ok(h) => AotCallOutcome::Ok(Value::from_string(h)),
+            Err(e) => AotCallOutcome::MotorErr(VmError::from(e)),
+        };
+    }
+    with_runner_val(
+        ctx,
+        mod_id,
+        fn_idx,
+        site_pc,
+        closure,
+        this_val,
+        budget,
+        |r| {
+            let val = r.read_prop_value(Value::from_object(g), atom, 0)?;
+            let t = ops::typeof_str(&r.ctx.heap, val);
+            Ok(Value::from_string(
+                r.ctx.heap.alloc_str(t, &ctx_roots!(r.ctx))?,
+            ))
+        },
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -995,23 +1071,31 @@ pub fn set_prop(
         return AotCallOutcome::MotorErr(VmError::InvalidBytecode);
     };
     let Some(obj) = obj_val.as_object() else {
-        return with_runner_val(
-            ctx,
-            mod_id,
-            fn_idx,
-            site_pc,
-            closure,
-            this_val,
-            budget,
-            |r| {
-                r.throw_new_error(
-                    JsErrorKind::TypeError,
-                    "no se puede asignar propiedad a un valor no objeto",
-                    0,
-                )?;
-                Ok(Value::UNDEFINED)
-            },
-        );
+        let is_strict = ctx
+            .modules
+            .get(mod_id as usize)
+            .and_then(|m| m.module.functions().get(fn_idx as usize))
+            .is_some_and(|f| (f.flags & negu_bytecode::fn_flags::STRICT) != 0);
+        if obj_val.is_null() || obj_val.is_undefined() || is_strict {
+            return with_runner_val(
+                ctx,
+                mod_id,
+                fn_idx,
+                site_pc,
+                closure,
+                this_val,
+                budget,
+                |r| {
+                    r.throw_new_error(
+                        JsErrorKind::TypeError,
+                        "no se puede asignar propiedad a un valor no objeto",
+                        0,
+                    )?;
+                    Ok(Value::UNDEFINED)
+                },
+            );
+        }
+        return AotCallOutcome::Ok(val);
     };
     if try_set_prop_ic(ctx, mod_id, fn_idx, site_pc, obj, atom, val) {
         return AotCallOutcome::Ok(val);
@@ -1050,18 +1134,25 @@ pub fn get_elem(
         && let ObjectKind::Array(arr) = &obj.kind
     {
         let i = idx as usize;
-        let v = match arr.as_ref() {
-            ArrayStorage::UnboxedI32(vec) => vec
-                .get(i)
-                .map(|&n| Value::from_int32(n))
-                .unwrap_or(Value::UNDEFINED),
-            ArrayStorage::Compact64(vec) => vec.get(i).copied().unwrap_or(Value::UNDEFINED),
-            ArrayStorage::Sparse { .. } => match ctx.heap.array_get(oh, i) {
-                Ok(v) => v,
-                Err(e) => return AotCallOutcome::MotorErr(VmError::from(e)),
-            },
-        };
-        return AotCallOutcome::Ok(if v.is_hole() { Value::UNDEFINED } else { v });
+        if i < arr.len() {
+            let v = match arr.as_ref() {
+                ArrayStorage::UnboxedI32(vec) => vec
+                    .get(i)
+                    .map(|&n| Value::from_int32(n))
+                    .unwrap_or(Value::HOLE),
+                ArrayStorage::Compact64(vec) => vec.get(i).copied().unwrap_or(Value::HOLE),
+                ArrayStorage::Sparse { .. } => match ctx.heap.array_get(oh, i) {
+                    Ok(v) => v,
+                    Err(e) => return AotCallOutcome::MotorErr(VmError::from(e)),
+                },
+            };
+            if !v.is_hole() {
+                return AotCallOutcome::Ok(v);
+            }
+        }
+        if ctx.heap.proto_epoch() == ctx.base_proto_epoch {
+            return AotCallOutcome::Ok(Value::UNDEFINED);
+        }
     }
     with_runner_unit(
         ctx,
@@ -1099,6 +1190,7 @@ pub fn set_elem(
                 && !obj.is_array_len_readonly()
                 && ctx.heap.proto_epoch() == ctx.base_proto_epoch))
         && !matches!(arr.as_ref(), ArrayStorage::Sparse { .. })
+        && (obj.is_extensible() || !matches!(ctx.heap.is_frozen(oh), Ok(true)))
     {
         let roots = ctx_roots!(ctx);
         return match ctx.heap.array_set(oh, idx as usize, val, &roots) {
@@ -1244,6 +1336,17 @@ pub fn store_upval(
     }
 }
 
+#[inline]
+fn decode_internal_bits(bits: u64) -> Value {
+    if bits == Value::HOLE.raw_bits() {
+        Value::HOLE
+    } else if bits == Value::UNINITIALIZED.raw_bits() {
+        Value::UNINITIALIZED
+    } else {
+        Value::from_raw_bits_checked(bits).unwrap_or(Value::UNDEFINED)
+    }
+}
+
 pub fn make_closure(
     ctx: &mut VmContext,
     mod_id: u32,
@@ -1272,7 +1375,7 @@ pub fn make_closure(
     for u in upvals_desc {
         if u.is_local {
             let bits = caller_regs.get(u.index as usize).copied().unwrap_or(0);
-            captured.push(Value::from_raw_bits_checked(bits).unwrap_or(Value::UNDEFINED));
+            captured.push(decode_internal_bits(bits));
         } else if let Some(cl) = closure {
             let uv = match ctx.heap.get_object(cl).map(|o| &o.kind) {
                 Ok(ObjectKind::Function(fd)) => fd
@@ -1437,10 +1540,7 @@ pub fn exec_cold_at_pc(
     };
     let mut runner = runner_for(ctx, mod_id, fn_idx, site_pc, closure, this_val, *budget);
     runner.acc = acc;
-    runner.regs = regs
-        .iter()
-        .map(|&b| Value::from_raw_bits_checked(b).unwrap_or(Value::UNDEFINED))
-        .collect();
+    runner.regs = regs.iter().map(|&b| decode_internal_bits(b)).collect();
     let res = (|| -> Result<Value, VmError> {
         let mut pc = site_pc;
         let (opcode, wide) = {

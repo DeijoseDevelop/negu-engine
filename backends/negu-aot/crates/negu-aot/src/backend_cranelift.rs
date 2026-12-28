@@ -164,7 +164,7 @@ fn declare_rt(module: &mut ObjectModule, ptr: types::Type) -> Result<RtFuncs, St
         eq: decl_import(
             module,
             "negu_aot_rt_eq",
-            &[ptr, i8t, i64t, i64t, ptr],
+            &[ptr, i32t, i32t, i8t, i64t, i64t, ptr],
             Some(i32t),
         )?,
         unary: decl_import(
@@ -188,7 +188,7 @@ fn declare_rt(module: &mut ObjectModule, ptr: types::Type) -> Result<RtFuncs, St
         op_instanceof: decl_import(
             module,
             "negu_aot_rt_instanceof",
-            &[ptr, i64t, i64t, ptr],
+            &[ptr, i32t, i32t, i64t, i64t, ptr],
             Some(i32t),
         )?,
         load_global: decl_import(
@@ -207,7 +207,7 @@ fn declare_rt(module: &mut ObjectModule, ptr: types::Type) -> Result<RtFuncs, St
         typeof_global: decl_import(
             module,
             "negu_aot_rt_typeof_global",
-            &[ptr, i32t, ptr],
+            &[ptr, i32t, i32t, i32t, ptr],
             Some(i32t),
         )?,
         get_prop: decl_import(
@@ -1008,7 +1008,10 @@ impl<'a, 'b> ClEmitter<'a, 'b> {
                     let opv = self.b.ins().iconst(types::I8, inst.opcode as i64);
                     let ap = self.acc_ptr();
                     let rf = self.rt_ref(self.rt.eq);
-                    let c = self.b.ins().call(rf, &[self.v_rt, opv, lhs, rhs, ap]);
+                    let c = self
+                        .b
+                        .ins()
+                        .call(rf, &[self.v_rt, fn_idx, pc_val, opv, lhs, rhs, ap]);
                     let st = self.b.inst_results(c)[0];
                     self.check_status(st, pc);
                     self.b.ins().jump(done, &[]);
@@ -1183,7 +1186,10 @@ impl<'a, 'b> ClEmitter<'a, 'b> {
                     let ctor = self.load_acc();
                     let ap = self.acc_ptr();
                     let rf = self.rt_ref(self.rt.op_instanceof);
-                    let c = self.b.ins().call(rf, &[self.v_rt, lhs, ctor, ap]);
+                    let c = self
+                        .b
+                        .ins()
+                        .call(rf, &[self.v_rt, fn_idx, pc_val, lhs, ctor, ap]);
                     let st = self.b.inst_results(c)[0];
                     self.check_status(st, pc);
                 }
@@ -1327,7 +1333,7 @@ impl<'a, 'b> ClEmitter<'a, 'b> {
                     let av = self.b.ins().iconst(types::I32, a as i64);
                     let ap = self.acc_ptr();
                     let rf = self.rt_ref(self.rt.typeof_global);
-                    let c = self.b.ins().call(rf, &[self.v_rt, av, ap]);
+                    let c = self.b.ins().call(rf, &[self.v_rt, fn_idx, pc_val, av, ap]);
                     let st = self.b.inst_results(c)[0];
                     self.check_status(st, pc);
                 }
