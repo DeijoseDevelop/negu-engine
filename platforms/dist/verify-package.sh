@@ -32,6 +32,17 @@ tar -xzf "$TARBALL" -C "$STAGE"
 PREFIX="$(find "$STAGE" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
 echo "[verify-pkg] PREFIX=$PREFIX"
 
+if [[ $(basename "$PREFIX") == negu-performance-experimental-* ]]; then
+  probe="$PREFIX/bin/negu-performance"
+  "$probe" --capabilities
+  "$probe" | grep -Fx 'result=42 native_entries=0 deopts=0 reason=disabled'
+  "$probe" --jit | grep -Fx 'result=42 native_entries=1 deopts=0 reason=none'
+  cc -std=c11 -Wall -Wextra -Werror -I"$PREFIX/include" crates/negu-ffi/tests/c_abi.c \
+    -L"$PREFIX/lib" -Wl,-rpath,"$PREFIX/lib" -lnegu -pthread -lm -o "$STAGE/abi"
+  "$STAGE/abi"
+else
+  test ! -e "$PREFIX/bin/negu-performance"
+fi
 cd "$STAGE"
 
 echo "[verify-pkg] CLI instalado"

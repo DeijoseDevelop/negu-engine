@@ -38,7 +38,13 @@ case "$UNAME_M" in
   *) ARCH_TAG="$UNAME_M" ;;
 esac
 
-PKG_NAME="negu-${VERSION}-${OS_TAG}-${ARCH_TAG}"
+PREFIX=negu
+if [[ -n ${NEGU_PERFORMANCE_PROBE:-} ]]; then
+  [[ $OS_TAG == linux && $ARCH_TAG == x86_64 ]] || exit 1
+  [[ $("$NEGU_PERFORMANCE_PROBE" --capabilities) == 'os=linux arch=x86_64 experimental=true jit_default=false backend=baseline-x64 ffi_jit=false' ]] || exit 1
+  PREFIX=negu-performance-experimental
+fi
+PKG_NAME="${PREFIX}-${VERSION}-${OS_TAG}-${ARCH_TAG}"
 STAGE_DIR="$(mktemp -d)"
 trap 'rm -rf "$STAGE_DIR"' EXIT
 PKG_ROOT="$STAGE_DIR/$PKG_NAME"
@@ -54,6 +60,11 @@ cp "$REPO_ROOT/sdk/c/examples/lifecycle.c" "$PKG_ROOT/share/negu/examples/lifecy
 cp "$REPO_ROOT/sdk/cpp/examples/lifecycle.cpp" "$PKG_ROOT/share/negu/examples/lifecycle.cpp"
 cp "$REPO_ROOT/platforms/cmake/NeguConfig.cmake" "$PKG_ROOT/lib/cmake/Negu/NeguConfig.cmake"
 cp "$REPO_ROOT/README.md" "$PKG_ROOT/README.md"
+
+if [[ $PREFIX == negu-performance-experimental ]]; then
+  cp "$NEGU_PERFORMANCE_PROBE" "$PKG_ROOT/bin/negu-performance"
+  cp "$REPO_ROOT/docs/performance.md" "$PKG_ROOT/PERFORMANCE.md"
+fi
 
 sed \
   -e "s|@PREFIX@|/usr/local|g" \

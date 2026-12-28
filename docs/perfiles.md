@@ -87,7 +87,7 @@ salida para todas las cargas con y sin DEBUG. Los datos quedan en
 `benchmarks/results/`. El ejemplo Nano y el CLI tienen responsabilidades
 diferentes. Sus tamaños no miden el coste marginal de la biblioteca.
 
-El [piloto T2 en Linux x86-64](../backends/negu-jit/README.md#validación-del-piloto-n-y-o) verifica publicación y retirada de código y reanudación de hojas en T0 con `jit-hooks` solo en pruebas. Las pruebas de cuota comparan T0, T1, T2 y los dos emisores AOT. ADR-0082, ADR-0083 y ADR-0084 están propuestos. Performance sigue sin activación para aplicaciones.
+El [piloto T2 en Linux x86-64](../backends/negu-jit/README.md#validación-del-piloto-n-y-o) verifica publicación y retirada de código y reanudación de hojas en T0 con `jit-hooks` en pruebas y diagnósticos. Las pruebas de cuota comparan T0, T1, T2 y los dos emisores AOT. ADR-0082, ADR-0083 y ADR-0084 están propuestos. Performance sigue sin activación para aplicaciones. El [diagnóstico experimental y la matriz de Q](performance.md) separan el piloto de la ABI C (ADR-0088 propuesto).
 
 ## Puertas para la Fase 7
 

@@ -4,25 +4,49 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      pilot:
+        description: Verificar piloto T2 Linux x86-64 sin publicarlo
+        type: boolean
+        default: false
+  pull_request:
+    paths:
+      - '.github/workflows/release.yml'
+      - 'scripts/check-native.sh'
+      - 'platforms/dist/**'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_BUILD_JOBS: '1'
+  RUST_TEST_THREADS: '1'
 
 jobs:
   build-artifacts:
     name: Release ${{ matrix.target_name }}
     runs-on: ${{ matrix.os }}
     strategy:
+      max-parallel: 1
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
             rust_target: x86_64-unknown-linux-gnu
             target_name: linux-x86_64
+          - os: ubuntu-24.04-arm
+            rust_target: aarch64-unknown-linux-gnu
+            target_name: linux-aarch64
           - os: windows-latest
             rust_target: x86_64-pc-windows-msvc
             target_name: windows-x86_64
-          - os: macos-latest
+          - os: windows-11-arm
+            rust_target: aarch64-pc-windows-msvc
+            target_name: windows-aarch64
+          - os: macos-15
             rust_target: aarch64-apple-darwin
             target_name: macos-aarch64
-          - os: macos-13
+          - os: macos-15-intel
             rust_target: x86_64-apple-darwin
             target_name: macos-x86_64
     steps:
@@ -34,9 +58,15 @@ jobs:
 
       - if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.target_name == 'windows-aarch64' && 'arm64' || 'x64' }}
+
+      - name: Verificar arquitectura y aislamiento de perfiles
+        shell: bash
+        run: bash scripts/check-native.sh "${{ matrix.rust_target }}"
 
       - name: Compilar artefactos release (panic=unwind para libnegu)
-        run: cargo build --release --target ${{ matrix.rust_target }} -p negu-cli -p negu-ffi
+        run: cargo build --locked --release --target ${{ matrix.rust_target }} -p negu-cli -p negu-ffi
 
       - name: Verificar ABI C y empaquetar (Unix)
         if: runner.os != 'Windows'
@@ -45,6 +75,7 @@ jobs:
           clang -Wall -Wextra -Werror -std=c11 -Icrates/negu-ffi/include crates/negu-ffi/tests/c_abi.c -L"target/${{ matrix.rust_target }}/release" -Wl,-rpath,"$PWD/target/${{ matrix.rust_target }}/release" -lnegu -lm -o /tmp/c_abi_rel
           /tmp/c_abi_rel
           ./platforms/dist/package.sh "target/${{ matrix.rust_target }}/release" dist
+          ./platforms/dist/verify-package.sh dist/*.tar.gz crates/negu-ffi/tests/legacy_abi_client.c
 
       - name: Verificar ABI C y empaquetar (Windows)
         if: runner.os == 'Windows'
@@ -53,6 +84,16 @@ jobs:
           cl /nologo /std:c11 /W4 /WX /Icrates\negu-ffi\include crates\negu-ffi\tests\c_abi.c target\${{ matrix.rust_target }}\release\negu.dll.lib /Fe:target\${{ matrix.rust_target }}\release\c_abi_rel.exe
           .\target\${{ matrix.rust_target }}\release\c_abi_rel.exe
           ./platforms/dist/package.ps1 -BuildDir "target/${{ matrix.rust_target }}/release" -OutDir dist
+          Expand-Archive (Get-Item dist/*.zip).FullName installed
+          $prefix = (Get-Item installed/*).FullName
+          cl /nologo /std:c11 /W4 /WX "/I$prefix/include" crates/negu-ffi/tests/c_abi.c "$prefix/lib/negu.dll.lib" "/Fe:$prefix/lib/abi.exe"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & "$prefix/lib/abi.exe"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Ensayar paquete experimental separado
+        if: github.event_name == 'workflow_dispatch' && inputs.pilot && matrix.target_name == 'linux-x86_64'
+        run: scripts/limit-load.sh bash scripts/verify-performance.sh
 
       - uses: actions/upload-artifact@v4
         with:
@@ -60,7 +101,7 @@ jobs:
           path: dist/*
 
   publish-release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: inputs.pilot != true && startsWith(github.ref, 'refs/tags/v')
     needs: build-artifacts
     runs-on: ubuntu-latest
     permissions:

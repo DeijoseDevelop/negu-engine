@@ -440,7 +440,7 @@ El auditor comunica que la cifra de bibliotecas compatibles siguió en 12 pese a
 
 ## Q. Performance multiplataforma
 
-**Depende de P.** Extender [CI](../.github/workflows/ci.yml), [distribución](../.github/workflows/release.yml) y [paquetes](../platforms/dist/). El flujo de distribución de la revisión base enumera Linux y Windows x86-64 y ambas arquitecturas de macOS. Falta añadir Linux ARM64 y Windows ARM64 a esa matriz. Ninguna de esas entradas acredita hoy ejecución de T2.
+**Depende de P.** Extender [CI](../.github/workflows/ci.yml), [distribución](../.github/workflows/release.yml) y [paquetes](../platforms/dist/). La matriz de distribución incluye los seis destinos. El [informe de Q](performance.md#matriz-de-validación-nativa) distingue el paquete ordinario del diagnóstico T2. Solo se verificó localmente Linux x86-64.
 
 | Orden acordado | Sistema y arquitectura | Target Rust | Evidencia nativa específica |
 |---|---|---|---|
@@ -454,7 +454,9 @@ El auditor comunica que la cifra de bibliotecas compatibles siguió en 12 pese a
 - [ ] **Q1. Preparar cada destino.** Registrar máquina o ejecutor nativo disponible, arquitectura efectiva del proceso, versión del SO y toolchain. Verificar las condiciones de memoria ejecutable de la plataforma antes de habilitarla. La compilación cruzada solo acredita que se pudo construir el destino.
 - [ ] **Q2. Repetir N–P en cada fila.** Ejecutar pruebas de transición, GC, interrupción, efectos, protección de memoria, agotamiento y destrucción. Medir con el JIT realmente encendido y repetir con exclusión de JIT. Registrar el motivo de cualquier uso del intérprete.
 - [ ] **Q3. Verificar distribución.** Paquete diferenciado, capacidades consultables, ejemplos reproducibles y prueba de ABI con el artefacto instalado. Comprobar ausencia del backend y dependencias en Nano, Core y Full. Mantener Performance experimental y voluntario.
-- [ ] **Q4. Publicar la matriz.** Por combinación indicar revisión, compilación, prueba nativa, corrección, rendimiento, restricciones y enlace a evidencia. Si falta hardware o autorización, marcar la fila pendiente y conservar T0/T1 o AOT admitido. Continuar el trabajo independiente sin declarar soporte de esa fila.
+- [x] **Q4. Publicar la matriz.** Por combinación indicar revisión, compilación, prueba nativa, corrección, rendimiento, restricciones y enlace a evidencia. Si falta hardware o autorización, marcar la fila pendiente y conservar T0/T1 o AOT admitido. Continuar el trabajo independiente sin declarar soporte de esa fila.
+
+**Avance de Q1–Q3.** [ADR-0088 propuesto](adr/0088-validacion-nativa-performance.md). En Linux x86-64 se repitieron N–P y se verificó el paquete experimental instalado. La [segunda campaña](../benchmarks/q-linux-x64.md) confirmó amortización automática en la llamada 35 de arithmetic-calls. Los otros cinco destinos siguen pendientes de implementación y ejecución nativa.
 
 **Cierre.** La meta completa exige seis informes nativos satisfactorios. Un piloto operativo representa un avance parcial. Separar expresamente disponibilidad experimental, beneficio medido y recomendación de uso.
 
