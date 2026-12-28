@@ -280,7 +280,7 @@ pub const fn compiled_capabilities() -> CompiledCapabilities {
         has_t1: true,
         has_jit: false,
         fixed_heap_status: if cfg!(feature = "fixed-handles") {
-            FixedHeapStatus::FixedHandleTablesOnly
+            FixedHeapStatus::FullFixedBuffer
         } else {
             FixedHeapStatus::DynamicOnly
         },
@@ -414,7 +414,7 @@ impl Engine {
         } else {
             Profile::Nano
         };
-        let fixed_heap_status = if !modern && cfg!(feature = "fixed-handles") {
+        let fixed_heap_status = if !modern && ctx.has_fixed_limits() {
             FixedHeapStatus::FixedHandleTablesOnly
         } else {
             FixedHeapStatus::DynamicOnly
@@ -932,7 +932,7 @@ impl Nano {
             has_observer: self.ctx.has_observer(),
             has_clock: self.ctx.has_clock(),
             has_random: self.ctx.has_random(),
-            fixed_heap_status: if cfg!(feature = "fixed-handles") {
+            fixed_heap_status: if self.ctx.has_fixed_limits() {
                 FixedHeapStatus::FixedHandleTablesOnly
             } else {
                 FixedHeapStatus::DynamicOnly
@@ -942,6 +942,29 @@ impl Nano {
             max_jobs: self.ctx.max_jobs(),
             max_modules: self.ctx.max_modules(),
         }
+    }
+}
+
+/// Capacidades efectivas de una instancia `FixedNano` respaldada al 100 % por
+/// un búfer fijo propiedad del host.
+#[cfg(feature = "fixed-handles")]
+pub fn fixed_nano_capabilities(nano: &FixedNano<'_, '_>) -> ContextCapabilities {
+    ContextCapabilities {
+        profile: Profile::Nano,
+        execution_tier: ExecutionTier::T0,
+        modern_stdlib: false,
+        has_compiler_eval: false,
+        has_modules: false,
+        has_intl: false,
+        has_debug_hook: false,
+        has_observer: false,
+        has_clock: false,
+        has_random: nano.has_random(),
+        fixed_heap_status: FixedHeapStatus::FullFixedBuffer,
+        ic_budget_bytes: 0,
+        heap_limit_bytes: nano.total_buffer_bytes(),
+        max_jobs: 0,
+        max_modules: nano.max_modules(),
     }
 }
 

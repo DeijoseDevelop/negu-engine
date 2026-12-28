@@ -517,6 +517,10 @@ impl VmContext {
         self.observer.is_some()
     }
 
+    pub fn has_fixed_limits(&self) -> bool {
+        self.heap.has_fixed_limits()
+    }
+
     pub fn execution_tier(&self) -> ExecutionTier {
         self.tier1.tier()
     }

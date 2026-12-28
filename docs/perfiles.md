@@ -108,7 +108,12 @@ Con `fixed-handles`, `Nano::memory_breakdown()` devuelve los bytes de
 tablas y marcado y los de almacenamiento indirecto registrado. El segundo
 contador incluye capacidades de buffers y carga útil de mapas. Excluye
 nodos de mapas, metadatos del asignador, átomos y reservas del host.
-El heap sigue necesitando asignación dinámica.
+Además, `FixedNano` (`ADR-0069`, `ADR-0072`) opera al 100 % dentro de un
+búfer `&'buf mut [u8]` propiedad del host sin asignaciones globales ni
+`unsafe` en el núcleo, incluyendo verificación directa de `.nbc` crudos
+mediante `install_nbc` y `run_nbc` (`verify_borrowed` sobre la Región 3
+scratch). Los resultados de escritorio (`benchmarks/results/c4-fixed-nano/sweep.json`)
+no certifican por sí solos una placa embebida concreta.
 
 ## Dimensionar las tablas de Nano
 
@@ -130,12 +135,23 @@ siguen vivas. Reintentar un programa puede repetir efectos ya ejecutados.
 `negu --profiles` enumera los cuatro contratos de `Profile::all()`, marca el
 perfil activo y muestra las capacidades compiladas (`compiled_capabilities()`,
 incluido `FixedHeapStatus`: `DynamicOnly`, `FixedHandleTablesOnly` o
-`FullFixedBuffer`). `Engine::context_capabilities(&ctx)` y
+`FullFixedBuffer`). En ejecución, `Nano::new` reporta `DynamicOnly`,
+`Nano::with_fixed_handles`/`with_fixed_budget` reportan
+`FixedHandleTablesOnly` y `fixed_nano_capabilities(&nano)` reporta
+`FullFixedBuffer` (`ADR-0072`). `Engine::context_capabilities(&ctx)` y
 `Nano::capabilities()` reportan la configuración efectiva del contexto (nivel,
 biblioteca moderna, `eval`, módulos, `intl`, `debug_hook`, `observer`, reloj,
 RNG, presupuestos y estado de heap fijo). `Engine::profile_spec()` y
 `Nano::profile_spec()` se mantienen sin cambios incompatibles. Performance
 sigue reservado para la fase 7 y aún carece de backend JIT (`has_jit = false`).
+
+Para reutilizar programas verificados sin acumular raíces permanentes ni
+consumir slots nuevos, `Engine::{install_module, invoke, uninstall}` y
+`Nano::{install, install_module, invoke, uninstall}` operan con
+`InstalledProgram` generacional (`ADR-0071`). En Core y Full,
+`ProgramKind::{Script, Module}` y `Engine::{run_program, eval_es_module_nbc}`
+distinguen explícitamente scripts de módulos ES (incluso vacíos); Nano
+rechaza `ProgramKind::Module` con `VerifyError::RequiresModernRuntime`.
 
 Con `fixed-handles`, `Nano::with_fixed_budget(10000, Default::default(), 512, 512, 1024)`
 limita objetos, cadenas y shapes, incluyendo el arranque. `fixed_storage_bytes()`

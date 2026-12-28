@@ -10,7 +10,7 @@ pub mod vm;
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use negu_bytecode::VerifiedModule;
+use negu_bytecode::{VerifiedModule, VerifyError, verify_borrowed};
 use negu_runtime::Value;
 
 pub use arena::{FixedError, FixedInterruptFlag, FixedMemoryReport, FixedNanoConfig, FixedProgram};
@@ -19,9 +19,16 @@ pub use vm::{FixedCallView, FixedHostHandler};
 use arena::{Arena, NONE_U32};
 use builtins::bootstrap_nano;
 use vm::{
-    FixedVm, InstalledSource, NoHostHandler, format_value_into_arena, install_verified_into,
-    uninstall_from,
+    FixedVm, InstalledSource, NoHostHandler, format_value_into_arena, install_borrowed_into,
+    install_verified_into, uninstall_from,
 };
+
+fn map_verify_err(e: VerifyError) -> FixedError {
+    match e {
+        VerifyError::ScratchExhausted => FixedError::ScratchExhausted,
+        other => FixedError::Verify(other),
+    }
+}
 
 const MAX_SUPPORTED_MODULES: usize = 32;
 static NEXT_FIXED_ID: AtomicU64 = AtomicU64::new(1);
@@ -100,6 +107,71 @@ impl<'buf, 'img> FixedNano<'buf, 'img> {
         self.arena.buf[off + 7] = 1;
         self.arena.host_fn_count += 1;
         Ok(())
+    }
+
+    /// Verifica bytes crudos `.nbc` dentro de la Región 3 scratch (0 `alloc`) e
+    /// instala el programa de forma atómica sin copiar su sección `CODE`.
+    pub fn install_nbc(&mut self, raw: &'img [u8]) -> Result<FixedProgram, FixedError> {
+        let v_off = self.arena.layout.verify_off;
+        let v_len = self.arena.layout.verify_len;
+        let module = verify_borrowed(raw, &mut self.arena.buf[v_off..v_off + v_len])
+            .map_err(map_verify_err)?;
+        install_borrowed_into(&mut self.arena, &mut self.sources, self.instance_id, module)
+    }
+
+    /// Verifica, instala temporalmente, ejecuta y desinstala una imagen `.nbc`
+    /// de vida corta (`0 alloc`, sin retener referencia al terminar).
+    pub fn run_nbc(
+        &mut self,
+        raw: &[u8],
+        host: Option<&mut dyn FixedHostHandler>,
+    ) -> Result<Value, FixedError> {
+        let v_off = self.arena.layout.verify_off;
+        let v_len = self.arena.layout.verify_len;
+        let module = verify_borrowed(raw, &mut self.arena.buf[v_off..v_off + v_len])
+            .map_err(map_verify_err)?;
+        let mut local_sources: [InstalledSource<'_>; MAX_SUPPORTED_MODULES] = self.sources;
+        let prog = install_borrowed_into(
+            &mut self.arena,
+            &mut local_sources,
+            self.instance_id,
+            module,
+        )?;
+        let res = {
+            let mut no_host = NoHostHandler;
+            let handler: &mut dyn FixedHostHandler = match host {
+                Some(h) => h,
+                None => &mut no_host,
+            };
+            let mut vm = FixedVm {
+                budget: self.arena.cfg.instruction_budget,
+                arena: &mut self.arena,
+                sources: &local_sources,
+                interrupt: self.interrupt,
+                rng: self.rng,
+                instance_id: self.instance_id,
+                host: handler,
+            };
+            vm.run_program(prog)
+        };
+        let _ = uninstall_from(&mut self.arena, &mut local_sources, self.instance_id, prog);
+        res
+    }
+
+    pub fn instruction_budget(&self) -> usize {
+        self.arena.cfg.instruction_budget
+    }
+
+    pub fn max_modules(&self) -> usize {
+        self.arena.cfg.max_modules
+    }
+
+    pub fn has_random(&self) -> bool {
+        self.rng.is_some()
+    }
+
+    pub fn total_buffer_bytes(&self) -> usize {
+        self.arena.layout.total_bytes
     }
 
     /// Instala un `VerifiedModule` de forma atómica sin copiar su sección `CODE`.

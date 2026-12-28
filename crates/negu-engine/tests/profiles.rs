@@ -167,7 +167,7 @@ fn contracts() {
     assert_eq!(
         cc.fixed_heap_status,
         if cfg!(feature = "fixed-handles") {
-            FixedHeapStatus::FixedHandleTablesOnly
+            FixedHeapStatus::FullFixedBuffer
         } else {
             FixedHeapStatus::DynamicOnly
         }
@@ -202,7 +202,24 @@ fn contracts() {
     assert!(!nano_caps.has_modules);
     assert!(!nano_caps.has_intl);
     assert_eq!(nano_caps.ic_budget_bytes, 0);
-    assert_eq!(nano_caps.fixed_heap_status, cc.fixed_heap_status);
+    assert_eq!(nano_caps.fixed_heap_status, FixedHeapStatus::DynamicOnly);
+
+    #[cfg(feature = "fixed-handles")]
+    {
+        let nano_fh =
+            negu_engine::Nano::with_fixed_handles(10_000, Default::default(), 512, 512).unwrap();
+        assert_eq!(
+            nano_fh.capabilities().fixed_heap_status,
+            FixedHeapStatus::FixedHandleTablesOnly
+        );
+        let mut buf = vec![0u8; 64 * 1024];
+        let fnano = negu_engine::FixedNano::new(&mut buf, 10_000).unwrap();
+        let fcaps = negu_engine::fixed_nano_capabilities(&fnano);
+        assert_eq!(fcaps.profile, Nano);
+        assert_eq!(fcaps.execution_tier, ExecutionTier::T0);
+        assert_eq!(fcaps.fixed_heap_status, FixedHeapStatus::FullFixedBuffer);
+        assert_eq!(fcaps.heap_limit_bytes, 64 * 1024);
+    }
 }
 
 #[test]

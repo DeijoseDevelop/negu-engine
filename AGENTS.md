@@ -115,14 +115,13 @@ opcional aislado `backends/negu-aot/` únicamente en
 `crates/negu-aot-rt/src/abi.rs`), medición de RSS vía `rss-run` (incluyendo
 estudio multi-instancia en `ADR-0018`, comparativa AOT en `ADR-0034` y
 re-medición `20261226T142608Z` en `ADR-0051` y ampliación `20261226T145700Z` en `ADR-0052`), y decisiones
-`ADR-0001`..`ADR-0068`.
+`ADR-0001`..`ADR-0072`.
 
-[Perfiles](docs/perfiles.md) formalizados en ADR-0054 y ampliados con `FixedHeapStatus`, `CompiledCapabilities` y `ContextCapabilities` en `ADR-0068`.
+[Perfiles](docs/perfiles.md) formalizados en ADR-0054 y ampliados con `FixedHeapStatus`, `CompiledCapabilities`, `ContextCapabilities` (`ADR-0068`) y `fixed_nano_capabilities` (`ADR-0072`).
 `minimal_host` (`release-size`): Nano `730 280 B`, `runtime-only` `1 161 168 B`, Core `1 562 136 B`, Full `1 564 232 B`. Core predeterminado,
-Nano T0 con estado moderno ausente y presupuesto opcional para handles, shapes
-y marcado, Full con mapas v3 externos y locales por ámbito de PC. ADR-0060 separa las reservas de Nano y verifica
+Nano T0 con estado moderno ausente, ruta fija `FixedNano` con verificación prestada `verify_borrowed` y `0` asignaciones globales (`FullFixedBuffer`, `ADR-0069`, `ADR-0071`, `ADR-0072`; medidas de escritorio sin certificar placas embebidas concretas), GC compartido con bitsets `u64`, recorte de cola y política adaptativa opt-in (`ADR-0070`), `InstalledProgram` generacional, `ProgramKind` y enlace ES en dos fases (`ADR-0071`), `.nbc` v1.2 compacto sin `Modules` vacío y con `Constant::Int32` preservando `-0.0`, y Full con mapas v3 externos y locales por ámbito de PC. ADR-0060 separa las reservas de Nano y verifica
 la reanudación en T0 con GC e interrupciones. Performance
-reservado para Fase 7. El heap aún utiliza memoria dinámica indirecta.
+reservado para Fase 7.
 T1 valida escrituras por época (ADR-0055). La capa esencial amplía Object, Error,
 Array y String. Core y Full incluyen AggregateError, Promise.any y la jerarquía
 TypedArray (ADR-0056). El runtime nativo activa `aot-hooks` de forma explícita. El laboratorio admite

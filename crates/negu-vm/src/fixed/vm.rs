@@ -5,8 +5,8 @@
 //! ninguna asignación en el asignador global.
 
 use negu_bytecode::{
-    AtomEntry, Constant, ExceptionHandler, FunctionDesc, HandlerKind, NO_ATOM, VerifiedModule,
-    fn_flags, op,
+    AtomEntry, BorrowedAtom, BorrowedModule, Constant, ExceptionHandler, FunctionDesc, HandlerKind,
+    NO_ATOM, VerifiedModule, fn_flags, op,
 };
 use negu_gc::NativeFnId;
 use negu_runtime::{
@@ -166,11 +166,151 @@ pub fn format_string_handle_utf8(arena: &Arena<'_>, sh: StringHandle, out: &mut 
     pos
 }
 
+/// Vista ejecutiva compacta (`Copy`, 104 B) construida desde `BorrowedModule<'img>`
+/// para evitar almacenar `[SectionSummary; 16]` dentro de `FixedNano`.
+#[derive(Clone, Copy)]
+pub struct BorrowedExec<'img> {
+    entry_fn: u32,
+    atom_count: u32,
+    const_count: u32,
+    fn_count: u32,
+    upval_count: u32,
+    exc_count: u32,
+    funcs_data: &'img [u8],
+    upvals_data: &'img [u8],
+    consts_data: &'img [u8],
+    code: &'img [u8],
+    exc_data: &'img [u8],
+}
+
+impl<'img> BorrowedExec<'img> {
+    pub fn from_module(m: BorrowedModule<'img>) -> Self {
+        let (funcs_data, upvals_data, consts_data, code, exc_data) = m.raw_exec_slices();
+        Self {
+            entry_fn: m.entry_fn(),
+            atom_count: m.atom_count(),
+            const_count: m.constant_count(),
+            fn_count: m.function_count(),
+            upval_count: m.upvalue_count(),
+            exc_count: m.exception_count(),
+            funcs_data,
+            upvals_data,
+            consts_data,
+            code,
+            exc_data,
+        }
+    }
+
+    #[inline]
+    fn func_desc(self, idx: u32) -> Option<FunctionDesc> {
+        if idx >= self.fn_count {
+            return None;
+        }
+        let off = (idx as usize).checked_mul(36)?;
+        let s = self.funcs_data.get(off..off.checked_add(36)?)?;
+        Some(FunctionDesc {
+            name_atom: u32::from_le_bytes([s[0], s[1], s[2], s[3]]),
+            arity: u16::from_le_bytes([s[4], s[5]]),
+            frame_size: u16::from_le_bytes([s[6], s[7]]),
+            upvalue_count: u16::from_le_bytes([s[8], s[9]]),
+            flags: u16::from_le_bytes([s[10], s[11]]),
+            parent_fn: u32::from_le_bytes([s[12], s[13], s[14], s[15]]),
+            code_offset: u32::from_le_bytes([s[16], s[17], s[18], s[19]]),
+            code_len: u32::from_le_bytes([s[20], s[21], s[22], s[23]]),
+            upval_offset: u32::from_le_bytes([s[24], s[25], s[26], s[27]]),
+            exc_start: u32::from_le_bytes([s[28], s[29], s[30], s[31]]),
+            exc_count: u32::from_le_bytes([s[32], s[33], s[34], s[35]]),
+        })
+    }
+
+    #[inline]
+    fn upvalue_desc(self, idx: usize) -> Option<negu_bytecode::UpvalueDesc> {
+        if idx >= self.upval_count as usize {
+            return None;
+        }
+        let off = idx.checked_mul(3)?;
+        let s = self.upvals_data.get(off..off.checked_add(3)?)?;
+        Some(negu_bytecode::UpvalueDesc {
+            is_local: s[0] != 0,
+            index: u16::from_le_bytes([s[1], s[2]]),
+        })
+    }
+
+    #[inline]
+    fn exception(self, idx: usize) -> Option<ExceptionHandler> {
+        if idx >= self.exc_count as usize {
+            return None;
+        }
+        let off = idx.checked_mul(16)?;
+        let s = self.exc_data.get(off..off.checked_add(16)?)?;
+        let kind = match s[14] {
+            0 => HandlerKind::Catch,
+            1 => HandlerKind::Finally,
+            _ => return None,
+        };
+        Some(ExceptionHandler {
+            try_start: u32::from_le_bytes([s[0], s[1], s[2], s[3]]),
+            try_end: u32::from_le_bytes([s[4], s[5], s[6], s[7]]),
+            handler_pc: u32::from_le_bytes([s[8], s[9], s[10], s[11]]),
+            catch_reg: u16::from_le_bytes([s[12], s[13]]),
+            kind,
+        })
+    }
+
+    fn constant(self, idx: usize) -> Option<Constant> {
+        if idx >= self.const_count as usize {
+            return None;
+        }
+        let mut pos = 0usize;
+        for i in 0..=idx {
+            let tag = *self.consts_data.get(pos)?;
+            pos += 1;
+            let c = match tag {
+                0x00 => Constant::Undefined,
+                0x01 => Constant::Null,
+                0x02 => {
+                    let b = *self.consts_data.get(pos)?;
+                    pos += 1;
+                    Constant::Bool(b != 0)
+                }
+                0x03 => {
+                    let s = self.consts_data.get(pos..pos.checked_add(4)?)?;
+                    pos += 4;
+                    Constant::Int32(i32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+                }
+                0x04 => {
+                    let s = self.consts_data.get(pos..pos.checked_add(8)?)?;
+                    pos += 8;
+                    Constant::Float64(u64::from_le_bytes([
+                        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+                    ]))
+                }
+                0x05 | 0x06 | 0x07 => {
+                    let s = self.consts_data.get(pos..pos.checked_add(4)?)?;
+                    pos += 4;
+                    let v = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+                    match tag {
+                        0x05 => Constant::String(v),
+                        0x06 => Constant::Function(v),
+                        _ => Constant::BigInt(v),
+                    }
+                }
+                _ => return None,
+            };
+            if i == idx {
+                return Some(c);
+            }
+        }
+        None
+    }
+}
+
 /// Fuente de bytecode instalada en un `FixedModuleSlot` (sin copiar `CODE`).
 #[derive(Clone, Copy)]
 pub enum InstalledSource<'img> {
     None,
     Verified(&'img VerifiedModule),
+    Borrowed(BorrowedExec<'img>),
 }
 
 impl<'img> InstalledSource<'img> {
@@ -179,6 +319,7 @@ impl<'img> InstalledSource<'img> {
         match self {
             Self::None => 0,
             Self::Verified(m) => m.entry_fn(),
+            Self::Borrowed(b) => b.entry_fn,
         }
     }
 
@@ -187,6 +328,7 @@ impl<'img> InstalledSource<'img> {
         match self {
             Self::None => None,
             Self::Verified(m) => m.functions().get(idx as usize).copied(),
+            Self::Borrowed(b) => b.func_desc(idx),
         }
     }
 
@@ -197,6 +339,7 @@ impl<'img> InstalledSource<'img> {
         match self {
             Self::None => None,
             Self::Verified(m) => m.code().get(s..e),
+            Self::Borrowed(b) => b.code.get(s..e),
         }
     }
 
@@ -205,6 +348,7 @@ impl<'img> InstalledSource<'img> {
         match self {
             Self::None => None,
             Self::Verified(m) => m.constants().get(idx).copied(),
+            Self::Borrowed(b) => b.constant(idx),
         }
     }
 
@@ -213,6 +357,7 @@ impl<'img> InstalledSource<'img> {
         match self {
             Self::None => None,
             Self::Verified(m) => m.upvalues().get(idx).copied(),
+            Self::Borrowed(b) => b.upvalue_desc(idx),
         }
     }
 
@@ -221,6 +366,7 @@ impl<'img> InstalledSource<'img> {
         match self {
             Self::None => None,
             Self::Verified(m) => m.exceptions().get(idx).copied(),
+            Self::Borrowed(b) => b.exception(idx),
         }
     }
 
@@ -229,6 +375,7 @@ impl<'img> InstalledSource<'img> {
         match self {
             Self::None => 0,
             Self::Verified(m) => m.atoms().len(),
+            Self::Borrowed(b) => b.atom_count as usize,
         }
     }
 
@@ -237,6 +384,7 @@ impl<'img> InstalledSource<'img> {
         match self {
             Self::None => 0,
             Self::Verified(m) => m.constants().len(),
+            Self::Borrowed(b) => b.const_count as usize,
         }
     }
 }
@@ -287,6 +435,134 @@ fn read_u32_raw(code: &[u8], pc: &mut usize) -> Result<u32, FixedError> {
     let s = code.get(*pc..*pc + 4).ok_or(FixedError::InvalidBytecode)?;
     *pc += 4;
     Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+pub fn install_borrowed_into<'buf, 'img>(
+    arena: &mut Arena<'buf>,
+    sources: &mut [InstalledSource<'img>],
+    instance_id: u64,
+    module: BorrowedModule<'img>,
+) -> Result<FixedProgram, FixedError> {
+    if module.requires_modern_runtime() {
+        return Err(FixedError::Verify(
+            negu_bytecode::VerifyError::RequiresModernRuntime,
+        ));
+    }
+    let mut slot = None;
+    for s in 0..arena.cfg.max_modules {
+        if arena.buf[arena.module_off(s)] == 0 {
+            slot = Some(s);
+            break;
+        }
+    }
+    let slot = slot.ok_or(FixedError::OutOfMemory)?;
+    let cp = arena.atom_checkpoint();
+    let res = (|| -> Result<FixedProgram, FixedError> {
+        let atom_cnt = module.atom_count() as usize;
+        let const_cnt = module.constant_count() as usize;
+
+        let am_rel = if atom_cnt > 0 {
+            arena.alloc_slab_block(OWNER_MOD_ATOM_MAP, slot as u32, atom_cnt * 4, true)?
+        } else {
+            NONE_U32
+        };
+        let sc_rel = if const_cnt > 0 {
+            let r = arena.alloc_slab_block(OWNER_MOD_STR_CONSTS, slot as u32, const_cnt * 4, true);
+            if r.is_err() {
+                arena.free_slab_block(am_rel);
+            }
+            r?
+        } else {
+            NONE_U32
+        };
+        if sc_rel != NONE_U32 {
+            let base = arena.slab_payload_abs(sc_rel);
+            for k in 0..const_cnt {
+                wr_u32(arena.buf, base + k * 4, NONE_U32);
+            }
+        }
+        let m_off = arena.module_off(slot);
+        wr_u32(arena.buf, m_off + 8, am_rel);
+        wr_u32(arena.buf, m_off + 12, atom_cnt as u32);
+        wr_u32(arena.buf, m_off + 16, sc_rel);
+        wr_u32(arena.buf, m_off + 20, const_cnt as u32);
+
+        for i in 0..atom_cnt {
+            let atom = module.atom(i as u32).ok_or(FixedError::InvalidBytecode)?;
+            let id = match atom {
+                BorrowedAtom::Latin1(b) => arena.intern_atom(false, b),
+                BorrowedAtom::Utf16Le(b) => arena.intern_atom(true, b),
+            };
+            let id = match id {
+                Ok(v) => v,
+                Err(e) => {
+                    let cur_am = rd_u32(arena.buf, arena.module_off(slot) + 8);
+                    let cur_sc = rd_u32(arena.buf, arena.module_off(slot) + 16);
+                    arena.free_slab_block(cur_am);
+                    arena.free_slab_block(cur_sc);
+                    return Err(e);
+                }
+            };
+            let cur_am = rd_u32(arena.buf, arena.module_off(slot) + 8);
+            wr_u32(arena.buf, arena.slab_payload_abs(cur_am) + i * 4, id.0);
+        }
+
+        for k in 0..const_cnt {
+            let c = module
+                .constant(k as u32)
+                .ok_or(FixedError::InvalidBytecode)?;
+            if let Constant::String(atom_idx) = c {
+                let atom = module.atom(atom_idx).ok_or(FixedError::InvalidBytecode)?;
+                let sh = match atom {
+                    BorrowedAtom::Latin1(b) => arena.alloc_string_raw(false, b),
+                    BorrowedAtom::Utf16Le(b) => arena.alloc_string_raw(true, b),
+                };
+                let sh = match sh {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let cur_am = rd_u32(arena.buf, arena.module_off(slot) + 8);
+                        let cur_sc = rd_u32(arena.buf, arena.module_off(slot) + 16);
+                        arena.free_slab_block(cur_am);
+                        arena.free_slab_block(cur_sc);
+                        return Err(e);
+                    }
+                };
+                if let Err(e) = arena.push_root(Value::from_string(sh)) {
+                    let cur_am = rd_u32(arena.buf, arena.module_off(slot) + 8);
+                    let cur_sc = rd_u32(arena.buf, arena.module_off(slot) + 16);
+                    arena.free_slab_block(cur_am);
+                    arena.free_slab_block(cur_sc);
+                    return Err(e);
+                }
+                let cur_sc = rd_u32(arena.buf, arena.module_off(slot) + 16);
+                wr_u32(arena.buf, arena.slab_payload_abs(cur_sc) + k * 4, sh.0);
+            }
+        }
+
+        arena.truncate_roots(cp.root_len);
+        let m_off = arena.module_off(slot);
+        let prev_gen = rd_u32(arena.buf, m_off + 4);
+        let next_gen = prev_gen.wrapping_add(1) | 1;
+        arena.buf[m_off] = 1;
+        wr_u32(arena.buf, m_off + 4, next_gen);
+        sources[slot] = InstalledSource::Borrowed(BorrowedExec::from_module(module));
+        arena.installed_count += 1;
+        Ok(FixedProgram {
+            instance_id,
+            slot: slot as u32,
+            generation: next_gen,
+        })
+    })();
+    if res.is_err() {
+        arena.restore_atom_checkpoint(cp);
+        let m_off = arena.module_off(slot);
+        arena.buf[m_off] = 0;
+        wr_u32(arena.buf, m_off + 8, NONE_U32);
+        wr_u32(arena.buf, m_off + 12, 0);
+        wr_u32(arena.buf, m_off + 16, NONE_U32);
+        wr_u32(arena.buf, m_off + 20, 0);
+    }
+    res
 }
 
 pub fn install_verified_into<'buf, 'img>(

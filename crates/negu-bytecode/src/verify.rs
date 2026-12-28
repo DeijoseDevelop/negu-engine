@@ -209,6 +209,18 @@ impl<'a> BorrowedModule<'a> {
     }
 
     #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn raw_exec_slices(&self) -> (&'a [u8], &'a [u8], &'a [u8], &'a [u8], &'a [u8]) {
+        (
+            self.funcs_data,
+            self.upvals_data,
+            self.consts_data,
+            self.code,
+            self.exc_data,
+        )
+    }
+
+    #[inline]
     pub fn function(&self, idx: u32) -> Option<FunctionDesc> {
         if idx >= self.fn_count {
             return None;

@@ -1027,7 +1027,7 @@ impl Heap {
     }
 
     #[inline]
-    fn has_fixed_limits(&self) -> bool {
+    pub fn has_fixed_limits(&self) -> bool {
         #[cfg(feature = "fixed-handles")]
         {
             self.fixed_limits.is_some()
