@@ -124,3 +124,12 @@ scripts/limit-load.sh cargo build --offline --release --manifest-path backends/n
 scripts/limit-load.sh cargo test --offline --manifest-path backends/negu-jit/Cargo.toml -p negu-jit --lib safepoints -- --nocapture
 scripts/limit-load.sh cargo test --offline --manifest-path backends/negu-jit/Cargo.toml --test transition -- --include-ignored --nocapture
 ```
+
+## Promoción experimental por entrada
+
+El [barrido de P1 y P2](../../docs/adr/0086-promocion-por-entrada.md) opera sobre una función por instancia. Compara el resultado y la cuota con T0 en cada llamada. La columna first_native usa cero para ausencia de entrada. Las columnas de bytes incluyen código y metadatos contabilizados. El ejemplo conserva la configuración experimental en su propio proceso.
+
+```sh
+scripts/limit-load.sh cargo test --offline --manifest-path backends/negu-jit/Cargo.toml --example promotion
+scripts/limit-load.sh cargo run --release --offline --manifest-path backends/negu-jit/Cargo.toml --example promotion
+```

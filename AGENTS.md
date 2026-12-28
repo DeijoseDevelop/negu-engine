@@ -26,7 +26,7 @@ este archivo.
 
 ## 2. Estado actual (actualizar al cambiar)
 
-El [piloto T2 en Linux x86-64](backends/negu-jit/README.md#validación-del-piloto-n-y-o) verifica publicación y retirada de código y reanudación de hojas en T0 con `jit-hooks` solo en pruebas. Las pruebas de cuota comparan T0, T1, T2 y los dos emisores AOT. ADR-0082, ADR-0083 y ADR-0084 están propuestos. Performance sigue sin activación para aplicaciones. El laboratorio incorpora [controles de promoción](benchmarks/README.md#controles-de-promoción) con `--suite promotion` (ADR-0085 propuesto).
+El [piloto T2 en Linux x86-64](backends/negu-jit/README.md#validación-del-piloto-n-y-o) verifica publicación y retirada de código y reanudación de hojas en T0 con `jit-hooks` solo en pruebas. Las pruebas de cuota comparan T0, T1, T2 y los dos emisores AOT. ADR-0082, ADR-0083 y ADR-0084 están propuestos. Performance sigue sin activación para aplicaciones. El laboratorio incorpora [controles de promoción](benchmarks/README.md#controles-de-promoción) con `--suite promotion` (ADR-0085 propuesto). El [barrido por entrada](docs/adr/0086-promocion-por-entrada.md) de P1 y P2 se limita al ejemplo aislado.
 
 Versión 0.1.0 — Fases 0, 1, 2, 3, 4, 5 y 6 con infraestructura completa;
 conformidad ECMAScript todavía en progreso (sin declarar conformidad completa):

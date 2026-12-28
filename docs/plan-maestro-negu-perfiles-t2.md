@@ -426,13 +426,15 @@ El auditor comunica que la cifra de bibliotecas compatibles siguió en 12 pese a
 
 **Depende de O.** Añadir la comparación a [negu-lab](../benchmarks/lab/src/) y las cargas a [workloads](../benchmarks/workloads/). Mantener la generación de código fuera de los perfiles ordinarios.
 
-- [ ] **P1. Elegir cuándo compilar.** Partir de llamadas por función, coste observado y tamaño. Ensayar umbrales con barrido reproducible. Promover en una entrada posterior. Un bucle que ya se ejecuta continúa en su nivel actual.
-- [ ] **P2. Controlar la caché.** Identificar cada entrada por módulo, función, versión y configuración válidas. Invalidar dependencias al cambiar las condiciones. Evitar recompilación continua ante fallos de guarda, OOM o funciones con tipos muy variables. Medir retirada, espacio recuperado y frecuencia de recompilación.
+- [x] **P1. Elegir cuándo compilar.** Partir de llamadas por función, coste observado y tamaño. Ensayar umbrales con barrido reproducible. Promover en una entrada posterior. Un bucle que ya se ejecuta continúa en su nivel actual.
+- [x] **P2. Controlar la caché.** Identificar cada entrada por módulo, función, versión y configuración válidas. Invalidar dependencias al cambiar las condiciones. Evitar recompilación continua ante fallos de guarda, OOM o funciones con tipos muy variables. Medir retirada, espacio recuperado y frecuencia de recompilación.
 - [ ] **P3. Medir el coste completo.** Comparar T1, T2 desactivado en Performance, T2 forzado y promoción automática. Medir primera llamada, coste de compilación, latencia máxima introducida, tiempo total hasta distintos números de llamadas, memoria y tasa de retorno al intérprete. Comparar AOT por separado.
 - [ ] **P4. Medir amortización.** Si `t1 > t2` por llamada estable, estimar las llamadas adicionales tras compilar como `techo(coste_compilación / (t1 − t2))`. Añadir llamadas de calentamiento al interpretar el resultado. Confirmar con la curva acumulada real, incluidos fallos, cachés y GC. Si no hay ahorro estable, registrar que no se observó amortización.
 - [x] **P5. Usar controles positivos y negativos.** Incorporar funciones pequeñas invocadas muchas veces, funciones frías, cambios de tipos, recursión y cargas de aplicación. [El bucle aritmético actual](../benchmarks/workloads/arithmetic-loop.js) está en el nivel superior. Mantenerlo como control de ejecución única y añadir un caso separado con llamadas repetidas. No prometer aceleración de la primera iteración mediante OSR.
 
-**Evidencia de P5.** Los [siete controles](../benchmarks/README.md#controles-de-promoción) coinciden en Negu T1 y QuickJS-ng desde fuente y bytecode. [ADR-0085 propuesto](adr/0085-controles-de-promocion.md). Las 28 series sirven de referencia antes del barrido de umbrales de P1.
+**Piloto de P1 y P2.** El [barrido de promoción](adr/0086-promocion-por-entrada.md) cubre cinco umbrales con cuatro entradas y una posición de caché por instancia. P3 y P4 requieren separar el oráculo y los contadores de depuración del camino medido. No se ha seleccionado un umbral de producto.
+
+**Evidencia de P5.** Los [siete controles](../benchmarks/README.md#controles-de-promoción) coinciden en Negu T1 y QuickJS-ng desde fuente y bytecode. [ADR-0085 propuesto](adr/0085-controles-de-promocion.md). Las 28 series sirven de referencia con T2 desactivado.
 
 **Cierre.** Publicar curvas por carga y plataforma con contadores de ejecución nativa, coste inicial y memoria. Una mejora de régimen estable que nunca recupera la compilación en el uso previsto no justifica activar esa promoción. Si hay beneficio solo en un subconjunto, limitar expresamente la política y volver a medir.
 
