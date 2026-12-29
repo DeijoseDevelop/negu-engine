@@ -2172,12 +2172,24 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     self.ctx.heap.alloc_str(&tag, &vm_roots!(self))?,
                 ))
             }
-            native::ARRAY_IS_ARRAY => Ok(Value::from_bool(negu_builtins::array::is_array(
-                &self.ctx.heap,
-                arg0,
-            ))),
+            native::ARRAY_IS_ARRAY => {
+                let mut value = arg0;
+                while let Some(h) = value.as_object().filter(|&h| self.is_proxy(h)) {
+                    let Some((target, _)) = self.proxy_parts(h, _stop_depth)? else {
+                        return Ok(Value::UNDEFINED);
+                    };
+                    value = Value::from_object(target);
+                }
+                Ok(Value::from_bool(negu_builtins::array::is_array(
+                    &self.ctx.heap,
+                    value,
+                )))
+            }
             native::ARRAY_PUSH => {
                 let arr = this_val.as_object().ok_or(VmError::TypeError)?;
+                if self.is_proxy(arr) {
+                    return self.proxy_push(arr, args, _stop_depth);
+                }
                 if !self.ctx.heap.is_extensible(arr)?
                     && (!args.is_empty() || self.ctx.heap.is_frozen(arr)?)
                 {
@@ -4894,6 +4906,39 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
         Ok(())
     }
 
+    fn write_array_index(
+        &mut self,
+        obj: ObjectHandle,
+        idx: usize,
+        val: Value,
+    ) -> Result<bool, VmError> {
+        let heap = &self.ctx.heap;
+        if heap.is_frozen(obj)?
+            || (!heap.is_extensible(obj)?
+                && !matches!(&heap.get_object(obj)?.kind, ObjectKind::Array(a) if a.has(idx)))
+            || (!heap.array_len_writable(obj)? && idx >= heap.array_len(obj)?)
+        {
+            return Ok(false);
+        }
+        self.ctx.heap.array_set(obj, idx, val, &vm_roots!(self))?;
+        Ok(true)
+    }
+
+    fn write_array_key(
+        &mut self,
+        obj: ObjectHandle,
+        atom: AtomId,
+        val: Value,
+    ) -> Result<Option<bool>, VmError> {
+        if matches!(self.ctx.heap.get_object(obj)?.kind, ObjectKind::Array(_))
+            && let Some(idx) = parse_canonical_index(&self.ctx.atoms, atom)
+            && !self.ctx.heap.has_own_property(obj, atom)?
+        {
+            return self.write_array_index(obj, idx, val).map(Some);
+        }
+        Ok(None)
+    }
+
     #[inline(never)]
     fn slow_set_elem(
         &mut self,
@@ -4928,22 +4973,13 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             && n >= 0.0
             && negu_builtins::math::trunc(n) == n
         {
-            let idx = n as usize;
-            let frozen = self.ctx.heap.is_frozen(obj)?;
-            let ext = self.ctx.heap.is_extensible(obj)?;
-            let len_writable = self.ctx.heap.array_len_writable(obj)?;
-            let len = self.ctx.heap.array_len(obj)?;
-            if frozen || (!ext && idx >= len) || (!len_writable && idx >= len) {
-                if is_strict {
-                    self.throw_new_error(
-                        JsErrorKind::TypeError,
-                        "Cannot assign to read only property or non-extensible object",
-                        stop_depth,
-                    )?;
-                }
-                return Ok(());
+            if !self.write_array_index(obj, n as usize, val)? && is_strict {
+                self.throw_new_error(
+                    JsErrorKind::TypeError,
+                    "Cannot assign to read only property or non-extensible object",
+                    stop_depth,
+                )?;
             }
-            self.ctx.heap.array_set(obj, idx, val, &vm_roots!(self))?;
         } else if !NANO
             && matches!(
                 self.ctx.heap.get_object(obj)?.kind,
@@ -4977,13 +5013,16 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 }
                 return Ok(());
             }
-            let ok = self.ctx.heap.set_property_attrs_checked(
-                obj,
-                atom,
-                val,
-                negu_runtime::PropertyAttrs::DATA_DEFAULT,
-                &vm_roots!(self),
-            )?;
+            let ok = match self.write_array_key(obj, atom, val)? {
+                Some(ok) => ok,
+                None => self.ctx.heap.set_property_attrs_checked(
+                    obj,
+                    atom,
+                    val,
+                    negu_runtime::PropertyAttrs::DATA_DEFAULT,
+                    &vm_roots!(self),
+                )?,
+            };
             if !ok && is_strict {
                 self.throw_new_error(
                     JsErrorKind::TypeError,

@@ -242,6 +242,14 @@ impl<const NANO: bool> Runner<'_, NANO> {
             if s.is_proxy(target) {
                 return s.proxy_set(target, atom, val, receiver, stop_depth);
             }
+            if atom == crate::well_known::LENGTH
+                && matches!(s.ctx.heap.get_object(target)?.kind, ObjectKind::Array(_))
+            {
+                return s.set_array_length(target, val, false, stop_depth);
+            }
+            if let Some(ok) = s.write_array_key(target, atom, val)? {
+                return Ok(ok);
+            }
             Ok(s.ctx.heap.set_property_attrs_checked(
                 target,
                 atom,

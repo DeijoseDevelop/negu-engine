@@ -29,7 +29,9 @@ este archivo.
 El [piloto T2 en Linux x86-64](backends/negu-jit/README.md#validación-del-piloto-n-y-o) verifica publicación y retirada de código y reanudación de hojas en T0 con `jit-hooks` en pruebas y diagnósticos. Las pruebas de cuota comparan T0, T1, T2 y los dos emisores AOT. ADR-0082, ADR-0083 y ADR-0084 están propuestos. Performance sigue sin activación para aplicaciones. El [diagnóstico experimental y la matriz de Q](docs/performance.md) separan el piloto de la ABI C (ADR-0088 propuesto). El laboratorio incorpora [controles de promoción](benchmarks/README.md#controles-de-promoción) con `--suite promotion` (ADR-0085 propuesto). El [barrido por entrada](docs/adr/0086-promocion-por-entrada.md) de P1 y P2 se limita al ejemplo aislado. El comando `negu-lab promotion-cost` mide [coste y amortización](docs/adr/0087-coste-y-amortizacion-t2.md) en el piloto de Linux x86-64 (ADR-0087 propuesto).
 La [prueba de permisos de Q1](docs/adr/0089-comprobar-permisos-por-destino.md) cubre Linux y Windows en CI. El piloto T2 incorpora [baseline-aarch64](docs/adr/0090-emisor-baseline-linux-arm64.md) para Linux ARM64 además de Linux x86-64. ADR-0090 propuesto.
 
-[ADR-0091](docs/adr/0091-limites-sintacticos-e-iteracion.md) propone proteger las ramas recursivas de ternarios y flechas, conservar nombres internos de clase y valores por defecto, y ampliar la resolución de promesas y la iteración. Core y Full incorporan map diferido en iteradores síncronos. La conversión de mayúsculas y el formato de fecha UTC tienen soporte regional limitado. Test262 sobre 3bdf15a6e251 registra 13 358 de 16 224 en Nano y 27 950 de 37 148 en Core y Full, sin pérdidas ni cierres inesperados.
+[ADR-0091](docs/adr/0091-limites-sintacticos-e-iteracion.md) propone proteger las ramas recursivas de ternarios y flechas, conservar nombres internos de clase y valores por defecto, y ampliar la resolución de promesas y la iteración. Core y Full incorporan map diferido en iteradores síncronos. La conversión de mayúsculas y el formato de fecha UTC tienen soporte regional limitado. Test262 sobre 3bdf15a6e251 registra 13 358 de 16 224 en Nano y 27 952 de 37 148 en Core y Full, sin pérdidas ni cierres inesperados.
+
+[ADR-0094](docs/adr/0094-indices-de-array-y-proxies.md) propone compartir el almacenamiento de índices canónicos y respetar las trampas de los proxies de arrays. AU4 incorpora Immer 10.1.1 y Ajv 6.12.6 con logger desactivado. En UTC coinciden las 19 salidas con QuickJS-ng tanto en T0 como en T1.
 
 [ADR-0093](docs/adr/0093-pila-expresiones-primarias.md) propone limitar las expresiones primarias a 120 niveles como máximo. Las pruebas de pila de 1 MiB pasaron en Linux x86-64 en release con Rust 1.97.1 y 1.100.1.
 
@@ -100,7 +102,7 @@ La lista histórica de regresión Test262 (`conformance/regression_passlist.txt`
 Cobertura adicional `I6` con denominadores separados: `built-ins/AggregateError` `21/4/0/0` y `language/module-code` `114/220/267/0` en Core y Full (`ADR-0077`).
 Corpus diferencial de tres vías (`quickjs-ng v0.19.0`, `negu run` y
 `negu build --target native`, `tests/differential/corpus.js`, 73 salidas, diff 0 B),
-corpus independiente AU4 (`tests/libraries/`, `16/17` frente a `qjs v0.19.0` local, `17/17` en `TZ=UTC`, `ADR-0066`, `ADR-0076`),
+corpus independiente AU4 (`tests/libraries/`, `18/19` frente a `qjs v0.19.0` local, `19/19` en `TZ=UTC`, `ADR-0066`, `ADR-0076`),
 `Math.random` inyectado por host, `String.prototype.substr` (Annex B), `String.prototype.normalize` (Unicode 16.0.0 en capa 2, ausente en Nano),
 `for..in` con prototipos/sombreado/`Proxy`, `def_native` y `.constructor` no enumerables, `JSON.parse` con `SyntaxError` real, iteración Unicode de strings (`ADR-0065`),
 `new.target` y subclases de `Array`/`Map`/`Set`/`Error` (`ADR-0064`),

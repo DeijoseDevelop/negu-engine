@@ -499,3 +499,59 @@ fn immediate_and_fused_ops_preserve_coercion_and_signed_zero() {
         "2147483648,x7,-Infinity,-Infinity,-125,NaN,512,TypeError"
     );
 }
+
+#[test]
+fn push_through_draft_proxy_observes_set_traps() {
+    assert_eq!(
+        eval_both_tiers(
+            r#"
+        var data = [1], trace = "";
+        var draft = new Proxy([], {
+            get(t, k) { return data[k] },
+            set(t, k, v) { trace += k + "|"; data[k] = v; return true }
+        });
+        var len = draft.push(2, 3);
+        var blocked = new Proxy(draft, {set() {return false}});
+        try { blocked.push(4) } catch (e) { trace += e instanceof TypeError }
+        trace + ":" + data.join(",") + ":" + len
+    "#
+        ),
+        "1|2|length|true:1,2,3:3"
+    );
+}
+
+#[test]
+fn is_array_unwraps_live_proxy_and_rejects_revoked_target() {
+    assert_eq!(
+        eval_both_tiers(
+            r#"
+        var pair = Proxy.revocable([], {});
+        var outer = new Proxy(pair.proxy, {});
+        var ok = Array.isArray(outer);
+        pair.revoke();
+        try { Array.isArray(outer); ok = false } catch (e) { ok = ok && e instanceof TypeError }
+        ok
+    "#
+        ),
+        "true"
+    );
+}
+
+#[test]
+fn proxy_keys_and_numeric_indices_share_array_storage() {
+    assert_eq!(
+        eval_both_tiers(
+            r#"
+        var a = [1];
+        a["0"] = 2;
+        a[0] = 3;
+        a["1"] = 4;
+        a["01"] = 99;
+        var p = new Proxy(a, {});
+        p.push(5);
+        [a.length, a["0"], a[1], p.length, a[2], a["01"]].join("|")
+    "#
+        ),
+        "3|3|4|3|5|99"
+    );
+}

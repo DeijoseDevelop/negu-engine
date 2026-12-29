@@ -98,6 +98,36 @@ impl<const NANO: bool> Runner<'_, NANO> {
         let key = self.ctx.atoms.intern_str(&i.to_string());
         self.read_prop_value(Value::from_object(h), key, depth)
     }
+    pub(crate) fn proxy_push(
+        &mut self,
+        h: ObjectHandle,
+        args: &[Value],
+        depth: usize,
+    ) -> Result<Value, VmError> {
+        let receiver = Value::from_object(h);
+        let length = self.proxy_get(h, well_known::LENGTH, receiver, depth)?;
+        if length.is_symbol() || length.is_bigint() {
+            return Err(VmError::TypeError);
+        }
+        const MAX_LENGTH: u64 = (1 << 53) - 1;
+        let mut len = (self.coerce_number(length, depth)? as u64).min(MAX_LENGTH);
+        if args.len() as u64 > MAX_LENGTH - len {
+            return Err(VmError::TypeError);
+        }
+        for &v in args {
+            let key = self.ctx.atoms.intern_str(&len.to_string());
+            if !self.proxy_set(h, key, v, receiver, depth)? {
+                return Err(VmError::TypeError);
+            }
+            len += 1;
+        }
+        let result = Value::from_f64(len as f64);
+        if !self.proxy_set(h, well_known::LENGTH, result, receiver, depth)? {
+            return Err(VmError::TypeError);
+        }
+        Ok(result)
+    }
+
     fn sequence_put(
         &mut self,
         h: ObjectHandle,

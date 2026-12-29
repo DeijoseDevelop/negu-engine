@@ -347,8 +347,8 @@ jobs:
           path: tests/libraries/vendor
           key: au4-libs-full-${{ hashFiles('tests/libraries/manifest.json') }}
 
-      - name: AU4 (colección completa de 17 bibliotecas vs QuickJS-ng)
+      - name: AU4 (colección completa de 19 bibliotecas vs QuickJS-ng)
         timeout-minutes: 15
         run: |
           python3 tests/libraries/setup.py
-          python3 tests/libraries/run_libraries.py --negu ./target/release/negu --qjs /tmp/qjs/build/qjs --tier t1 --require-all-qjs --min-passed 13 --out /tmp/libraries-after.json
+          TZ=UTC python3 tests/libraries/run_libraries.py --negu ./target/release/negu --qjs /tmp/qjs/build/qjs --tier t1 --require-all-qjs --require-all-pass --out /tmp/libraries-after.json

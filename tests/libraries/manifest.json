@@ -260,6 +260,36 @@
       "smoke_js": "var r = lib.parse('a,b\\n1,2\\n3,4'); print(r.data.length, r.data[1].join(':'));"
     },
     {
+      "name": "immer",
+      "version": "10.1.1",
+      "license": "MIT",
+      "tarball_url": "https://registry.npmjs.org/immer/-/immer-10.1.1.tgz",
+      "tarball_sha256": "946cc79684ad1e080b09d4f2da14247b272aa667f3aaa100f35846148689f08f",
+      "entry": "package/dist/cjs/immer.cjs.production.js",
+      "format": "cjs",
+      "fast": true,
+      "expected_stdout": "true false true true 3\n",
+      "capabilities": [
+        "print"
+      ],
+      "smoke_js": "var base = {rows:[{done:false},{done:false}]}; var next = lib.produce(base, function(d){ d.rows[0].done=true; d.rows.push({done:false}); }); print(next.rows[0].done, base.rows[0].done, next.rows[1]===base.rows[1], Object.isFrozen(next.rows), next.rows.length);"
+    },
+    {
+      "name": "ajv",
+      "version": "6.12.6",
+      "license": "MIT",
+      "tarball_url": "https://registry.npmjs.org/ajv/-/ajv-6.12.6.tgz",
+      "tarball_sha256": "9975345b80dbf809b9bfe0c698e45c0d5223c281d3b258c74528ccfc6d13134a",
+      "entry": "package/dist/ajv.min.js",
+      "format": "cjs",
+      "fast": true,
+      "expected_stdout": "true false false\n",
+      "capabilities": [
+        "print"
+      ],
+      "smoke_js": "var validate = new lib({logger:false}).compile({type:'object',required:['a'],properties:{a:{type:'integer'}}}); print(validate({a:3}), validate({a:'no'}), validate({}));"
+    },
+    {
       "name": "semver",
       "version": "7.6.3",
       "license": "ISC",
