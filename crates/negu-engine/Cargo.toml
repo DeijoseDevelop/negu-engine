@@ -70,3 +70,7 @@ required-features = ["compiler"]
 [[example]]
 name = "runtime_profile"
 required-features = ["compiler"]
+
+[[example]]
+name = "vm_work_profile"
+required-features = ["compiler", "nano"]

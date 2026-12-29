@@ -665,15 +665,28 @@ fn run_nano(
     }
 }
 
-fn cmd_run(
+struct RunOptions<'a> {
     nano: bool,
-    dirs_key: &str,
-    filter: Option<&str>,
-    json_out: Option<&str>,
-    write_passlist: Option<&str>,
-    failures_json: Option<&str>,
-    compare_passlist: Option<&str>,
-) -> Result<(), String> {
+    dirs_key: &'a str,
+    filter: Option<&'a str>,
+    json_out: Option<&'a str>,
+    write_passlist: Option<&'a str>,
+    failures_json: Option<&'a str>,
+    compare_passlist: Option<&'a str>,
+    write_status_tsv: Option<&'a str>,
+}
+
+fn cmd_run(opts: RunOptions<'_>) -> Result<(), String> {
+    let RunOptions {
+        nano,
+        dirs_key,
+        filter,
+        json_out,
+        write_passlist,
+        failures_json,
+        compare_passlist,
+        write_status_tsv,
+    } = opts;
     let vendor = PathBuf::from("conformance/vendor/test262");
     if !vendor.join("test").exists() {
         return Err(
@@ -697,9 +710,11 @@ fn cmd_run(
     let mut by_dir: BTreeMap<String, Stats> = BTreeMap::new();
     let mut total = Stats::default();
     let mut passed_rel: Vec<String> = Vec::new();
+    let mut status_rows: Vec<(String, &'static str, String)> = Vec::new();
     let mut failure_report = FailureReport::default();
     let test_root = vendor.join("test");
     let track_passed = write_passlist.is_some() || compare_passlist.is_some();
+    let track_status = write_status_tsv.is_some();
 
     for d in dirs {
         if let Some(f) = filter
@@ -713,22 +728,40 @@ fn cmd_run(
         let dir_name = d.clone();
         let st = by_dir.entry(d).or_default();
         for path in files {
+            let rel = path
+                .strip_prefix(&test_root)
+                .ok()
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
             let Ok(src) = fs::read_to_string(&path) else {
                 st.skipped += 1;
                 total.skipped += 1;
+                if track_status && !rel.is_empty() {
+                    status_rows.push((rel, "skipped", "read_error".into()));
+                }
                 continue;
             };
             let fm = parse_frontmatter(&src);
             let is_async = fm.flags.iter().any(|f| f == "async");
             let is_module = fm.flags.iter().any(|f| f == "module");
-            if nano && (is_async || is_module || fm.features.iter().any(|f| outside_nano(f)))
-                || fm
-                    .features
+            let skip_reason = if nano && is_async {
+                Some("nano:flag:async".to_string())
+            } else if nano && is_module {
+                Some("nano:flag:module".to_string())
+            } else if nano && let Some(f) = fm.features.iter().find(|f| outside_nano(f)) {
+                Some(format!("nano:feature:{f}"))
+            } else {
+                fm.features
                     .iter()
-                    .any(|f| unsupported.iter().any(|u| u == f))
-            {
+                    .find(|f| unsupported.iter().any(|u| u == *f))
+                    .map(|f| format!("unsupported:feature:{f}"))
+            };
+            if let Some(reason) = skip_reason {
                 st.skipped += 1;
                 total.skipped += 1;
+                if track_status && !rel.is_empty() {
+                    status_rows.push((rel, "skipped", reason));
+                }
                 continue;
             }
             let mut h = if fm.flags.iter().any(|f| f == "raw") {
@@ -750,6 +783,9 @@ fn cmd_run(
                 let Some(result) = run_nano(&engine, &src, &h, strict, &fm) else {
                     st.skipped += 1;
                     total.skipped += 1;
+                    if track_status && !rel.is_empty() {
+                        status_rows.push((rel, "skipped", "nano:requires_modern_runtime".into()));
+                    }
                     continue;
                 };
                 result
@@ -758,22 +794,23 @@ fn cmd_run(
                     &engine, &vendor, &path, &src, &h, strict, is_async, is_module, &fm,
                 )
             };
-            let rel = path
-                .strip_prefix(&test_root)
-                .ok()
-                .map(|r| r.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_default();
             match result {
                 Ok(TestOutcome::Pass) => {
                     st.passed += 1;
                     total.passed += 1;
                     if track_passed && !rel.is_empty() {
-                        passed_rel.push(rel);
+                        passed_rel.push(rel.clone());
+                    }
+                    if track_status && !rel.is_empty() {
+                        status_rows.push((rel, "passed", "ok".into()));
                     }
                 }
                 Ok(TestOutcome::Fail { category, detail }) => {
                     st.failed += 1;
                     total.failed += 1;
+                    if track_status && !rel.is_empty() {
+                        status_rows.push((rel.clone(), "failed", category.clone()));
+                    }
                     if failures_json.is_some() {
                         failure_report.record(&dir_name, &rel, &fm, category, detail);
                     }
@@ -781,6 +818,9 @@ fn cmd_run(
                 Err(()) => {
                     st.crashed += 1;
                     total.crashed += 1;
+                    if track_status && !rel.is_empty() {
+                        status_rows.push((rel.clone(), "crashed", "panic".into()));
+                    }
                     if failures_json.is_some() {
                         failure_report.record(&dir_name, &rel, &fm, "crash".into(), String::new());
                     }
@@ -837,6 +877,30 @@ fn cmd_run(
         println!(
             "Passlist escrita: {pl_path} ({} pruebas aprobadas)",
             passed_rel.len()
+        );
+    }
+
+    if let Some(tsv_path) = write_status_tsv {
+        status_rows.sort_by(|a, b| a.0.cmp(&b.0));
+        if let Some(parent) = Path::new(tsv_path).parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let mut content = String::new();
+        for (id, status, reason) in &status_rows {
+            let clean_reason = reason.replace(['\t', '\r', '\n'], " ");
+            content.push_str(id);
+            content.push('\t');
+            content.push_str(status);
+            content.push('\t');
+            content.push_str(&clean_reason);
+            content.push('\n');
+        }
+        fs::write(tsv_path, content).map_err(|e| e.to_string())?;
+        println!(
+            "Estado por identificador escrito: {tsv_path} ({} archivos)",
+            status_rows.len()
         );
     }
 
@@ -1005,6 +1069,7 @@ fn main() -> ExitCode {
         let mut check_passlist: Option<&str> = None;
         let mut failures_json: Option<&str> = None;
         let mut compare_passlist: Option<&str> = None;
+        let mut write_status_tsv: Option<&str> = None;
         let mut i = 1;
         let mut parse_err = None;
         while i < args.len() {
@@ -1099,6 +1164,16 @@ fn main() -> ExitCode {
                         break;
                     }
                 },
+                "--write-status-tsv" => match args.get(i + 1) {
+                    Some(o) => {
+                        write_status_tsv = Some(o.as_str());
+                        i += 2;
+                    }
+                    None => {
+                        parse_err = Some("falta valor para --write-status-tsv".to_string());
+                        break;
+                    }
+                },
                 other => {
                     parse_err = Some(format!("opción desconocida: {other}"));
                     break;
@@ -1110,19 +1185,20 @@ fn main() -> ExitCode {
         } else if let Some(pl) = check_passlist {
             cmd_check_passlist(profile, pl)
         } else {
-            cmd_run(
-                profile == TestProfile::Nano,
+            cmd_run(RunOptions {
+                nano: profile == TestProfile::Nano,
                 dirs_key,
                 filter,
                 json_out,
                 write_passlist,
                 failures_json,
                 compare_passlist,
-            )
+                write_status_tsv,
+            })
         }
     } else {
         Err(
-            "uso: negu-test262 <setup|run [--profile nano|core|full] [--expanded] [--dirs-key <clave>] [--filter <dir>] [--json <out.json>] [--write-passlist <file>] [--check-passlist <file>] [--failures-json <file>] [--compare-passlist <file>]>"
+            "uso: negu-test262 <setup|run [--profile nano|core|full] [--expanded] [--dirs-key <clave>] [--filter <dir>] [--json <out.json>] [--write-passlist <file>] [--check-passlist <file>] [--failures-json <file>] [--compare-passlist <file>] [--write-status-tsv <file>]>"
                 .into(),
         )
     };

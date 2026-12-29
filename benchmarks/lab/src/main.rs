@@ -8,6 +8,7 @@
 
 mod manifest;
 mod measure;
+mod paired;
 mod report;
 mod setup;
 
@@ -606,6 +607,7 @@ fn push_entry(
 fn cmd_measure(engines: &BTreeMap<String, Engine>, args: &[String]) -> io::Result<()> {
     let mut tier = "t1";
     let mut suite = "base";
+    let mut workload_filter: Vec<String> = Vec::new();
     let mut selected_owned: Vec<String> = Vec::new();
     let mut idx = 0;
     while idx < args.len() {
@@ -633,10 +635,17 @@ fn cmd_measure(engines: &BTreeMap<String, Engine>, args: &[String]) -> io::Resul
                 }
                 idx += 2;
             }
+            "--workload" => {
+                let Some(w) = args.get(idx + 1) else {
+                    return Err(io::Error::other("falta valor para --workload"));
+                };
+                workload_filter.push(w.clone());
+                idx += 2;
+            }
             other => {
                 if !engines.contains_key(other) {
                     return Err(io::Error::other(format!(
-                        "motor u opción desconocida: {other}. Uso: measure [--tier t0|t1] [--suite base|extended|promotion] [motores...]"
+                        "motor u opción desconocida: {other}. Uso: measure [--tier t0|t1] [--suite base|extended|promotion] [--workload W] [motores...]"
                     )));
                 }
                 selected_owned.push(other.to_string());
@@ -645,11 +654,20 @@ fn cmd_measure(engines: &BTreeMap<String, Engine>, args: &[String]) -> io::Resul
         }
     }
     let selected: &[String] = &selected_owned;
-    let active_workloads: &[&str] = match suite {
+    let suite_workloads: &[&str] = match suite {
         "promotion" => &PROMOTION_WORKLOADS,
         "extended" => &EXTENDED_WORKLOADS,
         _ => &WORKLOADS,
     };
+    let active_workloads_owned: Vec<&str> = suite_workloads
+        .iter()
+        .copied()
+        .filter(|w| workload_filter.is_empty() || workload_filter.iter().any(|f| f == w))
+        .collect();
+    if active_workloads_owned.is_empty() {
+        return Err(io::Error::other("ninguna carga coincide con --workload"));
+    }
+    let active_workloads: &[&str] = &active_workloads_owned;
     let vendor = bench_dir().join("vendor");
     let workloads_dir = bench_dir().join("workloads");
     let rss_shim = measure::ensure_rss_shim(
@@ -1178,7 +1196,7 @@ fn main() -> io::Result<()> {
     let Some(command) = args.first() else {
         eprintln!(
             "negu-lab — laboratorio comparativo (Fase 0)\n\
-             uso: negu-lab promotion-cost | memory-gc | phases [--profile nano|core|full] [--tier t0|t1] [--runs N] [--workload W] | setup [motores...] | measure [--tier t0|t1] [--suite base|extended|promotion] [negu|negu-nano|negu-full|otros...]\n\
+             uso: negu-lab promotion-cost | memory-gc | phases [--profile nano|core|full] [--tier t0|t1] [--runs N] [--workload W] | setup [motores...] | measure [--tier t0|t1] [--suite base|extended|promotion] [--workload W] [negu|negu-nano|negu-full|otros...] | paired --base <spec> --cand <spec> [--mode source|bytecode] [--suite base|extended|promotion] [--workload W] [--pairs N] [--startup-pairs N] [--warmup W] [--seed S] [--bootstrap B] [--margin M] [--reg-margin R] [--bonferroni-m K] [--out-name TAG]\n\
              sin motores: todos los del manifiesto"
         );
         return Ok(());
@@ -1212,6 +1230,7 @@ fn main() -> io::Result<()> {
         }
         "memory-gc" => memory_gc(),
         "phases" => cmd_phases(&args[1..]),
+        "paired" => paired::cmd_paired(&mut engines, &args[1..]),
         "setup" => cmd_setup(&engines, &args[1..]),
         "measure" => cmd_measure(&engines, &args[1..]),
         "report" => Err(io::Error::new(

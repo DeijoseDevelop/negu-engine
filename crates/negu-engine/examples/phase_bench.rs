@@ -7,7 +7,32 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use negu_engine::{DEFAULT_IC_BUDGET_BYTES, Engine, ExecutionTier, HeapConfig, Nano, Value};
+use negu_engine::{
+    CompileOptions, DEFAULT_IC_BUDGET_BYTES, Engine, ExecutionTier, HeapConfig, Nano, Value,
+};
+
+fn read_cpu_ns() -> (Option<u64>, &'static str) {
+    if let Ok(text) = fs::read_to_string("/proc/self/schedstat")
+        && let Some(first) = text.split_whitespace().next()
+        && let Ok(ns) = first.parse::<u64>()
+    {
+        return (Some(ns), "schedstat_ns");
+    }
+    if let Ok(text) = fs::read_to_string("/proc/self/stat")
+        && let Some(pos) = text.rfind(')')
+    {
+        let fields: Vec<&str> = text[pos + 1..].split_whitespace().collect();
+        if fields.len() > 12
+            && let (Ok(utime), Ok(stime)) = (fields[11].parse::<u64>(), fields[12].parse::<u64>())
+        {
+            return (
+                Some(utime.saturating_add(stime).saturating_mul(10_000_000)),
+                "stat_jiffies_est",
+            );
+        }
+    }
+    (None, "unavailable")
+}
 
 #[derive(Clone, Copy)]
 struct Smaps {
@@ -105,9 +130,9 @@ fn main() -> Result<(), String> {
         .build();
 
     let t_ce = Instant::now();
-    let nbc = engine
-        .compile_to_nbc_compact(&src)
-        .map_err(|e| format!("{e:?}"))?;
+    let (nbc, c_metrics) =
+        negu_compiler::compile_with_metrics(&src, CompileOptions { emit_debug: false }, false)
+            .map_err(|e| format!("{e:?}"))?;
     let compile_encode_ns = t_ce.elapsed().as_nanos();
     let image_bytes = nbc.len();
 
@@ -117,7 +142,10 @@ fn main() -> Result<(), String> {
 
     let mut install_samples = Vec::new();
     let mut steady_samples = Vec::new();
+    let mut cpu_samples = Vec::new();
+    let mut poll_samples = Vec::new();
     let mut destroy_samples = Vec::new();
+    let mut cpu_source = "unavailable";
     let mut first_response_ns = 0u128;
     let mut live_bytes = 0usize;
     let mut peak_bytes = 0usize;
@@ -142,11 +170,18 @@ fn main() -> Result<(), String> {
             .map_err(|e| format!("{e:?}"))?;
             let inst_ns = t_inst.elapsed().as_nanos();
 
+            let (cpu0, src_tag) = read_cpu_ns();
+            cpu_source = src_tag;
             let t_run = Instant::now();
             let _ = nano
                 .run_module(std::sync::Arc::clone(&verified))
                 .map_err(|e| format!("{e:?}"))?;
             let run_ns = t_run.elapsed().as_nanos();
+            let (cpu1, _) = read_cpu_ns();
+            if let (Some(a), Some(b)) = (cpu0, cpu1) {
+                cpu_samples.push(b.saturating_sub(a) as u128);
+            }
+            poll_samples.push(0);
             if r == 0 {
                 first_response_ns = run_ns;
                 let diag = nano.heap_diagnostics();
@@ -180,12 +215,21 @@ fn main() -> Result<(), String> {
             .map_err(|e| format!("{e:?}"))?;
             let inst_ns = t_inst.elapsed().as_nanos();
 
+            let (cpu0, src_tag) = read_cpu_ns();
+            cpu_source = src_tag;
             let t_run = Instant::now();
             let _ = engine
                 .run_module(&mut ctx, std::sync::Arc::clone(&verified))
                 .map_err(|e| format!("{e:?}"))?;
             let run_ns = t_run.elapsed().as_nanos();
+            let t_poll = Instant::now();
             let _ = engine.poll_jobs(&mut ctx, 10_000);
+            let poll_ns = t_poll.elapsed().as_nanos();
+            let (cpu1, _) = read_cpu_ns();
+            if let (Some(a), Some(b)) = (cpu0, cpu1) {
+                cpu_samples.push(b.saturating_sub(a) as u128);
+            }
+            poll_samples.push(poll_ns);
             if r == 0 {
                 first_response_ns = run_ns;
                 let diag = ctx.heap_diagnostics();
@@ -202,20 +246,105 @@ fn main() -> Result<(), String> {
         }
     }
 
+    // Reutilización en una misma instancia (se instala una vez).
+    let mut same_ok = true;
+    let mut same_wall = Vec::with_capacity(runs);
+    let mut same_cpu = Vec::with_capacity(runs);
+    if profile == "nano" {
+        let mut nano =
+            Nano::new(200_000_000, HeapConfig::default()).map_err(|e| format!("{e:?}"))?;
+        nano.register_native(
+            "print",
+            1,
+            Engine::make_host_callback(|_, _, _| Ok(Value::UNDEFINED)),
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        if let Ok(prog) = nano.install_module(std::sync::Arc::clone(&verified)) {
+            for _ in 0..runs {
+                let (c0, _) = read_cpu_ns();
+                let t0 = Instant::now();
+                if nano.invoke(prog).is_err() {
+                    same_ok = false;
+                    break;
+                }
+                let dt = t0.elapsed().as_nanos();
+                let (c1, _) = read_cpu_ns();
+                same_wall.push(dt);
+                if let (Some(a), Some(b)) = (c0, c1) {
+                    same_cpu.push(b.saturating_sub(a) as u128);
+                }
+            }
+            let _ = nano.uninstall(prog);
+        } else {
+            same_ok = false;
+        }
+    } else {
+        let mut ctx = engine.create_context().map_err(|e| format!("{e:?}"))?;
+        Engine::register_native(
+            &mut ctx,
+            "print",
+            1,
+            Engine::make_host_callback(|_, _, _| Ok(Value::UNDEFINED)),
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        if let Ok(prog) = engine.install_module(&mut ctx, std::sync::Arc::clone(&verified)) {
+            for _ in 0..runs {
+                let (c0, _) = read_cpu_ns();
+                let t0 = Instant::now();
+                if engine.invoke(&mut ctx, prog).is_err() {
+                    same_ok = false;
+                    break;
+                }
+                let _ = engine.poll_jobs(&mut ctx, 10_000);
+                let dt = t0.elapsed().as_nanos();
+                let (c1, _) = read_cpu_ns();
+                same_wall.push(dt);
+                if let (Some(a), Some(b)) = (c0, c1) {
+                    same_cpu.push(b.saturating_sub(a) as u128);
+                }
+            }
+            let _ = engine.uninstall(&mut ctx, prog);
+        } else {
+            same_ok = false;
+        }
+    }
+
     let (rss, pss, dirty) = match smaps_after {
         Some(s) => (Some(s.rss_kib), Some(s.pss_kib), Some(s.private_dirty_kib)),
         None => (None, None, None),
     };
+    let cpu_med = if cpu_samples.is_empty() {
+        "null".to_string()
+    } else {
+        median_ns(cpu_samples).to_string()
+    };
+    let same_wall_med = if same_ok && !same_wall.is_empty() {
+        median_ns(same_wall).to_string()
+    } else {
+        "null".to_string()
+    };
+    let same_cpu_med = if same_ok && !same_cpu.is_empty() {
+        median_ns(same_cpu).to_string()
+    } else {
+        "null".to_string()
+    };
     println!(
         "{{\"workload\":\"{workload}\",\"profile\":\"{profile}\",\"tier\":\"{tier_str}\",\"runs\":{runs},\
-         \"compile_encode_ns\":{compile_encode_ns},\"encode_ns\":null,\"verify_ns\":{verify_ns},\
+         \"compile_encode_ns\":{compile_encode_ns},\"compile_parse_ns\":{},\"compile_hir_ns\":{},\
+         \"compile_codegen_ns\":{},\"encode_ns\":null,\"verify_ns\":{verify_ns},\
          \"install_ns\":{},\"first_response_ns\":{first_response_ns},\
-         \"steady_ns\":{},\"destroy_ns\":{},\
+         \"steady_ns\":{},\"poll_jobs_ns\":{},\"cpu_ns\":{cpu_med},\"cpu_source\":\"{cpu_source}\",\
+         \"same_instance_ok\":{same_ok},\"same_instance_steady_ns\":{same_wall_med},\"same_instance_cpu_ns\":{same_cpu_med},\
+         \"destroy_ns\":{},\
          \"image_bytes\":{image_bytes},\"live_bytes\":{live_bytes},\"peak_bytes\":{peak_bytes},\
          \"reserved_capacity_bytes\":{},\"ic_bytes\":{},\
          \"rss_kib\":{},\"pss_kib\":{},\"private_dirty_kib\":{}}}",
+        c_metrics.parse_ns,
+        c_metrics.hir_ns,
+        c_metrics.codegen_ns,
         median_ns(install_samples),
         median_ns(steady_samples),
+        median_ns(poll_samples),
         median_ns(destroy_samples),
         fmt_opt_u64(reserved_capacity),
         fmt_opt_u64(ic_bytes),
