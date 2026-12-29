@@ -453,13 +453,15 @@ El auditor comunica que la cifra de bibliotecas compatibles siguió en 12 pese a
 
 - [x] **Q1. Preparar cada destino del alcance actual (Linux y Windows).** Registrar máquina o ejecutor nativo disponible, arquitectura efectiva del proceso, versión del SO y toolchain. Verificar las condiciones de memoria ejecutable de la plataforma antes de habilitarla. La compilación cruzada solo acredita que se pudo construir el destino.
 - [ ] **Q2. Repetir N–P en cada fila.** Ejecutar pruebas de transición, GC, interrupción, efectos, protección de memoria, agotamiento y destrucción. Medir con el JIT realmente encendido y repetir con exclusión de JIT. Registrar el motivo de cualquier uso del intérprete.
-- [ ] **Q3. Verificar distribución.** Paquete diferenciado, capacidades consultables, ejemplos reproducibles y prueba de ABI con el artefacto instalado. Comprobar ausencia del backend y dependencias en Nano, Core y Full. Mantener Performance experimental y voluntario.
+- [x] **Q3. Verificar distribución del piloto en Linux y Windows.** Paquete diferenciado, capacidades consultables, ejemplos reproducibles y prueba de ABI con el artefacto instalado. Comprobar ausencia del backend y dependencias en Nano, Core y Full. Mantener Performance experimental y voluntario.
 - [x] **Q4. Publicar la matriz.** Por combinación indicar revisión, compilación, prueba nativa, corrección, rendimiento, restricciones y enlace a evidencia. Si falta hardware o autorización, marcar la fila pendiente y conservar T0/T1 o AOT admitido. Continuar el trabajo independiente sin declarar soporte de esa fila.
 
 **Avance de Q1–Q3.** [ADR-0088 propuesto](adr/0088-validacion-nativa-performance.md). En Linux x86-64 se repitieron N–P y se verificó el paquete experimental instalado. La [segunda campaña](../benchmarks/q-linux-x64.md) confirmó amortización automática en la llamada 35 de arithmetic-calls. El [emisor de Linux ARM64](adr/0090-emisor-baseline-linux-arm64.md) pasó las [pruebas nativas y de empaquetado](performance.md#piloto-nativo-en-linux-arm64).
 
 - [x] Q2 y Q3 en Linux x86-64 y Linux ARM64 para el piloto aislado.
-- [ ] Q2 y Q3 en Windows x86-64 y Windows ARM64. [ADR-0092](adr/0092-piloto-t2-windows.md) prepara la ABI, la publicación y el paquete experimental. Falta ejecutar y auditar las pruebas nativas de ambas arquitecturas, el diferencial AOT y las mediciones repetidas de amortización. Los paquetes ordinarios ya pasaron.
+- [x] Q3 y controles funcionales de Q2 en Windows x86-64 y Windows ARM64. [ADR-0092](adr/0092-piloto-t2-windows.md) y [evidencia por arquitectura](performance.md#matriz-de-validación-nativa) en 798aa31. Ambos paquetes extraídos pasaron el diagnóstico con y sin JIT y los dos clientes de la ABI.
+- [ ] Q2 en Windows x86-64 y ARM64. Revisar las campañas de amortización por ejecutor y completar el diferencial AOT con la misma imagen y cuota en ambos emisores.
+- [ ] Q2 y Q3 en macOS quedan aplazados por disponibilidad de ejecutores.
 
 **Q1 por destino.** Los [cuatro informes nativos](performance.md#permisos-y-retorno-al-intérprete) verifican 512 ciclos y el retorno a T1 bajo [ADR-0089](adr/0089-comprobar-permisos-por-destino.md). Las dos verificaciones de macOS se aplazan por disponibilidad de ejecutores y siguen pendientes para el cierre global. Los paquetes ordinarios pasaron en los cuatro destinos de la [matriz](performance.md#verificación-de-paquetes-en-github-actions).
 

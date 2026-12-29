@@ -17,11 +17,6 @@ cargo test --locked --manifest-path $Manifest --example cost --example promotion
 cargo build --locked --release --manifest-path $Manifest --example performance --example promotion --example cost
 cargo build --locked --release -p negu-cli -p negu-ffi
 & "$Examples/promotion.exe" | Set-Content "$Evidence/sweep.csv"
-foreach ($CaseName in "tiny-calls","type-switch","arithmetic-calls","cold-call","fibonacci","app-bundle","arithmetic-loop") {
-  foreach ($Mode in "t1","off","auto","forced") {
-    & "$Examples/cost.exe" $CaseName $Mode | Set-Content "$Evidence/$CaseName-$Mode.csv"
-  }
-}
 ./platforms/dist/package.ps1 -BuildDir target/release -OutDir $Archive -PerformanceProbe "$Examples/performance.exe"
 $Zip = Get-ChildItem -Path $Archive -Filter "negu-performance-experimental-*.zip"
 Expand-Archive -LiteralPath $Zip.FullName -DestinationPath $Extract
@@ -42,3 +37,10 @@ foreach ($Client in "c_abi","legacy_abi_client") {
   cl /nologo /std:c11 /W4 /WX "/I$Installed/include" "crates/negu-ffi/tests/$Client.c" "$Installed/lib/negu.dll.lib" "/Fe:$Binary"
   & $Binary
 }
+
+$env:PYTHONUTF8 = "1"
+python -B -m unittest discover -s benchmarks/experiments -p test_promotion_report.py
+python -B benchmarks/experiments/p-cost.py
+$Campaign = Get-ChildItem benchmarks/results -Directory -Filter "p-cost-*" | Sort-Object Name -Descending | Select-Object -First 1
+Copy-Item -Recurse $Campaign.FullName $Evidence.FullName
+Get-Content (Join-Path $Campaign.FullName "report.md") | Add-Content $env:GITHUB_STEP_SUMMARY

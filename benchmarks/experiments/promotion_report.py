@@ -22,13 +22,14 @@ def interval(pairs):
     return [percentile(resamples, .025), percentile(resamples, .975)]
 
 
-def read(directory, case, run, mode):
+def read(directory, case, run, mode, rss=True):
     stem = directory / f"{case}-{run}-{mode}"
     with stem.with_suffix(".csv").open() as stream:
         head = next(csv.DictReader([next(stream), next(stream)]))
         rows = list(csv.DictReader(stream))
     totals = [int(row["total_ns"]) for row in rows]
-    head["rss_kib"] = int(stem.with_suffix(".rss").read_text())
+    if rss:
+        head["rss_kib"] = int(stem.with_suffix(".rss").read_text())
     head["first_ns"] = totals[0]
     head["total_ns"] = totals[-1]
     head["steady_ns"] = st.median(int(row["ns"]) for row in rows[3*len(rows)//4:])
@@ -69,13 +70,14 @@ def compare(control, tested):
 
 def summarize(directory, cases, modes):
     summary = {}
-    aot = json.loads((directory/"aot.json").read_text())
-    with (directory/"curves.csv").open("w") as out:
+    env = json.loads((directory/"environment.json").read_text(encoding="utf-8"))
+    aot = json.loads((directory/"aot.json").read_text()) if env.get("aot", True) else None
+    with (directory/"curves.csv").open("w", newline="") as out:
         writer = csv.writer(out)
         writer.writerow(["case", "mode", "calls", "median_total_ns", "p95_ns", "p99_ns"])
         for case in cases:
             runs = 30 if case == "cold-call" else 12
-            groups = {mode: [read(directory, case, i, mode) for i in range(1, runs+1)]
+            groups = {mode: [read(directory, case, i, mode, env.get("rss", True)) for i in range(1, runs+1)]
                       for mode in modes}
             result = {}
             for mode, group in groups.items():
@@ -89,19 +91,24 @@ def summarize(directory, cases, modes):
                     metrics["comparison"] = compare(groups["t1"], group)
                     if mode in ("forced", "auto"):
                         print(case, mode, metrics["comparison"])
-            result["aot"] = {"process_ns": distribution(aot[case]["process_ns"]),
-                             "compile_link_ns": aot[case]["compile_link_ns"],
-                             "file_bytes": aot[case]["file_bytes"]}
+            if aot is not None:
+                result["aot"] = {"process_ns": distribution(aot[case]["process_ns"]),
+                                 "compile_link_ns": aot[case]["compile_link_ns"],
+                                 "file_bytes": aot[case]["file_bytes"]}
             summary[case] = result
     (directory/"summary.json").write_text(json.dumps(summary, indent=2))
     write_report(directory, summary, modes)
 
 
 def write_report(directory, summary, modes):
-    env = json.loads((directory/"environment.json").read_text())
+    env = json.loads((directory/"environment.json").read_text(encoding="utf-8"))
     lines = ["# Coste y amortización de T2", "",
              f"{env['utc']} · {env['cpu']} · {env['platform']} · base {env['base'][:7]}",
              "", "Se excluye la ronda de calentamiento. Hay 30 procesos por modo en cold-call y 12 en cada otra carga. Los percentiles de cola son descriptivos."]
+
+    if not env.get("aot", True):
+        lines.extend(["", "Piloto de Windows sin AOT ni medición de RSS. " + env["limits"] +
+                      ". Comparar únicamente modos dentro del mismo ejecutor."])
 
     def table(title, note, columns):
         lines.extend(["", "## " + title, "", note, "", "| " + columns + " |",
@@ -140,7 +147,8 @@ def write_report(directory, summary, modes):
                 return [int(m[k]["median"]) for k in keys]
             row(case, mode, *values("first_native", "entries", "deopts"),
                 round(100*m["deopt_rate"]["median"], 3) if m["entries"]["median"] else None,
-                *values("gc", "peak_jit", "retired", "scratch_bound", "heap_peak", "rss_kib"))
+                *values("gc", "peak_jit", "retired", "scratch_bound", "heap_peak"),
+                int(m["rss_kib"]["median"]) if env.get("rss", True) else None)
 
     table("Curvas acumuladas", "Mediana en µs tras N llamadas. El CSV local conserva cada punto.",
           "Carga | N | T1 | Desactivado | Forzado | Automático")
@@ -153,9 +161,10 @@ def write_report(directory, summary, modes):
     for key, times in points.items():
         row(*key, *times)
 
-    table("AOT LLVM O2", "Programa completo con arranque en µs. Una compilación con enlace por carga. El conductor difiere de las llamadas del host.",
-          "Carga | Compilación | Bytes | Proceso | DE | p95 | p99")
-    for case, group in summary.items():
-        m = group["aot"]
-        row(case, m["compile_link_ns"]/1000, m["file_bytes"], *stats(m["process_ns"]))
-    (directory/"report.md").write_text("\n".join(lines)+"\n")
+    if env.get("aot", True):
+        table("AOT LLVM O2", "Programa completo con arranque en µs. Una compilación con enlace por carga. El conductor difiere de las llamadas del host.",
+              "Carga | Compilación | Bytes | Proceso | DE | p95 | p99")
+        for case, group in summary.items():
+            m = group["aot"]
+            row(case, m["compile_link_ns"]/1000, m["file_bytes"], *stats(m["process_ns"]))
+    (directory/"report.md").write_text("\n".join(lines)+"\n", encoding="utf-8")

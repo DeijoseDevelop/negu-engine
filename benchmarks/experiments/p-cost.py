@@ -12,6 +12,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 JIT = ROOT / "backends/negu-jit/target/release/examples/cost"
+WINDOWS = os.name == "nt"
+if WINDOWS:
+    JIT = JIT.with_suffix(".exe")
 AOT = ROOT / "backends/negu-aot/target/release"
 CASES = {"cold-call": "42", "tiny-calls": "100000", "type-switch": "55000|45000",
          "arithmetic-calls": "20000000", "fibonacci": "317811",
@@ -34,8 +37,10 @@ def execute(directory, case, round_id):
     for mode in order:
         stem = directory / f"{case}-{round_id}-{mode}"
         with stem.with_suffix(".csv").open("x") as stream:
-            subprocess.run(["/usr/bin/time", "-f", "%M", "-o", stem.with_suffix(".rss"),
-                            JIT, case, mode], check=True, stdout=stream)
+            command = [JIT, case, mode]
+            if not WINDOWS:
+                command = ["/usr/bin/time", "-f", "%M", "-o", stem.with_suffix(".rss"), *command]
+            subprocess.run(command, check=True, stdout=stream)
         with stem.with_suffix(".csv").open() as stream:
             next(stream)
             next(stream)
@@ -73,29 +78,37 @@ def measure():
     directory = ROOT / "benchmarks/results" / ("p-cost-" + stamp)
     directory.mkdir(parents=True)
     print(directory, flush=True)
-    exact = [JIT, AOT / "negu-aot", AOT / "libnegu_aot_rt.a",
-             *[ROOT / f"benchmarks/workloads/{c}.js" for c in CASES]]
-    fields = dict(line.split(":", 1) for line in Path("/proc/cpuinfo").read_text().splitlines()
-                  if ":" in line)
-    info = {k.strip(): v.strip() for k, v in fields.items()}
-    cpu = info.get("model name") or " ".join(
-        [platform.machine(), *(f"{key}={info[key]}" for key in
-          ("CPU implementer", "CPU part", "CPU revision") if key in info)])
+    exact = [JIT, *[ROOT / f"benchmarks/workloads/{c}.js" for c in CASES]]
+    if WINDOWS:
+        cpu = output("pwsh", "-NoProfile", "-Command",
+                     "(Get-CimInstance Win32_Processor | Select-Object -First 1).Name")
+        limits = "GitHub Actions Windows, workers=1, sin cuota de CPU ni de RAM"
+    else:
+        exact.extend([AOT / "negu-aot", AOT / "libnegu_aot_rt.a"])
+        limits = "scripts/limit-load.sh 75% 2G/3G swap=0 workers=1"
+        fields = dict(line.split(":", 1) for line in Path("/proc/cpuinfo").read_text().splitlines()
+                      if ":" in line)
+        info = {k.strip(): v.strip() for k, v in fields.items()}
+        cpu = info.get("model name") or " ".join(
+            [platform.machine(), *(f"{key}={info[key]}" for key in
+              ("CPU implementer", "CPU part", "CPU revision") if key in info)])
     metadata = {"base": output("git", "rev-parse", "HEAD"), "utc": stamp, "cpu": cpu,
                 "platform": platform.platform(), "rustc": output("rustc", "-Vv"),
-                "clang": output("clang", "--version").splitlines()[0], "profile": "release",
+                "clang": None if WINDOWS else output("clang", "--version").splitlines()[0], "profile": "release",
                 "sha256": {str(p.relative_to(ROOT)): digest(p) for p in exact},
-                "limits": "scripts/limit-load.sh 75% 2G/3G swap=0 workers=1",
+                "limits": limits, "aot": not WINDOWS, "rss": not WINDOWS,
                 "policy": "32 calls, 4 steps/byte, retire after 2 deopts",
                 "decision": "median paired end saving >=5% with positive lower 95% CI; stable last quarter",
                 "order": "cyclic offsets 0,1,3,2; round 0 excluded"}
-    (directory / "environment.json").write_text(json.dumps(metadata, indent=2))
+    (directory / "environment.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
     aot_rows = {}
     for case in CASES:
         runs = 30 if case == "cold-call" else 12
         print(case, runs, flush=True)
         for i in range(runs + 1):
             execute(directory, case, i)
+        if WINDOWS:
+            continue
         aot_rows[case] = aot(directory, case, runs)
         (directory / "aot.json").write_text(json.dumps(aot_rows, indent=2))
     return directory

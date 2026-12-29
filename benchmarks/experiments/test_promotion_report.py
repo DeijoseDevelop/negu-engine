@@ -28,3 +28,29 @@ class Payback(unittest.TestCase):
             data = compare(group(10), candidate)
             self.assertIsNone(data["observed"])
             self.assertFalse(data["passes"])
+
+
+class WindowsReport(unittest.TestCase):
+    def test_missing_metrics_are_explicit(self):
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from promotion_report import summarize
+
+        with TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            env = dict(utc="now", cpu="arm64", platform="Windows", base="abc",
+                       aot=False, rss=False, limits="workers=1")
+            (directory/"environment.json").write_text(json.dumps(env))
+            for run in range(1, 31):
+                (directory/f"cold-call-{run}-t1.csv").write_text(
+                    "first_native,publish_ns,max_ns,entries,deopts,peak_jit,retired,"
+                    "scratch_bound,heap_peak,gc,reason\n0,0,10,0,0,0,0,0,1024,0,disabled\n"
+                    "n,ns,total_ns\n1,10,10\n")
+            summarize(directory, ["cold-call"], ["t1"])
+            group = json.loads((directory/"summary.json").read_text())["cold-call"]
+            self.assertNotIn("aot", group)
+            self.assertNotIn("rss_kib", group["t1"])
+            report = (directory/"report.md").read_text(encoding="utf-8")
+            self.assertIn("sin AOT ni medición de RSS", report)
+            self.assertIn("1024 | — |", report)
