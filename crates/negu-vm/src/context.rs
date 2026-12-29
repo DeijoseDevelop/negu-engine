@@ -25,8 +25,8 @@ use negu_gc::{
     Heap, HeapConfig, HeapDiagnostics, HeapStats, HostFnId, ObjectKind, RootStack,
 };
 use negu_runtime::{
-    AtomId, AtomTable, BigIntHandle, JsBigInt, JsString, ObjectHandle, PropertyAttrs, StringHandle,
-    SymbolId, Value,
+    AtomId, AtomTable, BigIntHandle, JsBigInt, JsString, ObjectHandle, PropertyAttrs, ShapeId,
+    StringHandle, SymbolId, Value,
 };
 
 #[cfg(feature = "aot-hooks")]
@@ -242,6 +242,10 @@ pub trait Observer {
 /// `eval` y `new Function`, preservando el grafo unidireccional (`AGENTS.md` §3.1).
 pub type EvalCompiler = Rc<dyn Fn(&str) -> Result<Arc<VerifiedModule>, String>>;
 
+pub const GLOBAL_SLOT_UNRESOLVED: u32 = u32::MAX;
+pub const GLOBAL_SLOT_WRITABLE: u32 = 1u32 << 31;
+pub const GLOBAL_SLOT_MASK: u32 = 0x7FFF_FFFF;
+
 /// Módulo `.nbc` verificado enlazado a la tabla de átomos e strings de una
 /// instancia concreta (el `Arc<VerifiedModule>` es inmutable y compartible).
 pub struct LoadedModule {
@@ -249,6 +253,9 @@ pub struct LoadedModule {
     pub atom_map: Vec<AtomId>,
     pub string_consts: Vec<Option<StringHandle>>,
     pub bigint_consts: Vec<Option<BigIntHandle>>,
+    pub global_cache_shape: ShapeId,
+    pub global_cache_epoch: u64,
+    pub global_slots: Vec<u32>,
 }
 
 /// Identificador opaco y generacional de un programa verificado instalado en un
@@ -317,6 +324,7 @@ pub struct ModernContextState {
     pub active_module_id: Option<u32>,
     pub last_star_import: Option<(ObjectHandle, u32)>,
     pub eval_compiler: Option<EvalCompiler>,
+    pub last_thrown: Option<Value>,
 }
 impl ModernContextState {
     fn new() -> Self {
@@ -344,16 +352,21 @@ impl ModernContextState {
             active_module_id: None,
             last_star_import: None,
             eval_compiler: None,
+            last_thrown: None,
         }
     }
 }
+#[cfg(feature = "debug")]
+#[derive(Default)]
+pub(crate) struct DebugContextState {
+    pub(crate) source_maps: BTreeMap<u32, crate::debug::SourceMap>,
+    pub(crate) debug_locals: BTreeMap<u32, crate::debug::DebugLocalInfo>,
+    pub(crate) debug_hook: Option<Box<crate::debug::DebugHook>>,
+}
+
 /// Estado mutable aislado de una instancia de VM (§19).
 pub struct VmContext {
     context_id: u64,
-    #[cfg(feature = "debug")]
-    pub(crate) source_maps: BTreeMap<u32, crate::debug::SourceMap>,
-    #[cfg(feature = "debug")]
-    pub(crate) debug_locals: BTreeMap<u32, crate::debug::DebugLocalInfo>,
     pub heap: Heap,
     pub atoms: AtomTable,
     pub intrinsics: Intrinsics,
@@ -384,31 +397,40 @@ pub struct VmContext {
     pub(crate) alloc_profiler: Option<Rc<RefCell<AllocProfilerState>>>,
     pub(crate) clock: Option<Rc<dyn Fn() -> f64>>,
     pub(crate) rng: Option<Rc<dyn Fn() -> f64>>,
-    #[cfg(feature = "debug")]
-    pub(crate) debug_hook: Option<Box<crate::debug::DebugHook>>,
     #[cfg(feature = "aot-hooks")]
     pub aot_root_tracer: Option<Rc<dyn AotRootTracer>>,
     #[cfg(feature = "aot-hooks")]
     pub aot_dispatcher: Option<Rc<dyn AotDispatcher>>,
     pub base_proto_epoch: u64,
+    #[cfg(feature = "debug")]
+    pub(crate) debug_state: Option<Box<DebugContextState>>,
 }
 
 impl VmContext {
     #[cfg(feature = "debug")]
+    fn debug_state_mut(&mut self) -> &mut DebugContextState {
+        self.debug_state
+            .get_or_insert_with(|| Box::new(DebugContextState::default()))
+    }
+    #[cfg(feature = "debug")]
     pub fn attach_source_map(&mut self, id: u32, map: crate::debug::SourceMap) {
-        self.source_maps.insert(id, map);
+        self.debug_state_mut().source_maps.insert(id, map);
     }
     #[cfg(feature = "debug")]
     pub fn detach_source_map(&mut self, id: u32) -> Option<crate::debug::SourceMap> {
-        self.source_maps.remove(&id)
+        self.debug_state
+            .as_mut()
+            .and_then(|d| d.source_maps.remove(&id))
     }
     #[cfg(feature = "debug")]
     pub fn attach_debug_locals(&mut self, id: u32, info: crate::debug::DebugLocalInfo) {
-        self.debug_locals.insert(id, info);
+        self.debug_state_mut().debug_locals.insert(id, info);
     }
     #[cfg(feature = "debug")]
     pub fn detach_debug_locals(&mut self, id: u32) -> Option<crate::debug::DebugLocalInfo> {
-        self.debug_locals.remove(&id)
+        self.debug_state
+            .as_mut()
+            .and_then(|d| d.debug_locals.remove(&id))
     }
 
     pub fn tool_control_handle(&self) -> ToolControlHandle {
@@ -454,20 +476,23 @@ impl VmContext {
             .ok()
             .and_then(|p| module.lookup_location(fn_idx, p));
         #[cfg(feature = "debug")]
-        let (has_source_map, orig_source, orig_line, orig_column, orig_name) =
-            match self.source_maps.get(&mod_id) {
-                Some(map) => match gen_loc.and_then(|(l, c)| map.lookup(l, c)) {
-                    Some(o) => (
-                        true,
-                        Some(String::from(o.source)),
-                        Some(o.line),
-                        Some(o.column),
-                        o.name.map(String::from),
-                    ),
-                    None => (true, None, None, None, None),
-                },
-                None => (false, None, None, None, None),
-            };
+        let (has_source_map, orig_source, orig_line, orig_column, orig_name) = match self
+            .debug_state
+            .as_ref()
+            .and_then(|d| d.source_maps.get(&mod_id))
+        {
+            Some(map) => match gen_loc.and_then(|(l, c)| map.lookup(l, c)) {
+                Some(o) => (
+                    true,
+                    Some(String::from(o.source)),
+                    Some(o.line),
+                    Some(o.column),
+                    o.name.map(String::from),
+                ),
+                None => (true, None, None, None, None),
+            },
+            None => (false, None, None, None, None),
+        };
         #[cfg(not(feature = "debug"))]
         let (has_source_map, orig_source, orig_line, orig_column, orig_name) =
             (false, None, None, None, None);
@@ -521,7 +546,10 @@ impl VmContext {
             if self.is_module_active(idx as u32) {
                 let has_dbg = !self.modules[idx].module.module().debug.is_empty();
                 #[cfg(feature = "debug")]
-                let has_map = self.source_maps.contains_key(&(idx as u32));
+                let has_map = self
+                    .debug_state
+                    .as_ref()
+                    .is_some_and(|d| d.source_maps.contains_key(&(idx as u32)));
                 #[cfg(not(feature = "debug"))]
                 let has_map = false;
                 if !has_dbg || (cfg!(feature = "debug") && !has_map) {
@@ -653,12 +681,14 @@ impl VmContext {
         &mut self,
         hook: impl FnMut(crate::debug::DebugFrame<'_>) -> core::ops::ControlFlow<()> + 'static,
     ) {
-        self.debug_hook = Some(Box::new(hook));
+        self.debug_state_mut().debug_hook = Some(Box::new(hook));
     }
 
     #[cfg(feature = "debug")]
     pub fn clear_debug_hook(&mut self) {
-        self.debug_hook = None;
+        if let Some(d) = self.debug_state.as_mut() {
+            d.debug_hook = None;
+        }
     }
 
     pub fn new(config: HeapConfig) -> Result<Self, VmError> {
@@ -723,17 +753,13 @@ impl VmContext {
             alloc_profiler: None,
             clock: None,
             rng: None,
-            #[cfg(feature = "debug")]
-            debug_hook: None,
-            #[cfg(feature = "debug")]
-            source_maps: BTreeMap::new(),
-            #[cfg(feature = "debug")]
-            debug_locals: BTreeMap::new(),
             #[cfg(feature = "aot-hooks")]
             aot_root_tracer: None,
             #[cfg(feature = "aot-hooks")]
             aot_dispatcher: None,
             base_proto_epoch,
+            #[cfg(feature = "debug")]
+            debug_state: None,
         })
     }
 
@@ -798,7 +824,9 @@ impl VmContext {
     pub fn has_debug_hook(&self) -> bool {
         #[cfg(feature = "debug")]
         {
-            self.debug_hook.is_some()
+            self.debug_state
+                .as_ref()
+                .is_some_and(|d| d.debug_hook.is_some())
         }
         #[cfg(not(feature = "debug"))]
         {
@@ -1164,6 +1192,9 @@ impl VmContext {
             atom_map: Vec::new(),
             string_consts: Vec::new(),
             bigint_consts: Vec::new(),
+            global_cache_shape: ShapeId(u32::MAX),
+            global_cache_epoch: 0,
+            global_slots: Vec::new(),
         };
         if let Some(m) = self.modern_mut() {
             if let Some(exports) = m.module_exports.get_mut(idx) {
@@ -1188,9 +1219,9 @@ impl VmContext {
         }
         self.tier1.invalidate_module(slot);
         #[cfg(feature = "debug")]
-        {
-            self.source_maps.remove(&slot);
-            self.debug_locals.remove(&slot);
+        if let Some(d) = self.debug_state.as_mut() {
+            d.source_maps.remove(&slot);
+            d.debug_locals.remove(&slot);
         }
         self.free_module_slots.push(slot);
         Ok(())
@@ -1262,6 +1293,9 @@ impl VmContext {
             atom_map,
             string_consts,
             bigint_consts,
+            global_cache_shape: ShapeId(u32::MAX),
+            global_cache_epoch: 0,
+            global_slots: Vec::new(),
         };
         let (slot, generation) = if let Some(reused) = self.free_module_slots.pop() {
             let idx = reused as usize;

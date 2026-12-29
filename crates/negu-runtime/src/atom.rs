@@ -3,6 +3,7 @@
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -71,16 +72,35 @@ pub fn fnv1a_bytes(bytes: &[u8]) -> u64 {
     hash
 }
 
-/// Tabla de átomos `no_std` sin dependencias externas.
+const EMPTY_SLOT: u32 = u32::MAX;
+const ATOM_FLAG_SYMBOL: u8 = 1 << 0;
+const ATOM_FLAG_PRIVATE: u8 = 1 << 1;
+
+#[derive(Debug, Default)]
+struct AtomSymbolMaps {
+    symbol_atoms: BTreeMap<SymbolId, AtomId>,
+    atom_to_symbol: BTreeMap<AtomId, SymbolId>,
+}
+
+fn is_private_js_string(s: &JsString) -> bool {
+    match s {
+        JsString::Latin1(b) => b.len() >= 2 && b[0] == 0 && b[1] == b'#',
+        JsString::Utf16(u) => u.len() >= 2 && u[0] == 0 && u[1] == b'#' as u16,
+    }
+}
+
+/// Tabla de átomos `no_std` sin dependencias externas con índice abierto plano.
 ///
 /// Soporta internado por contenido exacto `JsString` (incluyendo *lone
-/// surrogates* UTF-16) y consulta por `&str`.
+/// surrogates* UTF-16), consulta por `&str` y comprobaciones O(1) por `flags`.
 #[derive(Debug, Default)]
 pub struct AtomTable {
     entries: Vec<JsString>,
-    by_hash: BTreeMap<u64, Vec<AtomId>>,
-    symbol_atoms: BTreeMap<SymbolId, AtomId>,
-    atom_symbol: Vec<Option<SymbolId>>,
+    hashes: Vec<u64>,
+    flags: Vec<u8>,
+    slots: Vec<u32>,
+    non_symbol_count: usize,
+    symbols: Option<Box<AtomSymbolMaps>>,
     static_count: usize,
 }
 
@@ -90,12 +110,53 @@ impl AtomTable {
     }
 
     pub fn with_builtins() -> Self {
-        let mut table = Self::new();
+        let mut table = Self {
+            entries: Vec::with_capacity(well_known::ALL.len()),
+            hashes: Vec::with_capacity(well_known::ALL.len()),
+            flags: Vec::with_capacity(well_known::ALL.len()),
+            slots: alloc::vec![EMPTY_SLOT; 32],
+            non_symbol_count: 0,
+            symbols: None,
+            static_count: 0,
+        };
         for name in well_known::ALL {
             table.intern_str(name);
         }
         table.static_count = table.entries.len();
         table
+    }
+
+    fn grow_slots(&mut self) {
+        let new_len = if self.slots.is_empty() {
+            32
+        } else {
+            self.slots.len() * 2
+        };
+        let mut new_slots = alloc::vec![EMPTY_SLOT; new_len];
+        let mask = new_len - 1;
+        for &raw in &self.slots {
+            if raw != EMPTY_SLOT {
+                let mut idx = (self.hashes[raw as usize] as usize) & mask;
+                while new_slots[idx] != EMPTY_SLOT {
+                    idx = (idx + 1) & mask;
+                }
+                new_slots[idx] = raw;
+            }
+        }
+        self.slots = new_slots;
+    }
+
+    fn insert_slot(&mut self, id: u32, hash: u64) {
+        if self.slots.is_empty() || (self.non_symbol_count + 1) * 10 >= self.slots.len() * 7 {
+            self.grow_slots();
+        }
+        let mask = self.slots.len() - 1;
+        let mut idx = (hash as usize) & mask;
+        while self.slots[idx] != EMPTY_SLOT {
+            idx = (idx + 1) & mask;
+        }
+        self.slots[idx] = id;
+        self.non_symbol_count += 1;
     }
 
     #[inline]
@@ -123,12 +184,25 @@ impl AtomTable {
     }
 
     fn lookup_ascii(&self, bytes: &[u8]) -> Option<AtomId> {
+        if self.slots.is_empty() {
+            return None;
+        }
         let hash = fnv1a_bytes(bytes);
-        let bucket = self.by_hash.get(&hash)?;
-        bucket.iter().copied().find(|&id| {
-            !self.is_symbol_atom(id)
-                && matches!(&self.entries[id.0 as usize], JsString::Latin1(b) if b.as_slice() == bytes)
-        })
+        let mask = self.slots.len() - 1;
+        let mut idx = (hash as usize) & mask;
+        loop {
+            let raw = self.slots[idx];
+            if raw == EMPTY_SLOT {
+                return None;
+            }
+            let pos = raw as usize;
+            if self.hashes[pos] == hash
+                && matches!(&self.entries[pos], JsString::Latin1(b) if b.as_slice() == bytes)
+            {
+                return Some(AtomId(raw));
+            }
+            idx = (idx + 1) & mask;
+        }
     }
 
     pub fn intern_str(&mut self, text: &str) -> AtomId {
@@ -141,56 +215,73 @@ impl AtomTable {
     }
 
     pub fn intern_symbol(&mut self, sym: SymbolId) -> AtomId {
-        if let Some(&id) = self.symbol_atoms.get(&sym) {
+        if let Some(m) = &self.symbols
+            && let Some(&id) = m.symbol_atoms.get(&sym)
+        {
             return id;
         }
         let id = AtomId(self.entries.len() as u32);
         self.entries.push(JsString::from_utf8(""));
-        self.atom_symbol.push(Some(sym));
-        self.symbol_atoms.insert(sym, id);
+        self.hashes.push(0);
+        self.flags.push(ATOM_FLAG_SYMBOL);
+        let maps = self
+            .symbols
+            .get_or_insert_with(|| Box::new(AtomSymbolMaps::default()));
+        maps.atom_to_symbol.insert(id, sym);
+        maps.symbol_atoms.insert(sym, id);
         id
     }
 
     #[inline]
     pub fn symbol_of(&self, id: AtomId) -> Option<SymbolId> {
-        self.atom_symbol.get(id.0 as usize).copied().flatten()
+        if !self.is_symbol_atom(id) {
+            return None;
+        }
+        self.symbols
+            .as_ref()
+            .and_then(|m| m.atom_to_symbol.get(&id).copied())
     }
 
     #[inline]
     pub fn is_symbol_atom(&self, id: AtomId) -> bool {
-        self.symbol_of(id).is_some()
+        (self.flags.get(id.0 as usize).copied().unwrap_or(0) & ATOM_FLAG_SYMBOL) != 0
     }
 
     /// Identifica átomos internos de campos/métodos `#privados` (`ADR-0028`).
     /// Prefijo `"\0#"` para no colisionar con identificadores JS visibles.
     #[inline]
     pub fn is_private_atom(&self, id: AtomId) -> bool {
-        if self.is_symbol_atom(id) {
-            return false;
-        }
-        let Some(s) = self.entries.get(id.0 as usize) else {
-            return false;
-        };
-        match s {
-            JsString::Latin1(b) => b.len() >= 2 && b[0] == 0 && b[1] == b'#',
-            JsString::Utf16(u) => u.len() >= 2 && u[0] == 0 && u[1] == b'#' as u16,
-        }
+        (self.flags.get(id.0 as usize).copied().unwrap_or(0) & ATOM_FLAG_PRIVATE) != 0
     }
 
     pub fn intern_js(&mut self, s: JsString) -> AtomId {
         let hash = s.hash_fnv1a();
-        if let Some(bucket) = self.by_hash.get(&hash) {
-            for &id in bucket {
-                if !self.is_symbol_atom(id) && self.entries[id.0 as usize] == s {
-                    return id;
+        if !self.slots.is_empty() {
+            let mask = self.slots.len() - 1;
+            let mut idx = (hash as usize) & mask;
+            loop {
+                let raw = self.slots[idx];
+                if raw == EMPTY_SLOT {
+                    break;
                 }
+                let pos = raw as usize;
+                if self.hashes[pos] == hash && self.entries[pos] == s {
+                    return AtomId(raw);
+                }
+                idx = (idx + 1) & mask;
             }
         }
-        let id = AtomId(self.entries.len() as u32);
+        let raw = self.entries.len() as u32;
+        let flag = if is_private_js_string(&s) {
+            ATOM_FLAG_PRIVATE
+        } else {
+            0
+        };
         self.entries.push(s);
-        self.atom_symbol.push(None);
-        self.by_hash.entry(hash).or_default().push(id);
-        id
+        self.hashes.push(hash);
+        self.flags.push(flag);
+        self.insert_slot(raw, hash);
+        AtomId(raw)
     }
 
     pub fn lookup_str(&self, text: &str) -> Option<AtomId> {
@@ -202,12 +293,23 @@ impl AtomTable {
     }
 
     pub fn lookup_js(&self, s: &JsString) -> Option<AtomId> {
+        if self.slots.is_empty() {
+            return None;
+        }
         let hash = s.hash_fnv1a();
-        let bucket = self.by_hash.get(&hash)?;
-        bucket
-            .iter()
-            .copied()
-            .find(|&id| !self.is_symbol_atom(id) && self.entries[id.0 as usize] == *s)
+        let mask = self.slots.len() - 1;
+        let mut idx = (hash as usize) & mask;
+        loop {
+            let raw = self.slots[idx];
+            if raw == EMPTY_SLOT {
+                return None;
+            }
+            let pos = raw as usize;
+            if self.hashes[pos] == hash && self.entries[pos] == *s {
+                return Some(AtomId(raw));
+            }
+            idx = (idx + 1) & mask;
+        }
     }
 }
 
@@ -248,5 +350,47 @@ mod tests {
         assert_eq!(atoms.intern_str("customKey"), id);
         assert_eq!(atoms.lookup_str("missingKey"), None);
         assert_eq!(atoms.len(), before + 1);
+    }
+
+    #[test]
+    fn rehashes_open_table_and_isolates_symbols() {
+        let mut atoms = AtomTable::with_builtins();
+        let mut ids = Vec::new();
+        for i in 0..250u32 {
+            let key = alloc::format!("k_{i}");
+            ids.push((key.clone(), atoms.intern_str(&key)));
+        }
+        let s1 = atoms.intern_symbol(SymbolId(1));
+        let s2 = atoms.intern_symbol(SymbolId(2));
+        assert_eq!(atoms.symbol_of(s1), Some(SymbolId(1)));
+        assert_eq!(atoms.symbol_of(s2), Some(SymbolId(2)));
+        assert_eq!(atoms.intern_symbol(SymbolId(1)), s1);
+        assert_ne!(atoms.intern_str(""), s1);
+        for (k, id) in ids {
+            assert_eq!(atoms.lookup_str(&k), Some(id));
+            assert_eq!(atoms.intern_str(&k), id);
+            assert!(!atoms.is_symbol_atom(id));
+        }
+    }
+
+    #[test]
+    fn flags_classify_private_and_symbol_atoms() {
+        let mut atoms = AtomTable::with_builtins();
+        let p_l1 = atoms.intern_str("\0#x");
+        let p_u16 = atoms.intern_str("\0#😀");
+        let hash_only = atoms.intern_str("#x");
+        let nul_only = atoms.intern_str("\0");
+        let sym = atoms.intern_symbol(SymbolId(7));
+
+        assert!(atoms.is_private_atom(p_l1));
+        assert!(!atoms.is_symbol_atom(p_l1));
+        assert!(atoms.is_private_atom(p_u16));
+        assert!(!atoms.is_symbol_atom(p_u16));
+        assert!(!atoms.is_private_atom(hash_only));
+        assert!(!atoms.is_private_atom(nul_only));
+        assert!(atoms.is_symbol_atom(sym));
+        assert!(!atoms.is_private_atom(sym));
+        assert_eq!(atoms.symbol_of(sym), Some(SymbolId(7)));
+        assert_eq!(atoms.symbol_of(p_l1), None);
     }
 }

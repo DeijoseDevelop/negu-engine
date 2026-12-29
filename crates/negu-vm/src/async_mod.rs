@@ -16,7 +16,7 @@ use negu_gc::{
 };
 use negu_runtime::{AtomId, JsErrorKind, ObjectHandle, PropertyAttrs, Value};
 
-use crate::frame::{CallFrame, IterState};
+use crate::frame::{CallFrame, FRAME_HAS_EXTRA, FRAME_HAS_GENERATOR_OBJ, FrameExtra, IterState};
 use crate::{Job, Runner, VmContext, VmError, ops};
 
 macro_rules! roots {
@@ -32,6 +32,7 @@ macro_rules! roots {
             aot_roots: $s.ctx.aot_root_tracer.as_deref(),
             regs: &$s.regs,
             frames: &$s.frames,
+            frame_extras: &$s.frame_extras,
             acc: $s.acc,
             temp: $s.temp,
             last_thrown: $s.last_thrown,
@@ -46,6 +47,7 @@ macro_rules! snap {
         RunnerSnapshot {
             regs: &$s.regs,
             frames: &$s.frames,
+            frame_extras: &$s.frame_extras,
             acc: $s.acc,
             temp: $s.temp,
             last_thrown: $s.last_thrown,
@@ -64,6 +66,7 @@ enum ResumeOutcome {
 pub(crate) struct RunnerSnapshot<'a> {
     regs: &'a [Value],
     frames: &'a [CallFrame],
+    frame_extras: &'a [(usize, FrameExtra)],
     acc: Value,
     temp: Value,
     last_thrown: Option<Value>,
@@ -97,6 +100,7 @@ impl negu_gc::TraceRoots for CombinedRoots<'_> {
                 aot_roots: self.aot_roots,
                 regs: r.regs,
                 frames: r.frames,
+                frame_extras: r.frame_extras,
                 acc: r.acc,
                 temp: r.temp,
                 last_thrown: r.last_thrown,
@@ -673,32 +677,15 @@ impl<const NANO: bool> Runner<'_, NANO> {
                     let _ =
                         attach_then_in_ctx(self.ctx, p_obj, Some(ok_cb), Some(err_cb), Some(&s))?;
                 }
-                Err(VmError::UncaughtException { name, message, .. }) => {
-                    let kind = match name.as_str() {
-                        "TypeError" => JsErrorKind::TypeError,
-                        "RangeError" => JsErrorKind::RangeError,
-                        "SyntaxError" => JsErrorKind::SyntaxError,
-                        "ReferenceError" => JsErrorKind::ReferenceError,
-                        "EvalError" => JsErrorKind::EvalError,
-                        "URIError" => JsErrorKind::URIError,
-                        _ => JsErrorKind::Error,
-                    };
-                    let eo = negu_builtins::error::create(
-                        &mut self.ctx.heap,
-                        &self.ctx.atoms,
-                        &self.ctx.intrinsics,
-                        kind,
-                        &message,
-                        &roots!(self),
-                    )
-                    .map_err(|_| VmError::OutOfMemory)?;
-                    self.ctx.roots.push(Value::from_object(eo));
+                Err(e @ VmError::UncaughtException { .. }) => {
+                    let eo = self.vm_err_to_reason(e)?;
+                    self.ctx.roots.push(eo);
                     let s = snap!(self);
                     settle_promise_in_ctx(
                         self.ctx,
                         promise_h,
                         PromiseState::Rejected,
-                        Value::from_object(eo),
+                        eo,
                         Some(&s),
                     )?;
                 }
@@ -805,32 +792,15 @@ impl<const NANO: bool> Runner<'_, NANO> {
                     let _ =
                         attach_then_in_ctx(self.ctx, p_obj, Some(ok_cb), Some(err_cb), Some(&s))?;
                 }
-                Err(VmError::UncaughtException { name, message, .. }) => {
-                    let kind = match name.as_str() {
-                        "TypeError" => JsErrorKind::TypeError,
-                        "RangeError" => JsErrorKind::RangeError,
-                        "SyntaxError" => JsErrorKind::SyntaxError,
-                        "ReferenceError" => JsErrorKind::ReferenceError,
-                        "EvalError" => JsErrorKind::EvalError,
-                        "URIError" => JsErrorKind::URIError,
-                        _ => JsErrorKind::Error,
-                    };
-                    let eo = negu_builtins::error::create(
-                        &mut self.ctx.heap,
-                        &self.ctx.atoms,
-                        &self.ctx.intrinsics,
-                        kind,
-                        &message,
-                        &roots!(self),
-                    )
-                    .map_err(|_| VmError::OutOfMemory)?;
-                    self.ctx.roots.push(Value::from_object(eo));
+                Err(e @ VmError::UncaughtException { .. }) => {
+                    let eo = self.vm_err_to_reason(e)?;
+                    self.ctx.roots.push(eo);
                     let s = snap!(self);
                     settle_promise_in_ctx(
                         self.ctx,
                         promise_h,
                         PromiseState::Rejected,
-                        Value::from_object(eo),
+                        eo,
                         Some(&s),
                     )?;
                 }
@@ -946,22 +916,20 @@ impl<const NANO: bool> Runner<'_, NANO> {
         self.regs = gen_regs;
         self.iter_stack = restore_iters(&gen_saved_iters);
         self.acc = if was_yield { sent } else { Value::UNDEFINED };
+        let frame_idx = self.frames.len();
         self.frames.push(CallFrame {
             module_id,
             fn_idx,
             pc,
             reg_base: 0,
-            frame_size,
+            frame_size: frame_size as u32,
             closure,
             this_val,
-            construct_obj: None,
-            new_target: Value::UNDEFINED,
-            is_derived_ctor: false,
-            super_pending: false,
-            generator_obj: Some(gen_h),
-            pending: None,
-            args: gen_args,
+            flags: FRAME_HAS_EXTRA | FRAME_HAS_GENERATOR_OBJ,
         });
+        let extra = self.frame_extra_mut(frame_idx);
+        extra.generator_obj = Some(gen_h);
+        extra.args = gen_args;
         let prev_native_depth = self.ctx.active_native_depth;
         self.ctx.active_native_depth = prev_native_depth + 1;
         let run_res = if is_throw && was_yield {
@@ -984,6 +952,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
             gd.saved_iters.clear();
         }
         self.frames.truncate(stop_depth);
+        self.truncate_frame_extras(stop_depth);
         self.regs = saved_regs;
         self.iter_stack = saved_iters;
         self.acc = saved_acc;
@@ -1000,10 +969,16 @@ impl<const NANO: bool> Runner<'_, NANO> {
         is_await: bool,
         stop_depth: usize,
     ) -> Result<bool, VmError> {
-        let Some(gen_h) = self.frames[top].generator_obj else {
+        let Some(gen_h) = self.frame_extra(top).and_then(|e| e.generator_obj) else {
             return Err(VmError::TypeError);
         };
         let popped = self.frames.pop().ok_or(VmError::InvalidBytecode)?;
+        let popped_args = if (popped.flags & FRAME_HAS_EXTRA) != 0 {
+            self.pop_frame_extra(self.frames.len()).and_then(|e| e.args)
+        } else {
+            None
+        };
+        self.truncate_frame_extras(self.frames.len());
         let regs_slice = self.regs.split_off(popped.reg_base);
         let iter_snaps = snapshot_iters(&self.iter_stack);
         self.iter_stack.clear();
@@ -1011,7 +986,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
             gd.state = GeneratorState::SuspendedYield;
             gd.pc = pc;
             gd.regs = regs_slice;
-            gd.args = popped.args;
+            gd.args = popped_args;
             gd.saved_iters = iter_snaps;
             gd.last_suspend_was_await = is_await;
         }
@@ -1334,7 +1309,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 *eu = val;
                 if let Some(frame) = self.frames.last() {
                     let start = frame.reg_base;
-                    let end = (start + frame.frame_size).min(self.regs.len());
+                    let end = (start + frame.frame_size as usize).min(self.regs.len());
                     for r in &mut self.regs[start..end] {
                         if r.as_object() == Some(new_oh) {
                             *r = existing_val;
@@ -1505,27 +1480,11 @@ impl<const NANO: bool> Runner<'_, NANO> {
                                 self.budget = self.ctx.last_budget_left;
                                 (v, false)
                             }
-                            Err(VmError::UncaughtException { name, message, .. }) => {
+                            Err(e @ VmError::UncaughtException { .. }) => {
                                 self.budget = self.ctx.last_budget_left;
-                                let kind = match name.as_str() {
-                                    "TypeError" => JsErrorKind::TypeError,
-                                    "RangeError" => JsErrorKind::RangeError,
-                                    "SyntaxError" => JsErrorKind::SyntaxError,
-                                    "ReferenceError" => JsErrorKind::ReferenceError,
-                                    "EvalError" => JsErrorKind::EvalError,
-                                    "URIError" => JsErrorKind::URIError,
-                                    _ => JsErrorKind::Error,
-                                };
-                                match negu_builtins::error::create(
-                                    &mut self.ctx.heap,
-                                    &self.ctx.atoms,
-                                    &self.ctx.intrinsics,
-                                    kind,
-                                    &message,
-                                    &roots!(self),
-                                ) {
-                                    Ok(eo) => (Value::from_object(eo), true),
-                                    Err(_) => return Some(Err(VmError::OutOfMemory)),
+                                match self.vm_err_to_reason(e) {
+                                    Ok(eo) => (eo, true),
+                                    Err(err) => return Some(Err(err)),
                                 }
                             }
                             Err(e) => return Some(Err(e)),
@@ -1602,6 +1561,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
                     budget: self.budget,
                     regs: Vec::new(),
                     frames: Vec::new(),
+                    frame_extras: Vec::new(),
                     iter_stack: Vec::new(),
                     acc: Value::UNDEFINED,
                     temp: Value::UNDEFINED,
@@ -1609,9 +1569,13 @@ impl<const NANO: bool> Runner<'_, NANO> {
                     skip_root_handlers: false,
                     active_joins: Vec::new(),
                     native_new_target: Value::UNDEFINED,
+                    sample_ctr: 0,
                 };
                 let r = runner.drive_async_gen(gen_h, promise_h, arg0, is_throw);
                 self.budget = runner.budget;
+                if matches!(r, Err(VmError::UncaughtException { .. })) {
+                    self.last_thrown = runner.last_thrown;
+                }
                 r.map(|()| Value::UNDEFINED)
             }
             native::ASYNC_RESUME_OK | native::ASYNC_RESUME_ERR => {
@@ -1628,6 +1592,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
                     budget: self.budget,
                     regs: Vec::new(),
                     frames: Vec::new(),
+                    frame_extras: Vec::new(),
                     iter_stack: Vec::new(),
                     acc: Value::UNDEFINED,
                     temp: Value::UNDEFINED,
@@ -1635,9 +1600,13 @@ impl<const NANO: bool> Runner<'_, NANO> {
                     skip_root_handlers: false,
                     active_joins: Vec::new(),
                     native_new_target: Value::UNDEFINED,
+                    sample_ctr: 0,
                 };
                 let r = runner.drive_async(gen_h, arg0, is_throw);
                 self.budget = runner.budget;
+                if matches!(r, Err(VmError::UncaughtException { .. })) {
+                    self.last_thrown = runner.last_thrown;
+                }
                 r.map(|()| Value::UNDEFINED)
             }
             native::MODULE_NS_GETTER => {
@@ -2045,18 +2014,8 @@ impl<const NANO: bool> Runner<'_, NANO> {
                         let s = snap!(self);
                         make_iter_result(self.ctx, v, done, Some(&s))
                     }
-                    Err(VmError::UncaughtException { name, message, .. }) => {
-                        let kind = match name.as_str() {
-                            "TypeError" => JsErrorKind::TypeError,
-                            "RangeError" => JsErrorKind::RangeError,
-                            "SyntaxError" => JsErrorKind::SyntaxError,
-                            "ReferenceError" => JsErrorKind::ReferenceError,
-                            "EvalError" => JsErrorKind::EvalError,
-                            "URIError" => JsErrorKind::URIError,
-                            _ => JsErrorKind::Error,
-                        };
-                        self.throw_new_error(kind, &message, stop_depth)
-                            .map(|_| Value::UNDEFINED)
+                    Err(e @ VmError::UncaughtException { .. }) => {
+                        self.handle_callback_err(Err(e), stop_depth)
                     }
                     Err(e) => Err(e),
                 }
@@ -2122,18 +2081,8 @@ impl<const NANO: bool> Runner<'_, NANO> {
                         let s = snap!(self);
                         make_iter_result(self.ctx, v, done, Some(&s))
                     }
-                    Err(VmError::UncaughtException { name, message, .. }) => {
-                        let kind = match name.as_str() {
-                            "TypeError" => JsErrorKind::TypeError,
-                            "RangeError" => JsErrorKind::RangeError,
-                            "SyntaxError" => JsErrorKind::SyntaxError,
-                            "ReferenceError" => JsErrorKind::ReferenceError,
-                            "EvalError" => JsErrorKind::EvalError,
-                            "URIError" => JsErrorKind::URIError,
-                            _ => JsErrorKind::Error,
-                        };
-                        self.throw_new_error(kind, &message, stop_depth)
-                            .map(|_| Value::UNDEFINED)
+                    Err(e @ VmError::UncaughtException { .. }) => {
+                        self.handle_callback_err(Err(e), stop_depth)
                     }
                     Err(e) => Err(e),
                 }
@@ -2188,34 +2137,11 @@ impl<const NANO: bool> Runner<'_, NANO> {
             self.ctx.roots.push(reject_fn);
             match self.invoke_callback(executor, Value::UNDEFINED, &[resolve_fn, reject_fn]) {
                 Ok(_) => {}
-                Err(VmError::UncaughtException { name, message, .. }) => {
-                    let kind = match name.as_str() {
-                        "TypeError" => JsErrorKind::TypeError,
-                        "RangeError" => JsErrorKind::RangeError,
-                        "SyntaxError" => JsErrorKind::SyntaxError,
-                        "ReferenceError" => JsErrorKind::ReferenceError,
-                        "EvalError" => JsErrorKind::EvalError,
-                        "URIError" => JsErrorKind::URIError,
-                        _ => JsErrorKind::Error,
-                    };
-                    let eo = negu_builtins::error::create(
-                        &mut self.ctx.heap,
-                        &self.ctx.atoms,
-                        &self.ctx.intrinsics,
-                        kind,
-                        &message,
-                        &roots!(self),
-                    )
-                    .map_err(|_| VmError::OutOfMemory)?;
-                    self.ctx.roots.push(Value::from_object(eo));
+                Err(e @ VmError::UncaughtException { .. }) => {
+                    let eo = self.vm_err_to_reason(e)?;
+                    self.ctx.roots.push(eo);
                     let s = snap!(self);
-                    settle_promise_in_ctx(
-                        self.ctx,
-                        promise,
-                        PromiseState::Rejected,
-                        Value::from_object(eo),
-                        Some(&s),
-                    )?;
+                    settle_promise_in_ctx(self.ctx, promise, PromiseState::Rejected, eo, Some(&s))?;
                 }
                 Err(e) => return Err(e),
             }
@@ -2233,7 +2159,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
             let then = match self.read_prop_value(val, key, self.frames.len()) {
                 Ok(v) => v,
                 Err(e @ VmError::UncaughtException { .. }) => {
-                    let reason = self.last_thrown.take().ok_or(e)?;
+                    let reason = self.take_last_thrown().ok_or(e)?;
                     let s = snap!(self);
                     return settle_promise_in_ctx(
                         self.ctx,
@@ -2277,7 +2203,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
             match self.invoke_callback(then, receiver, &[resolve, reject]) {
                 Ok(_) => {}
                 Err(e @ VmError::UncaughtException { .. }) => {
-                    let reason = self.last_thrown.take().ok_or(e)?;
+                    let reason = self.take_last_thrown().ok_or(e)?;
                     self.ctx.roots.push(reason);
                     self.invoke_callback(reject, Value::UNDEFINED, &[reason])?;
                 }
@@ -2391,7 +2317,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
     }
 
     fn vm_err_to_reason(&mut self, err: VmError) -> Result<Value, VmError> {
-        if let Some(exc) = self.last_thrown.take() {
+        if let Some(exc) = self.take_last_thrown() {
             return Ok(exc);
         }
         let (kind, msg) = match err {
@@ -2546,7 +2472,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
                     if self.frames.len() != saved_depth
                         || self.frames.last().map(|f| f.pc) != saved_pc
                     {
-                        let reason = self.last_thrown.take().unwrap_or(Value::UNDEFINED);
+                        let reason = self.take_last_thrown().unwrap_or(Value::UNDEFINED);
                         return reject_with(
                             self,
                             VmError::UncaughtException {

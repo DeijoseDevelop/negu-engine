@@ -11,6 +11,7 @@ pub enum TokenKind {
     Ident(String),
     PrivateIdent(String),
     Number(f64),
+    LegacyOctal(f64),
     BigInt(String),
     String(JsLitStr),
     TemplateHead(JsLitStr, JsLitStr),
@@ -885,29 +886,73 @@ impl<'a> Lexer<'a> {
 
         let mut buf = String::new();
         let mut has_dot_or_exp = false;
+        let starts_zero = self.peek() == Some(b'0');
+        let mut int_digits = 0usize;
+        let mut int_has_underscore = false;
+        let mut prev_underscore = false;
         while let Some(b) = self.peek() {
             if b.is_ascii_digit() {
                 buf.push(b as char);
+                int_digits += 1;
+                prev_underscore = false;
                 self.pos += 1;
             } else if b == b'_' {
+                if int_digits == 0 || prev_underscore {
+                    return Err(CompileError::syntax(
+                        Span::new(start, self.pos + 1),
+                        "separador numérico inválido",
+                    ));
+                }
+                int_has_underscore = true;
+                prev_underscore = true;
                 self.pos += 1;
             } else {
                 break;
             }
         }
+        if prev_underscore {
+            return Err(CompileError::syntax(
+                Span::new(start, self.pos),
+                "separador numérico al final del literal",
+            ));
+        }
+        let leading_zero_multi = starts_zero && int_digits > 1;
+        if starts_zero && int_has_underscore {
+            return Err(CompileError::syntax(
+                Span::new(start, self.pos),
+                "separador numérico inválido tras cero inicial",
+            ));
+        }
         if self.peek() == Some(b'.') {
             has_dot_or_exp = true;
             buf.push('.');
             self.pos += 1;
+            let mut frac_digits = 0usize;
+            let mut frac_prev_underscore = false;
             while let Some(b) = self.peek() {
                 if b.is_ascii_digit() {
                     buf.push(b as char);
+                    frac_digits += 1;
+                    frac_prev_underscore = false;
                     self.pos += 1;
                 } else if b == b'_' {
+                    if frac_digits == 0 || frac_prev_underscore {
+                        return Err(CompileError::syntax(
+                            Span::new(start, self.pos + 1),
+                            "separador numérico inválido en parte fraccionaria",
+                        ));
+                    }
+                    frac_prev_underscore = true;
                     self.pos += 1;
                 } else {
                     break;
                 }
+            }
+            if frac_prev_underscore {
+                return Err(CompileError::syntax(
+                    Span::new(start, self.pos),
+                    "separador numérico al final de la parte fraccionaria",
+                ));
             }
         }
         if matches!(self.peek(), Some(b'e' | b'E')) {
@@ -918,18 +963,28 @@ impl<'a> Lexer<'a> {
                 buf.push(s as char);
                 self.pos += 1;
             }
-            let exp_start = self.pos;
+            let mut exp_digits = 0usize;
+            let mut exp_prev_underscore = false;
             while let Some(b) = self.peek() {
                 if b.is_ascii_digit() {
                     buf.push(b as char);
+                    exp_digits += 1;
+                    exp_prev_underscore = false;
                     self.pos += 1;
                 } else if b == b'_' {
+                    if exp_digits == 0 || exp_prev_underscore {
+                        return Err(CompileError::syntax(
+                            Span::new(start, self.pos + 1),
+                            "separador numérico inválido en exponente",
+                        ));
+                    }
+                    exp_prev_underscore = true;
                     self.pos += 1;
                 } else {
                     break;
                 }
             }
-            if self.pos == exp_start {
+            if exp_digits == 0 || exp_prev_underscore {
                 return Err(CompileError::syntax(
                     Span::new(start, self.pos),
                     "exponente numérico inválido",
@@ -943,8 +998,28 @@ impl<'a> Lexer<'a> {
                     "literal BigInt no admite decimales ni exponente",
                 ));
             }
+            if leading_zero_multi {
+                return Err(CompileError::syntax(
+                    Span::new(start, self.pos + 1),
+                    "literal BigInt no admite cero inicial",
+                ));
+            }
             self.pos += 1;
             return Ok(TokenKind::BigInt(buf));
+        }
+        if leading_zero_multi && !has_dot_or_exp {
+            let val = if buf.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+                let mut v = 0.0f64;
+                for b in buf.bytes() {
+                    v = v * 8.0 + (b - b'0') as f64;
+                }
+                v
+            } else {
+                buf.parse::<f64>().map_err(|_| {
+                    CompileError::syntax(Span::new(start, self.pos), "literal numérico inválido")
+                })?
+            };
+            return Ok(TokenKind::LegacyOctal(val));
         }
         let val = buf.parse::<f64>().map_err(|_| {
             CompileError::syntax(Span::new(start, self.pos), "literal numérico inválido")
@@ -955,9 +1030,17 @@ impl<'a> Lexer<'a> {
     fn read_radix(&mut self, radix: u32, start: usize) -> Result<TokenKind, CompileError> {
         let mut val = 0.0f64;
         let mut any = false;
+        let mut prev_underscore = false;
         let mut raw = String::new();
         while let Some(b) = self.peek() {
             if b == b'_' {
+                if !any || prev_underscore {
+                    return Err(CompileError::syntax(
+                        Span::new(start, self.pos + 1),
+                        "separador numérico inválido",
+                    ));
+                }
+                prev_underscore = true;
                 self.pos += 1;
                 continue;
             }
@@ -976,12 +1059,19 @@ impl<'a> Lexer<'a> {
             raw.push(b as char);
             val = val * radix as f64 + d as f64;
             any = true;
+            prev_underscore = false;
             self.pos += 1;
         }
         if !any {
             return Err(CompileError::syntax(
                 Span::new(start, self.pos),
                 "literal numérico vacío",
+            ));
+        }
+        if prev_underscore {
+            return Err(CompileError::syntax(
+                Span::new(start, self.pos),
+                "separador numérico al final del literal",
             ));
         }
         if self.peek() == Some(b'n') {

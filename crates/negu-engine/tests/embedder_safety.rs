@@ -81,7 +81,9 @@ fn recursive_generators_proxies_and_callbacks_never_abort_on_1mib_stack() {
                 "#,
             )
             .unwrap();
-        let _ = engine.poll_jobs(&mut ctx, 64);
+        // En release (`DEFAULT_MAX_NATIVE_DEPTH = 128`), `yield*` en `async function*`
+        // espera cada promesa de `next()` (ECMA-262 §15.5.5) y necesita >128 jobs.
+        let _ = engine.poll_jobs(&mut ctx, 1024);
         let res = engine.eval_in(&mut ctx, "rejected").unwrap();
         assert_eq!(ctx.format_value(res), "RangeError");
     });

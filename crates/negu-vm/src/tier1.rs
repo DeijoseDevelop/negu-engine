@@ -22,6 +22,7 @@ pub const DEFAULT_IC_BUDGET_BYTES: usize = 256 * 1024;
 const POLY_CAP: usize = 4;
 const PROTO_INLINE_CAP: usize = 2;
 const INITIAL_IC_SLOTS: usize = 64;
+const PROBE_LEN: usize = 4;
 
 /// Nivel de ejecución seleccionado para un `VmContext`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -321,7 +322,7 @@ impl Tier1State {
         }
         let cap = self.slots.len();
         let high_load = self.occupied_slots.saturating_mul(2) >= cap;
-        let high_collisions = cap < 1024 && self.collisions >= 512;
+        let high_collisions = self.collisions >= 256;
         if (high_load || high_collisions) && cap < self.max_cap {
             let new_cap = cap.saturating_mul(2).min(self.max_cap);
             let mut table = Vec::new();
@@ -435,6 +436,113 @@ impl Tier1State {
 
     #[cfg_attr(not(debug_assertions), inline(always))]
     #[cfg_attr(debug_assertions, inline)]
+    fn find_slot_read(&self, h: usize, tag: u64) -> Option<usize> {
+        let idx0 = h & self.mask;
+        let t0 = self.slots[idx0].tag;
+        if t0 == tag {
+            return Some(idx0);
+        }
+        if t0 == 0 {
+            return None;
+        }
+        self.find_slot_read_probe(h, tag)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn find_slot_read_probe(&self, h: usize, tag: u64) -> Option<usize> {
+        for step in 1..PROBE_LEN {
+            let idx = (h + step) & self.mask;
+            let t = self.slots[idx].tag;
+            if t == tag {
+                return Some(idx);
+            }
+            if t == 0 {
+                return None;
+            }
+        }
+        None
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn lookup_get_own_poly(
+        shapes: &[u32; POLY_CAP],
+        slots: &[u16; POLY_CAP],
+        len: u8,
+        recv_shape: ShapeId,
+    ) -> Option<GetIcHit> {
+        let n = (len as usize).min(POLY_CAP);
+        for i in 1..n {
+            if shapes[i] == recv_shape.0 {
+                return Some(GetIcHit::Own(slots[i] as usize));
+            }
+        }
+        None
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn lookup_get_proto_inline_poly(
+        shapes: &[u32; PROTO_INLINE_CAP],
+        holders: &[u32; PROTO_INLINE_CAP],
+        holder_shapes: &[u32; PROTO_INLINE_CAP],
+        slots: &[u16; PROTO_INLINE_CAP],
+        len: u8,
+        recv_shape: ShapeId,
+    ) -> Option<GetIcHit> {
+        let n = (len as usize).min(PROTO_INLINE_CAP);
+        for i in 1..n {
+            if shapes[i] == recv_shape.0 {
+                return Some(GetIcHit::Proto {
+                    holder: ObjectHandle(holders[i]),
+                    holder_shape: ShapeId(holder_shapes[i]),
+                    slot: slots[i] as usize,
+                });
+            }
+        }
+        None
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn lookup_set_own_poly(
+        shapes: &[u32; POLY_CAP],
+        slots: &[u16; POLY_CAP],
+        len: u8,
+        recv_shape: ShapeId,
+    ) -> Option<SetIcHit> {
+        let n = (len as usize).min(POLY_CAP);
+        for i in 1..n {
+            if shapes[i] == recv_shape.0 {
+                return Some(SetIcHit::Own(slots[i] as usize));
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn find_slot_write(&mut self, h: usize, tag: u64) -> usize {
+        let mut first_empty = None;
+        for step in 0..PROBE_LEN {
+            let idx = (h + step) & self.mask;
+            let t = self.slots[idx].tag;
+            if t == tag {
+                return idx;
+            }
+            if t == 0 && first_empty.is_none() {
+                first_empty = Some(idx);
+            }
+        }
+        if let Some(empty) = first_empty {
+            return empty;
+        }
+        self.collisions = self.collisions.saturating_add(1);
+        h & self.mask
+    }
+
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     fn lookup_get_inner(
         &self,
         mod_id: u32,
@@ -447,10 +555,8 @@ impl Tier1State {
             return None;
         }
         let (h, tag) = Self::site_key(mod_id, fn_idx, pc);
-        let slot = &self.slots[h & self.mask];
-        if slot.tag != tag {
-            return None;
-        }
+        let idx = self.find_slot_read(h, tag)?;
+        let slot = &self.slots[idx];
         match &slot.kind {
             PropIcKind::GetOwn {
                 dict_epoch,
@@ -458,11 +564,11 @@ impl Tier1State {
                 slots,
                 len,
             } if *dict_epoch == 0 || *dict_epoch == proto_epoch => {
-                let n = (*len as usize).min(POLY_CAP);
-                for i in 0..n {
-                    if shapes[i] == recv_shape.0 {
-                        return Some(GetIcHit::Own(slots[i] as usize));
-                    }
+                if *len > 0 && shapes[0] == recv_shape.0 {
+                    return Some(GetIcHit::Own(slots[0] as usize));
+                }
+                if *len > 1 {
+                    return Self::lookup_get_own_poly(shapes, slots, *len, recv_shape);
                 }
                 None
             }
@@ -474,15 +580,22 @@ impl Tier1State {
                 slots,
                 len,
             } if *epoch == proto_epoch => {
-                let n = (*len as usize).min(PROTO_INLINE_CAP);
-                for i in 0..n {
-                    if shapes[i] == recv_shape.0 {
-                        return Some(GetIcHit::Proto {
-                            holder: ObjectHandle(holders[i]),
-                            holder_shape: ShapeId(holder_shapes[i]),
-                            slot: slots[i] as usize,
-                        });
-                    }
+                if *len > 0 && shapes[0] == recv_shape.0 {
+                    return Some(GetIcHit::Proto {
+                        holder: ObjectHandle(holders[0]),
+                        holder_shape: ShapeId(holder_shapes[0]),
+                        slot: slots[0] as usize,
+                    });
+                }
+                if *len > 1 {
+                    return Self::lookup_get_proto_inline_poly(
+                        shapes,
+                        holders,
+                        holder_shapes,
+                        slots,
+                        *len,
+                        recv_shape,
+                    );
                 }
                 None
             }
@@ -524,7 +637,7 @@ impl Tier1State {
             return;
         }
         let (h, tag) = Self::site_key(mod_id, fn_idx, pc);
-        let idx = h & self.mask;
+        let idx = self.find_slot_write(h, tag);
         let entry = &mut self.slots[idx];
         if entry.tag == 0 {
             self.occupied_slots += 1;
@@ -572,8 +685,6 @@ impl Tier1State {
                 }
                 _ => {}
             }
-        } else {
-            self.collisions = self.collisions.saturating_add(1);
         }
         let mut shapes = [0u32; POLY_CAP];
         let mut slots = [0u16; POLY_CAP];
@@ -607,7 +718,7 @@ impl Tier1State {
             return;
         }
         let (h, tag) = Self::site_key(mod_id, fn_idx, pc);
-        let idx = h & self.mask;
+        let idx = self.find_slot_write(h, tag);
         let existing_tag = self.slots[idx].tag;
         if existing_tag == 0 {
             self.occupied_slots += 1;
@@ -733,8 +844,6 @@ impl Tier1State {
                 }
                 _ => {}
             }
-        } else {
-            self.collisions = self.collisions.saturating_add(1);
         }
         let mut shapes = [0u32; PROTO_INLINE_CAP];
         let mut holders = [0u32; PROTO_INLINE_CAP];
@@ -771,10 +880,8 @@ impl Tier1State {
             return None;
         }
         let (h, tag) = Self::site_key(mod_id, fn_idx, pc);
-        let slot = &self.slots[h & self.mask];
-        if slot.tag != tag {
-            return None;
-        }
+        let idx = self.find_slot_read(h, tag)?;
+        let slot = &self.slots[idx];
         match &slot.kind {
             PropIcKind::SetOwn {
                 dict_epoch,
@@ -782,11 +889,11 @@ impl Tier1State {
                 slots,
                 len,
             } if *dict_epoch == 0 || *dict_epoch == proto_epoch => {
-                let n = (*len as usize).min(POLY_CAP);
-                for i in 0..n {
-                    if shapes[i] == recv_shape.0 {
-                        return Some(SetIcHit::Own(slots[i] as usize));
-                    }
+                if *len > 0 && shapes[0] == recv_shape.0 {
+                    return Some(SetIcHit::Own(slots[0] as usize));
+                }
+                if *len > 1 {
+                    return Self::lookup_set_own_poly(shapes, slots, *len, recv_shape);
                 }
                 None
             }
@@ -836,7 +943,7 @@ impl Tier1State {
             return;
         }
         let (h, tag) = Self::site_key(mod_id, fn_idx, pc);
-        let idx = h & self.mask;
+        let idx = self.find_slot_write(h, tag);
         let entry = &mut self.slots[idx];
         if entry.tag == 0 {
             self.occupied_slots += 1;
@@ -867,8 +974,6 @@ impl Tier1State {
                 }
                 _ => {}
             }
-        } else {
-            self.collisions = self.collisions.saturating_add(1);
         }
         let mut shapes = [0u32; POLY_CAP];
         let mut slots = [0u16; POLY_CAP];
@@ -901,15 +1006,13 @@ impl Tier1State {
             return;
         }
         let (h, tag) = Self::site_key(mod_id, fn_idx, pc);
-        let idx = h & self.mask;
+        let idx = self.find_slot_write(h, tag);
         if self.slots[idx].tag == 0 {
             self.occupied_slots += 1;
-        } else if self.slots[idx].tag == tag {
-            if matches!(self.slots[idx].kind, PropIcKind::Megamorphic) {
-                return;
-            }
-        } else {
-            self.collisions = self.collisions.saturating_add(1);
+        } else if self.slots[idx].tag == tag
+            && matches!(self.slots[idx].kind, PropIcKind::Megamorphic)
+        {
+            return;
         }
         self.slots[idx] = PropIcSlot {
             tag,
@@ -997,23 +1100,41 @@ mod tests {
         assert!(st.ic_table_bytes > 0 && st.ic_table_bytes <= budget);
         assert!(st.growth_events >= 1);
 
-        // Colisiones repetidas deben disparar crecimiento incluso con baja ocupación.
-        let mut colliding = Tier1State::new(ExecutionTier::T1, budget);
-        colliding.record_get_own(0, 0, 0, ShapeId(1), 0, 0);
-        let init_cap = colliding.slots.len();
+        // Colisiones de 2 sitios coexisten gracias al sondeo lineal de 4 slots.
+        let mut coex = Tier1State::new(ExecutionTier::T1, budget);
+        coex.record_get_own(0, 0, 0, ShapeId(1), 7, 0);
+        let init_cap = coex.slots.len();
+        let target_bucket = Tier1State::site_key(0, 0, 0).0 & (init_cap - 1);
         let mut seen = Vec::new();
-        for pc in 1..2000usize {
+        for pc in 1..20_000usize {
             let (h, _) = Tier1State::site_key(0, 0, pc);
-            if (h & (init_cap - 1)) == (Tier1State::site_key(0, 0, 0).0 & (init_cap - 1)) {
+            if (h & (init_cap - 1)) == target_bucket {
                 seen.push(pc);
-                if seen.len() == 2 {
+                if seen.len() == 5 {
                     break;
                 }
             }
         }
-        assert_eq!(seen.len(), 2);
-        for i in 0..600 {
-            let pc = if i % 2 == 0 { seen[0] } else { seen[1] };
+        assert_eq!(seen.len(), 5);
+        coex.record_get_own(0, 0, seen[0], ShapeId(2), 9, 0);
+        assert!(matches!(
+            coex.lookup_get(0, 0, 0, ShapeId(1), 0),
+            Some(GetIcHit::Own(7))
+        ));
+        assert!(matches!(
+            coex.lookup_get(0, 0, seen[0], ShapeId(2), 0),
+            Some(GetIcHit::Own(9))
+        ));
+        assert_eq!(coex.collisions, 0);
+
+        // Más de 4 colisiones en el mismo cubo disparan crecimiento acotado.
+        let mut colliding = Tier1State::new(ExecutionTier::T1, budget);
+        colliding.record_get_own(0, 0, 0, ShapeId(1), 0, 0);
+        for i in 0..1_500 {
+            let pc = match i % 5 {
+                0 => 0,
+                k => seen[k - 1],
+            };
             colliding.record_get_own(0, 0, pc, ShapeId(1), 0, 0);
         }
         assert!(

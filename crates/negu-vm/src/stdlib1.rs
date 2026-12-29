@@ -27,6 +27,7 @@ macro_rules! roots {
             aot_roots: $s.ctx.aot_root_tracer.as_deref(),
             regs: &$s.regs,
             frames: &$s.frames,
+            frame_extras: &$s.frame_extras,
             acc: $s.acc,
             temp: $s.temp,
             last_thrown: $s.last_thrown,
@@ -258,6 +259,21 @@ impl<const NANO: bool> Runner<'_, NANO> {
             )),
             native::OBJECT_PROP_IS_ENUM => self.obj_prop_is_enum(this_val, arg0),
             native::OBJECT_IS_PROTO_OF => self.obj_is_proto_of(this_val, arg0),
+            native::OBJECT_DEFINE_GETTER | native::OBJECT_DEFINE_SETTER => self
+                .obj_define_accessor(
+                    this_val,
+                    arg0,
+                    arg1,
+                    id == native::OBJECT_DEFINE_GETTER,
+                    stop_depth,
+                ),
+            native::OBJECT_LOOKUP_GETTER | native::OBJECT_LOOKUP_SETTER => self
+                .obj_lookup_accessor(
+                    this_val,
+                    arg0,
+                    id == native::OBJECT_LOOKUP_GETTER,
+                    stop_depth,
+                ),
 
             // --- Array.* ---
             native::ARRAY_SHIFT => self.arr_shift(this_val),
@@ -942,13 +958,31 @@ impl<const NANO: bool> Runner<'_, NANO> {
     ) -> Result<Value, VmError> {
         let nv = self.prim_value_of(this_val, false)?;
         let n = nv.as_number().unwrap_or(f64::NAN);
+        let prec = if arg0.is_undefined() {
+            None
+        } else {
+            let p_val = if arg0.is_object() {
+                let saved = (self.frames.len(), self.frames.last().map(|f| f.pc));
+                let scope = self.ctx.roots.open_scope();
+                self.ctx.roots.push(nv);
+                let res = self.coerce_primitive(arg0, PrimitiveHint::Number, stop_depth);
+                self.ctx.roots.close_scope(scope);
+                let v = res?;
+                if saved != (self.frames.len(), self.frames.last().map(|f| f.pc)) {
+                    return Ok(Value::UNDEFINED);
+                }
+                v
+            } else {
+                arg0
+            };
+            if p_val.is_symbol() || p_val.is_bigint() {
+                return Err(VmError::TypeError);
+            }
+            Some(ops::to_number(&self.ctx.heap, p_val))
+        };
         let text = match mode {
             0 => {
-                let d = if arg0.is_undefined() {
-                    0i32
-                } else {
-                    ops::to_number(&self.ctx.heap, arg0) as i32
-                };
+                let d = prec.unwrap_or(0.0) as i32;
                 if !(0..=100).contains(&d) {
                     self.throw_new_error(
                         JsErrorKind::RangeError,
@@ -960,27 +994,27 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 negu_builtins::number::to_fixed(n, d as usize)
             }
             1 => {
-                let d = if arg0.is_undefined() {
-                    None
-                } else {
-                    let v = ops::to_number(&self.ctx.heap, arg0) as i32;
-                    if !(0..=100).contains(&v) {
-                        self.throw_new_error(
-                            JsErrorKind::RangeError,
-                            "toExponential() fuera de rango (0..100)",
-                            stop_depth,
-                        )?;
-                        return Ok(Value::UNDEFINED);
+                let d = match prec {
+                    None => None,
+                    Some(raw) => {
+                        let v = raw as i32;
+                        if !(0..=100).contains(&v) {
+                            self.throw_new_error(
+                                JsErrorKind::RangeError,
+                                "toExponential() fuera de rango (0..100)",
+                                stop_depth,
+                            )?;
+                            return Ok(Value::UNDEFINED);
+                        }
+                        Some(v as usize)
                     }
-                    Some(v as usize)
                 };
                 negu_builtins::number::to_exponential(n, d)
             }
-            _ => {
-                if arg0.is_undefined() {
-                    negu_builtins::number::to_string(nv).unwrap_or_default()
-                } else {
-                    let p = ops::to_number(&self.ctx.heap, arg0) as i32;
+            _ => match prec {
+                None => negu_builtins::number::to_string(nv).unwrap_or_default(),
+                Some(raw) => {
+                    let p = raw as i32;
                     if !(1..=100).contains(&p) {
                         self.throw_new_error(
                             JsErrorKind::RangeError,
@@ -991,7 +1025,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
                     }
                     negu_builtins::number::to_precision(n, p as usize)
                 }
-            }
+            },
         };
         Ok(Value::from_string(
             self.ctx.heap.alloc_str(&text, &roots!(self))?,
@@ -1390,6 +1424,81 @@ impl<const NANO: bool> Runner<'_, NANO> {
             .get_own_property_descriptor_info(obj, atom)?
             .is_some_and(|(_, a)| a.is_enumerable());
         Ok(Value::from_bool(is_enum))
+    }
+
+    fn obj_define_accessor(
+        &mut self,
+        this_val: Value,
+        key: Value,
+        func: Value,
+        is_getter: bool,
+        stop_depth: usize,
+    ) -> Result<Value, VmError> {
+        if !crate::async_mod::is_callable(self.ctx, func) {
+            return Err(VmError::TypeError);
+        }
+        let scope = self.ctx.roots.open_scope();
+        self.ctx.roots.push(func);
+        let res = (|| -> Result<Value, VmError> {
+            let obj = self.require_object_this(this_val)?;
+            let saved = (self.frames.len(), self.frames.last().map(|f| f.pc));
+            let atom = self.descriptor_key(key, stop_depth)?;
+            if saved != (self.frames.len(), self.frames.last().map(|f| f.pc)) {
+                return Ok(Value::UNDEFINED);
+            }
+            let d = Descriptor {
+                enumerable: Some(true),
+                configurable: Some(true),
+                get: is_getter.then_some(func),
+                set: (!is_getter).then_some(func),
+                ..Descriptor::default()
+            };
+            self.apply_descriptor(obj, atom, d, stop_depth)?;
+            Ok(Value::UNDEFINED)
+        })();
+        self.ctx.roots.close_scope(scope);
+        res
+    }
+
+    fn obj_lookup_accessor(
+        &mut self,
+        this_val: Value,
+        key: Value,
+        is_getter: bool,
+        stop_depth: usize,
+    ) -> Result<Value, VmError> {
+        let scope = self.ctx.roots.open_scope();
+        let res = (|| -> Result<Value, VmError> {
+            let mut cur = Some(self.require_object_this(this_val)?);
+            let saved = (self.frames.len(), self.frames.last().map(|f| f.pc));
+            let atom = self.descriptor_key(key, stop_depth)?;
+            if saved != (self.frames.len(), self.frames.last().map(|f| f.pc)) {
+                return Ok(Value::UNDEFINED);
+            }
+            let mut steps = 0usize;
+            while let Some(obj) = cur {
+                if steps > 1024 {
+                    break;
+                }
+                steps += 1;
+                if let Some((val, attrs)) =
+                    self.ctx.heap.get_own_property_descriptor_info(obj, atom)?
+                {
+                    if attrs.is_accessor()
+                        && let Some(ah) = val.as_object()
+                        && let ObjectKind::Accessor(acc) = &self.ctx.heap.get_object(ah)?.kind
+                    {
+                        let found = if is_getter { acc.getter } else { acc.setter };
+                        return Ok(found.unwrap_or(Value::UNDEFINED));
+                    }
+                    return Ok(Value::UNDEFINED);
+                }
+                cur = self.ctx.heap.get_prototype(obj)?;
+            }
+            Ok(Value::UNDEFINED)
+        })();
+        self.ctx.roots.close_scope(scope);
+        res
     }
 
     fn obj_is_proto_of(&self, this_val: Value, other: Value) -> Result<Value, VmError> {

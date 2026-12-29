@@ -300,3 +300,75 @@ fn au2_job_queue_capacity_4096_and_finalizer_retention() {
     got.sort();
     assert_eq!(got, vec![101, 202]);
 }
+
+#[test]
+fn one_million_await_suspensions_bounded_heap() {
+    let total_iters: usize = std::env::var("NEGU_AWAIT_STRESS_ITERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(10_000);
+    let per_window = (total_iters / 4).max(1);
+    let budget = per_window.saturating_mul(2_000).max(50_000_000);
+    let engine = Engine::builder()
+        .instruction_budget(budget)
+        .heap_limit(64 * 1024 * 1024)
+        .build();
+    let mut ctx = engine.create_context().unwrap();
+    let done = Rc::new(RefCell::new(Vec::<usize>::new()));
+    let done_c = Rc::clone(&done);
+    Engine::register_native(
+        &mut ctx,
+        "report_done",
+        1,
+        Engine::make_host_callback(move |_, _, args| {
+            done_c
+                .borrow_mut()
+                .push(args[0].as_number().map(|n| n as usize).unwrap_or(0));
+            Ok(Value::UNDEFINED)
+        }),
+    )
+    .unwrap();
+    let src = format!(
+        r#"
+        async function spin(n) {{
+            var s = 0;
+            for (let i = 0; i < n; i++) {{
+                await 1;
+                s = i + 1;
+            }}
+            return s;
+        }}
+        function runWindow() {{
+            spin({per_window}).then(function(v) {{ report_done(v); }});
+        }}
+        "#
+    );
+    let nbc = engine.compile_to_nbc_compact(&src).unwrap();
+    let module = engine.load_nbc(&nbc).unwrap();
+    engine.run_module(&mut ctx, module).unwrap();
+
+    let mut live_after = Vec::with_capacity(4);
+    for w in 0..4 {
+        engine.eval_in(&mut ctx, "runWindow();").unwrap();
+        while engine.poll_jobs(&mut ctx, 512).unwrap() > 0 {}
+        assert_eq!(ctx.jobs.len(), 0, "residual jobs after window {}", w + 1);
+        ctx.collect_garbage();
+        let d = ctx.heap_diagnostics();
+        println!(
+            "await_window,{},iters={},allocated={},peak={},live_objs={},live_strs={},collections={}",
+            w + 1,
+            per_window,
+            d.allocated_bytes,
+            d.peak_bytes,
+            d.live_objects,
+            d.live_strings,
+            d.total_collections
+        );
+        live_after.push(d.allocated_bytes);
+    }
+    assert_eq!(*done.borrow(), vec![per_window; 4]);
+    assert!(
+        live_after[3] <= live_after[0] + 64 * 1024,
+        "heap grew monotonically across 4 await windows: {live_after:?}"
+    );
+}

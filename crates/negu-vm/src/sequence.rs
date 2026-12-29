@@ -8,7 +8,7 @@ use alloc::{
 };
 use core::cmp::Ordering;
 use negu_builtins::{layer2::TYPED_ARRAY_KINDS, native::*};
-use negu_gc::{FunctionTarget, NativeFnId, ObjectKind};
+use negu_gc::{ArrayStorage, FunctionTarget, NativeFnId, ObjectKind};
 use negu_runtime::{JsErrorKind, JsString, ObjectHandle, PropertyAttrs, Value};
 
 fn relative(n: f64, len: usize) -> usize {
@@ -136,7 +136,13 @@ impl<const NANO: bool> Runner<'_, NANO> {
         depth: usize,
     ) -> Result<(), VmError> {
         match &self.ctx.heap.get_object(h)?.kind {
-            ObjectKind::Array(_) => self.ctx.heap.array_set(h, i, v, &vm_roots!(self))?,
+            ObjectKind::Array(_)
+                if self.ctx.heap.get_object(h)?.shape == self.ctx.intrinsics.array_base_shape
+                    && self.ctx.heap.get_object(h)?.is_extensible()
+                    && !self.ctx.heap.get_object(h)?.is_proto() =>
+            {
+                self.ctx.heap.array_set(h, i, v, &vm_roots!(self))?
+            }
             ObjectKind::TypedArray(_) if !NANO => {
                 let _ = self.typed_array_set(h, i, v, depth)?;
             }
@@ -623,6 +629,87 @@ impl<const NANO: bool> Runner<'_, NANO> {
             Ok(Value::from_object(out))
         }
     }
+    #[inline]
+    fn needs_root(v: Value) -> bool {
+        v.is_object() || v.is_string() || v.is_bigint() || v.is_symbol()
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn call_js_cmp2(
+        &mut self,
+        oh: ObjectHandle,
+        module_id: u32,
+        fn_idx: u32,
+        frame_size: usize,
+        arity: usize,
+        flags: u16,
+        a: Value,
+        b: Value,
+        depth: usize,
+    ) -> Result<Ordering, VmError> {
+        use super::{FRAME_HAS_EXTRA, fn_flags, frame::CallFrame};
+        let res = self.with_native_depth(|s| {
+            s.check_interrupt()?;
+            let stop_depth = s.frames.len();
+            if s.ctx.active_call_depth + stop_depth >= s.ctx.max_call_depth {
+                s.throw_new_error(
+                    JsErrorKind::RangeError,
+                    "Maximum call stack size exceeded",
+                    stop_depth,
+                )?;
+                return Ok(s.acc);
+            }
+            if !NANO {
+                s.ctx.tier1.record_call(module_id, fn_idx);
+            }
+            let saved_regs_len = s.regs.len();
+            let reg_base = saved_regs_len;
+            s.regs.resize(reg_base + frame_size, Value::UNDEFINED);
+            if arity >= 1 && frame_size >= 1 {
+                s.regs[reg_base] = a;
+            }
+            if arity >= 2 && frame_size >= 2 {
+                s.regs[reg_base + 1] = b;
+            }
+            let effective_this = if (flags & (fn_flags::STRICT | fn_flags::ARROW)) == 0 {
+                Value::from_object(s.ctx.intrinsics.global_obj)
+            } else {
+                Value::UNDEFINED
+            };
+            let uses_args = (flags & fn_flags::USES_ARGS) != 0;
+            let f_flags = if uses_args { FRAME_HAS_EXTRA } else { 0 };
+            s.frames.push(CallFrame {
+                module_id,
+                fn_idx,
+                pc: 0,
+                reg_base,
+                frame_size: frame_size as u32,
+                closure: Some(oh),
+                this_val: effective_this,
+                flags: f_flags,
+            });
+            if uses_args {
+                s.frame_extra_mut(stop_depth).args = Some(alloc::vec![a, b]);
+            }
+            let run_res = s.run_until_depth(stop_depth);
+            if run_res.is_err() {
+                s.frames.truncate(stop_depth);
+                s.truncate_frame_extras(stop_depth);
+                s.regs.truncate(saved_regs_len);
+            }
+            run_res
+        })?;
+        let n = if let Some(i) = res.as_int32() {
+            return Ok(i.cmp(&0));
+        } else if let Some(f) = res.as_number() {
+            f
+        } else {
+            self.coerce_number(res, depth)?
+        };
+        Ok(n.partial_cmp(&0.0).unwrap_or(Ordering::Equal))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn sort_sequence(
         &mut self,
@@ -633,68 +720,363 @@ impl<const NANO: bool> Runner<'_, NANO> {
         typed: bool,
         depth: usize,
     ) -> Result<(), VmError> {
+        let root_scope = self.ctx.roots.open_scope();
+        let res = self.sort_sequence_inner(h, out, len, compare, typed, depth);
+        self.ctx.roots.close_scope(root_scope);
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sort_sequence_inner(
+        &mut self,
+        h: ObjectHandle,
+        out: ObjectHandle,
+        len: usize,
+        compare: Value,
+        typed: bool,
+        depth: usize,
+    ) -> Result<(), VmError> {
+        let max_vals = self.ctx.heap.config().heap_limit_bytes / size_of::<Value>();
         let mut values = Vec::new();
-        for i in 0..len {
-            self.sequence_tick()?;
-            if out != h || self.has_elem(h, i, depth)? {
-                if values.len() >= self.ctx.heap.config().heap_limit_bytes / size_of::<Value>() {
-                    return Err(VmError::OutOfMemory);
-                }
-                let v = self.sequence_get(h, i, depth)?;
-                self.ctx.roots.push(v);
-                values.try_reserve(1).map_err(|_| VmError::OutOfMemory)?;
-                values.push(v)
-            }
-        }
-        // Mezcla estable e iterativa. Un comparador JS puede lanzar o mutar el receptor.
-        let mut tmp = Vec::new();
-        tmp.try_reserve_exact(values.len())
-            .map_err(|_| VmError::OutOfMemory)?;
-        let mut width = 1;
-        while width < values.len() {
-            tmp.clear();
-            for chunk in values.chunks(width * 2) {
-                let mid = width.min(chunk.len());
-                let (mut i, mut j) = (0, mid);
-                while i < mid && j < chunk.len() {
-                    self.sequence_tick()?;
-                    let (a, b) = (chunk[i], chunk[j]);
-                    let order = if a.is_undefined() || b.is_undefined() {
-                        a.is_undefined().cmp(&b.is_undefined())
-                    } else if !compare.is_undefined() {
-                        let n = self.invoke_callback(compare, Value::UNDEFINED, &[a, b])?;
-                        self.coerce_number(n, depth)?
-                            .partial_cmp(&0.)
-                            .unwrap_or(Ordering::Equal)
-                    } else if typed {
-                        let a = ops::to_number(&self.ctx.heap, a);
-                        let b = ops::to_number(&self.ctx.heap, b);
-                        if a.is_nan() || b.is_nan() {
-                            a.is_nan().cmp(&b.is_nan())
-                        } else {
-                            a.total_cmp(&b)
+        let plain_dense = if out == h && !typed && !self.is_proxy(h) {
+            let obj = self.ctx.heap.get_object(h)?;
+            if obj.shape == self.ctx.intrinsics.array_base_shape && !obj.is_proto() {
+                match &obj.kind {
+                    ObjectKind::Array(arr) => match arr.as_ref() {
+                        ArrayStorage::UnboxedI32(v) if v.len() == len => Some((true, v.len())),
+                        ArrayStorage::Compact64(v)
+                            if v.len() == len && v.iter().all(|x| !x.is_hole()) =>
+                        {
+                            Some((false, v.len()))
                         }
-                    } else {
-                        JsString::from_utf8(&self.string_argument(a, depth)?)
-                            .cmp_utf16(&JsString::from_utf8(&self.string_argument(b, depth)?))
-                    };
-                    if order.is_gt() {
-                        tmp.push(b);
-                        j += 1
-                    } else {
-                        tmp.push(a);
-                        i += 1
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some((is_i32, n)) = plain_dense {
+            if n > max_vals {
+                return Err(VmError::OutOfMemory);
+            }
+            self.budget = self.budget.checked_sub(n).ok_or(VmError::BudgetExceeded)?;
+            self.check_interrupt()?;
+            values.try_reserve(n).map_err(|_| VmError::OutOfMemory)?;
+            if is_i32 {
+                if let ObjectKind::Array(arr) = &self.ctx.heap.get_object(h)?.kind
+                    && let ArrayStorage::UnboxedI32(v) = arr.as_ref()
+                {
+                    for &x in v {
+                        values.push(Value::from_int32(x));
                     }
                 }
-                tmp.extend_from_slice(&chunk[i..mid]);
-                tmp.extend_from_slice(&chunk[j..]);
+            } else {
+                let mut refs = 0usize;
+                if let ObjectKind::Array(arr) = &self.ctx.heap.get_object(h)?.kind
+                    && let ArrayStorage::Compact64(v) = arr.as_ref()
+                {
+                    for &x in v {
+                        if !x.is_hole() {
+                            if Self::needs_root(x) {
+                                refs += 1;
+                            }
+                            values.push(x);
+                        }
+                    }
+                }
+                if refs > 0 {
+                    for &x in &values {
+                        if Self::needs_root(x) {
+                            self.ctx.roots.push(x);
+                        }
+                    }
+                }
             }
-            core::mem::swap(&mut values, &mut tmp);
-            width *= 2;
+        } else {
+            for i in 0..len {
+                self.sequence_tick()?;
+                if out != h || self.has_elem(h, i, depth)? {
+                    if values.len() >= max_vals {
+                        return Err(VmError::OutOfMemory);
+                    }
+                    let v = self.sequence_get(h, i, depth)?;
+                    if Self::needs_root(v) {
+                        self.ctx.roots.push(v);
+                    }
+                    values.try_reserve(1).map_err(|_| VmError::OutOfMemory)?;
+                    values.push(v)
+                }
+            }
+        }
+
+        // Fast JS comparator metadata (desactivado con aot_dispatcher activo).
+        let fast_cmp = if !compare.is_undefined() {
+            #[cfg(feature = "aot-hooks")]
+            let aot_active = self.ctx.aot_dispatcher.is_some();
+            #[cfg(not(feature = "aot-hooks"))]
+            let aot_active = false;
+            if !aot_active
+                && let Some(oh) = compare.as_object()
+                && !self.is_proxy(oh)
+                && let ObjectKind::Function(fd) = &self.ctx.heap.get_object(oh)?.kind
+                && let FunctionTarget::Bytecode { module_id, fn_idx } = fd.target
+                && self.ctx.is_module_active(module_id)
+            {
+                let f = &self.ctx.modules[module_id as usize].module.functions()[fn_idx as usize];
+                if (f.flags
+                    & (super::fn_flags::GENERATOR
+                        | super::fn_flags::ASYNC
+                        | super::fn_flags::DERIVED_CTOR))
+                    == 0
+                {
+                    Some((
+                        oh,
+                        module_id,
+                        fn_idx,
+                        f.frame_size as usize,
+                        f.arity as usize,
+                        f.flags,
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let cmp_ctx = SortCmp {
+            compare,
+            fast_cmp,
+            typed,
+            depth,
+        };
+
+        // TimSort estable con rachas naturales y fusión por el lado más corto.
+        let total = values.len();
+        if total > 1 {
+            const MIN_RUN: usize = 16;
+            let mut tmp = Vec::new();
+            tmp.try_reserve_exact(total / 2 + 1)
+                .map_err(|_| VmError::OutOfMemory)?;
+            let mut runs: Vec<(usize, usize)> = Vec::new();
+            let mut lo = 0usize;
+            while lo < total {
+                let mut hi = lo + 1;
+                if hi < total {
+                    if self
+                        .compare_sort_vals(&cmp_ctx, values[lo], values[hi])?
+                        .is_gt()
+                    {
+                        hi += 1;
+                        while hi < total
+                            && self
+                                .compare_sort_vals(&cmp_ctx, values[hi - 1], values[hi])?
+                                .is_gt()
+                        {
+                            hi += 1;
+                        }
+                        values[lo..hi].reverse();
+                    } else {
+                        hi += 1;
+                        while hi < total
+                            && !self
+                                .compare_sort_vals(&cmp_ctx, values[hi - 1], values[hi])?
+                                .is_gt()
+                        {
+                            hi += 1;
+                        }
+                    }
+                }
+                let run_end = (lo + MIN_RUN).min(total);
+                if hi < run_end {
+                    let mut i = hi;
+                    while i < run_end {
+                        let pivot = values[i];
+                        let mut left = lo;
+                        let mut right = i;
+                        while left < right {
+                            let mid = left + (right - left) / 2;
+                            if self
+                                .compare_sort_vals(&cmp_ctx, values[mid], pivot)?
+                                .is_gt()
+                            {
+                                right = mid;
+                            } else {
+                                left = mid + 1;
+                            }
+                        }
+                        if left < i {
+                            values.copy_within(left..i, left + 1);
+                            values[left] = pivot;
+                        }
+                        i += 1;
+                    }
+                    hi = run_end;
+                }
+                runs.push((lo, hi - lo));
+                self.collapse_runs(&mut values, &mut tmp, &mut runs, &cmp_ctx, false)?;
+                lo = hi;
+            }
+            self.collapse_runs(&mut values, &mut tmp, &mut runs, &cmp_ctx, true)?;
+        }
+
+        if !typed
+            && !self.is_proxy(out)
+            && self.ctx.heap.replace_array_from_sorted(
+                out,
+                &values,
+                len,
+                self.ctx.intrinsics.array_base_shape,
+                &vm_roots!(self),
+            )?
+        {
+            return Ok(());
         }
         for i in 0..len {
             self.sequence_put(out, i, values.get(i).copied().unwrap_or(Value::HOLE), depth)?
         }
         Ok(())
     }
+
+    fn collapse_runs(
+        &mut self,
+        values: &mut [Value],
+        tmp: &mut Vec<Value>,
+        runs: &mut Vec<(usize, usize)>,
+        cmp_ctx: &SortCmp,
+        force_all: bool,
+    ) -> Result<(), VmError> {
+        while runs.len() > 1 {
+            let n = runs.len();
+            if !force_all {
+                let need_merge = if n >= 3 && runs[n - 3].1 <= runs[n - 2].1 + runs[n - 1].1 {
+                    true
+                } else {
+                    runs[n - 2].1 <= runs[n - 1].1
+                };
+                if !need_merge {
+                    break;
+                }
+            }
+            let idx = if n >= 3 && runs[n - 3].1 < runs[n - 1].1 {
+                n - 3
+            } else {
+                n - 2
+            };
+            let (ls, ll) = runs[idx];
+            let (_, rl) = runs[idx + 1];
+            self.merge_runs(values, tmp, ls, ll, rl, cmp_ctx)?;
+            runs[idx] = (ls, ll + rl);
+            runs.remove(idx + 1);
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn compare_sort_vals(
+        &mut self,
+        ctx: &SortCmp,
+        a: Value,
+        b: Value,
+    ) -> Result<Ordering, VmError> {
+        self.sequence_tick()?;
+        if a.is_undefined() || b.is_undefined() {
+            return Ok(a.is_undefined().cmp(&b.is_undefined()));
+        }
+        if let Some((oh, mod_id, fn_idx, frame_size, arity, flags)) = ctx.fast_cmp {
+            self.call_js_cmp2(
+                oh, mod_id, fn_idx, frame_size, arity, flags, a, b, ctx.depth,
+            )
+        } else if !ctx.compare.is_undefined() {
+            let n = self.invoke_callback(ctx.compare, Value::UNDEFINED, &[a, b])?;
+            Ok(self
+                .coerce_number(n, ctx.depth)?
+                .partial_cmp(&0.)
+                .unwrap_or(Ordering::Equal))
+        } else if ctx.typed {
+            let a = ops::to_number(&self.ctx.heap, a);
+            let b = ops::to_number(&self.ctx.heap, b);
+            if a.is_nan() || b.is_nan() {
+                Ok(a.is_nan().cmp(&b.is_nan()))
+            } else {
+                Ok(a.total_cmp(&b))
+            }
+        } else {
+            Ok(JsString::from_utf8(&self.string_argument(a, ctx.depth)?)
+                .cmp_utf16(&JsString::from_utf8(&self.string_argument(b, ctx.depth)?)))
+        }
+    }
+
+    #[inline(never)]
+    fn merge_runs(
+        &mut self,
+        values: &mut [Value],
+        tmp: &mut Vec<Value>,
+        left_start: usize,
+        left_len: usize,
+        right_len: usize,
+        ctx: &SortCmp,
+    ) -> Result<(), VmError> {
+        let mid = left_start + left_len;
+        let end = mid + right_len;
+        if !self
+            .compare_sort_vals(ctx, values[mid - 1], values[mid])?
+            .is_gt()
+        {
+            return Ok(());
+        }
+        if left_len <= right_len {
+            tmp.clear();
+            tmp.extend_from_slice(&values[left_start..mid]);
+            let (mut i, mut j, mut dst) = (0usize, mid, left_start);
+            while i < left_len && j < end {
+                if self.compare_sort_vals(ctx, tmp[i], values[j])?.is_gt() {
+                    values[dst] = values[j];
+                    j += 1;
+                } else {
+                    values[dst] = tmp[i];
+                    i += 1;
+                }
+                dst += 1;
+            }
+            if i < left_len {
+                values[dst..dst + (left_len - i)].copy_from_slice(&tmp[i..left_len]);
+            }
+        } else {
+            tmp.clear();
+            tmp.extend_from_slice(&values[mid..end]);
+            let (mut i, mut j, mut dst) = (left_len, right_len, end);
+            while i > 0 && j > 0 {
+                dst -= 1;
+                if self
+                    .compare_sort_vals(ctx, values[left_start + i - 1], tmp[j - 1])?
+                    .is_gt()
+                {
+                    i -= 1;
+                    values[dst] = values[left_start + i];
+                } else {
+                    j -= 1;
+                    values[dst] = tmp[j];
+                }
+            }
+            if j > 0 {
+                values[left_start..left_start + j].copy_from_slice(&tmp[..j]);
+            }
+        }
+        Ok(())
+    }
+}
+
+struct SortCmp {
+    compare: Value,
+    fast_cmp: Option<(ObjectHandle, u32, u32, usize, usize, u16)>,
+    typed: bool,
+    depth: usize,
 }

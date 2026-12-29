@@ -34,6 +34,7 @@ macro_rules! roots {
             aot_roots: $s.ctx.aot_root_tracer.as_deref(),
             regs: &$s.regs,
             frames: &$s.frames,
+            frame_extras: &$s.frame_extras,
             acc: $s.acc,
             temp: $s.temp,
             last_thrown: $s.last_thrown,
@@ -295,6 +296,12 @@ impl<const NANO: bool> Runner<'_, NANO> {
             }
             if s.is_proxy(target) {
                 return s.proxy_has(target, atom, stop_depth);
+            }
+            if let ObjectKind::Array(arr) = &s.ctx.heap.get_object(target)?.kind
+                && let Some(idx) = crate::parse_canonical_index(&s.ctx.atoms, atom)
+                && arr.has(idx)
+            {
+                return Ok(true);
             }
             Ok(s.ctx.heap.has_property(target, atom)?)
         });
@@ -1694,11 +1701,15 @@ impl<const NANO: bool> Runner<'_, NANO> {
             native::VIEW_BYTE_LENGTH => self.view_prop(this_val, 0),
             native::VIEW_BYTE_OFFSET => self.view_prop(this_val, 1),
             native::VIEW_BUFFER => self.view_prop(this_val, 2),
-            native::DV_GET_I8 => self.dv_get(this_val, arg0, TypedArrayKind::Int8, true),
+            native::DV_GET_I8 => {
+                self.dv_get(this_val, arg0, TypedArrayKind::Int8, true, stop_depth)
+            }
             native::DV_SET_I8 => {
                 self.dv_set(this_val, arg0, arg1, TypedArrayKind::Int8, true, stop_depth)
             }
-            native::DV_GET_U8 => self.dv_get(this_val, arg0, TypedArrayKind::Uint8, true),
+            native::DV_GET_U8 => {
+                self.dv_get(this_val, arg0, TypedArrayKind::Uint8, true, stop_depth)
+            }
             native::DV_SET_U8 => self.dv_set(
                 this_val,
                 arg0,
@@ -1707,9 +1718,13 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 true,
                 stop_depth,
             ),
-            native::DV_GET_I16 => {
-                self.dv_get(this_val, arg0, TypedArrayKind::Int16, arg1_bool(arg1))
-            }
+            native::DV_GET_I16 => self.dv_get(
+                this_val,
+                arg0,
+                TypedArrayKind::Int16,
+                arg1_bool(arg1),
+                stop_depth,
+            ),
             native::DV_SET_I16 => self.dv_set(
                 this_val,
                 arg0,
@@ -1718,9 +1733,13 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 arg1_bool(arg2),
                 stop_depth,
             ),
-            native::DV_GET_U16 => {
-                self.dv_get(this_val, arg0, TypedArrayKind::Uint16, arg1_bool(arg1))
-            }
+            native::DV_GET_U16 => self.dv_get(
+                this_val,
+                arg0,
+                TypedArrayKind::Uint16,
+                arg1_bool(arg1),
+                stop_depth,
+            ),
             native::DV_SET_U16 => self.dv_set(
                 this_val,
                 arg0,
@@ -1729,9 +1748,13 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 arg1_bool(arg2),
                 stop_depth,
             ),
-            native::DV_GET_I32 => {
-                self.dv_get(this_val, arg0, TypedArrayKind::Int32, arg1_bool(arg1))
-            }
+            native::DV_GET_I32 => self.dv_get(
+                this_val,
+                arg0,
+                TypedArrayKind::Int32,
+                arg1_bool(arg1),
+                stop_depth,
+            ),
             native::DV_SET_I32 => self.dv_set(
                 this_val,
                 arg0,
@@ -1740,9 +1763,13 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 arg1_bool(arg2),
                 stop_depth,
             ),
-            native::DV_GET_U32 => {
-                self.dv_get(this_val, arg0, TypedArrayKind::Uint32, arg1_bool(arg1))
-            }
+            native::DV_GET_U32 => self.dv_get(
+                this_val,
+                arg0,
+                TypedArrayKind::Uint32,
+                arg1_bool(arg1),
+                stop_depth,
+            ),
             native::DV_SET_U32 => self.dv_set(
                 this_val,
                 arg0,
@@ -1751,9 +1778,13 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 arg1_bool(arg2),
                 stop_depth,
             ),
-            native::DV_GET_F32 => {
-                self.dv_get(this_val, arg0, TypedArrayKind::Float32, arg1_bool(arg1))
-            }
+            native::DV_GET_F32 => self.dv_get(
+                this_val,
+                arg0,
+                TypedArrayKind::Float32,
+                arg1_bool(arg1),
+                stop_depth,
+            ),
             native::DV_SET_F32 => self.dv_set(
                 this_val,
                 arg0,
@@ -1762,9 +1793,13 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 arg1_bool(arg2),
                 stop_depth,
             ),
-            native::DV_GET_F64 => {
-                self.dv_get(this_val, arg0, TypedArrayKind::Float64, arg1_bool(arg1))
-            }
+            native::DV_GET_F64 => self.dv_get(
+                this_val,
+                arg0,
+                TypedArrayKind::Float64,
+                arg1_bool(arg1),
+                stop_depth,
+            ),
             native::DV_SET_F64 => self.dv_set(
                 this_val,
                 arg0,
@@ -1773,9 +1808,13 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 arg1_bool(arg2),
                 stop_depth,
             ),
-            native::DV_GET_BIGI64 => {
-                self.dv_get(this_val, arg0, TypedArrayKind::BigInt64, arg1_bool(arg1))
-            }
+            native::DV_GET_BIGI64 => self.dv_get(
+                this_val,
+                arg0,
+                TypedArrayKind::BigInt64,
+                arg1_bool(arg1),
+                stop_depth,
+            ),
             native::DV_SET_BIGI64 => self.dv_set(
                 this_val,
                 arg0,
@@ -1784,9 +1823,13 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 arg1_bool(arg2),
                 stop_depth,
             ),
-            native::DV_GET_BIGU64 => {
-                self.dv_get(this_val, arg0, TypedArrayKind::BigUint64, arg1_bool(arg1))
-            }
+            native::DV_GET_BIGU64 => self.dv_get(
+                this_val,
+                arg0,
+                TypedArrayKind::BigUint64,
+                arg1_bool(arg1),
+                stop_depth,
+            ),
             native::DV_SET_BIGU64 => self.dv_set(
                 this_val,
                 arg0,
@@ -3800,6 +3843,51 @@ impl<const NANO: bool> Runner<'_, NANO> {
         Ok(Value::from_object(new_ab))
     }
 
+    fn coerce_number_opt(&mut self, v: Value, stop_depth: usize) -> Result<Option<f64>, VmError> {
+        let prim = if v.is_object() {
+            let saved = (self.frames.len(), self.frames.last().map(|f| f.pc));
+            let coerced =
+                self.coerce_primitive(v, crate::stdlib1::PrimitiveHint::Number, stop_depth)?;
+            if saved != (self.frames.len(), self.frames.last().map(|f| f.pc)) {
+                return Ok(None);
+            }
+            coerced
+        } else {
+            v
+        };
+        if prim.is_symbol() || prim.is_bigint() {
+            self.throw_new_error(
+                JsErrorKind::TypeError,
+                "Cannot convert value to a number",
+                stop_depth,
+            )?;
+            return Ok(None);
+        }
+        Ok(Some(ops::to_number(&self.ctx.heap, prim)))
+    }
+
+    fn coerce_index(&mut self, v: Value, stop_depth: usize) -> Result<Option<usize>, VmError> {
+        let Some(n) = self.coerce_number_opt(v, stop_depth)? else {
+            return Ok(None);
+        };
+        if n.is_nan() || n == 0.0 {
+            return Ok(Some(0));
+        }
+        let ti = negu_builtins::math::trunc(n);
+        if !ti.is_finite()
+            || !(0.0..=9_007_199_254_740_991.0).contains(&ti)
+            || ti > usize::MAX as f64
+        {
+            self.throw_new_error(
+                JsErrorKind::RangeError,
+                "Invalid DataView offset or length",
+                stop_depth,
+            )?;
+            return Ok(None);
+        }
+        Ok(Some(ti as usize))
+    }
+
     fn dv_ctor(
         &mut self,
         buf_v: Value,
@@ -3827,44 +3915,60 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 return Ok(Value::UNDEFINED);
             }
         };
-        let offset = if off_v.is_undefined() {
-            0
-        } else {
-            ops::to_number(&self.ctx.heap, off_v).max(0.0) as usize
-        };
-        if offset > total {
-            self.throw_new_error(
-                JsErrorKind::RangeError,
-                "byteOffset fuera de rango",
-                stop_depth,
+        let scope = self.ctx.roots.open_scope();
+        self.ctx.roots.push(buf_v);
+        self.ctx.roots.push(len_v);
+        let res = (|| -> Result<Value, VmError> {
+            let offset = if off_v.is_undefined() {
+                0
+            } else {
+                let Some(idx) = self.coerce_index(off_v, stop_depth)? else {
+                    return Ok(Value::UNDEFINED);
+                };
+                idx
+            };
+            if offset > total {
+                self.throw_new_error(
+                    JsErrorKind::RangeError,
+                    "byteOffset fuera de rango",
+                    stop_depth,
+                )?;
+                return Ok(Value::UNDEFINED);
+            }
+            let byte_length = if len_v.is_undefined() {
+                total - offset
+            } else {
+                let Some(len) = self.coerce_index(len_v, stop_depth)? else {
+                    return Ok(Value::UNDEFINED);
+                };
+                len
+            };
+            if offset
+                .checked_add(byte_length)
+                .is_none_or(|end| end > total)
+            {
+                self.throw_new_error(
+                    JsErrorKind::RangeError,
+                    "byteLength fuera de rango",
+                    stop_depth,
+                )?;
+                return Ok(Value::UNDEFINED);
+            }
+            let proto = self.get_proto_from_new_target(
+                self.native_new_target,
+                self.ctx.intrinsics.modern()?.data_view_proto,
             )?;
-            return Ok(Value::UNDEFINED);
-        }
-        let byte_length = if len_v.is_undefined() {
-            total - offset
-        } else {
-            ops::to_number(&self.ctx.heap, len_v).max(0.0) as usize
-        };
-        if offset.saturating_add(byte_length) > total {
-            self.throw_new_error(
-                JsErrorKind::RangeError,
-                "byteLength fuera de rango",
-                stop_depth,
+            let dv = self.ctx.heap.alloc_data_view(
+                Some(proto),
+                buf_h,
+                offset,
+                byte_length,
+                &roots!(self),
             )?;
-            return Ok(Value::UNDEFINED);
-        }
-        let proto = self.get_proto_from_new_target(
-            self.native_new_target,
-            self.ctx.intrinsics.modern()?.data_view_proto,
-        )?;
-        let dv = self.ctx.heap.alloc_data_view(
-            Some(proto),
-            buf_h,
-            offset,
-            byte_length,
-            &roots!(self),
-        )?;
-        Ok(Value::from_object(dv))
+            Ok(Value::from_object(dv))
+        })();
+        self.ctx.roots.close_scope(scope);
+        res
     }
 
     fn view_prop(&self, this_val: Value, which: u8) -> Result<Value, VmError> {
@@ -3894,6 +3998,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
         off_v: Value,
         kind: TypedArrayKind,
         little_endian: bool,
+        stop_depth: usize,
     ) -> Result<Value, VmError> {
         let Some(oh) = this_val.as_object() else {
             return Err(VmError::TypeError);
@@ -3902,39 +4007,53 @@ impl<const NANO: bool> Runner<'_, NANO> {
             return Err(VmError::TypeError);
         };
         let (buffer, byte_offset, byte_length) = (dv.buffer, dv.byte_offset, dv.byte_length);
-        let rel = ops::to_number(&self.ctx.heap, off_v).max(0.0) as usize;
-        let w = kind.byte_width();
-        if rel.saturating_add(w) > byte_length {
-            return Err(VmError::TypeError);
-        }
-        let mut le_buf = [0u8; 8];
-        match &self.ctx.heap.get_object(buffer)?.kind {
-            ObjectKind::ArrayBuffer(bytes) => {
-                let slice = &bytes[byte_offset + rel..byte_offset + rel + w];
-                if little_endian {
-                    le_buf[..w].copy_from_slice(slice);
-                } else {
-                    for (i, &b) in slice.iter().rev().enumerate() {
-                        le_buf[i] = b;
+        let scope = self.ctx.roots.open_scope();
+        self.ctx.roots.push(this_val);
+        self.ctx.roots.push(Value::from_object(buffer));
+        let res = (|| -> Result<Value, VmError> {
+            let Some(rel) = self.coerce_index(off_v, stop_depth)? else {
+                return Ok(Value::UNDEFINED);
+            };
+            let w = kind.byte_width();
+            if rel.checked_add(w).is_none_or(|end| end > byte_length) {
+                self.throw_new_error(
+                    JsErrorKind::RangeError,
+                    "Offset is outside the bounds of the DataView",
+                    stop_depth,
+                )?;
+                return Ok(Value::UNDEFINED);
+            }
+            let mut le_buf = [0u8; 8];
+            match &self.ctx.heap.get_object(buffer)?.kind {
+                ObjectKind::ArrayBuffer(bytes) => {
+                    let slice = &bytes[byte_offset + rel..byte_offset + rel + w];
+                    if little_endian {
+                        le_buf[..w].copy_from_slice(slice);
+                    } else {
+                        for (i, &b) in slice.iter().rev().enumerate() {
+                            le_buf[i] = b;
+                        }
                     }
                 }
-            }
-            ObjectKind::SharedArrayBuffer(bytes) => {
-                if little_endian {
-                    for (i, slot) in le_buf[..w].iter_mut().enumerate() {
-                        *slot =
-                            bytes[byte_offset + rel + i].load(core::sync::atomic::Ordering::SeqCst);
-                    }
-                } else {
-                    for (i, slot) in le_buf[..w].iter_mut().enumerate() {
-                        *slot = bytes[byte_offset + rel + w - 1 - i]
-                            .load(core::sync::atomic::Ordering::SeqCst);
+                ObjectKind::SharedArrayBuffer(bytes) => {
+                    if little_endian {
+                        for (i, slot) in le_buf[..w].iter_mut().enumerate() {
+                            *slot = bytes[byte_offset + rel + i]
+                                .load(core::sync::atomic::Ordering::SeqCst);
+                        }
+                    } else {
+                        for (i, slot) in le_buf[..w].iter_mut().enumerate() {
+                            *slot = bytes[byte_offset + rel + w - 1 - i]
+                                .load(core::sync::atomic::Ordering::SeqCst);
+                        }
                     }
                 }
+                _ => return Err(VmError::TypeError),
             }
-            _ => return Err(VmError::TypeError),
-        }
-        self.read_ta_value(&le_buf[..w], kind)
+            self.read_ta_value(&le_buf[..w], kind)
+        })();
+        self.ctx.roots.close_scope(scope);
+        res
     }
 
     fn dv_set(
@@ -3953,55 +4072,65 @@ impl<const NANO: bool> Runner<'_, NANO> {
             return Err(VmError::TypeError);
         };
         let (buffer, byte_offset, byte_length) = (dv.buffer, dv.byte_offset, dv.byte_length);
-        let rel = ops::to_number(&self.ctx.heap, off_v).max(0.0) as usize;
-        let w = kind.byte_width();
-        if rel.saturating_add(w) > byte_length {
-            return Err(VmError::TypeError);
-        }
-        let mut le_buf = [0u8; 8];
-        if kind.is_bigint() {
-            let Some(bytes) = self.value_to_bigint_le(val, stop_depth)? else {
+        let scope = self.ctx.roots.open_scope();
+        self.ctx.roots.push(this_val);
+        self.ctx.roots.push(Value::from_object(buffer));
+        self.ctx.roots.push(val);
+        let res = (|| -> Result<Value, VmError> {
+            let Some(rel) = self.coerce_index(off_v, stop_depth)? else {
                 return Ok(Value::UNDEFINED);
             };
-            le_buf = bytes;
-        } else {
-            if val.is_bigint() {
+            let mut le_buf = [0u8; 8];
+            if kind.is_bigint() {
+                let Some(bytes) = self.value_to_bigint_le(val, stop_depth)? else {
+                    return Ok(Value::UNDEFINED);
+                };
+                le_buf = bytes;
+            } else {
+                let Some(n) = self.coerce_number_opt(val, stop_depth)? else {
+                    return Ok(Value::UNDEFINED);
+                };
+                let _ = write_ta_elem(&mut le_buf, kind, 0, n);
+            }
+            let w = kind.byte_width();
+            if rel.checked_add(w).is_none_or(|end| end > byte_length) {
                 self.throw_new_error(
-                    JsErrorKind::TypeError,
-                    "Cannot convert a BigInt value to a number",
+                    JsErrorKind::RangeError,
+                    "Offset is outside the bounds of the DataView",
                     stop_depth,
                 )?;
                 return Ok(Value::UNDEFINED);
             }
-            let n = ops::to_number(&self.ctx.heap, val);
-            let _ = write_ta_elem(&mut le_buf, kind, 0, n);
-        }
-        match &mut self.ctx.heap.get_object_mut(buffer)?.kind {
-            ObjectKind::ArrayBuffer(bytes) => {
-                let dst = &mut bytes[byte_offset + rel..byte_offset + rel + w];
-                if little_endian {
-                    dst.copy_from_slice(&le_buf[..w]);
-                } else {
-                    for (i, slot) in dst.iter_mut().enumerate() {
-                        *slot = le_buf[w - 1 - i];
+            match &mut self.ctx.heap.get_object_mut(buffer)?.kind {
+                ObjectKind::ArrayBuffer(bytes) => {
+                    let dst = &mut bytes[byte_offset + rel..byte_offset + rel + w];
+                    if little_endian {
+                        dst.copy_from_slice(&le_buf[..w]);
+                    } else {
+                        for (i, slot) in dst.iter_mut().enumerate() {
+                            *slot = le_buf[w - 1 - i];
+                        }
                     }
                 }
-            }
-            ObjectKind::SharedArrayBuffer(bytes) => {
-                if little_endian {
-                    for (i, &b) in le_buf[..w].iter().enumerate() {
-                        bytes[byte_offset + rel + i].store(b, core::sync::atomic::Ordering::SeqCst);
-                    }
-                } else {
-                    for i in 0..w {
-                        bytes[byte_offset + rel + i]
-                            .store(le_buf[w - 1 - i], core::sync::atomic::Ordering::SeqCst);
+                ObjectKind::SharedArrayBuffer(bytes) => {
+                    if little_endian {
+                        for (i, &b) in le_buf[..w].iter().enumerate() {
+                            bytes[byte_offset + rel + i]
+                                .store(b, core::sync::atomic::Ordering::SeqCst);
+                        }
+                    } else {
+                        for i in 0..w {
+                            bytes[byte_offset + rel + i]
+                                .store(le_buf[w - 1 - i], core::sync::atomic::Ordering::SeqCst);
+                        }
                     }
                 }
+                _ => {}
             }
-            _ => {}
-        }
-        Ok(Value::UNDEFINED)
+            Ok(Value::UNDEFINED)
+        })();
+        self.ctx.roots.close_scope(scope);
+        res
     }
 
     pub(crate) fn typed_array_ctor(
@@ -5232,16 +5361,20 @@ impl<const NANO: bool> Runner<'_, NANO> {
         match res {
             Ok(v) => Ok(v),
             Err(VmError::UncaughtException { name, message, .. }) => {
-                let kind = match name.as_str() {
-                    "TypeError" => JsErrorKind::TypeError,
-                    "RangeError" => JsErrorKind::RangeError,
-                    "SyntaxError" => JsErrorKind::SyntaxError,
-                    "ReferenceError" => JsErrorKind::ReferenceError,
-                    "EvalError" => JsErrorKind::EvalError,
-                    "URIError" => JsErrorKind::URIError,
-                    _ => JsErrorKind::Error,
-                };
-                self.throw_new_error(kind, &message, stop_depth)?;
+                if let Some(exc) = self.take_last_thrown() {
+                    self.unwind(exc, stop_depth)?;
+                } else {
+                    let kind = match name.as_str() {
+                        "TypeError" => JsErrorKind::TypeError,
+                        "RangeError" => JsErrorKind::RangeError,
+                        "SyntaxError" => JsErrorKind::SyntaxError,
+                        "ReferenceError" => JsErrorKind::ReferenceError,
+                        "EvalError" => JsErrorKind::EvalError,
+                        "URIError" => JsErrorKind::URIError,
+                        _ => JsErrorKind::Error,
+                    };
+                    self.throw_new_error(kind, &message, stop_depth)?;
+                }
                 Ok(Value::UNDEFINED)
             }
             Err(e) => Err(e),
@@ -6216,7 +6349,14 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             )?;
             return Ok(Value::UNDEFINED);
         }
-        let next = negu_builtins::date::time_clip(ops::to_number(&self.ctx.heap, arg0));
+        let scope = self.ctx.roots.open_scope();
+        self.ctx.roots.push(this_val);
+        let num = self.coerce_number_opt(arg0, stop_depth);
+        self.ctx.roots.close_scope(scope);
+        let Some(raw) = num? else {
+            return Ok(Value::UNDEFINED);
+        };
+        let next = negu_builtins::date::time_clip(raw);
         if let ObjectKind::PrimitiveWrapper(slot) = &mut self.ctx.heap.get_object_mut(oh)?.kind {
             *slot = Value::from_f64(next);
         }
@@ -6272,6 +6412,43 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             )?;
             return Ok(Value::UNDEFINED);
         };
+        let max_args = match kind {
+            0 => 3usize,
+            1 => 2,
+            2 => 1,
+            3 => 4,
+            4 => 3,
+            5 => 2,
+            _ => 1,
+        };
+        let count = args.len().min(max_args);
+        let mut coerced = [0.0f64; 4];
+        let scope = self.ctx.roots.open_scope();
+        self.ctx.roots.push(this_val);
+        for &a in args.iter().take(count) {
+            self.ctx.roots.push(a);
+        }
+        for (i, &a) in args.iter().take(count).enumerate() {
+            match self.coerce_number_opt(a, stop_depth) {
+                Ok(Some(n)) => coerced[i] = n,
+                Ok(None) => {
+                    self.ctx.roots.close_scope(scope);
+                    return Ok(Value::UNDEFINED);
+                }
+                Err(e) => {
+                    self.ctx.roots.close_scope(scope);
+                    return Err(e);
+                }
+            }
+        }
+        self.ctx.roots.close_scope(scope);
+        if count == 0 || (kind != 0 && cur_ms.is_nan()) {
+            if let ObjectKind::PrimitiveWrapper(slot) = &mut self.ctx.heap.get_object_mut(oh)?.kind
+            {
+                *slot = Value::NAN;
+            }
+            return Ok(Value::NAN);
+        }
         let parts = negu_builtins::date::decompose(cur_ms);
         let mut y = parts.map(|p| p.year as f64).unwrap_or(f64::NAN);
         let mut m = parts.map(|p| p.month as f64).unwrap_or(0.0);
@@ -6280,11 +6457,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
         let mut min = parts.map(|p| p.minute as f64).unwrap_or(0.0);
         let mut sec = parts.map(|p| p.second as f64).unwrap_or(0.0);
         let mut ms = parts.map(|p| p.ms as f64).unwrap_or(0.0);
-        let arg = |i: usize| {
-            args.get(i)
-                .copied()
-                .map(|v| ops::to_number(&self.ctx.heap, v))
-        };
+        let arg = |i: usize| (i < count).then(|| coerced[i]);
         match kind {
             0 => {
                 if y.is_nan() {

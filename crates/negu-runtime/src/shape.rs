@@ -6,6 +6,7 @@
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
@@ -66,15 +67,79 @@ pub struct PropertyDescriptor {
     pub attrs: PropertyAttrs,
 }
 
+/// Tabla compacta de transiciones salientes: evita reservar un `BTreeMap`
+/// cuando una `Shape` tiene cero o una transición (`Y2`).
+#[derive(Clone, Debug, Default)]
+pub enum ShapeTransitions {
+    #[default]
+    Empty,
+    One((AtomId, PropertyAttrs), ShapeId),
+    Many(Box<BTreeMap<(AtomId, PropertyAttrs), ShapeId>>),
+}
+
+impl ShapeTransitions {
+    #[inline]
+    pub fn get(&self, key: &(AtomId, PropertyAttrs)) -> Option<&ShapeId> {
+        match self {
+            Self::Empty => None,
+            Self::One(k, v) => (k == key).then_some(v),
+            Self::Many(m) => m.get(key),
+        }
+    }
+
+    pub fn insert(&mut self, key: (AtomId, PropertyAttrs), val: ShapeId) {
+        match self {
+            Self::Empty => *self = Self::One(key, val),
+            Self::One(k, v) => {
+                if *k == key {
+                    *v = val;
+                } else {
+                    let mut m = BTreeMap::new();
+                    m.insert(*k, *v);
+                    m.insert(key, val);
+                    *self = Self::Many(Box::new(m));
+                }
+            }
+            Self::Many(m) => {
+                m.insert(key, val);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        *self = Self::Empty;
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::One(..) => 1,
+            Self::Many(m) => m.len(),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DictState {
+    pub free_slots: Vec<u32>,
+    pub index: BTreeMap<AtomId, usize>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Shape {
     pub prototype: Option<ObjectHandle>,
     pub properties: Vec<PropertyDescriptor>,
-    pub transitions: BTreeMap<(AtomId, PropertyAttrs), ShapeId>,
+    pub transitions: ShapeTransitions,
     pub is_dictionary: bool,
     pub next_slot: u32,
-    pub free_slots: Vec<u32>,
-    pub dict_index: Option<BTreeMap<AtomId, usize>>,
+    pub dict: Option<Box<DictState>>,
 }
 
 impl Shape {
@@ -82,12 +147,18 @@ impl Shape {
         Self {
             prototype,
             properties: Vec::new(),
-            transitions: BTreeMap::new(),
+            transitions: ShapeTransitions::Empty,
             is_dictionary: false,
             next_slot: 0,
-            free_slots: Vec::new(),
-            dict_index: None,
+            dict: None,
         }
+    }
+
+    pub fn push_free_slot(&mut self, slot: u32) {
+        self.dict
+            .get_or_insert_with(|| Box::new(DictState::default()))
+            .free_slots
+            .push(slot);
     }
 
     pub fn rebuild_dict_index(&mut self) {
@@ -95,11 +166,15 @@ impl Shape {
         for (idx, p) in self.properties.iter().enumerate() {
             map.insert(p.name, idx);
         }
-        self.dict_index = Some(map);
+        self.dict
+            .get_or_insert_with(|| Box::new(DictState::default()))
+            .index = map;
     }
 
     pub fn alloc_slot(&mut self) -> u32 {
-        if let Some(s) = self.free_slots.pop() {
+        if let Some(d) = self.dict.as_mut()
+            && let Some(s) = d.free_slots.pop()
+        {
             s
         } else {
             let s = self.next_slot;
@@ -110,8 +185,11 @@ impl Shape {
 
     #[inline]
     pub fn lookup(&self, name: AtomId) -> Option<PropertyDescriptor> {
-        if let Some(map) = &self.dict_index {
-            map.get(&name)
+        if let Some(d) = &self.dict
+            && !d.index.is_empty()
+        {
+            d.index
+                .get(&name)
                 .and_then(|&i| self.properties.get(i).copied())
         } else {
             self.properties.iter().copied().find(|p| p.name == name)
@@ -149,10 +227,11 @@ impl ShapeTable {
                 .map(|s| {
                     s.properties.capacity() * size_of::<PropertyDescriptor>()
                         + s.transitions.len() * size_of::<((AtomId, PropertyAttrs), ShapeId)>()
-                        + s.free_slots.capacity() * size_of::<u32>()
-                        + s.dict_index
-                            .as_ref()
-                            .map_or(0, |m| m.len() * size_of::<(AtomId, usize)>())
+                        + s.dict.as_ref().map_or(0, |d| {
+                            size_of::<DictState>()
+                                + d.free_slots.capacity() * size_of::<u32>()
+                                + d.index.len() * size_of::<(AtomId, usize)>()
+                        })
                 })
                 .sum::<usize>()
     }
@@ -278,8 +357,8 @@ impl ShapeTable {
             shape
                 .properties
                 .push(PropertyDescriptor { name, slot, attrs });
-            if let Some(map) = &mut shape.dict_index {
-                map.insert(name, idx);
+            if let Some(d) = &mut shape.dict {
+                d.index.insert(name, idx);
             } else {
                 shape.rebuild_dict_index();
             }
@@ -290,17 +369,17 @@ impl ShapeTable {
             return Some((id, desc.slot));
         }
         let slot = base.properties.len() as u32;
-        let mut props = base.properties.clone();
+        let mut props = Vec::with_capacity(base.properties.len() + 1);
+        props.extend_from_slice(&base.properties);
         props.push(PropertyDescriptor { name, slot, attrs });
         let become_dict = props.len() >= DICT_THRESHOLD;
         let mut new_shape = Shape {
             prototype: base.prototype,
             properties: props,
-            transitions: BTreeMap::new(),
+            transitions: ShapeTransitions::Empty,
             is_dictionary: become_dict,
             next_slot: slot.saturating_add(1),
-            free_slots: Vec::new(),
-            dict_index: None,
+            dict: None,
         };
         if become_dict {
             new_shape.rebuild_dict_index();
@@ -319,8 +398,11 @@ impl ShapeTable {
                 core::mem::size_of::<Shape>()
                     + s.properties.len() * core::mem::size_of::<PropertyDescriptor>()
                     + s.transitions.len() * 32
-                    + s.free_slots.len() * core::mem::size_of::<u32>()
-                    + s.dict_index.as_ref().map_or(0, |m| m.len() * 32)
+                    + s.dict.as_ref().map_or(0, |d| {
+                        core::mem::size_of::<DictState>()
+                            + d.free_slots.len() * core::mem::size_of::<u32>()
+                            + d.index.len() * 32
+                    })
             })
             .sum()
     }
@@ -412,7 +494,7 @@ mod tests {
         let shape_mut = table.get_mut(cur).unwrap();
         let removed_slot = shape_mut.lookup(AtomId(100)).unwrap().slot;
         shape_mut.properties.retain(|p| p.name != AtomId(100));
-        shape_mut.free_slots.push(removed_slot);
+        shape_mut.push_free_slot(removed_slot);
         shape_mut.rebuild_dict_index();
         let (after, reused) = table
             .transition_add(cur, AtomId(99_999), PropertyAttrs::DATA_DEFAULT)

@@ -2249,7 +2249,7 @@ impl Heap {
         let mut next = old_shape;
         next.transitions.clear();
         next.properties.retain(|p| p.name != name);
-        next.free_slots.push(desc.slot);
+        next.push_free_slot(desc.slot);
         next.is_dictionary = true;
         next.rebuild_dict_index();
         let new_shape_id = self
@@ -2542,6 +2542,7 @@ impl Heap {
             let o = self.get_object(handle)?;
             (o.shape, o.is_extensible())
         };
+        let was_dict = self.shapes.get(shape_id).is_some_and(|s| s.is_dictionary);
         let existing = self
             .shapes
             .get(shape_id)
@@ -2585,7 +2586,7 @@ impl Heap {
             obj.shape = new_shape;
             (obj.set_slot(slot as usize, value)?, obj.is_proto())
         };
-        if was_proto {
+        if was_proto || was_dict {
             self.bump_proto_epoch();
         }
         if added > 0 {
@@ -2600,6 +2601,53 @@ impl Heap {
             self.record_alloc(AllocCategory::Overflow, added);
         }
         Ok(true)
+    }
+
+    /// Aplica una transición IC de propiedad hacia `to_shape` en un slot (incl.
+    /// `overflow`), cobrando memoria antes de mutar la forma del objeto.
+    pub fn set_slot_transition(
+        &mut self,
+        handle: ObjectHandle,
+        to_shape: ShapeId,
+        slot: usize,
+        value: Value,
+        roots: &dyn TraceRoots,
+    ) -> Result<(), GcError> {
+        let added = if slot >= INLINE_SLOTS {
+            let obj = self.get_object(handle)?;
+            let needed = (slot - INLINE_SLOTS) + 1;
+            let cur_len = obj.overflow.as_ref().map_or(0, |o| o.len());
+            needed.saturating_sub(cur_len) * core::mem::size_of::<Value>()
+        } else {
+            0
+        };
+        if added > 0 {
+            let pinned = [Value::from_object(handle), value];
+            self.charge_bytes(
+                added,
+                &CombinedRoots {
+                    outer: roots,
+                    local: &pinned,
+                },
+            )?;
+        }
+        self.write_barrier(handle, value);
+        let obj = self.get_object_mut(handle)?;
+        match obj.set_slot(slot, value) {
+            Ok(actual_added) => {
+                obj.shape = to_shape;
+                if actual_added > 0 {
+                    self.record_alloc(AllocCategory::Overflow, actual_added);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                if added > 0 {
+                    self.apply_byte_delta(-(added as isize));
+                }
+                Err(e)
+            }
+        }
     }
 
     pub fn set_property(
@@ -2734,6 +2782,85 @@ impl Heap {
             ObjectKind::Array(arr) => Ok(arr.len()),
             _ => Err(GcError::InvalidHandle),
         }
+    }
+
+    /// Sustituye el almacenamiento de un array plano y extensible tras ordenar,
+    /// devolviendo `Ok(false)` si el receptor dejó de ser denso/ordinario.
+    pub fn replace_array_from_sorted(
+        &mut self,
+        handle: ObjectHandle,
+        values: &[Value],
+        total_len: usize,
+        base_shape: ShapeId,
+        roots: &dyn TraceRoots,
+    ) -> Result<bool, GcError> {
+        let before_bytes = {
+            let obj = self.get_object(handle)?;
+            if obj.shape != base_shape || !obj.is_extensible() || obj.is_proto() {
+                return Ok(false);
+            }
+            match &obj.kind {
+                ObjectKind::Array(arr) if arr.len() == total_len => arr.byte_len(),
+                _ => return Ok(false),
+            }
+        };
+        let all_i32 = values.len() == total_len && values.iter().all(|v| v.as_int32().is_some());
+        if total_len > SPARSE_ARRAY_MIN_LEN && values.len().saturating_mul(4) < total_len {
+            return Ok(false);
+        }
+        let new_bytes = if all_i32 {
+            total_len.saturating_mul(core::mem::size_of::<i32>())
+        } else {
+            total_len.saturating_mul(core::mem::size_of::<Value>())
+        };
+        let est_delta = new_bytes.saturating_sub(before_bytes);
+        if self.should_zeal_collect()
+            || (est_delta > 0
+                && self.allocated_bytes.saturating_add(est_delta) > self.config.heap_limit_bytes)
+        {
+            self.collect(roots);
+        }
+        let obj = self.get_object(handle)?;
+        if obj.shape != base_shape || !obj.is_extensible() || obj.is_proto() {
+            return Ok(false);
+        }
+        let before_bytes = match &obj.kind {
+            ObjectKind::Array(arr) if arr.len() == total_len => arr.byte_len(),
+            _ => return Ok(false),
+        };
+        if est_delta > 0
+            && self.allocated_bytes.saturating_add(est_delta) > self.config.heap_limit_bytes
+        {
+            return Err(GcError::OutOfMemory);
+        }
+        let new_storage = if all_i32 {
+            let mut ints = Vec::new();
+            ints.try_reserve_exact(total_len)
+                .map_err(|_| GcError::OutOfMemory)?;
+            for &v in values {
+                ints.push(v.as_int32().unwrap_or_default());
+            }
+            ArrayStorage::UnboxedI32(ints)
+        } else {
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(total_len)
+                .map_err(|_| GcError::OutOfMemory)?;
+            buf.extend_from_slice(values);
+            buf.resize(total_len, Value::HOLE);
+            ArrayStorage::Compact64(buf)
+        };
+        for &v in values {
+            self.write_barrier(handle, v);
+        }
+        let delta = new_storage.byte_len() as isize - before_bytes as isize;
+        let obj_mut = self.get_object_mut(handle)?;
+        if let ObjectKind::Array(arr) = &mut obj_mut.kind {
+            **arr = new_storage;
+        } else {
+            return Ok(false);
+        }
+        self.apply_byte_delta(delta);
+        Ok(true)
     }
 
     pub fn array_set_len(&mut self, handle: ObjectHandle, new_len: usize) -> Result<(), GcError> {

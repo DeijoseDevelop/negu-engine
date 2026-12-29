@@ -302,6 +302,444 @@
         "print"
       ],
       "skip_reason": "uses node require graph"
+    },
+    {
+      "name": "escape-html",
+      "version": "1.0.3",
+      "license": "MIT",
+      "tarball_url": "https://registry.npmjs.org/escape-html/-/escape-html-1.0.3.tgz",
+      "tarball_sha256": "a101155c3cbdfb1e4f98f2f83c8b5e392db6accfa606df0eba8b87a5762b0366",
+      "entry": "package/index.js",
+      "format": "cjs",
+      "fast": false,
+      "capabilities": [
+        "print"
+      ],
+      "smoke_js": "print(lib('<a href=\"x\">&\\'y\\'</a>'));"
+    },
+    {
+      "name": "slugify",
+      "version": "1.6.9",
+      "license": "MIT",
+      "tarball_url": "https://registry.npmjs.org/slugify/-/slugify-1.6.9.tgz",
+      "tarball_sha256": "19ab247286f687aa8803b3615eab0779f517904ec96298e5005ff4de77ff9948",
+      "entry": "package/slugify.js",
+      "format": "cjs",
+      "fast": false,
+      "capabilities": [
+        "print"
+      ],
+      "smoke_js": "print(lib('Hello World! 2026', { lower: true }));"
+    },
+    {
+      "name": "json5",
+      "version": "2.2.3",
+      "license": "MIT",
+      "tarball_url": "https://registry.npmjs.org/json5/-/json5-2.2.3.tgz",
+      "tarball_sha256": "08afb33db600d11fc89b98fac4054f19d5d3e0fe527063116150e1ecc2d2377b",
+      "entry": "package/dist/index.min.js",
+      "format": "cjs",
+      "fast": false,
+      "capabilities": [
+        "print"
+      ],
+      "smoke_js": "var o = lib.parse(\"{a: 1, b: 'hi',}\"); print(o.a, o.b, lib.stringify(o));"
+    },
+    {
+      "name": "smol-toml",
+      "version": "1.9.1",
+      "license": "BSD-3-Clause",
+      "tarball_url": "https://registry.npmjs.org/smol-toml/-/smol-toml-1.9.1.tgz",
+      "tarball_sha256": "4ac8392f1918c22a4366be19047cf53aa42646077d4c711b2ef73263beefb172",
+      "entry": "package/dist/index.cjs",
+      "format": "cjs",
+      "fast": false,
+      "capabilities": [
+        "print"
+      ],
+      "smoke_js": "var o = lib.parse('title = \"Negu\"\\n[nums]\\na = [1, 2, 3]'); print(o.title, o.nums.a.join(','));"
+    },
+    {
+      "name": "acorn",
+      "version": "8.19.2",
+      "license": "MIT",
+      "tarball_url": "https://registry.npmjs.org/acorn/-/acorn-8.19.2.tgz",
+      "tarball_sha256": "1ba033910f0e1ad8619193ab37c1319eaea004a103501f346585732f4bf1cba8",
+      "entry": "package/dist/acorn.js",
+      "format": "cjs",
+      "fast": false,
+      "capabilities": [
+        "print"
+      ],
+      "smoke_js": "var ast = lib.parse('function f(x){ return x + 1; }', { ecmaVersion: 2022 }); print(ast.body[0].id.name, ast.body[0].params[0].name);"
+    },
+    {
+      "name": "punycode",
+      "version": "2.3.1",
+      "license": "MIT",
+      "tarball_url": "https://registry.npmjs.org/punycode/-/punycode-2.3.1.tgz",
+      "tarball_sha256": "e4ce59f9fbac44349abab87279ab658f6b4614916bec5e088ae3be9323e193bb",
+      "entry": "package/punycode.js",
+      "format": "cjs",
+      "fast": false,
+      "capabilities": [
+        "print"
+      ],
+      "smoke_js": "var a = lib.toASCII('m\u00fcnchen.de'); print(a, lib.toUnicode(a));"
+    },
+    {
+      "name": "querystringify",
+      "version": "2.2.0",
+      "license": "MIT",
+      "tarball_url": "https://registry.npmjs.org/querystringify/-/querystringify-2.2.0.tgz",
+      "tarball_sha256": "fbb07a2a8c58d951fbc574c0179034c07ffc295c31f6b4e3c6d90f3adc2a6bfa",
+      "entry": "package/index.js",
+      "format": "cjs",
+      "fast": false,
+      "capabilities": [
+        "print"
+      ],
+      "smoke_js": "var p = lib.parse('?a=1&b=hello%20world'); print(p.a, p.b, lib.stringify({ x: 2, y: 'ok' }, '?'));"
+    },
+    {
+      "name": "diff",
+      "version": "10.0.1",
+      "license": "BSD-3-Clause",
+      "tarball_url": "https://registry.npmjs.org/diff/-/diff-10.0.1.tgz",
+      "tarball_sha256": "e595ec689472c6c04288de20f57be56dec9ac49c6e6d9026a519123746d24eae",
+      "entry": "package/dist/diff.min.js",
+      "format": "cjs",
+      "fast": false,
+      "capabilities": [
+        "print"
+      ],
+      "smoke_js": "var d = lib.diffWords('hello world', 'hello negu'); print(d.map(function(p){ return (p.added?'+':p.removed?'-':'=')+p.value; }).join('|'));"
+    },
+    {
+      "name": "validator",
+      "version": "13.15.35",
+      "license": "MIT",
+      "tarball_url": "https://registry.npmjs.org/validator/-/validator-13.15.35.tgz",
+      "tarball_sha256": "f9a6b506bd9eda8df9d2a4120613426948d9f66cde1b6d5fad3406758d2f81f4",
+      "entry": "package/validator.min.js",
+      "format": "cjs",
+      "fast": false,
+      "capabilities": [
+        "print"
+      ],
+      "smoke_js": "print(lib.isEmail('a@b.co'), lib.isEmail('bad'), lib.isUUID('550e8400-e29b-41d4-a716-446655440000'));"
+    },
+    {
+      "name": "ipaddr.js",
+      "version": "2.5.0",
+      "license": "MIT",
+      "tarball_url": "https://registry.npmjs.org/ipaddr.js/-/ipaddr.js-2.5.0.tgz",
+      "tarball_sha256": "586f7ae92cc869bf61612f0d2765a02d98f813c7d1fff461745b93178da626c3",
+      "entry": "package/lib/ipaddr.js",
+      "format": "cjs",
+      "fast": false,
+      "capabilities": [
+        "print"
+      ],
+      "smoke_js": "var a = lib.parse('192.168.1.1'); print(a.kind(), a.match(lib.parseCIDR('192.168.0.0/16')), lib.IPv4.isValid('999.0.0.1'));"
+    },
+    {
+      "name": "fecha",
+      "version": "4.2.3",
+      "license": "MIT",
+      "tarball_url": "https://registry.npmjs.org/fecha/-/fecha-4.2.3.tgz",
+      "tarball_sha256": "d41ef3f7fd17cc5a1725aab659600af53ece2b886ea5fd66eac7d25a523a07a8",
+      "entry": "package/lib/fecha.umd.js",
+      "format": "cjs",
+      "fast": false,
+      "capabilities": [
+        "print",
+        "Date"
+      ],
+      "smoke_js": "var d = new Date(Date.UTC(2026, 0, 15, 12, 30, 0)); print(lib.format(d, 'YYYY-MM-DD HH:mm'));"
+    },
+    {
+      "name": "bytes",
+      "version": "3.1.2",
+      "license": "MIT",
+      "tarball_url": "https://registry.npmjs.org/bytes/-/bytes-3.1.2.tgz",
+      "tarball_sha256": "835e37ad5a40da45eaed6e32d99847627a15b2a4671741182521fe48dee3c581",
+      "entry": "package/index.js",
+      "format": "cjs",
+      "fast": false,
+      "capabilities": [
+        "print"
+      ],
+      "smoke_js": "print(lib(1024), lib.parse('2KB'));"
+    },
+    {
+      "name": "human-format",
+      "version": "1.4.0",
+      "license": "ISC",
+      "tarball_url": "https://registry.npmjs.org/human-format/-/human-format-1.4.0.tgz",
+      "tarball_sha256": "d211fcde0102fd8e5ac9ca2f4beb3ed7ec0d05de5d7bb6ec505b7efcd485ad0a",
+      "entry": "package/index.js",
+      "format": "cjs",
+      "fast": false,
+      "capabilities": [
+        "print"
+      ],
+      "smoke_js": "print(lib(1500), lib.parse('2.5 k'));"
+    },
+    {
+      "name": "bignumber.js",
+      "version": "11.1.5",
+      "license": "MIT",
+      "tarball_url": "https://registry.npmjs.org/bignumber.js/-/bignumber.js-11.1.5.tgz",
+      "tarball_sha256": "b98a3d093fdbd8854b32a631229dfb68366f29ad5496c680434a64f762aad321",
+      "entry": "package/dist/bignumber.js",
+      "format": "umd",
+      "fast": false,
+      "capabilities": [
+        "print"
+      ],
+      "smoke_js": "print(new BigNumber('0.1').plus('0.2').toFixed(), new BigNumber('12345678901234567890').times(2).toFixed());",
+      "global_name": "BigNumber"
+    },
+    {
+      "name": "fraction.js",
+      "version": "5.3.4",
+      "license": "MIT",
+      "tarball_url": "https://registry.npmjs.org/fraction.js/-/fraction.js-5.3.4.tgz",
+      "tarball_sha256": "27e23d8e5ad285541e13e4befc51d39739354abe1f71a348de08a1c88a54a124",
+      "entry": "package/dist/fraction.min.js",
+      "format": "cjs",
+      "fast": false,
+      "capabilities": [
+        "print"
+      ],
+      "smoke_js": "print(new lib(1, 3).add(new lib(1, 6)).toFraction(), new lib('0.25').mul(8).toFraction());"
+    },
+    {
+      "name": "complex.js",
+      "version": "2.4.3",
+      "license": "MIT",
+      "tarball_url": "https://registry.npmjs.org/complex.js/-/complex.js-2.4.3.tgz",
+      "tarball_sha256": "7361293580b57abbcdfd3df713655f5ac672149f1afe6dd0a7855ccffaff931f",
+      "entry": "package/dist/complex.min.js",
+      "format": "cjs",
+      "fast": false,
+      "capabilities": [
+        "print"
+      ],
+      "smoke_js": "var z = new lib(3, 4); print(z.abs(), new lib(1, 2).mul(new lib(3, -1)).toString());"
+    },
+    {
+      "name": "crc-32",
+      "version": "1.2.2",
+      "license": "Apache-2.0",
+      "tarball_url": "https://registry.npmjs.org/crc-32/-/crc-32-1.2.2.tgz",
+      "tarball_sha256": "997be573c3d33817c9e01aba3f4f71ad2ad425f375e846e39f0d0e8b3b24c657",
+      "entry": "package/crc32.js",
+      "format": "umd",
+      "fast": false,
+      "capabilities": [
+        "print"
+      ],
+      "smoke_js": "print(CRC32.str('negu-engine') >>> 0);",
+      "global_name": "CRC32"
+    },
+    {
+      "name": "js-sha256",
+      "version": "1.1.0",
+      "license": "MIT",
+      "tarball_url": "https://registry.npmjs.org/js-sha256/-/js-sha256-1.1.0.tgz",
+      "tarball_sha256": "480ee0c0b1c25b938979cba35ca613dfbef1f94b3c6feb3f543bf4464bd2f8e3",
+      "entry": "package/build/sha256.min.js",
+      "format": "cjs",
+      "fast": false,
+      "capabilities": [
+        "print"
+      ],
+      "smoke_js": "print(lib('negu'));"
+    },
+    {
+      "name": "js-base64",
+      "version": "3.9.11",
+      "license": "BSD-3-Clause",
+      "tarball_url": "https://registry.npmjs.org/js-base64/-/js-base64-3.9.11.tgz",
+      "tarball_sha256": "3d808542c1a6ad3db539562219e07e35a78ffbd28fbc6de031ab21989f9de1bd",
+      "entry": "package/base64.js",
+      "format": "cjs",
+      "fast": false,
+      "capabilities": [
+        "print"
+      ],
+      "smoke_js": "var e = lib.encode('negu-caf\u00e9'); print(e, lib.decode(e));"
+    },
+    {
+      "name": "base64-js",
+      "version": "1.5.1",
+      "license": "MIT",
+      "tarball_url": "https://registry.npmjs.org/base64-js/-/base64-js-1.5.1.tgz",
+      "tarball_sha256": "b1b7a945b52685269083425216d6597e33d97bf21699d656e92fdb3eb5210a85",
+      "entry": "package/base64js.min.js",
+      "format": "cjs",
+      "fast": false,
+      "capabilities": [
+        "print"
+      ],
+      "smoke_js": "var b = new Uint8Array([78, 101, 103, 117]); var s = lib.fromByteArray(b); print(s, Array.from(lib.toByteArray(s)).join(','));"
+    },
+    {
+      "name": "ieee754",
+      "version": "1.2.1",
+      "license": "BSD-3-Clause",
+      "tarball_url": "https://registry.npmjs.org/ieee754/-/ieee754-1.2.1.tgz",
+      "tarball_sha256": "8ef14b9b397e339db89db97881fb714f49319d8f0eb1275901f45567b28f9dac",
+      "entry": "package/index.js",
+      "format": "cjs",
+      "fast": false,
+      "capabilities": [
+        "print"
+      ],
+      "smoke_js": "var buf = new Uint8Array(8); lib.write(buf, 3.5, 0, true, 52, 8); print(lib.read(buf, 0, true, 52, 8), buf[7]);"
+    },
+    {
+      "name": "mersenne-twister",
+      "version": "1.1.0",
+      "license": "MIT",
+      "tarball_url": "https://registry.npmjs.org/mersenne-twister/-/mersenne-twister-1.1.0.tgz",
+      "tarball_sha256": "4d2981ae4cd92a0f7c980f46adb9a89cc0b7c602ef1f15737ebec3614d653b1a",
+      "entry": "package/src/mersenne-twister.js",
+      "format": "cjs",
+      "fast": false,
+      "capabilities": [
+        "print"
+      ],
+      "smoke_js": "var mt = new lib(42); print(mt.random_int(), mt.random_int());"
+    },
+    {
+      "name": "dequal",
+      "version": "2.0.3",
+      "license": "MIT",
+      "tarball_url": "https://registry.npmjs.org/dequal/-/dequal-2.0.3.tgz",
+      "tarball_sha256": "941d90d6629878167d10d2a05d8c6df8f8fa13acc826616abb49db63ac6a5c35",
+      "entry": "package/dist/index.min.js",
+      "format": "cjs",
+      "fast": false,
+      "capabilities": [
+        "print"
+      ],
+      "smoke_js": "print(lib.dequal({a:[1,2],b:3},{b:3,a:[1,2]}), lib.dequal({a:1},{a:2}));"
+    },
+    {
+      "name": "deepmerge",
+      "version": "4.3.1",
+      "license": "MIT",
+      "tarball_url": "https://registry.npmjs.org/deepmerge/-/deepmerge-4.3.1.tgz",
+      "tarball_sha256": "4003a0a348276a95543fa969f561f6b5968629acbbb59d66018dd23e7b8f1d5c",
+      "entry": "package/dist/cjs.js",
+      "format": "cjs",
+      "fast": false,
+      "capabilities": [
+        "print"
+      ],
+      "smoke_js": "print(JSON.stringify(lib({a:{x:1},b:[1]},{a:{y:2},b:[2]})));"
+    },
+    {
+      "name": "flatted",
+      "version": "3.6.1",
+      "license": "ISC",
+      "tarball_url": "https://registry.npmjs.org/flatted/-/flatted-3.6.1.tgz",
+      "tarball_sha256": "9f6e002494de40899e4be9832e892009dbb6be1c5fc9cbb8795c875a5e2e3a3d",
+      "entry": "package/min.js",
+      "format": "umd",
+      "fast": false,
+      "capabilities": [
+        "print"
+      ],
+      "smoke_js": "var o = {a:1}; o.self = o; var p = Flatted.parse(Flatted.stringify(o)); print(p.a, p.self === p);",
+      "global_name": "Flatted"
+    },
+    {
+      "name": "fast-json-stable-stringify",
+      "version": "2.1.0",
+      "license": "MIT",
+      "tarball_url": "https://registry.npmjs.org/fast-json-stable-stringify/-/fast-json-stable-stringify-2.1.0.tgz",
+      "tarball_sha256": "1e2df822c43e0a2b448e5df79bf8e6d3e085c86e30456cd383a2f96215fd1687",
+      "entry": "package/index.js",
+      "format": "cjs",
+      "fast": false,
+      "capabilities": [
+        "print"
+      ],
+      "smoke_js": "print(lib({c:3,a:1,b:{y:2,x:1}}));"
+    },
+    {
+      "name": "clsx",
+      "version": "2.1.1",
+      "license": "MIT",
+      "tarball_url": "https://registry.npmjs.org/clsx/-/clsx-2.1.1.tgz",
+      "tarball_sha256": "6320104b491ca645120e8f99589ce663ff1fb337ba80066719a011bd95320303",
+      "entry": "package/dist/clsx.min.js",
+      "format": "cjs",
+      "fast": false,
+      "capabilities": [
+        "print"
+      ],
+      "smoke_js": "print(lib('a', false && 'b', {c:true,d:false}, ['e']));"
+    },
+    {
+      "name": "fast-sort",
+      "version": "3.4.1",
+      "license": "MIT",
+      "tarball_url": "https://registry.npmjs.org/fast-sort/-/fast-sort-3.4.1.tgz",
+      "tarball_sha256": "dd99365de48258eb71e780483f7ff50abd3bc0d01ce0d5e02053c78c8bd1f59e",
+      "entry": "package/dist/sort.cjs.js",
+      "format": "cjs",
+      "fast": false,
+      "capabilities": [
+        "print"
+      ],
+      "smoke_js": "print(lib.sort([3,1,4,1,5]).asc().join(','), lib.sort([{n:2},{n:1}]).by([{asc:function(x){return x.n;}}]).map(function(x){return x.n;}).join(','));"
+    },
+    {
+      "name": "eventemitter3",
+      "version": "5.0.4",
+      "license": "MIT",
+      "tarball_url": "https://registry.npmjs.org/eventemitter3/-/eventemitter3-5.0.4.tgz",
+      "tarball_sha256": "21d4a36175672b9e6640c39a68613af73f9a4c47a4a4da39993e8cd085564eb6",
+      "entry": "package/index.js",
+      "format": "cjs",
+      "fast": false,
+      "capabilities": [
+        "print"
+      ],
+      "smoke_js": "var ee = new lib(); var out = []; ee.on('ev', function(x){ out.push(x); }); ee.once('ev', function(x){ out.push(x*2); }); ee.emit('ev', 5); ee.emit('ev', 7); print(out.join(','));"
+    },
+    {
+      "name": "mutative",
+      "version": "2.1.0",
+      "license": "MIT",
+      "tarball_url": "https://registry.npmjs.org/mutative/-/mutative-2.1.0.tgz",
+      "tarball_sha256": "18806fc1177bf138e98d5d1a8afffa19eea4a55ca2a34e57fd2338a40d49eeba",
+      "entry": "package/dist/mutative.umd.production.min.js",
+      "format": "cjs",
+      "fast": false,
+      "capabilities": [
+        "print"
+      ],
+      "smoke_js": "var s = {a:1,b:[10,20]}; var n = lib.create(s, function(d){ d.a=2; d.b.push(30); }); print(s.a, s.b.length, n.a, n.b.length);"
+    },
+    {
+      "name": "redux",
+      "version": "5.0.1",
+      "license": "MIT",
+      "tarball_url": "https://registry.npmjs.org/redux/-/redux-5.0.1.tgz",
+      "tarball_sha256": "adacd4f8a377e638a3feb568e45e8b8ff22c926516941db25b1acfc34d94398b",
+      "entry": "package/dist/cjs/redux.cjs",
+      "format": "cjs",
+      "fast": false,
+      "capabilities": [
+        "print"
+      ],
+      "smoke_js": "var st = lib.createStore(function(s, a){ if(s===undefined) s=0; return a.type==='INC'?s+a.n:s; }); st.dispatch({type:'INC',n:3}); st.dispatch({type:'INC',n:4}); print(st.getState());"
     }
   ]
 }

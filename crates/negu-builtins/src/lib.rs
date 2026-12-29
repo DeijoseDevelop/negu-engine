@@ -470,6 +470,10 @@ pub mod native {
     pub const DATE_TO_LOCALE_DATE_STRING: NativeFnId = NativeFnId(580);
     pub const ITER_MAP: NativeFnId = NativeFnId(579);
     pub const DV_SET_BIGU64: NativeFnId = NativeFnId(577);
+    pub const OBJECT_DEFINE_GETTER: NativeFnId = NativeFnId(581);
+    pub const OBJECT_DEFINE_SETTER: NativeFnId = NativeFnId(582);
+    pub const OBJECT_LOOKUP_GETTER: NativeFnId = NativeFnId(583);
+    pub const OBJECT_LOOKUP_SETTER: NativeFnId = NativeFnId(584);
     pub const FUNCTION_TO_STRING: NativeFnId = NativeFnId(477);
 }
 
@@ -714,8 +718,14 @@ pub fn bootstrap_with_library<const MODERN: bool>(
     let object_proto = heap.alloc_ordinary(None, &empty_roots)?;
     let function_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
     let array_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
-    let string_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
-    let number_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
+    let empty_str = heap.alloc_str("", &empty_roots)?;
+    let string_proto = heap.alloc_primitive_wrapper(
+        Some(object_proto),
+        Value::from_string(empty_str),
+        &empty_roots,
+    )?;
+    let number_proto =
+        heap.alloc_primitive_wrapper(Some(object_proto), Value::from_int32(0), &empty_roots)?;
     let boolean_proto =
         heap.alloc_primitive_wrapper(Some(object_proto), Value::FALSE, &empty_roots)?;
     let error_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
@@ -999,6 +1009,10 @@ pub fn bootstrap_with_library<const MODERN: bool>(
         ("toString", native::OBJECT_TO_STRING, 0),
         ("toLocaleString", native::OBJECT_TO_LOCALE_STRING, 0),
         ("valueOf", native::OBJECT_VALUE_OF, 0),
+        ("__defineGetter__", native::OBJECT_DEFINE_GETTER, 2),
+        ("__defineSetter__", native::OBJECT_DEFINE_SETTER, 2),
+        ("__lookupGetter__", native::OBJECT_LOOKUP_GETTER, 1),
+        ("__lookupSetter__", native::OBJECT_LOOKUP_SETTER, 1),
     ] {
         def_native(heap, atoms, &intrinsics, object_proto, name, id, arity)?;
     }

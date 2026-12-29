@@ -69,9 +69,17 @@ struct FinallyEntry {
     close_iter_reg: Option<u16>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LastStore {
+    Reg(u16),
+    Upval(u16),
+    Cell(u16),
+}
+
 struct FnBuilder {
     name_atom: u32,
     arity: u16,
+    expected_len: u16,
     flags: u16,
     parent_idx: Option<usize>,
     is_script: bool,
@@ -94,6 +102,8 @@ struct FnBuilder {
     /// Si estamos en el script raíz y se evalúa una sentencia de expresión,
     /// guardamos el último valor para que `negu run` / `eval` lo retorne.
     script_result_reg: Option<u16>,
+    last_store: Option<LastStore>,
+    last_was_ret: bool,
 }
 
 impl FnBuilder {
@@ -109,6 +119,7 @@ impl FnBuilder {
         Self {
             name_atom,
             arity,
+            expected_len: arity,
             flags,
             parent_idx,
             is_script,
@@ -134,6 +145,8 @@ impl FnBuilder {
             pending_labels: Vec::new(),
             active_finally: Vec::new(),
             script_result_reg: None,
+            last_store: None,
+            last_was_ret: false,
         }
     }
 
@@ -169,7 +182,7 @@ impl FnBuilder {
 
     fn push_scope(&mut self) {
         self.scopes.push(Scope {
-            start_pc: self.pc(),
+            start_pc: self.debug_pc(),
             bindings: BTreeMap::new(),
             tdz: BTreeSet::new(),
             consts: BTreeSet::new(),
@@ -208,19 +221,43 @@ impl FnBuilder {
         None
     }
 
-    fn pc(&self) -> u32 {
+    fn clear_peephole(&mut self) {
+        self.last_store = None;
+        self.last_was_ret = false;
+    }
+
+    fn debug_pc(&self) -> u32 {
         self.code.len() as u32
     }
 
+    fn pc(&mut self) -> u32 {
+        self.clear_peephole();
+        self.code.len() as u32
+    }
+
+    fn push_exception(&mut self, h: ExceptionHandler) {
+        self.clear_peephole();
+        self.exceptions.push(h);
+    }
+
     fn emit_u8(&mut self, b: u8) {
+        self.clear_peephole();
         self.code.push(b);
     }
 
     fn emit_op(&mut self, opcode: u8) {
         self.code.push(opcode);
+        self.last_store = None;
+        self.last_was_ret = opcode == op::RET;
     }
 
     fn emit_reg_op(&mut self, opcode: u8, reg: u16) {
+        match opcode {
+            op::LDA if self.last_store == Some(LastStore::Reg(reg)) => return,
+            op::LOAD_UPVAL if self.last_store == Some(LastStore::Upval(reg)) => return,
+            op::LOAD_CELL if self.last_store == Some(LastStore::Cell(reg)) => return,
+            _ => {}
+        }
         if reg <= u8::MAX as u16 {
             self.code.push(opcode);
             self.code.push(reg as u8);
@@ -229,9 +266,17 @@ impl FnBuilder {
             self.code.push(opcode);
             self.code.extend_from_slice(&reg.to_le_bytes());
         }
+        self.last_was_ret = false;
+        self.last_store = match opcode {
+            op::STA => Some(LastStore::Reg(reg)),
+            op::STORE_UPVAL => Some(LastStore::Upval(reg)),
+            op::STORE_CELL => Some(LastStore::Cell(reg)),
+            _ => None,
+        };
     }
 
     fn emit_reg_reg(&mut self, opcode: u8, r1: u16, r2: u16) {
+        self.clear_peephole();
         if r1 <= u8::MAX as u16 && r2 <= u8::MAX as u16 {
             self.code.push(opcode);
             self.code.push(r1 as u8);
@@ -249,6 +294,7 @@ impl FnBuilder {
     }
 
     fn emit_reg_reg_cnt(&mut self, opcode: u8, r1: u16, r2: u16, cnt: u16) {
+        self.clear_peephole();
         if r1 <= u8::MAX as u16 && r2 <= u8::MAX as u16 && cnt <= u8::MAX as u16 {
             self.code.push(opcode);
             self.code.push(r1 as u8);
@@ -264,6 +310,7 @@ impl FnBuilder {
     }
 
     fn emit_u16_idx_op(&mut self, opcode: u8, idx: u32) {
+        self.clear_peephole();
         if idx <= u16::MAX as u32 {
             self.code.push(opcode);
             self.code.extend_from_slice(&(idx as u16).to_le_bytes());
@@ -275,6 +322,7 @@ impl FnBuilder {
     }
 
     fn emit_reg_atom(&mut self, opcode: u8, reg: u16, atom: u32) {
+        self.clear_peephole();
         if reg <= u8::MAX as u16 && atom <= u16::MAX as u32 {
             self.code.push(opcode);
             self.code.push(reg as u8);
@@ -288,6 +336,7 @@ impl FnBuilder {
     }
 
     fn emit_atom_atom(&mut self, opcode: u8, a1: u32, a2: u32) {
+        self.clear_peephole();
         if a1 <= u16::MAX as u32 && a2 <= u16::MAX as u32 {
             self.code.push(opcode);
             self.code.extend_from_slice(&(a1 as u16).to_le_bytes());
@@ -301,6 +350,7 @@ impl FnBuilder {
     }
 
     fn emit_def_method(&mut self, reg: u16, atom: u32, flags: u8) {
+        self.clear_peephole();
         if reg <= u8::MAX as u16 && atom <= u16::MAX as u32 {
             self.code.push(op::DEF_METHOD);
             self.code.push(reg as u8);
@@ -316,6 +366,7 @@ impl FnBuilder {
     }
 
     fn emit_jump(&mut self, opcode: u8) -> usize {
+        self.clear_peephole();
         self.code.push(opcode);
         let patch = self.code.len();
         self.code.extend_from_slice(&0u32.to_le_bytes());
@@ -323,11 +374,13 @@ impl FnBuilder {
     }
 
     fn emit_jump_to(&mut self, opcode: u8, target: u32) {
+        self.clear_peephole();
         self.code.push(opcode);
         self.code.extend_from_slice(&target.to_le_bytes());
     }
 
     fn patch_jump(&mut self, patch: usize, target: u32) {
+        self.clear_peephole();
         self.code[patch..patch + 4].copy_from_slice(&target.to_le_bytes());
     }
 
@@ -1012,6 +1065,21 @@ impl Compiler {
         Ok(())
     }
 
+    fn emit_make_closure(&mut self, fn_idx: usize, child: usize) -> Result<(), CompileError> {
+        self.fns[fn_idx].emit_u16_idx_op(op::MAKE_CLOSURE, child as u32);
+        let expected_len = self.fns[child].expected_len;
+        if expected_len != self.fns[child].arity {
+            let len_atom = self.atoms.intern_str("length")?;
+            let fn_reg = self.fns[fn_idx].alloc_reg()?;
+            self.fns[fn_idx].emit_reg_op(op::STA, fn_reg);
+            self.fns[fn_idx].emit_number(expected_len as f64, &mut self.consts)?;
+            self.fns[fn_idx].emit_def_method(fn_reg, len_atom, 7);
+            self.fns[fn_idx].emit_reg_op(op::LDA, fn_reg);
+            self.fns[fn_idx].free_to(fn_reg);
+        }
+        Ok(())
+    }
+
     fn resolve_private_atom(&mut self, span: Span, name: &str) -> Result<u32, CompileError> {
         let mut found = None;
         for (_, map) in self.private_scopes.iter().rev() {
@@ -1031,7 +1099,7 @@ impl Compiler {
     fn record_debug(&mut self, fn_idx: usize, span: Span) {
         if let Some(lines) = &self.lines {
             let (line, col) = lines.line_col(span.start);
-            let pc = self.fns[fn_idx].pc();
+            let pc = self.fns[fn_idx].debug_pc();
             self.fns[fn_idx].debug.push((pc, line, col));
         }
     }
@@ -1381,7 +1449,7 @@ impl Compiler {
                 && let Some(name) = &f.name
             {
                 let child = self.compile_function(fn_idx, f, 0)?;
-                self.fns[fn_idx].emit_u16_idx_op(op::MAKE_CLOSURE, child as u32);
+                self.emit_make_closure(fn_idx, child)?;
                 self.emit_store_binding(fn_idx, name)?;
             }
         }
@@ -1469,6 +1537,14 @@ impl Compiler {
             flags & fn_flags::STRICT != 0,
             fn_analysis.captured,
         ));
+        let mut expected_len = 0u16;
+        for p in &func.params {
+            if p.is_rest || p.default.is_some() {
+                break;
+            }
+            expected_len += 1;
+        }
+        self.fns[child_idx].expected_len = expected_len;
         self.fns[child_idx].local_debug_names =
             self.fns[0].local_debug_names.is_some().then(Vec::new);
 
@@ -1642,9 +1718,11 @@ impl Compiler {
             }
 
             self.emit_script_or_fn_body(child_idx, &func.body, false)?;
-            self.fns[child_idx].emit_op(op::LD_UNDEF);
-            self.emit_derived_ret_load(child_idx)?;
-            self.fns[child_idx].emit_op(op::RET);
+            if !self.fns[child_idx].last_was_ret {
+                self.fns[child_idx].emit_op(op::LD_UNDEF);
+                self.emit_derived_ret_load(child_idx)?;
+                self.fns[child_idx].emit_op(op::RET);
+            }
             Ok(())
         })();
         self.static_this_reg = saved_static_this;
@@ -1887,14 +1965,14 @@ impl Compiler {
                     let rethrow_pc = self.fns[fn_idx].pc();
                     self.fns[fn_idx].emit_reg_op(op::LDA, catch_reg);
                     self.fns[fn_idx].emit_op(op::THROW);
-                    self.fns[fn_idx].exceptions.push(ExceptionHandler {
+                    self.fns[fn_idx].push_exception(ExceptionHandler {
                         try_start,
                         try_end,
                         handler_pc: catch_pc,
                         catch_reg,
                         kind: HandlerKind::Catch,
                     });
-                    self.fns[fn_idx].exceptions.push(ExceptionHandler {
+                    self.fns[fn_idx].push_exception(ExceptionHandler {
                         try_start: close_start,
                         try_end: close_end,
                         handler_pc: rethrow_pc,
@@ -1987,7 +2065,7 @@ impl Compiler {
                 ExprKind::Function(f) if f.name.is_none() => {
                     let child = self.compile_function(fn_idx, f, 0)?;
                     self.fns[child].name_atom = self.atoms.intern_str(n)?;
-                    self.fns[fn_idx].emit_u16_idx_op(op::MAKE_CLOSURE, child as u32);
+                    self.emit_make_closure(fn_idx, child)?;
                     return Ok(());
                 }
                 ExprKind::Class(c) if c.name.is_none() => {
@@ -2158,11 +2236,11 @@ impl Compiler {
                     if let Some(name) = &f.name {
                         let b = self.declare_var(fn_idx, name, VarKind::Let)?;
                         let child = self.compile_function(fn_idx, f, 0)?;
-                        self.fns[fn_idx].emit_u16_idx_op(op::MAKE_CLOSURE, child as u32);
+                        self.emit_make_closure(fn_idx, child)?;
                         self.init_binding(fn_idx, name, b);
                     } else {
                         let child = self.compile_function(fn_idx, f, 0)?;
-                        self.fns[fn_idx].emit_u16_idx_op(op::MAKE_CLOSURE, child as u32);
+                        self.emit_make_closure(fn_idx, child)?;
                         let r = self.fns[fn_idx].alloc_reg()?;
                         self.fns[fn_idx].emit_reg_op(op::MAKE_CELL, r);
                         let da = self.atoms.intern_str("default")?;
@@ -2179,6 +2257,18 @@ impl Compiler {
                 self.fns[fn_idx].push_scope();
                 self.predeclare_block_lexicals(fn_idx, stmts)?;
                 for s in stmts {
+                    if let StmtKind::FunctionDecl(f) = &s.kind
+                        && let Some(name) = &f.name
+                    {
+                        let child = self.compile_function(fn_idx, f, 0)?;
+                        self.emit_make_closure(fn_idx, child)?;
+                        self.emit_store_binding(fn_idx, name)?;
+                    }
+                }
+                for s in stmts {
+                    if matches!(s.kind, StmtKind::FunctionDecl(_)) {
+                        continue;
+                    }
                     self.emit_stmt(fn_idx, s, false)?;
                 }
                 self.fns[fn_idx].pop_scope();
@@ -2213,7 +2303,7 @@ impl Compiler {
             StmtKind::FunctionDecl(f) => {
                 if let Some(name) = &f.name {
                     let child = self.compile_function(fn_idx, f, 0)?;
-                    self.fns[fn_idx].emit_u16_idx_op(op::MAKE_CLOSURE, child as u32);
+                    self.emit_make_closure(fn_idx, child)?;
                     self.emit_store_binding(fn_idx, name)?;
                 }
             }
@@ -2545,7 +2635,7 @@ impl Compiler {
 
                     // Primero el handler catch interno, luego el finally externo.
                     if let Some(cp) = catch_pc {
-                        self.fns[fn_idx].exceptions.push(ExceptionHandler {
+                        self.fns[fn_idx].push_exception(ExceptionHandler {
                             try_start,
                             try_end,
                             handler_pc: cp,
@@ -2553,7 +2643,7 @@ impl Compiler {
                             kind: HandlerKind::Catch,
                         });
                     }
-                    self.fns[fn_idx].exceptions.push(ExceptionHandler {
+                    self.fns[fn_idx].push_exception(ExceptionHandler {
                         try_start,
                         try_end: after_catch_pc,
                         handler_pc: fin_exc_pc,
@@ -2561,7 +2651,7 @@ impl Compiler {
                         kind: HandlerKind::Finally,
                     });
                 } else if let Some(cp) = catch_pc {
-                    self.fns[fn_idx].exceptions.push(ExceptionHandler {
+                    self.fns[fn_idx].push_exception(ExceptionHandler {
                         try_start,
                         try_end,
                         handler_pc: cp,
@@ -2758,7 +2848,7 @@ impl Compiler {
             super_proto_cell_opt = Some(super_proto_cell);
         }
 
-        let instance_fields: Vec<ClassField> =
+        let instance_fields_raw: Vec<ClassField> =
             c.fields.iter().filter(|f| !f.is_static).cloned().collect();
         let ctor_reg = self.fns[fn_idx].alloc_reg()?;
         let class_cell = if let Some(name) = &c.name {
@@ -2774,6 +2864,39 @@ impl Compiler {
         } else {
             None
         };
+        let mut instance_fields = instance_fields_raw;
+        let mut static_fields: Vec<ClassField> =
+            c.fields.iter().filter(|f| f.is_static).cloned().collect();
+        let has_computed_field_key = c
+            .fields
+            .iter()
+            .any(|f| !f.is_private && matches!(f.key, PropKey::Computed(_)));
+        if has_computed_field_key {
+            self.fns[fn_idx].push_scope();
+            let mut key_idx = 0usize;
+            for f in instance_fields.iter_mut().chain(static_fields.iter_mut()) {
+                if !f.is_private
+                    && let PropKey::Computed(expr) = &f.key
+                {
+                    self.emit_expr(fn_idx, expr)?;
+                    self.fns[fn_idx].emit_op(op::TO_PROP_KEY);
+                    let key_cell = self.fns[fn_idx].alloc_reg()?;
+                    self.fns[fn_idx].emit_reg_op(op::MAKE_CELL, key_cell);
+                    let synth = format!("\0#c{class_id}:fk{key_idx}");
+                    key_idx += 1;
+                    if let Some(scope) = self.fns[fn_idx].scopes.last_mut() {
+                        scope
+                            .bindings
+                            .insert(synth.clone(), Binding::Cell(key_cell));
+                        scope.consts.insert(synth.clone());
+                    }
+                    f.key = PropKey::Computed(Box::new(Expr {
+                        kind: ExprKind::Ident(synth),
+                        span: f.span,
+                    }));
+                }
+            }
+        }
         let ctor_fn = c.methods.iter().find(|m| m.is_constructor);
         let prev_super_binding = self.super_binding;
         self.super_binding = "\0super_proto";
@@ -2848,7 +2971,7 @@ impl Compiler {
                 has_super,
             )?
         };
-        self.fns[fn_idx].emit_u16_idx_op(op::MAKE_CLOSURE, ctor_idx as u32);
+        self.emit_make_closure(fn_idx, ctor_idx)?;
         self.fns[fn_idx].emit_reg_op(op::STA, ctor_reg);
         if let Some(cell) = class_cell {
             self.fns[fn_idx].emit_reg_op(op::STORE_CELL, cell);
@@ -2883,7 +3006,7 @@ impl Compiler {
                 "\0super_proto"
             };
             let midx = self.compile_function(fn_idx, &m.func, fn_flags::METHOD)?;
-            self.fns[fn_idx].emit_u16_idx_op(op::MAKE_CLOSURE, midx as u32);
+            self.emit_make_closure(fn_idx, midx)?;
             if m.is_private {
                 if let PropKey::Ident(n) = &m.key {
                     let atom = self.resolve_private_atom(m.span, n)?;
@@ -2969,7 +3092,7 @@ impl Compiler {
                 .bindings
                 .insert(String::from("\0this"), Binding::Cell(static_this_cell));
         }
-        for f in c.fields.iter().filter(|f| f.is_static) {
+        for f in &static_fields {
             if let Some(init) = &f.init {
                 self.emit_expr(fn_idx, init)?;
             } else {
@@ -3026,6 +3149,9 @@ impl Compiler {
         }
         self.fns[fn_idx].free_to(static_this_cell);
         self.fns[fn_idx].pop_scope();
+        if has_computed_field_key {
+            self.fns[fn_idx].pop_scope();
+        }
         if class_cell.is_some() {
             self.fns[fn_idx].pop_scope();
         }
@@ -3114,6 +3240,7 @@ impl Compiler {
             let f = &mut self.fns[idx];
             f.emit_reg_op(code, tmp);
             f.free_to(mark);
+            f.clear_peephole();
             let patch = f.code.len();
             f.code.extend_from_slice(&[0; 4]);
             return Ok(patch);
@@ -3274,25 +3401,114 @@ impl Compiler {
             }
             ExprKind::Yield { value, delegate } => {
                 if *delegate {
-                    if let Some(e) = value {
-                        self.emit_expr(fn_idx, e)?;
-                    } else {
+                    let is_async_gen = (self.fns[fn_idx].flags
+                        & (fn_flags::ASYNC | fn_flags::GENERATOR))
+                        == (fn_flags::ASYNC | fn_flags::GENERATOR);
+                    if is_async_gen {
+                        let base = self.fns[fn_idx].alloc_contiguous(8)?;
+                        let src_reg = base;
+                        let sym_reg = base + 1;
+                        let iter_reg = base + 2;
+                        let method_reg = base + 3;
+                        let sent_reg = base + 4;
+                        let mode_reg = base + 5;
+                        let res_reg = base + 6;
+                        let val_reg = base + 7;
+                        if let Some(e) = value {
+                            self.emit_expr(fn_idx, e)?;
+                        } else {
+                            self.fns[fn_idx].emit_op(op::LD_UNDEF);
+                        }
+                        self.fns[fn_idx].emit_reg_op(op::STA, src_reg);
+                        let a_sym = self.atoms.intern_str("Symbol")?;
+                        let a_aiter = self.atoms.intern_str("asyncIterator")?;
+                        let a_next = self.atoms.intern_str("next")?;
+                        let a_done = self.atoms.intern_str("done")?;
+                        let a_value = self.atoms.intern_str("value")?;
+                        self.fns[fn_idx].emit_u16_idx_op(op::LOAD_GLOBAL, a_sym);
+                        self.fns[fn_idx].emit_u16_idx_op(op::GET_PROP, a_aiter);
+                        self.fns[fn_idx].emit_reg_op(op::STA, sym_reg);
+                        self.fns[fn_idx].emit_reg_op(op::GET_ELEM, src_reg);
+                        self.fns[fn_idx].emit_reg_op(op::STA, method_reg);
+                        self.fns[fn_idx].emit_op(op::LD_NULL);
+                        self.fns[fn_idx].emit_reg_op(op::STA, val_reg);
+                        self.fns[fn_idx].emit_reg_op(op::LDA, method_reg);
+                        self.fns[fn_idx].emit_reg_op(op::EQ, val_reg);
+                        let jmp_sync = self.fns[fn_idx].emit_jump(op::JMP_TRUE);
+                        self.fns[fn_idx].emit_reg_reg_cnt(op::CALL_METHOD, method_reg, src_reg, 0);
+                        self.fns[fn_idx].emit_reg_op(op::STA, iter_reg);
+                        self.fns[fn_idx].emit_op(op::LD_TRUE);
+                        self.fns[fn_idx].emit_reg_op(op::STA, mode_reg);
                         self.fns[fn_idx].emit_op(op::LD_UNDEF);
+                        self.fns[fn_idx].emit_reg_op(op::STA, sent_reg);
+                        let jmp_loop = self.fns[fn_idx].emit_jump(op::JMP);
+                        let sync_lbl = self.fns[fn_idx].pc();
+                        self.fns[fn_idx].patch_jump(jmp_sync, sync_lbl);
+                        self.fns[fn_idx].emit_reg_op(op::LDA, src_reg);
+                        self.fns[fn_idx].emit_reg_op(op::FOR_OF_INIT, iter_reg);
+                        self.fns[fn_idx].emit_op(op::LD_FALSE);
+                        self.fns[fn_idx].emit_reg_op(op::STA, mode_reg);
+                        self.fns[fn_idx].emit_op(op::LD_UNDEF);
+                        self.fns[fn_idx].emit_reg_op(op::STA, sent_reg);
+                        let loop_start = self.fns[fn_idx].pc();
+                        self.fns[fn_idx].patch_jump(jmp_loop, loop_start);
+                        self.fns[fn_idx].emit_reg_op(op::LDA, mode_reg);
+                        let jmp_sync_step = self.fns[fn_idx].emit_jump(op::JMP_FALSE);
+                        self.fns[fn_idx].emit_reg_op(op::LDA, iter_reg);
+                        self.fns[fn_idx].emit_u16_idx_op(op::GET_PROP, a_next);
+                        self.fns[fn_idx].emit_reg_op(op::STA, method_reg);
+                        self.fns[fn_idx].emit_reg_reg_cnt(op::CALL_METHOD, method_reg, iter_reg, 1);
+                        self.fns[fn_idx].emit_op(op::AWAIT);
+                        self.fns[fn_idx].emit_reg_op(op::STA, res_reg);
+                        self.fns[fn_idx].emit_u16_idx_op(op::GET_PROP, a_done);
+                        let async_done_jmp = self.fns[fn_idx].emit_jump(op::JMP_TRUE);
+                        self.fns[fn_idx].emit_reg_op(op::LDA, res_reg);
+                        self.fns[fn_idx].emit_u16_idx_op(op::GET_PROP, a_value);
+                        self.fns[fn_idx].emit_op(op::AWAIT);
+                        self.fns[fn_idx].emit_op(op::YIELD);
+                        self.fns[fn_idx].emit_reg_op(op::STA, sent_reg);
+                        self.fns[fn_idx].emit_jump_to(op::JMP, loop_start);
+                        let sync_step = self.fns[fn_idx].pc();
+                        self.fns[fn_idx].patch_jump(jmp_sync_step, sync_step);
+                        self.fns[fn_idx].emit_reg_reg(op::FOR_OF_NEXT, iter_reg, val_reg);
+                        let sync_done_jmp = self.fns[fn_idx].emit_jump(op::JMP_FALSE);
+                        self.fns[fn_idx].emit_reg_op(op::LDA, val_reg);
+                        self.fns[fn_idx].emit_op(op::AWAIT);
+                        self.fns[fn_idx].emit_op(op::YIELD);
+                        self.fns[fn_idx].emit_reg_op(op::STA, sent_reg);
+                        self.fns[fn_idx].emit_jump_to(op::JMP, loop_start);
+                        let async_done = self.fns[fn_idx].pc();
+                        self.fns[fn_idx].patch_jump(async_done_jmp, async_done);
+                        self.fns[fn_idx].emit_reg_op(op::LDA, res_reg);
+                        self.fns[fn_idx].emit_u16_idx_op(op::GET_PROP, a_value);
+                        let end_jmp = self.fns[fn_idx].emit_jump(op::JMP);
+                        let sync_done = self.fns[fn_idx].pc();
+                        self.fns[fn_idx].patch_jump(sync_done_jmp, sync_done);
+                        self.fns[fn_idx].emit_op(op::LD_UNDEF);
+                        let end = self.fns[fn_idx].pc();
+                        self.fns[fn_idx].patch_jump(end_jmp, end);
+                        self.fns[fn_idx].free_to(base);
+                    } else {
+                        if let Some(e) = value {
+                            self.emit_expr(fn_idx, e)?;
+                        } else {
+                            self.fns[fn_idx].emit_op(op::LD_UNDEF);
+                        }
+                        let iter_r = self.fns[fn_idx].alloc_reg()?;
+                        let val_r = self.fns[fn_idx].alloc_reg()?;
+                        self.fns[fn_idx].emit_reg_op(op::FOR_OF_INIT, iter_r);
+                        let loop_start = self.fns[fn_idx].pc();
+                        self.fns[fn_idx].emit_reg_reg(op::FOR_OF_NEXT, iter_r, val_r);
+                        let exit_jmp = self.fns[fn_idx].emit_jump(op::JMP_FALSE);
+                        self.fns[fn_idx].emit_reg_op(op::LDA, val_r);
+                        self.fns[fn_idx].emit_op(op::YIELD);
+                        let back = self.fns[fn_idx].emit_jump(op::JMP);
+                        self.fns[fn_idx].patch_jump(back, loop_start);
+                        let end = self.fns[fn_idx].pc();
+                        self.fns[fn_idx].patch_jump(exit_jmp, end);
+                        self.fns[fn_idx].emit_op(op::LD_UNDEF);
+                        self.fns[fn_idx].free_to(iter_r);
                     }
-                    let iter_r = self.fns[fn_idx].alloc_reg()?;
-                    let val_r = self.fns[fn_idx].alloc_reg()?;
-                    self.fns[fn_idx].emit_reg_op(op::FOR_OF_INIT, iter_r);
-                    let loop_start = self.fns[fn_idx].pc();
-                    self.fns[fn_idx].emit_reg_reg(op::FOR_OF_NEXT, iter_r, val_r);
-                    let exit_jmp = self.fns[fn_idx].emit_jump(op::JMP_FALSE);
-                    self.fns[fn_idx].emit_reg_op(op::LDA, val_r);
-                    self.fns[fn_idx].emit_op(op::YIELD);
-                    let back = self.fns[fn_idx].emit_jump(op::JMP);
-                    self.fns[fn_idx].patch_jump(back, loop_start);
-                    let end = self.fns[fn_idx].pc();
-                    self.fns[fn_idx].patch_jump(exit_jmp, end);
-                    self.fns[fn_idx].emit_op(op::LD_UNDEF);
-                    self.fns[fn_idx].free_to(iter_r);
                 } else {
                     if let Some(e) = value {
                         self.emit_expr(fn_idx, e)?;
@@ -3453,12 +3669,12 @@ impl Compiler {
                     }
                     let child = self.compile_function(fn_idx, f, 0)?;
                     self.fns[fn_idx].pop_scope();
-                    self.fns[fn_idx].emit_u16_idx_op(op::MAKE_CLOSURE, child as u32);
+                    self.emit_make_closure(fn_idx, child)?;
                     self.fns[fn_idx].emit_reg_op(op::STORE_CELL, self_cell);
                     self.fns[fn_idx].free_to(self_cell);
                 } else {
                     let child = self.compile_function(fn_idx, f, 0)?;
-                    self.fns[fn_idx].emit_u16_idx_op(op::MAKE_CLOSURE, child as u32);
+                    self.emit_make_closure(fn_idx, child)?;
                 }
             }
             ExprKind::Class(c) => {
@@ -3936,6 +4152,11 @@ impl Compiler {
                         self.fns[fn_idx].emit_reg_op(op::STA, obj_reg);
                         self.emit_expr(fn_idx, index)?;
                         self.fns[fn_idx].emit_reg_op(op::STA, idx_reg);
+                        self.fns[fn_idx].emit_reg_op(op::LDA, obj_reg);
+                        self.fns[fn_idx].emit_op(op::CHECK_OBJ_COERCIBLE);
+                        self.fns[fn_idx].emit_reg_op(op::LDA, idx_reg);
+                        self.fns[fn_idx].emit_op(op::TO_PROP_KEY);
+                        self.fns[fn_idx].emit_reg_op(op::STA, idx_reg);
                         self.fns[fn_idx].emit_reg_op(op::GET_ELEM, obj_reg);
                         self.fns[fn_idx].emit_reg_op(uop, old_reg);
                         self.fns[fn_idx].emit_reg_reg(op::SET_ELEM, obj_reg, idx_reg);
@@ -4194,6 +4415,13 @@ impl Compiler {
                         self.fns[fn_idx].emit_reg_op(op::STA, obj_reg);
                         self.emit_expr(fn_idx, index)?;
                         self.fns[fn_idx].emit_reg_op(op::STA, idx_reg);
+                        if bop.is_some() || log_jmp.is_some() {
+                            self.fns[fn_idx].emit_reg_op(op::LDA, obj_reg);
+                            self.fns[fn_idx].emit_op(op::CHECK_OBJ_COERCIBLE);
+                            self.fns[fn_idx].emit_reg_op(op::LDA, idx_reg);
+                            self.fns[fn_idx].emit_op(op::TO_PROP_KEY);
+                            self.fns[fn_idx].emit_reg_op(op::STA, idx_reg);
+                        }
                         if let Some(jmp_op) = log_jmp {
                             self.fns[fn_idx].emit_reg_op(op::LDA, idx_reg);
                             self.fns[fn_idx].emit_reg_op(op::GET_ELEM, obj_reg);
@@ -4334,14 +4562,14 @@ impl Compiler {
                     let rethrow_pc = self.fns[fn_idx].pc();
                     self.fns[fn_idx].emit_reg_op(op::LDA, catch_reg);
                     self.fns[fn_idx].emit_op(op::THROW);
-                    self.fns[fn_idx].exceptions.push(ExceptionHandler {
+                    self.fns[fn_idx].push_exception(ExceptionHandler {
                         try_start,
                         try_end,
                         handler_pc: catch_pc,
                         catch_reg,
                         kind: HandlerKind::Catch,
                     });
-                    self.fns[fn_idx].exceptions.push(ExceptionHandler {
+                    self.fns[fn_idx].push_exception(ExceptionHandler {
                         try_start: close_start,
                         try_end: close_end,
                         handler_pc: rethrow_pc,
@@ -4524,7 +4752,11 @@ impl Compiler {
             self.fns[fn_idx].emit_reg_op(op::STA, sym_reg);
             self.fns[fn_idx].emit_reg_op(op::GET_ELEM, src_reg);
             self.fns[fn_idx].emit_reg_op(op::STA, method_reg);
-            let jmp_sync = self.fns[fn_idx].emit_jump(op::JMP_FALSE);
+            self.fns[fn_idx].emit_op(op::LD_NULL);
+            self.fns[fn_idx].emit_reg_op(op::STA, val_reg);
+            self.fns[fn_idx].emit_reg_op(op::LDA, method_reg);
+            self.fns[fn_idx].emit_reg_op(op::EQ, val_reg);
+            let jmp_sync = self.fns[fn_idx].emit_jump(op::JMP_TRUE);
             // Async iterator protocol: it = src[Symbol.asyncIterator]()
             self.fns[fn_idx].emit_reg_reg_cnt(op::CALL_METHOD, method_reg, src_reg, 0);
             self.fns[fn_idx].emit_reg_op(op::STA, iter_reg);
@@ -4969,5 +5201,139 @@ fn is_proto_key(key: &PropKey) -> bool {
             units.len() == 9 && units.iter().copied().eq("__proto__".encode_utf16())
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use negu_bytecode::{decode_and_verify, opcodes};
+
+    fn decode_ops(src: &str, fn_idx: usize) -> Vec<(u8, Vec<u8>)> {
+        let nbc = crate::compile_to_nbc(src, crate::CompileOptions { emit_debug: false })
+            .expect("compile");
+        let vm = decode_and_verify(&nbc).expect("verify");
+        let fd = &vm.functions()[fn_idx];
+        let code = &vm.code()[fd.code_offset as usize..(fd.code_offset + fd.code_len) as usize];
+        let mut pc = 0usize;
+        let mut out = Vec::new();
+        while pc < code.len() {
+            let (opcode, wide) = if code[pc] == op::WIDE {
+                pc += 1;
+                let o = code[pc];
+                pc += 1;
+                (o, true)
+            } else {
+                let o = code[pc];
+                pc += 1;
+                (o, false)
+            };
+            let spec = opcodes::spec(opcode).expect("spec");
+            let len = opcodes::operands_len(spec, wide);
+            out.push((opcode, code[pc..pc + len].to_vec()));
+            pc += len;
+        }
+        out
+    }
+
+    #[test]
+    fn peephole_elides_redundant_loads_after_store_and_dead_epilogue() {
+        // Closure mutating captured upvalue: STORE_UPVAL u; LOAD_UPVAL u should collapse.
+        let ops = decode_ops(
+            "function mk(){let n=0;return function(){return n=n+1;};}",
+            2,
+        );
+        let has_store_load_upval = ops
+            .windows(2)
+            .any(|w| w[0].0 == op::STORE_UPVAL && w[1].0 == op::LOAD_UPVAL && w[0].1 == w[1].1);
+        assert!(
+            !has_store_load_upval,
+            "redundant STORE_UPVAL+LOAD_UPVAL: {ops:?}"
+        );
+        assert_eq!(ops.last().map(|x| x.0), Some(op::RET));
+        assert_ne!(
+            ops.get(ops.len().saturating_sub(2)).map(|x| x.0),
+            Some(op::LD_UNDEF),
+            "dead LD_UNDEF;RET epilogue kept: {ops:?}"
+        );
+
+        // Straight-line local STA/LDA elimination.
+        let f_ops = decode_ops("function f(a){let x; return x = a + 1;}", 1);
+        let has_sta_lda = f_ops
+            .windows(2)
+            .any(|w| w[0].0 == op::STA && w[1].0 == op::LDA && w[0].1 == w[1].1);
+        assert!(!has_sta_lda, "redundant STA+LDA: {f_ops:?}");
+
+        // Captured variable in same frame uses STORE_CELL; LOAD_CELL.
+        let c_ops = decode_ops(
+            "function outer(){let x=1; x=2; return function(){return x;};}",
+            1,
+        );
+        let has_store_load_cell = c_ops
+            .windows(2)
+            .any(|w| w[0].0 == op::STORE_CELL && w[1].0 == op::LOAD_CELL && w[0].1 == w[1].1);
+        assert!(
+            !has_store_load_cell,
+            "redundant STORE_CELL+LOAD_CELL: {c_ops:?}"
+        );
+
+        // Conditional return must keep trailing LD_UNDEF; RET.
+        let cond_ops = decode_ops("function g(c){if(c) return 1;}", 1);
+        assert_eq!(cond_ops.last().map(|x| x.0), Some(op::RET));
+        assert_eq!(
+            cond_ops.get(cond_ops.len().saturating_sub(2)).map(|x| x.0),
+            Some(op::LD_UNDEF),
+            "conditional return dropped fallback epilogue: {cond_ops:?}"
+        );
+    }
+
+    #[test]
+    fn peephole_preserves_jump_targets_and_global_loads() {
+        // STORE_GLOBAL must NEVER elide a subsequent LOAD_GLOBAL.
+        let g_ops = decode_ops("var g = 0; function f(v){ g = v; return g; }", 1);
+        assert!(
+            g_ops.iter().any(|x| x.0 == op::STORE_GLOBAL),
+            "expected STORE_GLOBAL: {g_ops:?}"
+        );
+        assert!(
+            g_ops.iter().any(|x| x.0 == op::LOAD_GLOBAL),
+            "LOAD_GLOBAL was erroneously elided: {g_ops:?}"
+        );
+
+        // Control-flow boundaries invalidate peephole state cleanly and verify.
+        for src in [
+            "function f(c){let x=1; if(c){x=2;} return x;}",
+            "function f(n){let x=0; while(n-->0){x=n;} return x;}",
+            "function f(){let x=0; try{x=1; throw 0;}catch(e){return x;} return x;}",
+        ] {
+            let ops = decode_ops(src, 1);
+            assert_eq!(ops.last().map(|x| x.0), Some(op::RET));
+        }
+
+        // Direct unit check on FnBuilder invalidation across pc()/patch_jump/push_exception.
+        let mut fb = FnBuilder::new(NO_ATOM, 0, 0, None, false, false, BTreeSet::new());
+        fb.emit_reg_op(op::STA, 0);
+        let _ = fb.pc();
+        fb.emit_reg_op(op::LDA, 0);
+        assert!(fb.code.windows(2).any(|w| w == [op::LDA, 0]));
+
+        let mut fb2 = FnBuilder::new(NO_ATOM, 0, 0, None, false, false, BTreeSet::new());
+        let jmp = fb2.emit_jump(op::JMP);
+        fb2.emit_reg_op(op::STA, 1);
+        fb2.patch_jump(jmp, 0);
+        fb2.emit_reg_op(op::LDA, 1);
+        assert!(fb2.code.windows(2).any(|w| w == [op::LDA, 1]));
+
+        let mut fb3 = FnBuilder::new(NO_ATOM, 0, 0, None, false, false, BTreeSet::new());
+        fb3.emit_reg_op(op::STA, 2);
+        fb3.push_exception(ExceptionHandler {
+            try_start: 0,
+            try_end: 1,
+            handler_pc: 2,
+            catch_reg: 0,
+            kind: HandlerKind::Catch,
+        });
+        fb3.emit_reg_op(op::LDA, 2);
+        assert!(fb3.code.windows(2).any(|w| w == [op::LDA, 2]));
     }
 }

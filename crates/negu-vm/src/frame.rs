@@ -20,23 +20,46 @@ pub enum PendingCompletion {
     Normal,
 }
 
-/// Marco de llamada de la VM de acumulador (base de stack maps y safepoints, §11).
+/// Banderas compactas de `CallFrame` (`ADR-0100`).
+pub const FRAME_HAS_EXTRA: u8 = 1 << 0;
+pub const FRAME_IS_DERIVED_CTOR: u8 = 1 << 1;
+pub const FRAME_SUPER_PENDING: u8 = 1 << 2;
+pub const FRAME_HAS_CONSTRUCT_OBJ: u8 = 1 << 3;
+pub const FRAME_HAS_GENERATOR_OBJ: u8 = 1 << 4;
+
+/// Estado frío por marco, almacenado de forma dispersa en `Runner::frame_extras`.
 #[derive(Clone, Debug)]
+pub struct FrameExtra {
+    pub construct_obj: Option<ObjectHandle>,
+    pub new_target: Value,
+    pub generator_obj: Option<ObjectHandle>,
+    pub pending: Option<PendingCompletion>,
+    pub args: Option<Vec<Value>>,
+}
+
+impl Default for FrameExtra {
+    fn default() -> Self {
+        Self {
+            construct_obj: None,
+            new_target: Value::UNDEFINED,
+            generator_obj: None,
+            pending: None,
+            args: None,
+        }
+    }
+}
+
+/// Marco de llamada compacto de la VM de acumulador (base de stack maps y safepoints, §11).
+#[derive(Clone, Copy, Debug)]
 pub struct CallFrame {
     pub module_id: u32,
     pub fn_idx: u32,
     pub pc: usize,
     pub reg_base: usize,
-    pub frame_size: usize,
+    pub frame_size: u32,
     pub closure: Option<ObjectHandle>,
     pub this_val: Value,
-    pub construct_obj: Option<ObjectHandle>,
-    pub new_target: Value,
-    pub is_derived_ctor: bool,
-    pub super_pending: bool,
-    pub generator_obj: Option<ObjectHandle>,
-    pub pending: Option<PendingCompletion>,
-    pub args: Option<Vec<Value>>,
+    pub flags: u8,
 }
 
 /// Trazador de raíces de un `VmContext` fuera de un ciclo de intérprete activo.
@@ -74,6 +97,9 @@ fn trace_modern(modern: Option<&crate::context::ModernContextState>, tracer: &mu
         if let Some((star_obj, _)) = m.last_star_import {
             tracer.mark_object(star_obj);
         }
+        if let Some(v) = m.last_thrown {
+            tracer.mark_value(v);
+        }
     }
 }
 
@@ -109,6 +135,7 @@ pub struct VmRoots<'a> {
     pub aot_roots: Option<&'a dyn AotRootTracer>,
     pub regs: &'a [Value],
     pub frames: &'a [CallFrame],
+    pub frame_extras: &'a [(usize, FrameExtra)],
     pub acc: Value,
     pub temp: Value,
     pub last_thrown: Option<Value>,
@@ -149,17 +176,19 @@ impl<'a> TraceRoots for VmRoots<'a> {
                 tracer.mark_object(c);
             }
             tracer.mark_value(f.this_val);
-            if let Some(co) = f.construct_obj {
+        }
+        for (_, extra) in self.frame_extras {
+            if let Some(co) = extra.construct_obj {
                 tracer.mark_object(co);
             }
-            tracer.mark_value(f.new_target);
-            if let Some(go) = f.generator_obj {
+            tracer.mark_value(extra.new_target);
+            if let Some(go) = extra.generator_obj {
                 tracer.mark_object(go);
             }
-            if let Some(PendingCompletion::Throw(v)) = f.pending {
+            if let Some(PendingCompletion::Throw(v)) = extra.pending {
                 tracer.mark_value(v);
             }
-            if let Some(args) = &f.args {
+            if let Some(args) = &extra.args {
                 for &a in args {
                     tracer.mark_value(a);
                 }
@@ -213,4 +242,16 @@ pub enum IterState {
         next_fn: Value,
         done: bool,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CallFrame;
+    use core::mem::size_of;
+
+    #[test]
+    fn call_frame_stays_compact_and_copy() {
+        assert!(size_of::<CallFrame>() <= 48, "{}", size_of::<CallFrame>());
+        assert!(!core::mem::needs_drop::<CallFrame>());
+    }
 }

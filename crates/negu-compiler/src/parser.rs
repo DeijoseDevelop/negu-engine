@@ -99,7 +99,16 @@ impl<'a> Parser<'a> {
         let tok = self.bump()?;
         self.check_escaped_ident(&tok)?;
         let name = match &tok.kind {
-            TokenKind::Ident(s) if s != "import" && s != "export" => s.clone(),
+            TokenKind::Ident(s)
+                if !is_escaped_reserved_word(
+                    s,
+                    self.in_async > 0 || self.is_module,
+                    self.in_generator > 0,
+                    self.is_strict,
+                ) =>
+            {
+                s.clone()
+            }
             TokenKind::Of => String::from("of"),
             TokenKind::Static if !self.is_strict => String::from("static"),
             other => {
@@ -320,6 +329,48 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn parse_single_stmt(&mut self, allow_annex_b_fn: bool) -> Result<Stmt, CompileError> {
+        if matches!(self.cur.kind, TokenKind::Let) && !self.is_strict && !self.cur.has_escape {
+            let let_tok = self.bump()?;
+            // En modo no estricto `let` seguido de salto de línea (sin `[`) es
+            // `ExpressionStatement` con ASI, no una declaración léxica (§14.5).
+            if self.cur.had_newline_before && !matches!(self.cur.kind, TokenKind::LBracket) {
+                return Ok(Stmt {
+                    kind: StmtKind::Expr(Expr {
+                        kind: ExprKind::Ident("let".into()),
+                        span: let_tok.span,
+                    }),
+                    span: let_tok.span,
+                });
+            }
+            return Err(CompileError::syntax(
+                let_tok.span,
+                "declaración léxica no permitida en posición de sentencia única",
+            ));
+        }
+        let st = self.parse_stmt()?;
+        match &st.kind {
+            StmtKind::VarDecl {
+                kind: VarKind::Let | VarKind::Const,
+                ..
+            } => Err(CompileError::syntax(
+                st.span,
+                "declaración léxica no permitida en posición de sentencia única",
+            )),
+            StmtKind::ClassDecl(_) => Err(CompileError::syntax(
+                st.span,
+                "declaración de clase no permitida en posición de sentencia única",
+            )),
+            StmtKind::FunctionDecl(f) if f.is_async || f.is_generator || !allow_annex_b_fn => {
+                Err(CompileError::syntax(
+                    st.span,
+                    "declaración de función no permitida en esta posición",
+                ))
+            }
+            _ => Ok(st),
+        }
+    }
+
     fn parse_stmt(&mut self) -> Result<Stmt, CompileError> {
         let start = self.cur.span;
         self.enter(start)?;
@@ -479,7 +530,7 @@ impl<'a> Parser<'a> {
                         unreachable!();
                     };
                     self.bump()?;
-                    let body = Box::new(self.parse_stmt()?);
+                    let body = Box::new(self.parse_single_stmt(!self.is_strict)?);
                     StmtKind::Labeled { label, body }
                 } else {
                     self.eat_semi()?;
@@ -500,6 +551,7 @@ impl<'a> Parser<'a> {
             stmts.push(self.parse_stmt()?);
         }
         self.expect(&TokenKind::RBrace)?;
+        check_lexical_redeclarations(stmts.iter(), self.is_strict)?;
         Ok(stmts)
     }
 
@@ -719,6 +771,20 @@ impl<'a> Parser<'a> {
                     Err(CompileError::syntax(self.cur.span, "número esperado"))
                 }
             }
+            TokenKind::LegacyOctal(_) => {
+                let tok = self.bump()?;
+                if self.is_strict {
+                    return Err(CompileError::syntax(
+                        tok.span,
+                        "literal numérico con cero inicial no permitido en modo estricto",
+                    ));
+                }
+                if let TokenKind::LegacyOctal(n) = tok.kind {
+                    Ok(PropKey::Number(n))
+                } else {
+                    Err(CompileError::syntax(tok.span, "número esperado"))
+                }
+            }
             _ => Ok(PropKey::Ident(self.parse_prop_name()?)),
         }
     }
@@ -728,9 +794,9 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::LParen)?;
         let cond = self.parse_expr(true)?;
         self.expect(&TokenKind::RParen)?;
-        let then_branch = Box::new(self.parse_stmt()?);
+        let then_branch = Box::new(self.parse_single_stmt(!self.is_strict)?);
         let else_branch = if self.eat(&TokenKind::Else)? {
-            Some(Box::new(self.parse_stmt()?))
+            Some(Box::new(self.parse_single_stmt(!self.is_strict)?))
         } else {
             None
         };
@@ -747,7 +813,7 @@ impl<'a> Parser<'a> {
         let cond = self.parse_expr(true)?;
         self.expect(&TokenKind::RParen)?;
         self.in_loop += 1;
-        let body = self.parse_stmt();
+        let body = self.parse_single_stmt(false);
         self.in_loop -= 1;
         Ok(StmtKind::While {
             cond,
@@ -758,7 +824,7 @@ impl<'a> Parser<'a> {
     fn parse_do_while(&mut self) -> Result<StmtKind, CompileError> {
         self.bump()?;
         self.in_loop += 1;
-        let body = self.parse_stmt();
+        let body = self.parse_single_stmt(false);
         self.in_loop -= 1;
         let body = Box::new(body?);
         self.expect(&TokenKind::While)?;
@@ -807,7 +873,7 @@ impl<'a> Parser<'a> {
                 let right = self.parse_expr(true)?;
                 self.expect(&TokenKind::RParen)?;
                 self.in_loop += 1;
-                let body = self.parse_stmt();
+                let body = self.parse_single_stmt(false);
                 self.in_loop -= 1;
                 let body = Box::new(body?);
                 return Ok(if is_of {
@@ -850,7 +916,7 @@ impl<'a> Parser<'a> {
             let right = self.parse_expr(true)?;
             self.expect(&TokenKind::RParen)?;
             self.in_loop += 1;
-            let body = self.parse_stmt();
+            let body = self.parse_single_stmt(false);
             self.in_loop -= 1;
             let body = Box::new(body?);
             return Ok(if is_of {
@@ -896,7 +962,7 @@ impl<'a> Parser<'a> {
             Some(e)
         };
         self.in_loop += 1;
-        let body = self.parse_stmt();
+        let body = self.parse_single_stmt(false);
         self.in_loop -= 1;
         Ok(StmtKind::For {
             init,
@@ -913,12 +979,21 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::RParen)?;
         self.expect(&TokenKind::LBrace)?;
         self.in_switch += 1;
-        let mut cases = Vec::new();
+        let mut cases: Vec<SwitchCase> = Vec::new();
+        let mut has_default = false;
         while !matches!(self.cur.kind, TokenKind::RBrace | TokenKind::Eof) {
             let cstart = self.cur.span;
             let test = if self.eat(&TokenKind::Case)? {
                 Some(self.parse_expr(true)?)
             } else if self.eat(&TokenKind::Default)? {
+                if has_default {
+                    self.in_switch -= 1;
+                    return Err(CompileError::syntax(
+                        cstart,
+                        "cláusula 'default' duplicada en 'switch'",
+                    ));
+                }
+                has_default = true;
                 None
             } else {
                 self.in_switch -= 1;
@@ -943,6 +1018,10 @@ impl<'a> Parser<'a> {
         }
         self.in_switch -= 1;
         self.expect(&TokenKind::RBrace)?;
+        check_lexical_redeclarations(
+            cases.iter().flat_map(|c| c.consequent.iter()),
+            self.is_strict,
+        )?;
         Ok(StmtKind::Switch {
             discriminant,
             cases,
@@ -1202,17 +1281,25 @@ impl<'a> Parser<'a> {
             self.expect(&TokenKind::Function)?;
         }
         let is_generator = !is_method && self.eat(&TokenKind::Star)?;
-        let name = if self.is_contextual_ident() {
-            let (s, _) = self.bump_contextual_ident()?;
-            Some(s)
+        let saved_gen_for_name = self.in_generator;
+        let saved_async_for_name = self.in_async;
+        if !require_name && !is_method && !is_generator && !is_async {
+            self.in_generator = 0;
+            self.in_async = 0;
+        }
+        let name_res = if self.is_contextual_ident() {
+            self.bump_contextual_ident().map(|(s, _)| Some(s))
         } else if require_name {
-            return Err(CompileError::syntax(
+            Err(CompileError::syntax(
                 self.cur.span,
                 "se esperaba nombre de función",
-            ));
+            ))
         } else {
-            None
+            Ok(None)
         };
+        self.in_generator = saved_gen_for_name;
+        self.in_async = saved_async_for_name;
+        let name = name_res?;
         let saved_loop = core::mem::take(&mut self.in_loop);
         let saved_switch = core::mem::take(&mut self.in_switch);
         let saved_strict = self.is_strict;
@@ -1258,6 +1345,31 @@ impl<'a> Parser<'a> {
                 start,
                 "nombre de función reservado 'static' en modo estricto",
             ));
+        }
+        if strict {
+            if let Some(ref fname) = name
+                && is_escaped_reserved_word(fname, bumped_async || self.is_module, bumped_gen, true)
+            {
+                return Err(CompileError::syntax(
+                    start,
+                    format!("nombre de función reservado en modo estricto: '{fname}'"),
+                ));
+            }
+            for param in &params {
+                if let PatternKind::Ident(ref pname) = param.pattern.kind
+                    && is_escaped_reserved_word(
+                        pname,
+                        bumped_async || self.is_module,
+                        bumped_gen,
+                        true,
+                    )
+                {
+                    return Err(CompileError::syntax(
+                        param.span,
+                        format!("nombre de parámetro reservado en modo estricto: '{pname}'"),
+                    ));
+                }
+            }
         }
         if has_non_simple
             || is_method
@@ -2505,6 +2617,20 @@ impl<'a> Parser<'a> {
                     ExprKind::Undefined
                 }
             }
+            TokenKind::LegacyOctal(_) => {
+                let tok = self.bump()?;
+                if self.is_strict {
+                    return Err(CompileError::syntax(
+                        tok.span,
+                        "literal numérico con cero inicial no permitido en modo estricto",
+                    ));
+                }
+                if let TokenKind::LegacyOctal(n) = tok.kind {
+                    ExprKind::Number(n)
+                } else {
+                    ExprKind::Undefined
+                }
+            }
             TokenKind::BigInt(_) => {
                 if let TokenKind::BigInt(raw) = self.bump()?.kind {
                     ExprKind::BigInt(raw)
@@ -2952,6 +3078,180 @@ fn top_level_lexical_conflict(
             .cloned(),
         _ => None,
     }
+}
+
+fn collect_var_declared_names(stmt: &Stmt, out: &mut std::collections::BTreeSet<String>) {
+    let mut stack = vec![stmt];
+    while let Some(cur) = stack.pop() {
+        match &cur.kind {
+            StmtKind::VarDecl {
+                kind: VarKind::Var,
+                decls,
+            } => {
+                for d in decls {
+                    collect_pat_names_local(&d.pattern, out);
+                }
+            }
+            StmtKind::Block(ss) => {
+                for s in ss.iter().rev() {
+                    stack.push(s);
+                }
+            }
+            StmtKind::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                if let Some(eb) = else_branch {
+                    stack.push(eb);
+                }
+                stack.push(then_branch);
+            }
+            StmtKind::While { body, .. }
+            | StmtKind::DoWhile { body, .. }
+            | StmtKind::Labeled { body, .. } => stack.push(body),
+            StmtKind::For { init, body, .. } => {
+                if let Some(ForInit::Var {
+                    kind: VarKind::Var,
+                    decls,
+                }) = init
+                {
+                    for d in decls {
+                        collect_pat_names_local(&d.pattern, out);
+                    }
+                }
+                stack.push(body);
+            }
+            StmtKind::ForIn { left, body, .. } | StmtKind::ForOf { left, body, .. } => {
+                if let ForEachLeft::Var {
+                    kind: VarKind::Var,
+                    pattern,
+                } = left
+                {
+                    collect_pat_names_local(pattern, out);
+                }
+                stack.push(body);
+            }
+            StmtKind::Switch { cases, .. } => {
+                for c in cases.iter().rev() {
+                    for s in c.consequent.iter().rev() {
+                        stack.push(s);
+                    }
+                }
+            }
+            StmtKind::Try {
+                block,
+                catch,
+                finally,
+            } => {
+                if let Some(fin) = finally {
+                    for s in fin.iter().rev() {
+                        stack.push(s);
+                    }
+                }
+                if let Some(c) = catch {
+                    for s in c.body.iter().rev() {
+                        stack.push(s);
+                    }
+                }
+                for s in block.iter().rev() {
+                    stack.push(s);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_pat_names_vec(pat: &Pattern, out: &mut Vec<String>) {
+    let mut stack = vec![pat];
+    while let Some(cur) = stack.pop() {
+        match &cur.kind {
+            PatternKind::Ident(n) => out.push(n.clone()),
+            PatternKind::Array(els) => {
+                for el in els.iter().rev().flatten() {
+                    stack.push(&el.pattern);
+                }
+            }
+            PatternKind::Object(ps) => {
+                for p in ps.iter().rev() {
+                    stack.push(&p.value);
+                }
+            }
+        }
+    }
+}
+
+fn check_lexical_redeclarations<'s>(
+    stmts: impl IntoIterator<Item = &'s Stmt>,
+    is_strict: bool,
+) -> Result<(), CompileError> {
+    let mut lexicals: std::collections::BTreeMap<String, Span> = std::collections::BTreeMap::new();
+    let mut plain_funcs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut vars: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut names = Vec::new();
+    for st in stmts {
+        collect_var_declared_names(st, &mut vars);
+        match &st.kind {
+            StmtKind::VarDecl {
+                kind: VarKind::Let | VarKind::Const,
+                decls,
+            } => {
+                names.clear();
+                for d in decls {
+                    collect_pat_names_vec(&d.pattern, &mut names);
+                }
+                for n in &names {
+                    if plain_funcs.contains(n) || lexicals.insert(n.clone(), st.span).is_some() {
+                        return Err(CompileError::syntax(
+                            st.span,
+                            format!("redeclaración léxica de '{n}'"),
+                        ));
+                    }
+                }
+            }
+            StmtKind::ClassDecl(c) => {
+                if let Some(n) = &c.name
+                    && (plain_funcs.contains(n) || lexicals.insert(n.clone(), st.span).is_some())
+                {
+                    return Err(CompileError::syntax(
+                        st.span,
+                        format!("redeclaración léxica de '{n}'"),
+                    ));
+                }
+            }
+            StmtKind::FunctionDecl(f) => {
+                if let Some(n) = &f.name {
+                    if is_strict || f.is_async || f.is_generator {
+                        if plain_funcs.contains(n) || lexicals.insert(n.clone(), st.span).is_some()
+                        {
+                            return Err(CompileError::syntax(
+                                st.span,
+                                format!("redeclaración léxica de '{n}'"),
+                            ));
+                        }
+                    } else if lexicals.contains_key(n) {
+                        return Err(CompileError::syntax(
+                            st.span,
+                            format!("redeclaración léxica de '{n}'"),
+                        ));
+                    } else {
+                        plain_funcs.insert(n.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for (n, span) in lexicals {
+        if vars.contains(&n) {
+            return Err(CompileError::syntax(
+                span,
+                format!("redeclaración entre declaración léxica y 'var' para '{n}'"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn param_has_forbidden_expr(p: &Param, forbid_await: bool, forbid_yield: bool) -> bool {

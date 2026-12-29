@@ -122,6 +122,7 @@ pub struct PausedSession<'a> {
     budget: usize,
     regs: Vec<Value>,
     frames: Vec<CallFrame>,
+    frame_extras: Vec<(usize, crate::frame::FrameExtra)>,
     iter_stack: Vec<IterState>,
     acc: Value,
     temp: Value,
@@ -195,15 +196,17 @@ fn run_debug_session<'a>(
     match res {
         Ok(val) => {
             if let Some(reason) = stop_reason {
+                let last_thrown = runner.last_thrown;
                 Ok(RunOutcome::Paused(PausedSession {
                     ctx: runner.ctx,
                     budget: runner.budget,
                     regs: runner.regs,
                     frames: runner.frames,
+                    frame_extras: runner.frame_extras,
                     iter_stack: runner.iter_stack,
                     acc: runner.acc,
                     temp: runner.temp,
-                    last_thrown: runner.last_thrown,
+                    last_thrown,
                     active_joins: runner.active_joins,
                     skip_root_handlers: runner.skip_root_handlers,
                     native_new_target: runner.native_new_target,
@@ -292,20 +295,19 @@ impl<'a> PausedSession<'a> {
 
     fn build_frame(&self, idx: usize) -> DebugFrame<'_> {
         let f = &self.frames[idx];
+        let dbg = self.ctx.debug_state.as_ref();
         DebugFrame {
             heap: &self.ctx.heap,
-            source_map: self.ctx.source_maps.get(&f.module_id),
-            locals_info: self
-                .ctx
-                .debug_locals
-                .get(&f.module_id)
+            source_map: dbg.and_then(|d| d.source_maps.get(&f.module_id)),
+            locals_info: dbg
+                .and_then(|d| d.debug_locals.get(&f.module_id))
                 .and_then(|l| l.fn_locals.get(f.fn_idx as usize))
                 .map(Vec::as_slice),
             module_id: f.module_id,
             function: f.fn_idx,
             pc: f.pc,
             depth: idx + 1,
-            registers: &self.regs[f.reg_base..f.reg_base + f.frame_size],
+            registers: &self.regs[f.reg_base..f.reg_base + f.frame_size as usize],
             accumulator: self.acc,
             module: &self.ctx.modules[f.module_id as usize].module,
         }
@@ -345,6 +347,7 @@ impl<'a> PausedSession<'a> {
             budget: self.budget,
             regs: self.regs,
             frames: self.frames,
+            frame_extras: self.frame_extras,
             iter_stack: self.iter_stack,
             acc: self.acc,
             temp: self.temp,
@@ -352,6 +355,7 @@ impl<'a> PausedSession<'a> {
             active_joins: self.active_joins,
             skip_root_handlers: self.skip_root_handlers,
             native_new_target: self.native_new_target,
+            sample_ctr: 0,
         };
         run_debug_session(runner, self.breakpoints, step_mode, true)
     }

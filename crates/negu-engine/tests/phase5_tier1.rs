@@ -184,7 +184,14 @@ fn g1_g6_lazy_ic_hits_megamorphic_and_exact_t0_parity() {
         var log = [];
         function getX(o) { return o.x; }
         function setX(o, v) { o.x = v; }
+        function setM(o, v) { o.x = v; }
         function getP(o) { return o.p; }
+
+        // Sitio monomórfico dedicado de escritura propia (SET_PROP).
+        var mono = { x: 0 };
+        for (var mk = 0; mk < 10; mk++) {
+            setM(mono, mk);
+        }
 
         // 1, 2, 4 y 8 receptores propios.
         var s8 = [
@@ -287,4 +294,81 @@ fn g1_g6_lazy_ic_hits_megamorphic_and_exact_t0_parity() {
     assert_eq!(st_def.set_hits, 0);
     assert_eq!(st_def.proto_hits, 0);
     assert_eq!(ctx_default.format_value(out_def), s_t0);
+}
+
+#[test]
+fn overflow_slot_transition_ic_and_invalidation() {
+    let src = r#"
+        function fill(o, v) {
+            o.p0 = v; o.p1 = v + 1; o.p2 = v + 2; o.p3 = v + 3;
+            o.p4 = v + 4; o.p5 = v + 5; o.p6 = v + 6; o.p7 = v + 7;
+            o.p8 = v + 8; o.p9 = v + 9; o.p10 = v + 10; o.p11 = v + 11;
+        }
+        var sum = 0;
+        var last = null;
+        for (var i = 0; i < 100; i++) {
+            var o = {};
+            fill(o, i);
+            sum += o.p0 + o.p4 + o.p11;
+            last = o;
+        }
+        var keys = Object.keys(last).join(",");
+        // No extensible tras calentar IC de transición en overflow.
+        var ne = { p0: 0, p1: 1, p2: 2, p3: 3, p4: 4 };
+        Object.preventExtensions(ne);
+        var neErr = "";
+        try { fill(ne, 7); } catch (e) { neErr = e.name; }
+        // Setter en prototipo invalida transición IC vía proto_epoch.
+        var setterHits = 0;
+        var pr = {};
+        Object.defineProperty(pr, "p9", { set: function(v) { setterHits += v; }, configurable: true });
+        var child = Object.create(pr);
+        fill(child, 2);
+        [sum, keys, ne.p5 === undefined, setterHits, neErr === "" || neErr === "TypeError"].join("|");
+    "#;
+
+    let eng_t0 = Engine::builder()
+        .instruction_budget(500_000)
+        .execution_tier(ExecutionTier::T0)
+        .build();
+    let eng_t1 = Engine::builder()
+        .instruction_budget(500_000)
+        .execution_tier(ExecutionTier::T1)
+        .build();
+    let mut ctx_t0 = eng_t0.create_context().unwrap();
+    let mut ctx_t1 = eng_t1.create_context().unwrap();
+    ctx_t1.set_tier1_counters_enabled(true);
+    let out_t0 = eng_t0.eval_in(&mut ctx_t0, src).unwrap();
+    let out_t1 = eng_t1.eval_in(&mut ctx_t1, src).unwrap();
+    assert_eq!(ctx_t1.format_value(out_t1), ctx_t0.format_value(out_t0));
+    assert_eq!(ctx_t1.last_budget_left, ctx_t0.last_budget_left);
+    assert!(ctx_t1.format_value(out_t1).ends_with("|true|11|true"));
+    let st = ctx_t1.tier1_stats();
+    assert!(
+        st.set_hits > 500,
+        "se esperaban aciertos de transición en overflow: {st:?}"
+    );
+
+    // OOM al crecer overflow durante transición IC no corrompe el objeto ni la VM.
+    let oom_eng = Engine::builder()
+        .instruction_budget(500_000)
+        .heap_limit(128 * 1024)
+        .execution_tier(ExecutionTier::T1)
+        .build();
+    let mut oom_ctx = oom_eng.create_context().unwrap();
+    let oom_src = r#"
+        function grow(o) {
+            o.a = 1; o.b = 2; o.c = 3; o.d = 4;
+            o.e = 5; o.f = 6; o.g = 7; o.h = 8;
+            o.i = 9; o.j = 10; o.k = 11; o.l = 12;
+        }
+        var keep = [];
+        for (var i = 0; i < 4000; i++) {
+            var x = {};
+            grow(x);
+            keep.push(x);
+        }
+    "#;
+    let err = oom_eng.eval_in(&mut oom_ctx, oom_src);
+    assert!(err.is_err(), "se esperaba OOM controlado");
 }

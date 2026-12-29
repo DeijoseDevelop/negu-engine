@@ -35,8 +35,18 @@ for (var j = 0; j < 30000; j++) {
 print(acc + ":" + live.length);
 "#;
 
-fn run_gc_case(engine: &Engine, profile: &str, name: &str, src: &str) -> Result<(), String> {
+fn run_gc_case(
+    engine: &Engine,
+    profile: &str,
+    name: &str,
+    src: &str,
+    adaptive: Option<(usize, usize)>,
+) -> Result<(), String> {
     let mut ctx = engine.create_context().map_err(|e| format!("{e:?}"))?;
+    if let Some((headroom_kib, max_growth_pct)) = adaptive {
+        ctx.heap
+            .set_adaptive_policy(headroom_kib * 1024, max_growth_pct);
+    }
     Engine::register_native(
         &mut ctx,
         "print",
@@ -53,10 +63,12 @@ fn run_gc_case(engine: &Engine, profile: &str, name: &str, src: &str) -> Result<
                 .push((t.elapsed().as_nanos(), cycle.reclaimed_bytes));
         }
     })));
+    let t0 = Instant::now();
     engine
         .eval_in(&mut ctx, src)
         .map_err(|e| format!("{name}: {e:?}"))?;
     let _ = engine.poll_jobs(&mut ctx, 10_000);
+    let wall_us = t0.elapsed().as_micros();
     let live_after = ctx.heap_diagnostics().allocated_bytes;
     let peak = ctx.heap_diagnostics().peak_bytes;
     let mut cycles = samples.borrow_mut();
@@ -70,7 +82,7 @@ fn run_gc_case(engine: &Engine, profile: &str, name: &str, src: &str) -> Result<
             .map_or_else(|| "NA".into(), |v| v.0.to_string())
     };
     println!(
-        "summary,{profile},{name},{},{},{},{},{},{live_after},{peak}",
+        "summary,{profile},{name},{},{},{},{},{},{live_after},{peak},{wall_us}",
         cycles.len(),
         q(50),
         q(95),
@@ -81,6 +93,33 @@ fn run_gc_case(engine: &Engine, profile: &str, name: &str, src: &str) -> Result<
 }
 
 fn main() -> Result<(), String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut adaptive = None;
+    let mut with_ac6 = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--adaptive" => {
+                let headroom_kib = args
+                    .get(i + 1)
+                    .ok_or("falta headroom_kib")?
+                    .parse::<usize>()
+                    .map_err(|_| "headroom_kib inválido")?;
+                let max_growth_pct = args
+                    .get(i + 2)
+                    .ok_or("falta max_growth_pct")?
+                    .parse::<usize>()
+                    .map_err(|_| "max_growth_pct inválido")?;
+                adaptive = Some((headroom_kib, max_growth_pct));
+                i += 3;
+            }
+            "--with-ac6" => {
+                with_ac6 = true;
+                i += 1;
+            }
+            other => return Err(format!("flag desconocida: {other}")),
+        }
+    }
     let engine = Engine::builder().instruction_budget(1_000_000_000).build();
     let profile = if cfg!(feature = "full") {
         "full"
@@ -107,12 +146,17 @@ fn main() -> Result<(), String> {
         }
         std::hint::black_box(&contexts);
     }
-    for workload in ["object-shapes", "array-ops", "richards", "deltablue"] {
+    let mut workloads = vec!["object-shapes", "array-ops", "richards", "deltablue"];
+    if with_ac6 {
+        workloads.push("json-roundtrip");
+        workloads.push("plugin-sandbox");
+    }
+    for workload in workloads {
         let src = fs::read_to_string(format!("benchmarks/workloads/{workload}.js"))
             .map_err(|e| e.to_string())?;
-        run_gc_case(&engine, profile, workload, &src)?;
+        run_gc_case(&engine, profile, workload, &src, adaptive)?;
     }
-    run_gc_case(&engine, profile, "gc-transient", TRANSIENT_JS)?;
-    run_gc_case(&engine, profile, "gc-retained", RETAINED_JS)?;
+    run_gc_case(&engine, profile, "gc-transient", TRANSIENT_JS, adaptive)?;
+    run_gc_case(&engine, profile, "gc-retained", RETAINED_JS, adaptive)?;
     Ok(())
 }

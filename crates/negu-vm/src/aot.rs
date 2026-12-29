@@ -84,14 +84,9 @@ fn runner_for<'a>(
             frame_size: 0,
             closure,
             this_val,
-            construct_obj: None,
-            new_target: Value::UNDEFINED,
-            is_derived_ctor: false,
-            super_pending: false,
-            generator_obj: None,
-            pending: None,
-            args: None,
+            flags: 0,
         }],
+        frame_extras: Vec::new(),
         iter_stack: Vec::new(),
         acc: Value::UNDEFINED,
         temp: Value::UNDEFINED,
@@ -99,6 +94,7 @@ fn runner_for<'a>(
         skip_root_handlers: true,
         active_joins: Vec::new(),
         native_new_target: Value::UNDEFINED,
+        sample_ctr: 0,
     }
 }
 
@@ -1557,9 +1553,8 @@ pub fn exec_cold_at_pc(
             wide,
             top: 0,
             mod_id,
+            fn_idx,
             reg_base: 0,
-            code_start,
-            code_end,
             stop_depth: 0,
         };
         match runner.dispatch_cold(step, &mut pc)? {
@@ -1631,6 +1626,7 @@ pub fn exec_interpreted_fn(
         budget: *budget,
         regs: vec![Value::UNDEFINED; frame_size],
         frames: Vec::new(),
+        frame_extras: Vec::new(),
         iter_stack: Vec::new(),
         acc: Value::UNDEFINED,
         temp: Value::UNDEFINED,
@@ -1638,6 +1634,7 @@ pub fn exec_interpreted_fn(
         skip_root_handlers: false,
         active_joins: Vec::new(),
         native_new_target: Value::UNDEFINED,
+        sample_ctr: 0,
     };
     let res = (|| -> Result<Value, VmError> {
         if (flags & (negu_bytecode::fn_flags::GENERATOR | negu_bytecode::fn_flags::ASYNC)) != 0
@@ -1655,22 +1652,20 @@ pub fn exec_interpreted_fn(
         } else {
             None
         };
+        let frame_idx = runner.frames.len();
         runner.frames.push(CallFrame {
             module_id: mod_id,
             fn_idx,
             pc: 0,
             reg_base: 0,
-            frame_size,
+            frame_size: frame_size as u32,
             closure,
             this_val,
-            construct_obj: None,
-            new_target: Value::UNDEFINED,
-            is_derived_ctor: false,
-            super_pending: false,
-            generator_obj: None,
-            pending: None,
-            args: captured_args,
+            flags: 0,
         });
+        if captured_args.is_some() {
+            runner.frame_extra_mut(frame_idx).args = captured_args;
+        }
         runner.run_until_depth(0)
     })();
     *budget = runner.budget;

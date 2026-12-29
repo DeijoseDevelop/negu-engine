@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 const MAX_AST_DEPTH: usize = 64;
-const MAX_CAPTURES: usize = 32;
+const MAX_CAPTURES: usize = 128;
 const MAX_MATCH_DEPTH: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,27 +77,84 @@ enum UnicodeProp {
     Assigned,
     Ascii,
     Letter,
+    CasedLetter,
     Lower,
     Upper,
+    TitlecaseLetter,
+    ModifierLetter,
+    OtherLetter,
     DecimalNumber,
+    LetterNumber,
+    OtherNumber,
     Number,
     WhiteSpace,
     HexDigit,
     Punct,
+    ConnectorPunct,
+    DashPunct,
+    OpenPunct,
+    ClosePunct,
+    InitialPunct,
+    FinalPunct,
+    OtherPunct,
     Symbol,
+    MathSymbol,
+    CurrencySymbol,
+    ModifierSymbol,
+    OtherSymbol,
     Separator,
     SpaceSeparator,
+    LineSeparator,
+    ParagraphSeparator,
     Control,
+    Format,
+    Surrogate,
+    PrivateUse,
+    Unassigned,
     Mark,
+    NonspacingMark,
+    SpacingMark,
+    EnclosingMark,
     Other,
     IdStart,
     IdContinue,
     ScriptLatin,
+    ScriptHan,
+    ScriptCommon,
+    ScriptInherited,
+    ScriptGreek,
+    ScriptCyrillic,
+    ScriptHiragana,
+    ScriptKatakana,
+    ScriptArabic,
+    ScriptHebrew,
+    ScriptHangul,
+    ScriptDevanagari,
+    Dash,
+    BidiControl,
+    DefaultIgnorable,
+    Deprecated,
+    Diacritic,
+    Extender,
+    JoinControl,
+    Noncharacter,
+    PatternSyntax,
+    PatternWhiteSpace,
+    QuotationMark,
+    SentenceTerminal,
+    TerminalPunctuation,
+    UnifiedIdeograph,
+    VariationSelector,
+    Emoji,
+    Cased,
+    CaseIgnorable,
+    Math,
 }
 
 #[derive(Clone, Debug)]
 enum ClassItem {
     Single(u16),
+    SingleCp(u32),
     Range(u16, u16),
     Builtin(ClassKind),
     Unicode {
@@ -366,6 +423,28 @@ impl<'a> Parser<'a> {
         let mut spec = String::new();
         while let Some(u) = self.bump() {
             if u == b'}' as u16 {
+                if let Some(sc) = spec
+                    .strip_prefix("Script=")
+                    .or_else(|| spec.strip_prefix("sc="))
+                    .or_else(|| spec.strip_prefix("Script_Extensions="))
+                    .or_else(|| spec.strip_prefix("scx="))
+                {
+                    return match sc {
+                        "Latin" | "Latn" => Ok(UnicodeProp::ScriptLatin),
+                        "Han" | "Hani" => Ok(UnicodeProp::ScriptHan),
+                        "Common" | "Zyyy" => Ok(UnicodeProp::ScriptCommon),
+                        "Inherited" | "Zinh" | "Qaai" => Ok(UnicodeProp::ScriptInherited),
+                        "Greek" | "Grek" => Ok(UnicodeProp::ScriptGreek),
+                        "Cyrillic" | "Cyrl" => Ok(UnicodeProp::ScriptCyrillic),
+                        "Hiragana" | "Hira" => Ok(UnicodeProp::ScriptHiragana),
+                        "Katakana" | "Kana" => Ok(UnicodeProp::ScriptKatakana),
+                        "Arabic" | "Arab" => Ok(UnicodeProp::ScriptArabic),
+                        "Hebrew" | "Hebr" => Ok(UnicodeProp::ScriptHebrew),
+                        "Hangul" | "Hang" => Ok(UnicodeProp::ScriptHangul),
+                        "Devanagari" | "Deva" => Ok(UnicodeProp::ScriptDevanagari),
+                        _ => Err(RegexError::Syntax("propiedad Unicode desconocida")),
+                    };
+                }
                 let s = spec
                     .strip_prefix("General_Category=")
                     .or_else(|| spec.strip_prefix("gc="))
@@ -375,24 +454,66 @@ impl<'a> Parser<'a> {
                     "Assigned" => Ok(UnicodeProp::Assigned),
                     "ASCII" => Ok(UnicodeProp::Ascii),
                     "Letter" | "L" | "Alphabetic" | "Alpha" => Ok(UnicodeProp::Letter),
+                    "Cased_Letter" | "LC" => Ok(UnicodeProp::CasedLetter),
                     "Lowercase_Letter" | "Ll" | "Lowercase" | "Lower" => Ok(UnicodeProp::Lower),
                     "Uppercase_Letter" | "Lu" | "Uppercase" | "Upper" => Ok(UnicodeProp::Upper),
+                    "Titlecase_Letter" | "Lt" => Ok(UnicodeProp::TitlecaseLetter),
+                    "Modifier_Letter" | "Lm" => Ok(UnicodeProp::ModifierLetter),
+                    "Other_Letter" | "Lo" => Ok(UnicodeProp::OtherLetter),
                     "Decimal_Number" | "Nd" => Ok(UnicodeProp::DecimalNumber),
+                    "Letter_Number" | "Nl" => Ok(UnicodeProp::LetterNumber),
+                    "Other_Number" | "No" => Ok(UnicodeProp::OtherNumber),
                     "Number" | "N" => Ok(UnicodeProp::Number),
                     "White_Space" | "space" | "WSpace" => Ok(UnicodeProp::WhiteSpace),
                     "Hex_Digit" | "AHex" | "ASCII_Hex_Digit" => Ok(UnicodeProp::HexDigit),
                     "Punctuation" | "P" => Ok(UnicodeProp::Punct),
+                    "Connector_Punctuation" | "Pc" => Ok(UnicodeProp::ConnectorPunct),
+                    "Dash_Punctuation" | "Pd" => Ok(UnicodeProp::DashPunct),
+                    "Open_Punctuation" | "Ps" => Ok(UnicodeProp::OpenPunct),
+                    "Close_Punctuation" | "Pe" => Ok(UnicodeProp::ClosePunct),
+                    "Initial_Punctuation" | "Pi" => Ok(UnicodeProp::InitialPunct),
+                    "Final_Punctuation" | "Pf" => Ok(UnicodeProp::FinalPunct),
+                    "Other_Punctuation" | "Po" => Ok(UnicodeProp::OtherPunct),
                     "Symbol" | "S" => Ok(UnicodeProp::Symbol),
+                    "Math_Symbol" | "Sm" => Ok(UnicodeProp::MathSymbol),
+                    "Currency_Symbol" | "Sc" => Ok(UnicodeProp::CurrencySymbol),
+                    "Modifier_Symbol" | "Sk" => Ok(UnicodeProp::ModifierSymbol),
+                    "Other_Symbol" | "So" => Ok(UnicodeProp::OtherSymbol),
                     "Separator" | "Z" => Ok(UnicodeProp::Separator),
                     "Space_Separator" | "Zs" => Ok(UnicodeProp::SpaceSeparator),
+                    "Line_Separator" | "Zl" => Ok(UnicodeProp::LineSeparator),
+                    "Paragraph_Separator" | "Zp" => Ok(UnicodeProp::ParagraphSeparator),
                     "Control" | "Cc" => Ok(UnicodeProp::Control),
+                    "Format" | "Cf" => Ok(UnicodeProp::Format),
+                    "Surrogate" | "Cs" => Ok(UnicodeProp::Surrogate),
+                    "Private_Use" | "Co" => Ok(UnicodeProp::PrivateUse),
+                    "Unassigned" | "Cn" => Ok(UnicodeProp::Unassigned),
                     "Mark" | "M" => Ok(UnicodeProp::Mark),
+                    "Nonspacing_Mark" | "Mn" => Ok(UnicodeProp::NonspacingMark),
+                    "Spacing_Mark" | "Mc" => Ok(UnicodeProp::SpacingMark),
+                    "Enclosing_Mark" | "Me" => Ok(UnicodeProp::EnclosingMark),
                     "Other" | "C" => Ok(UnicodeProp::Other),
                     "ID_Start" | "IDS" => Ok(UnicodeProp::IdStart),
                     "ID_Continue" | "IDC" => Ok(UnicodeProp::IdContinue),
-                    "Script=Latin" | "sc=Latin" | "Script_Extensions=Latin" => {
-                        Ok(UnicodeProp::ScriptLatin)
-                    }
+                    "Dash" => Ok(UnicodeProp::Dash),
+                    "Bidi_Control" | "Bidi_C" => Ok(UnicodeProp::BidiControl),
+                    "Default_Ignorable_Code_Point" | "DI" => Ok(UnicodeProp::DefaultIgnorable),
+                    "Deprecated" | "Dep" => Ok(UnicodeProp::Deprecated),
+                    "Diacritic" | "Dia" => Ok(UnicodeProp::Diacritic),
+                    "Extender" | "Ext" => Ok(UnicodeProp::Extender),
+                    "Join_Control" | "Join_C" => Ok(UnicodeProp::JoinControl),
+                    "Noncharacter_Code_Point" | "NChar" => Ok(UnicodeProp::Noncharacter),
+                    "Pattern_Syntax" | "Pat_Syn" => Ok(UnicodeProp::PatternSyntax),
+                    "Pattern_White_Space" | "Pat_WS" => Ok(UnicodeProp::PatternWhiteSpace),
+                    "Quotation_Mark" | "QMark" => Ok(UnicodeProp::QuotationMark),
+                    "Sentence_Terminal" | "STerm" => Ok(UnicodeProp::SentenceTerminal),
+                    "Terminal_Punctuation" | "Term" => Ok(UnicodeProp::TerminalPunctuation),
+                    "Unified_Ideograph" | "UIdeo" => Ok(UnicodeProp::UnifiedIdeograph),
+                    "Variation_Selector" | "VS" => Ok(UnicodeProp::VariationSelector),
+                    "Emoji" => Ok(UnicodeProp::Emoji),
+                    "Cased" => Ok(UnicodeProp::Cased),
+                    "Case_Ignorable" | "CI" => Ok(UnicodeProp::CaseIgnorable),
+                    "Math" => Ok(UnicodeProp::Math),
                     _ => Err(RegexError::Syntax("propiedad Unicode desconocida")),
                 };
             }
@@ -476,9 +597,48 @@ impl<'a> Parser<'a> {
                 }
             }
             x if x == b'x' as u16 => Ok(Node::Literal(self.read_hex(2)?)),
-            x if x == b'u' as u16 => Ok(Node::Literal(self.read_hex(4)?)),
+            x if x == b'u' as u16 => {
+                let cp = self.read_unicode_escape_cp()?;
+                if cp <= 0xFFFF {
+                    Ok(Node::Literal(cp as u16))
+                } else {
+                    Ok(Node::CharClass {
+                        negated: false,
+                        items: vec![ClassItem::SingleCp(cp)],
+                    })
+                }
+            }
             other => Ok(Node::Literal(other)),
         }
+    }
+
+    fn read_unicode_escape_cp(&mut self) -> Result<u32, RegexError> {
+        if (self.unicode || self.unicode_sets) && self.peek() == Some(b'{' as u16) {
+            self.pos += 1;
+            let mut val = 0u32;
+            let mut digits = 0usize;
+            while let Some(u) = self.bump() {
+                if u == b'}' as u16 {
+                    if digits == 0 {
+                        return Err(RegexError::Syntax("escape Unicode vacío en RegExp"));
+                    }
+                    return Ok(val);
+                }
+                let d = match u {
+                    x if (b'0' as u16..=b'9' as u16).contains(&x) => (x - b'0' as u16) as u32,
+                    x if (b'a' as u16..=b'f' as u16).contains(&x) => (x - b'a' as u16 + 10) as u32,
+                    x if (b'A' as u16..=b'F' as u16).contains(&x) => (x - b'A' as u16 + 10) as u32,
+                    _ => return Err(RegexError::Syntax("dígito hex inválido en RegExp")),
+                };
+                val = (val << 4) | d;
+                if val > 0x10_FFFF {
+                    return Err(RegexError::Syntax("escape Unicode fuera de rango"));
+                }
+                digits += 1;
+            }
+            return Err(RegexError::Syntax("falta '}' en escape Unicode"));
+        }
+        Ok(self.read_hex(4)? as u32)
     }
 
     fn read_hex(&mut self, n: usize) -> Result<u16, RegexError> {
@@ -509,6 +669,15 @@ impl<'a> Parser<'a> {
             }
         }
         if u != b'\\' as u16 {
+            if (self.unicode || self.unicode_sets)
+                && (0xD800..=0xDBFF).contains(&u)
+                && let Some(&lo) = self.peek().as_ref()
+                && (0xDC00..=0xDFFF).contains(&lo)
+            {
+                self.pos += 1;
+                let cp = 0x10000 + (((u - 0xD800) as u32) << 10) + ((lo - 0xDC00) as u32);
+                return Ok(ClassItem::SingleCp(cp));
+            }
             return Ok(ClassItem::Single(u));
         }
         let esc = self
@@ -556,7 +725,14 @@ impl<'a> Parser<'a> {
                 Ok(ClassItem::Single(x))
             }
             x if x == b'x' as u16 => Ok(ClassItem::Single(self.read_hex(2)?)),
-            x if x == b'u' as u16 => Ok(ClassItem::Single(self.read_hex(4)?)),
+            x if x == b'u' as u16 => {
+                let cp = self.read_unicode_escape_cp()?;
+                if cp <= 0xFFFF {
+                    Ok(ClassItem::Single(cp as u16))
+                } else {
+                    Ok(ClassItem::SingleCp(cp))
+                }
+            }
             other => Ok(ClassItem::Single(other)),
         }
     }
@@ -778,141 +954,421 @@ fn unit_eq(a: u16, b: u16, ignore_case: bool) -> bool {
     }
 }
 
-fn match_unicode_prop(prop: UnicodeProp, u: u16) -> bool {
-    let Some(ch) = char::from_u32(u as u32) else {
-        return false;
-    };
+fn decode_cp_at(input: &[u16], pos: usize, unicode: bool) -> Option<(u32, usize)> {
+    let &u = input.get(pos)?;
+    if unicode
+        && (0xD800..=0xDBFF).contains(&u)
+        && let Some(&lo) = input.get(pos + 1)
+        && (0xDC00..=0xDFFF).contains(&lo)
+    {
+        let cp = 0x10000 + (((u - 0xD800) as u32) << 10) + ((lo - 0xDC00) as u32);
+        return Some((cp, 2));
+    }
+    Some((u as u32, 1))
+}
+
+fn is_nonchar(cp: u32) -> bool {
+    (0xFDD0..=0xFDEF).contains(&cp) || (cp & 0xFFFE) == 0xFFFE && cp <= 0x10_FFFF
+}
+
+fn is_mark(cp: u32) -> bool {
+    matches!(
+        cp,
+        0x0300..=0x036F
+            | 0x0483..=0x0489
+            | 0x0591..=0x05BD
+            | 0x05BF
+            | 0x05C1..=0x05C2
+            | 0x05C4..=0x05C5
+            | 0x05C7
+            | 0x0610..=0x061A
+            | 0x064B..=0x065F
+            | 0x0670
+            | 0x0900..=0x0903
+            | 0x093A..=0x094F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x20D0..=0x20FF
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+    )
+}
+
+fn is_punct(cp: u32) -> bool {
+    (cp <= 0x7F && (cp as u8).is_ascii_punctuation())
+        || matches!(
+            cp,
+            0x00A1
+                | 0x00A7
+                | 0x00AB
+                | 0x00B6..=0x00B7
+                | 0x00BB
+                | 0x00BF
+                | 0x2010..=0x2027
+                | 0x2030..=0x205E
+                | 0x3001..=0x3003
+                | 0x3008..=0x3011
+                | 0x3014..=0x301F
+                | 0xFE50..=0xFE6B
+                | 0xFF01..=0xFF0F
+                | 0xFF1A..=0xFF20
+                | 0xFF3B..=0xFF40
+                | 0xFF5B..=0xFF65
+        )
+}
+
+fn is_symbol(cp: u32) -> bool {
+    matches!(
+        cp,
+        0x0024
+            | 0x002B
+            | 0x003C..=0x003E
+            | 0x005E
+            | 0x0060
+            | 0x007C
+            | 0x007E
+            | 0x00A2..=0x00A6
+            | 0x00A8..=0x00A9
+            | 0x00AC
+            | 0x00AE..=0x00B1
+            | 0x00B4
+            | 0x00B8
+            | 0x00D7
+            | 0x00F7
+            | 0x20A0..=0x20CF
+            | 0x2100..=0x214F
+            | 0x2190..=0x2BFF
+            | 0x1F000..=0x1FAFF
+            | 0xFF04
+            | 0xFF0B
+            | 0xFF1C..=0xFF1E
+            | 0xFF3E
+            | 0xFF40
+            | 0xFF5C
+            | 0xFF5E
+    )
+}
+
+fn is_han(cp: u32) -> bool {
+    matches!(
+        cp,
+        0x2E80..=0x2E99
+            | 0x2E9B..=0x2EF3
+            | 0x2F00..=0x2FD5
+            | 0x3005
+            | 0x3007
+            | 0x3021..=0x3029
+            | 0x3038..=0x303B
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xF900..=0xFA6D
+            | 0xFA70..=0xFAD9
+            | 0x20000..=0x2A6DF
+            | 0x2A700..=0x2B81D
+            | 0x2B820..=0x2CEAD
+            | 0x2CEB0..=0x2EBE0
+            | 0x2EBF0..=0x2EE5D
+            | 0x2F800..=0x2FA1D
+            | 0x30000..=0x3134A
+            | 0x31350..=0x323AF
+    )
+}
+
+fn is_currency(cp: u32) -> bool {
+    matches!(
+        cp,
+        0x0024 | 0x00A2..=0x00A5 | 0x058F | 0x060B | 0x09F2..=0x09F3 | 0x0E3F | 0x17DB | 0x20A0..=0x20CF | 0xFF04 | 0xFFE0..=0xFFE1 | 0xFFE5..=0xFFE6
+    )
+}
+
+fn is_dash(cp: u32) -> bool {
+    matches!(
+        cp,
+        0x002D | 0x058A | 0x05BE | 0x1400 | 0x1806 | 0x2010..=0x2015 | 0x2E17 | 0x2E1A | 0x2E3A..=0x2E3B | 0x2E40 | 0x301C | 0x3030 | 0x30A0 | 0xFE31..=0xFE32 | 0xFE58 | 0xFE63 | 0xFF0D
+    )
+}
+
+fn is_format(cp: u32) -> bool {
+    matches!(
+        cp,
+        0x00AD | 0x061C | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x206F | 0xFEFF
+    )
+}
+
+fn is_unassigned(cp: u32) -> bool {
+    is_nonchar(cp)
+        || matches!(
+            cp,
+            0x0378..=0x0379 | 0x0380..=0x0383 | 0x038B | 0x038D | 0x03A2 | 0x0530 | 0x0557..=0x0558
+        )
+        || cp > 0x10_FFFF
+}
+
+fn match_unicode_prop(prop: UnicodeProp, cp: u32) -> bool {
+    let ch = char::from_u32(cp);
+    let u = cp as u16;
+    let is_bmp = cp <= 0xFFFF;
     match prop {
-        UnicodeProp::Any => true,
-        UnicodeProp::Assigned => !(0xFDD0..=0xFDEF).contains(&u) && u != 0xFFFE && u != 0xFFFF,
-        UnicodeProp::Ascii => u <= 0x7F,
-        UnicodeProp::Letter => ch.is_alphabetic(),
-        UnicodeProp::Lower => ch.is_lowercase(),
-        UnicodeProp::Upper => ch.is_uppercase(),
-        UnicodeProp::DecimalNumber => ch.is_ascii_digit(),
-        UnicodeProp::Number => ch.is_numeric(),
-        UnicodeProp::WhiteSpace => is_space(u) || ch.is_whitespace(),
-        UnicodeProp::HexDigit => ch.is_ascii_hexdigit(),
-        UnicodeProp::Punct => {
-            ch.is_ascii_punctuation()
-                || matches!(
-                    u,
-                    0x00A1
-                        | 0x00A7
-                        | 0x00AB
-                        | 0x00B6..=0x00B7
-                        | 0x00BB
-                        | 0x00BF
-                        | 0x2010..=0x2027
-                        | 0x2030..=0x205E
-                        | 0x3001..=0x3003
-                        | 0x3008..=0x3011
-                        | 0x3014..=0x301F
-                        | 0xFE50..=0xFE6B
-                        | 0xFF01..=0xFF0F
-                        | 0xFF1A..=0xFF20
-                        | 0xFF3B..=0xFF40
-                        | 0xFF5B..=0xFF65
-                )
+        UnicodeProp::Any => cp <= 0x10_FFFF,
+        UnicodeProp::Assigned => !is_unassigned(cp) && !(0xD800..=0xDFFF).contains(&cp),
+        UnicodeProp::Ascii => cp <= 0x7F,
+        UnicodeProp::Letter => ch.is_some_and(char::is_alphabetic),
+        UnicodeProp::CasedLetter => {
+            ch.is_some_and(|c| c.is_lowercase() || c.is_uppercase())
+                || matches!(cp, 0x01C5 | 0x01C8 | 0x01CB | 0x01F2 | 0x1F88..=0x1F8F | 0x1F98..=0x1F9F | 0x1FA8..=0x1FAF | 0x1FBC | 0x1FCC | 0x1FFC)
         }
-        UnicodeProp::Symbol => matches!(
-            u,
-            0x0024
-                | 0x002B
-                | 0x003C..=0x003E
-                | 0x005E
-                | 0x0060
-                | 0x007C
-                | 0x007E
-                | 0x00A2..=0x00A6
-                | 0x00A8..=0x00A9
-                | 0x00AC
-                | 0x00AE..=0x00B1
-                | 0x00B4
-                | 0x00B8
-                | 0x00D7
-                | 0x00F7
-                | 0x20AC
-                | 0x2100..=0x214F
-                | 0x2190..=0x2BFF
-                | 0xFF04
-                | 0xFF0B
-                | 0xFF1C..=0xFF1E
-                | 0xFF3E
-                | 0xFF40
-                | 0xFF5C
-                | 0xFF5E
+        UnicodeProp::Lower => ch.is_some_and(char::is_lowercase),
+        UnicodeProp::Upper => ch.is_some_and(char::is_uppercase),
+        UnicodeProp::TitlecaseLetter => matches!(
+            cp,
+            0x01C5 | 0x01C8 | 0x01CB | 0x01F2 | 0x1F88..=0x1F8F | 0x1F98..=0x1F9F | 0x1FA8..=0x1FAF | 0x1FBC | 0x1FCC | 0x1FFC
         ),
+        UnicodeProp::ModifierLetter => matches!(
+            cp,
+            0x02B0..=0x02C1 | 0x02C6..=0x02D1 | 0x02E0..=0x02E4 | 0x02EC | 0x02EE | 0x0374 | 0x037A | 0x0559 | 0x3005 | 0x3031..=0x3035 | 0x309D..=0x309E | 0x30FC..=0x30FE
+        ),
+        UnicodeProp::OtherLetter => {
+            is_han(cp)
+                || matches!(cp, 0x05D0..=0x05EA | 0x0620..=0x064A | 0x0904..=0x0939 | 0x3041..=0x3096 | 0x30A1..=0x30FA | 0xAC00..=0xD7A3)
+        }
+        UnicodeProp::DecimalNumber => cp <= 0x7F && (cp as u8).is_ascii_digit(),
+        UnicodeProp::LetterNumber => {
+            matches!(cp, 0x16EE..=0x16F0 | 0x2160..=0x2182 | 0x2185..=0x2188 | 0x3007 | 0x3021..=0x3029 | 0x3038..=0x303A)
+        }
+        UnicodeProp::OtherNumber => {
+            matches!(cp, 0x00B2..=0x00B3 | 0x00B9 | 0x00BC..=0x00BE | 0x2070 | 0x2074..=0x2079 | 0x2080..=0x2089 | 0x2150..=0x215F | 0x2460..=0x249B)
+        }
+        UnicodeProp::Number => ch.is_some_and(char::is_numeric),
+        UnicodeProp::WhiteSpace => (is_bmp && is_space(u)) || ch.is_some_and(char::is_whitespace),
+        UnicodeProp::HexDigit => cp <= 0x7F && (cp as u8).is_ascii_hexdigit(),
+        UnicodeProp::Punct => is_punct(cp),
+        UnicodeProp::ConnectorPunct => {
+            matches!(cp, 0x005F | 0x203F..=0x2040 | 0x2054 | 0xFE33..=0xFE34 | 0xFE4D..=0xFE4F | 0xFF3F)
+        }
+        UnicodeProp::DashPunct => is_dash(cp),
+        UnicodeProp::OpenPunct => matches!(
+            cp,
+            0x0028
+                | 0x005B
+                | 0x007B
+                | 0x201A
+                | 0x201E
+                | 0x2045
+                | 0x207D
+                | 0x208D
+                | 0x3008
+                | 0x300A
+                | 0x300C
+                | 0x300E
+                | 0x3010
+                | 0xFF08
+                | 0xFF3B
+                | 0xFF5B
+        ),
+        UnicodeProp::ClosePunct => matches!(
+            cp,
+            0x0029
+                | 0x005D
+                | 0x007D
+                | 0x2046
+                | 0x207E
+                | 0x208E
+                | 0x3009
+                | 0x300B
+                | 0x300D
+                | 0x300F
+                | 0x3011
+                | 0xFF09
+                | 0xFF3D
+                | 0xFF5D
+        ),
+        UnicodeProp::InitialPunct => matches!(
+            cp,
+            0x00AB
+                | 0x2018
+                | 0x201B
+                | 0x201C
+                | 0x201F
+                | 0x2039
+                | 0x2E02
+                | 0x2E04
+                | 0x2E09
+                | 0x2E0C
+                | 0x2E1C
+                | 0x2E20
+        ),
+        UnicodeProp::FinalPunct => matches!(
+            cp,
+            0x00BB | 0x2019 | 0x201D | 0x203A | 0x2E03 | 0x2E05 | 0x2E0A | 0x2E0D | 0x2E1D | 0x2E21
+        ),
+        UnicodeProp::OtherPunct => {
+            matches!(cp, 0x0021..=0x0023 | 0x0025..=0x0027 | 0x002A | 0x002C | 0x002E..=0x002F | 0x003A..=0x003B | 0x003F..=0x0040 | 0x005C | 0x00A1 | 0x00A7 | 0x00B6..=0x00B7 | 0x00BF | 0x2020..=0x2027 | 0x2030..=0x2038 | 0x203B..=0x203E | 0x3001..=0x3003)
+        }
+        UnicodeProp::Symbol => is_symbol(cp),
+        UnicodeProp::MathSymbol => {
+            matches!(cp, 0x002B | 0x003C..=0x003E | 0x007C | 0x007E | 0x00AC | 0x00B1 | 0x00D7 | 0x00F7 | 0x2200..=0x22FF | 0x2A00..=0x2AFF | 0xFF0B | 0xFF1C..=0xFF1E)
+        }
+        UnicodeProp::CurrencySymbol => is_currency(cp),
+        UnicodeProp::ModifierSymbol => {
+            matches!(cp, 0x005E | 0x0060 | 0x00A8 | 0x00AF | 0x00B4 | 0x00B8 | 0x02C2..=0x02C5 | 0x02D2..=0x02DF | 0xFF3E | 0xFF40)
+        }
+        UnicodeProp::OtherSymbol => {
+            matches!(cp, 0x00A6 | 0x00A9 | 0x00AE | 0x00B0 | 0x2100..=0x214F | 0x2190..=0x21FF | 0x2300..=0x27BF | 0x1F000..=0x1FAFF)
+        }
         UnicodeProp::Separator => matches!(
-            u,
+            cp,
             0x0020 | 0x00A0 | 0x1680 | 0x2000..=0x200A | 0x2028 | 0x2029 | 0x202F | 0x205F | 0x3000
         ),
         UnicodeProp::SpaceSeparator => matches!(
-            u,
+            cp,
             0x0020 | 0x00A0 | 0x1680 | 0x2000..=0x200A | 0x202F | 0x205F | 0x3000
         ),
-        UnicodeProp::Control => ch.is_control(),
-        UnicodeProp::Mark => matches!(
-            u,
-            0x0300..=0x036F
-                | 0x1AB0..=0x1AFF
-                | 0x1DC0..=0x1DFF
-                | 0x20D0..=0x20FF
-                | 0xFE20..=0xFE2F
-        ),
+        UnicodeProp::LineSeparator => cp == 0x2028,
+        UnicodeProp::ParagraphSeparator => cp == 0x2029,
+        UnicodeProp::Control => ch.is_some_and(char::is_control),
+        UnicodeProp::Format => is_format(cp),
+        UnicodeProp::Surrogate => (0xD800..=0xDFFF).contains(&cp),
+        UnicodeProp::PrivateUse => {
+            matches!(cp, 0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD)
+        }
+        UnicodeProp::Unassigned => is_unassigned(cp),
+        UnicodeProp::Mark => is_mark(cp),
+        UnicodeProp::NonspacingMark => {
+            matches!(cp, 0x0300..=0x036F | 0x0483..=0x0487 | 0x0591..=0x05BD | 0x05BF | 0x05C1..=0x05C2 | 0x05C4..=0x05C5 | 0x05C7 | 0x0610..=0x061A | 0x064B..=0x065F | 0x0670 | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20DC | 0x20E1 | 0xFE00..=0xFE0F | 0xFE20..=0xFE2F)
+        }
+        UnicodeProp::SpacingMark => {
+            matches!(cp, 0x0903 | 0x093B | 0x093E..=0x0940 | 0x0949..=0x094C | 0x094E..=0x094F | 0x0982..=0x0983)
+        }
+        UnicodeProp::EnclosingMark => {
+            matches!(cp, 0x0488..=0x0489 | 0x20DD..=0x20E0 | 0x20E2..=0x20E4 | 0xA670..=0xA672)
+        }
         UnicodeProp::Other => {
-            ch.is_control()
-                || (0x200B..=0x200F).contains(&u)
-                || (0x202A..=0x202E).contains(&u)
-                || (0x2060..=0x206F).contains(&u)
-                || u == 0xFEFF
+            ch.is_some_and(char::is_control) || is_format(cp) || (0xD800..=0xDFFF).contains(&cp)
         }
         UnicodeProp::IdStart => {
-            ch.is_alphabetic() || matches!(u, 0x1885 | 0x1886 | 0x2118 | 0x212E | 0x309B | 0x309C)
+            ch.is_some_and(char::is_alphabetic)
+                || matches!(cp, 0x1885 | 0x1886 | 0x2118 | 0x212E | 0x309B | 0x309C)
         }
         UnicodeProp::IdContinue => {
-            ch.is_alphanumeric()
-                || u == b'_' as u16
-                || matches!(
-                    u,
-                    0x00B7
-                        | 0x0387
-                        | 0x1369..=0x1371
-                        | 0x1885
-                        | 0x1886
-                        | 0x19DA
-                        | 0x200C
-                        | 0x200D
-                        | 0x2118
-                        | 0x212E
-                        | 0x309B
-                        | 0x309C
-                        | 0x0300..=0x036F
-                )
+            ch.is_some_and(char::is_alphanumeric)
+                || cp == b'_' as u32
+                || matches!(cp, 0x00B7 | 0x0387 | 0x1369..=0x1371 | 0x1885 | 0x1886 | 0x19DA | 0x200C | 0x200D | 0x2118 | 0x212E | 0x309B | 0x309C | 0x0300..=0x036F)
         }
         UnicodeProp::ScriptLatin => {
-            ch.is_ascii_alphabetic()
-                || (0x00C0..=0x024F).contains(&u)
-                || (0x1E00..=0x1EFF).contains(&u)
+            matches!(cp, 0x41..=0x5A | 0x61..=0x7A | 0x00AA | 0x00BA | 0x00C0..=0x00D6 | 0x00D8..=0x00F6 | 0x00F8..=0x02B8 | 0x1D00..=0x1D25 | 0x1E00..=0x1EFF | 0x2C60..=0x2C7F | 0xA720..=0xA7FF | 0xFF21..=0xFF3A | 0xFF41..=0xFF5A)
+        }
+        UnicodeProp::ScriptHan => is_han(cp),
+        UnicodeProp::ScriptCommon => {
+            matches!(cp, 0x0000..=0x0040 | 0x005B..=0x0060 | 0x007B..=0x00A9 | 0x00AB..=0x00B9 | 0x00BB..=0x00BF | 0x00D7 | 0x00F7 | 0x2000..=0x206F | 0x20A0..=0x2BFF | 0x3000..=0x3004 | 0x3008..=0x3020 | 0x3030..=0x3037)
+        }
+        UnicodeProp::ScriptInherited => {
+            matches!(cp, 0x0300..=0x036F | 0x0485..=0x0486 | 0x064B..=0x0655 | 0x0670 | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x200C..=0x200D | 0x20D0..=0x20F0 | 0xFE00..=0xFE0F | 0xFE20..=0xFE2F)
+        }
+        UnicodeProp::ScriptGreek => {
+            matches!(cp, 0x0370..=0x0373 | 0x0375..=0x0377 | 0x037A..=0x037D | 0x037F | 0x0384 | 0x0386 | 0x0388..=0x038A | 0x038C | 0x038E..=0x03A1 | 0x03A3..=0x03E1 | 0x03F0..=0x03FF | 0x1F00..=0x1FFF)
+        }
+        UnicodeProp::ScriptCyrillic => {
+            matches!(cp, 0x0400..=0x0484 | 0x0487..=0x052F | 0x1C80..=0x1C8A | 0x2DE0..=0x2DFF | 0xA640..=0xA69F)
+        }
+        UnicodeProp::ScriptHiragana => {
+            matches!(cp, 0x3041..=0x3096 | 0x309D..=0x309F | 0x1B001..=0x1B11F)
+        }
+        UnicodeProp::ScriptKatakana => {
+            matches!(cp, 0x30A1..=0x30FA | 0x30FD..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF6F | 0xFF71..=0xFF9D | 0x1B000)
+        }
+        UnicodeProp::ScriptArabic => {
+            matches!(cp, 0x0600..=0x0604 | 0x0606..=0x060B | 0x060D..=0x061A | 0x061C..=0x061E | 0x0620..=0x063F | 0x0641..=0x064A | 0x0656..=0x066F | 0x0671..=0x06DC | 0x06DE..=0x06FF | 0xFB50..=0xFD3D | 0xFE70..=0xFEFC)
+        }
+        UnicodeProp::ScriptHebrew => {
+            matches!(cp, 0x0591..=0x05C7 | 0x05D0..=0x05EA | 0x05EF..=0x05F4 | 0xFB1D..=0xFB4F)
+        }
+        UnicodeProp::ScriptHangul => {
+            matches!(cp, 0x1100..=0x11FF | 0x3131..=0x318E | 0xA960..=0xA97C | 0xAC00..=0xD7A3 | 0xD7B0..=0xD7FF | 0xFFA0..=0xFFDC)
+        }
+        UnicodeProp::ScriptDevanagari => {
+            matches!(cp, 0x0900..=0x0950 | 0x0955..=0x0963 | 0x0966..=0x097F | 0xA8E0..=0xA8FF)
+        }
+        UnicodeProp::Dash => is_dash(cp),
+        UnicodeProp::BidiControl => {
+            matches!(cp, 0x061C | 0x200E..=0x200F | 0x202A..=0x202E | 0x2066..=0x2069)
+        }
+        UnicodeProp::DefaultIgnorable => {
+            matches!(cp, 0x00AD | 0x034F | 0x061C | 0x17B4..=0x17B5 | 0x180B..=0x180F | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x206F | 0xFE00..=0xFE0F | 0xFEFF | 0xE0100..=0xE01EF)
+        }
+        UnicodeProp::Deprecated => {
+            matches!(cp, 0x0149 | 0x0673 | 0x0F77 | 0x0F79 | 0x17A3..=0x17A4 | 0x206A..=0x206F | 0x2329..=0x232A)
+        }
+        UnicodeProp::Diacritic => {
+            is_mark(cp)
+                || matches!(
+                    cp,
+                    0x005E | 0x0060 | 0x00A8 | 0x00AF | 0x00B4 | 0x00B7..=0x00B8
+                )
+        }
+        UnicodeProp::Extender => {
+            matches!(cp, 0x00B7 | 0x02D0..=0x02D1 | 0x0640 | 0x0E46 | 0x0EC6 | 0x3005 | 0x3031..=0x3035 | 0x309D..=0x309E | 0x30FC..=0x30FE)
+        }
+        UnicodeProp::JoinControl => matches!(cp, 0x200C | 0x200D),
+        UnicodeProp::Noncharacter => is_nonchar(cp),
+        UnicodeProp::PatternSyntax => {
+            matches!(cp, 0x0021..=0x002F | 0x003A..=0x0040 | 0x005B..=0x005E | 0x0060 | 0x007B..=0x007E | 0x00A1..=0x00A7 | 0x00AB | 0x00B0..=0x00B1 | 0x00B6 | 0x00BB | 0x00BF | 0x00D7 | 0x00F7 | 0x2010..=0x2027 | 0x2030..=0x205E | 0x2190..=0x2BFF)
+        }
+        UnicodeProp::PatternWhiteSpace => {
+            matches!(cp, 0x0009..=0x000D | 0x0020 | 0x0085 | 0x200E..=0x200F | 0x2028..=0x2029)
+        }
+        UnicodeProp::QuotationMark => {
+            matches!(cp, 0x0022 | 0x0027 | 0x00AB | 0x00BB | 0x2018..=0x201F | 0x2039..=0x203A | 0x300C..=0x300F | 0xFF02 | 0xFF07)
+        }
+        UnicodeProp::SentenceTerminal => {
+            matches!(cp, 0x0021 | 0x002E | 0x003F | 0x0589 | 0x061F | 0x06D4 | 0x0964..=0x0965 | 0x203C..=0x203D | 0x2047..=0x2049 | 0x3002 | 0xFF01 | 0xFF0E | 0xFF1F)
+        }
+        UnicodeProp::TerminalPunctuation => {
+            matches!(cp, 0x0021 | 0x002C | 0x002E | 0x003A..=0x003B | 0x003F | 0x037E | 0x0387 | 0x0589 | 0x060C | 0x061B | 0x061F | 0x06D4 | 0x3001..=0x3002 | 0xFF01 | 0xFF0C | 0xFF0E | 0xFF1A..=0xFF1B | 0xFF1F)
+        }
+        UnicodeProp::UnifiedIdeograph => {
+            matches!(cp, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xFA0E..=0xFA0F | 0xFA11 | 0xFA13..=0xFA14 | 0xFA1F | 0xFA21 | 0xFA23..=0xFA24 | 0xFA27..=0xFA29 | 0x20000..=0x2A6DF | 0x2A700..=0x2B81D | 0x2B820..=0x2CEAD | 0x2CEB0..=0x2EBE0 | 0x2EBF0..=0x2EE5D | 0x30000..=0x3134A | 0x31350..=0x323AF)
+        }
+        UnicodeProp::VariationSelector => {
+            matches!(cp, 0x180B..=0x180D | 0x180F | 0xFE00..=0xFE0F | 0xE0100..=0xE01EF)
+        }
+        UnicodeProp::Emoji => {
+            matches!(cp, 0x0023 | 0x002A | 0x0030..=0x0039 | 0x00A9 | 0x00AE | 0x203C | 0x2049 | 0x2122 | 0x2139 | 0x2194..=0x2199 | 0x21A9..=0x21AA | 0x231A..=0x231B | 0x23E9..=0x23F3 | 0x24C2 | 0x25AA..=0x25AB | 0x25B6 | 0x25C0 | 0x25FB..=0x25FE | 0x2600..=0x27BF | 0x2934..=0x2935 | 0x2B05..=0x2B07 | 0x2B1B..=0x2B1C | 0x2B50 | 0x2B55 | 0x3030 | 0x303D | 0x3297 | 0x3299 | 0x1F000..=0x1FAFF)
+        }
+        UnicodeProp::Cased => {
+            ch.is_some_and(|c| c.is_lowercase() || c.is_uppercase())
+                || matches!(cp, 0x01C5 | 0x01C8 | 0x01CB | 0x01F2)
+        }
+        UnicodeProp::CaseIgnorable => {
+            is_mark(cp)
+                || is_format(cp)
+                || matches!(cp, 0x0027 | 0x002E | 0x003A | 0x005E | 0x0060 | 0x00A8 | 0x00AD | 0x00AF | 0x00B4 | 0x00B7..=0x00B8 | 0x2018..=0x2019 | 0x2024 | 0x2027 | 0xFE13 | 0xFE52 | 0xFE55 | 0xFF07 | 0xFF0E | 0xFF1A)
+        }
+        UnicodeProp::Math => {
+            matches!(cp, 0x002B | 0x003C..=0x003E | 0x005E | 0x007C | 0x007E | 0x00AC | 0x00B1 | 0x00D7 | 0x00F7 | 0x2190..=0x2194 | 0x2200..=0x22FF | 0x27C0..=0x27EF | 0x2980..=0x2AFF | 0xFF0B | 0xFF1C..=0xFF1E | 0xFF3E | 0xFF5C | 0xFF5E)
         }
     }
 }
 
-fn match_class_items(items: &[ClassItem], u: u16, flags: RegexFlags) -> bool {
+fn match_class_items(items: &[ClassItem], cp: u32, flags: RegexFlags) -> bool {
+    let is_bmp = cp <= 0xFFFF;
+    let u = cp as u16;
     for item in items {
         let hit = match item {
-            ClassItem::Single(c) => unit_eq(u, *c, flags.ignore_case),
+            ClassItem::Single(c) => is_bmp && unit_eq(u, *c, flags.ignore_case),
+            ClassItem::SingleCp(c) => cp == *c,
             ClassItem::Range(lo, hi) => {
-                if flags.ignore_case {
+                if !is_bmp {
+                    false
+                } else if flags.ignore_case {
                     let fu = fold_case(u);
                     fu >= fold_case(*lo) && fu <= fold_case(*hi)
                 } else {
                     u >= *lo && u <= *hi
                 }
             }
-            ClassItem::Builtin(kind) => match_builtin(*kind, u),
-            ClassItem::Unicode { prop, negated } => match_unicode_prop(*prop, u) ^ *negated,
-            ClassItem::Nested { negated, items } => match_class_items(items, u, flags) ^ *negated,
+            ClassItem::Builtin(kind) => is_bmp && match_builtin(*kind, u),
+            ClassItem::Unicode { prop, negated } => match_unicode_prop(*prop, cp) ^ *negated,
+            ClassItem::Nested { negated, items } => match_class_items(items, cp, flags) ^ *negated,
         };
         if hit {
             return true;
@@ -921,15 +1377,18 @@ fn match_class_items(items: &[ClassItem], u: u16, flags: RegexFlags) -> bool {
     false
 }
 
-fn match_single_unit(node: &Node, u: u16, flags: RegexFlags) -> Option<bool> {
-    match node {
-        Node::Literal(ch) => Some(unit_eq(u, *ch, flags.ignore_case)),
-        Node::Any => Some(flags.dot_all || !is_line_term(u)),
-        Node::Builtin(kind) => Some(match_builtin(*kind, u)),
-        Node::Unicode { prop, negated } => Some(match_unicode_prop(*prop, u) ^ *negated),
-        Node::CharClass { negated, items } => Some(match_class_items(items, u, flags) ^ *negated),
-        _ => None,
-    }
+fn match_single_at(node: &Node, input: &[u16], pos: usize, flags: RegexFlags) -> Option<usize> {
+    let unicode = flags.unicode || flags.unicode_sets;
+    let (cp, width) = decode_cp_at(input, pos, unicode)?;
+    let hit = match node {
+        Node::Literal(ch) => cp <= 0xFFFF && unit_eq(cp as u16, *ch, flags.ignore_case),
+        Node::Any => flags.dot_all || cp > 0xFFFF || !is_line_term(cp as u16),
+        Node::Builtin(kind) => cp <= 0xFFFF && match_builtin(*kind, cp as u16),
+        Node::Unicode { prop, negated } => match_unicode_prop(*prop, cp) ^ *negated,
+        Node::CharClass { negated, items } => match_class_items(items, cp, flags) ^ *negated,
+        _ => return None,
+    };
+    hit.then_some(width)
 }
 
 type MatchRes = Result<Option<usize>, RegexError>;
@@ -983,6 +1442,8 @@ impl<'a> Matcher<'a> {
     ) -> MatchRes {
         let mut count = 0usize;
         let mut cur = pos;
+        let mut widths: Vec<usize> = Vec::new();
+        let track_widths = self.flags.unicode || self.flags.unicode_sets;
         let limit = max.unwrap_or(self.input.len().saturating_sub(pos));
         while count < limit {
             self.tick()?;
@@ -993,11 +1454,11 @@ impl<'a> Matcher<'a> {
                 }
                 self.captures = saved;
             }
-            let Some(&u) = self.input.get(cur) else {
-                break;
-            };
-            if match_single_unit(body, u, self.flags) == Some(true) {
-                cur += 1;
+            if let Some(w) = match_single_at(body, self.input, cur, self.flags) {
+                if track_widths {
+                    widths.push(w);
+                }
+                cur += w;
                 count += 1;
             } else {
                 break;
@@ -1020,7 +1481,11 @@ impl<'a> Matcher<'a> {
                 return Ok(None);
             }
             count -= 1;
-            cur -= 1;
+            cur -= if track_widths {
+                widths.pop().unwrap_or(1)
+            } else {
+                1
+            };
         }
     }
 
@@ -1126,10 +1591,8 @@ impl<'a> Matcher<'a> {
             | Node::Builtin(_)
             | Node::Unicode { .. }
             | Node::CharClass { .. } => {
-                if let Some(&u) = self.input.get(pos)
-                    && match_single_unit(node, u, self.flags) == Some(true)
-                {
-                    cont(self, pos + 1)
+                if let Some(w) = match_single_at(node, self.input, pos, self.flags) {
+                    cont(self, pos + w)
                 } else {
                     Ok(None)
                 }
@@ -1264,7 +1727,19 @@ impl CompiledRegex {
         } else {
             input.len()
         };
+        let unicode = self.flags.unicode || self.flags.unicode_sets;
         for start in start_pos..=max_start {
+            if unicode
+                && start > 0
+                && input
+                    .get(start - 1)
+                    .is_some_and(|&hi| (0xD800..=0xDBFF).contains(&hi))
+                && input
+                    .get(start)
+                    .is_some_and(|&lo| (0xDC00..=0xDFFF).contains(&lo))
+            {
+                continue;
+            }
             let mut matcher = Matcher {
                 input,
                 flags: self.flags,

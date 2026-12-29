@@ -61,6 +61,7 @@ pub struct DeoptState<'a> {
     budget: usize,
     regs: Vec<Value>,
     frames: Vec<DeoptFrameState>,
+    frame_extras: Vec<(usize, crate::frame::FrameExtra)>,
     iter_stack: Vec<crate::frame::IterState>,
     acc: Value,
     temp: Value,
@@ -120,15 +121,17 @@ pub fn capture_deopt_at(
     if !captured {
         return Err(VmError::InvalidBytecode);
     }
+    let last_thrown = runner.last_thrown;
     Ok(DeoptState {
         ctx: runner.ctx,
         budget: runner.budget,
         frames: runner.frames,
+        frame_extras: runner.frame_extras,
         regs: runner.regs,
         iter_stack: runner.iter_stack,
         acc: runner.acc,
         temp: runner.temp,
-        last_thrown: runner.last_thrown,
+        last_thrown,
         active_joins: runner.active_joins,
     })
 }
@@ -138,6 +141,7 @@ pub fn execute_from_deopt(state: DeoptState<'_>) -> Result<(Value, usize), VmErr
         ctx: state.ctx,
         budget: state.budget,
         frames: state.frames,
+        frame_extras: state.frame_extras,
         regs: state.regs,
         iter_stack: state.iter_stack,
         acc: state.acc,
@@ -146,6 +150,7 @@ pub fn execute_from_deopt(state: DeoptState<'_>) -> Result<(Value, usize), VmErr
         active_joins: state.active_joins,
         skip_root_handlers: false,
         native_new_target: Value::UNDEFINED,
+        sample_ctr: 0,
     };
     let result = runner
         .check_interrupt()
@@ -204,7 +209,9 @@ impl DeoptState<'_> {
         if self.ctx.interrupt.is_interrupted() {
             return Err(VmError::Interrupted);
         }
-        if self.frames.len() < 2 || self.frames[self.frames.len() - 2].super_pending {
+        if self.frames.len() < 2
+            || (self.frames[self.frames.len() - 2].flags & crate::frame::FRAME_SUPER_PENDING) != 0
+        {
             return Ok(());
         }
         dispatch_leaf(
@@ -256,21 +263,13 @@ fn dispatch_leaf(
     if ctx.interrupt.is_interrupted() {
         return Err(VmError::Interrupted);
     }
-    if frame.pc != 0
-        || frame.frame_size > 64
-        || frame.is_derived_ctor
-        || frame.construct_obj.is_some()
-        || frame.generator_obj.is_some()
-        || frame.pending.is_some()
-        || frame.super_pending
-        || frame.args.is_some()
-    {
+    if frame.pc != 0 || frame.frame_size > 64 || frame.flags != 0 {
         return Ok(());
     }
     let module = &ctx.modules[frame.module_id as usize].module;
     let regs = regs_all
         .get(frame.reg_base..)
-        .filter(|r| r.len() == frame.frame_size)
+        .filter(|r| r.len() == frame.frame_size as usize)
         .ok_or(VmError::InvalidBytecode)?;
     let mut slots = [0; 64];
     for (slot, value) in slots.iter_mut().zip(regs) {

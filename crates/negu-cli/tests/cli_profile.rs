@@ -47,6 +47,11 @@ fn cli_profile_json_emits_schema_v2_with_backcompat_fields() {
         assert!(raw.contains(needle), "falta {needle} en:\n{raw}");
     }
 
+    assert!(
+        !raw.contains("\"instructions_executed\":0,"),
+        "instructions_executed no debe resetearse a 0 tras poll_jobs vacío:\n{raw}"
+    );
+
     #[cfg(feature = "full")]
     {
         let map_file = tmp.join("work.map");
