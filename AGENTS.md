@@ -35,7 +35,7 @@ La [prueba de permisos de Q1](docs/adr/0089-comprobar-permisos-por-destino.md) c
 
 [ADR-0093](docs/adr/0093-pila-expresiones-primarias.md) propone limitar las expresiones primarias a 120 niveles como máximo. Las pruebas de pila de 1 MiB pasaron en Linux x86-64 en release con Rust 1.97.1 y 1.100.1.
 
-[ADR-0092](docs/adr/0092-piloto-t2-windows.md) documenta el piloto opcional de Windows MSVC. El [diagnóstico y la ABI instalada](docs/performance.md#matriz-de-validación-nativa) pasaron en x86-64 y ARM64. La [campaña de Windows](docs/performance.md#amortización-en-windows) verificó la amortización de arithmetic-calls. [ADR-0095](docs/adr/0095-diferencial-aot-msvc.md) incorpora el diferencial con LLVM y Cranelift. En Windows x86-64 pasaron las 22 combinaciones. [ADR-0096](docs/adr/0096-referencias-coff-arm64.md) propone referencias de datos compatibles con COFF ARM64 para Cranelift.
+[ADR-0092](docs/adr/0092-piloto-t2-windows.md) documenta el piloto opcional de Windows MSVC. El [diagnóstico y la ABI instalada](docs/performance.md#matriz-de-validación-nativa) pasaron en x86-64 y ARM64. La [campaña de Windows](docs/performance.md#amortización-en-windows) verificó la amortización de arithmetic-calls. [ADR-0095](docs/adr/0095-diferencial-aot-msvc.md) incorpora el diferencial con LLVM y Cranelift. Tras el ajuste de COFF ARM64 de [ADR-0096](docs/adr/0096-referencias-coff-arm64.md), las [22 combinaciones en Windows](docs/performance.md#diferencial-aot-en-windows) pasaron en x86-64 y ARM64 con trazas y cuotas idénticas.
 
 Versión 0.1.0 — Fases 0, 1, 2, 3, 4, 5 y 6 con infraestructura completa;
 conformidad ECMAScript todavía en progreso (sin declarar conformidad completa):

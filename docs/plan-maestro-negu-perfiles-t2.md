@@ -452,7 +452,7 @@ El auditor comunica que la cifra de bibliotecas compatibles siguió en 12 pese a
 | 6 | macOS x86-64 | `x86_64-apple-darwin` | Validación nativa Intel, permisos, ABI, empaquetado y política de ejecución restringida. |
 
 - [x] **Q1. Preparar cada destino del alcance actual (Linux y Windows).** Registrar máquina o ejecutor nativo disponible, arquitectura efectiva del proceso, versión del SO y toolchain. Verificar las condiciones de memoria ejecutable de la plataforma antes de habilitarla. La compilación cruzada solo acredita que se pudo construir el destino.
-- [ ] **Q2. Repetir N–P en cada fila.** Ejecutar pruebas de transición, GC, interrupción, efectos, protección de memoria, agotamiento y destrucción. Medir con el JIT realmente encendido y repetir con exclusión de JIT. Registrar el motivo de cualquier uso del intérprete.
+- [x] **Q2. Repetir N–P en cada fila del alcance actual (Linux y Windows).** Ejecutar pruebas de transición, GC, interrupción, efectos, protección de memoria, agotamiento y destrucción. Medir con el JIT realmente encendido y repetir con exclusión de JIT. Registrar el motivo de cualquier uso del intérprete.
 - [x] **Q3. Verificar distribución del piloto en Linux y Windows.** Paquete diferenciado, capacidades consultables, ejemplos reproducibles y prueba de ABI con el artefacto instalado. Comprobar ausencia del backend y dependencias en Nano, Core y Full. Mantener Performance experimental y voluntario.
 - [x] **Q4. Publicar la matriz.** Por combinación indicar revisión, compilación, prueba nativa, corrección, rendimiento, restricciones y enlace a evidencia. Si falta hardware o autorización, marcar la fila pendiente y conservar T0/T1 o AOT admitido. Continuar el trabajo independiente sin declarar soporte de esa fila.
 
@@ -462,8 +462,8 @@ El auditor comunica que la cifra de bibliotecas compatibles siguió en 12 pese a
 - [x] Q3 y controles funcionales de Q2 en Windows x86-64 y Windows ARM64. [ADR-0092](adr/0092-piloto-t2-windows.md) y [evidencia por arquitectura](performance.md#matriz-de-validación-nativa) en 798aa31. Ambos paquetes extraídos pasaron el diagnóstico con y sin JIT y los dos clientes de la ABI.
 - [x] Q2 en Windows x86-64 y ARM64, [amortización por ejecutor](performance.md#amortización-en-windows) en 387edf6.
 - [x] Q2 en Windows x86-64, [22 combinaciones de imagen y emisor](https://github.com/DeijoseDevelop/negu-engine/actions/runs/52527836480/job/162513333620) con la misma cuota en 6059c7b.
-- [ ] Q2 en Windows ARM64, confirmar el diferencial AOT nativo tras [corregir las referencias COFF](adr/0096-referencias-coff-arm64.md).
-- [ ] Q2 y Q3 en macOS quedan aplazados por disponibilidad de ejecutores.
+- [x] Q2 en Windows ARM64. Tras [corregir las referencias COFF](adr/0096-referencias-coff-arm64.md), las [22 combinaciones nativas](performance.md#diferencial-aot-en-windows) de c52accb coincidieron con Windows x86-64.
+- [ ] Q2 y Q3 en macOS quedan aplazados por disponibilidad de ejecutores. Cuando se disponga de ellos, repetir Q1 y verificar las restricciones de publicación antes de ejecutar N–P en cada arquitectura.
 
 **Q1 por destino.** Los [cuatro informes nativos](performance.md#permisos-y-retorno-al-intérprete) verifican 512 ciclos y el retorno a T1 bajo [ADR-0089](adr/0089-comprobar-permisos-por-destino.md). Las dos verificaciones de macOS se aplazan por disponibilidad de ejecutores y siguen pendientes para el cierre global. Los paquetes ordinarios pasaron en los cuatro destinos de la [matriz](performance.md#verificación-de-paquetes-en-github-actions).
 
@@ -618,7 +618,7 @@ Usar la [plantilla del repositorio](adr/0000-plantilla.md). Documentar contexto,
 - [x] Cada optimización tiene prueba de equivalencia, comparación reproducible y efecto documentado. Los perfiles mantienen sus listas de regresión sin ocultar casos pendientes.
 - [x] AOT, SDK, ABI y portabilidad pasan sus comprobaciones. El host conserva el control de recursos, capacidades y microtareas.
 - [ ] Performance dispone de los seis informes de validación nativa, activación explícita y retorno comprobado al intérprete. El resultado experimental incluye los casos en que T2 no compensa.
-- [ ] La documentación coincide con los artefactos disponibles. Toda tarea pendiente queda visible con su causa y el siguiente paso verificable.
+- [x] La documentación coincide con los artefactos disponibles. Toda tarea pendiente queda visible con su causa y el siguiente paso verificable.
 
 ### Primer paso al iniciar la implementación
 
