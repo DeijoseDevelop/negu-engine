@@ -461,7 +461,8 @@ El auditor comunica que la cifra de bibliotecas compatibles siguió en 12 pese a
 - [x] Q2 y Q3 en Linux x86-64 y Linux ARM64 para el piloto aislado.
 - [x] Q3 y controles funcionales de Q2 en Windows x86-64 y Windows ARM64. [ADR-0092](adr/0092-piloto-t2-windows.md) y [evidencia por arquitectura](performance.md#matriz-de-validación-nativa) en 798aa31. Ambos paquetes extraídos pasaron el diagnóstico con y sin JIT y los dos clientes de la ABI.
 - [x] Q2 en Windows x86-64 y ARM64, [amortización por ejecutor](performance.md#amortización-en-windows) en 387edf6.
-- [ ] Q2 en Windows x86-64 y ARM64, completar el diferencial AOT con la misma imagen y cuota en ambos emisores.
+- [x] Q2 en Windows x86-64, [22 combinaciones de imagen y emisor](https://github.com/DeijoseDevelop/negu-engine/actions/runs/52527836480/job/162513333620) con la misma cuota en 6059c7b.
+- [ ] Q2 en Windows ARM64, confirmar el diferencial AOT nativo tras [corregir las referencias COFF](adr/0096-referencias-coff-arm64.md).
 - [ ] Q2 y Q3 en macOS quedan aplazados por disponibilidad de ejecutores.
 
 **Q1 por destino.** Los [cuatro informes nativos](performance.md#permisos-y-retorno-al-intérprete) verifican 512 ciclos y el retorno a T1 bajo [ADR-0089](adr/0089-comprobar-permisos-por-destino.md). Las dos verificaciones de macOS se aplazan por disponibilidad de ejecutores y siguen pendientes para el cierre global. Los paquetes ordinarios pasaron en los cuatro destinos de la [matriz](performance.md#verificación-de-paquetes-en-github-actions).

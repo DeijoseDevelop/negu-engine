@@ -9,6 +9,7 @@ workspace = true
 
 [features]
 default = ["cranelift"]
+coff-arm64-test = ["cranelift", "cranelift-codegen/arm64"]
 cranelift = [
     "dep:cranelift-codegen",
     "dep:cranelift-frontend",

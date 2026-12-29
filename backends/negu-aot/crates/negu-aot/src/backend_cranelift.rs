@@ -299,6 +299,16 @@ pub fn compile_module(
     nbc_bytes: &[u8],
     opt: OptLevel,
 ) -> Result<(Vec<u8>, String), String> {
+    compile_for_target(mir, verified, nbc_bytes, opt, Triple::host())
+}
+
+fn compile_for_target(
+    mir: &MirModule,
+    verified: &VerifiedModule,
+    nbc_bytes: &[u8],
+    opt: OptLevel,
+    target: Triple,
+) -> Result<(Vec<u8>, String), String> {
     let mut flag_builder = settings::builder();
     let cl_opt = match opt {
         OptLevel::O0 => "none",
@@ -308,7 +318,11 @@ pub fn compile_module(
     flag_builder
         .set("opt_level", cl_opt)
         .map_err(|e| format!("opt_level: {e}"))?;
-    let isa_builder = isa::lookup(Triple::host()).map_err(|e| format!("ISA no soportada: {e}"))?;
+    let arm64_coff = matches!(
+        target.architecture,
+        target_lexicon::Architecture::Aarch64(_)
+    ) && target.binary_format == target_lexicon::BinaryFormat::Coff;
+    let isa_builder = isa::lookup(target).map_err(|e| format!("ISA no soportada: {e}"))?;
     let isa = isa_builder
         .finish(settings::Flags::new(flag_builder))
         .map_err(|e| format!("finalizar ISA: {e}"))?;
@@ -420,9 +434,21 @@ pub fn compile_module(
         let argc = b.block_params(entry)[0];
         let argv = b.block_params(entry)[1];
         let nbc_gv = module.declare_data_in_func(nbc_data, b.func);
+        let fns_gv = module.declare_data_in_func(table_data, b.func);
+        if arm64_coff {
+            // cranelift-object 0.138.2 no traduce ADRP+ADD a COFF. La forma
+            // lejana conserva los símbolos locales y usa ARM64_ADDR64.
+            for gv in [nbc_gv, fns_gv] {
+                let cranelift_codegen::ir::GlobalValueData::Symbol { colocated, .. } =
+                    &mut b.func.global_values[gv]
+                else {
+                    return Err("referencia COFF sin símbolo de datos".into());
+                };
+                *colocated = false;
+            }
+        }
         let nbc_ptr = b.ins().symbol_value(ptr, nbc_gv);
         let nbc_len = b.ins().iconst(types::I64, nbc_bytes.len() as i64);
-        let fns_gv = module.declare_data_in_func(table_data, b.func);
         let fns_ptr = b.ins().symbol_value(ptr, fns_gv);
         let fns_len = b.ins().iconst(types::I64, entry_count as i64);
         let main_entry_ref = module.declare_func_in_func(rt.main_entry, b.func);
@@ -1774,4 +1800,27 @@ fn compile_function(
     em.b.seal_all_blocks();
     em.b.finalize(fe_cfg);
     Ok(())
+}
+
+#[cfg(all(
+    test,
+    any(
+        feature = "coff-arm64-test",
+        all(target_os = "windows", target_arch = "aarch64")
+    )
+))]
+#[test]
+fn emits_arm64_coff_with_embedded_bytecode_and_function_table() {
+    let bytes = negu_compiler::compile_to_nbc(
+        "function inc(x){return x+1;} inc(4);",
+        negu_compiler::CompileOptions { emit_debug: false },
+    )
+    .unwrap();
+    let verified = negu_bytecode::decode_and_verify(&bytes).unwrap();
+    let mir = MirModule::lower(&verified);
+    assert_eq!(mir.native_count(), 2);
+    let target = "aarch64-pc-windows-msvc".parse().unwrap();
+    let (object, _) = compile_for_target(&mir, &verified, &bytes, OptLevel::O2, target).unwrap();
+    assert_eq!(object[..2], 0xaa64u16.to_le_bytes());
+    assert!(object.windows(bytes.len()).any(|window| window == bytes));
 }

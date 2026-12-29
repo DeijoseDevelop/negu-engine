@@ -48,6 +48,9 @@ Get-Content (Join-Path $Campaign.FullName "report.md") | Add-Content $env:GITHUB
 # El mismo bytecode debe conservar la salida y agotar la cuota en el mismo punto.
 clang --version
 cargo build --locked --release --manifest-path backends/negu-aot/Cargo.toml
+if ($env:RUNNER_ARCH -eq "ARM64") {
+  cargo test --locked --release --manifest-path backends/negu-aot/Cargo.toml -p negu-aot --lib emits_arm64_coff
+}
 cargo test --locked --manifest-path $Manifest --test transition -- --ignored --exact differential_same_image_and_budget
 $Report = Get-ChildItem benchmarks/results/o5-*/results.tsv
 if (@($Report).Count -ne 1 -or @(Import-Csv -Delimiter "`t" -Path $Report.FullName).Count -ne 22) {
