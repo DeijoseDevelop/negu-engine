@@ -17,6 +17,9 @@ use crate::{
 };
 
 fn host_triple(clang: &str) -> Option<String> {
+    if let Some(target) = crate::link::MSVC_TARGET {
+        return Some(target.into());
+    }
     let out = Command::new(clang).arg("-dumpmachine").output().ok()?;
     if !out.status.success() {
         return None;
@@ -33,6 +36,9 @@ pub fn compile_ir_to_object(
 ) -> Result<(), String> {
     let clang = std::env::var("CLANG").unwrap_or_else(|_| String::from("clang"));
     let mut cmd = Command::new(&clang);
+    if let Some(target) = crate::link::MSVC_TARGET {
+        cmd.arg(format!("--target={target}"));
+    }
     cmd.arg(opt.as_clang_flag()).arg("-Wno-override-module");
     if gc_sections {
         cmd.arg("-ffunction-sections").arg("-fdata-sections");

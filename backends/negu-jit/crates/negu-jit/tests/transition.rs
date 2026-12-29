@@ -275,6 +275,12 @@ fn differential_same_image_and_budget() {
     };
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
     let aot = root.join("backends/negu-aot/target/release");
+    let suffix = std::env::consts::EXE_SUFFIX;
+    let runtime = if cfg!(target_env = "msvc") {
+        "negu_aot_rt.lib"
+    } else {
+        "libnegu_aot_rt.a"
+    };
     let dir = root.join("benchmarks/results").join(format!(
         "o5-{}",
         SystemTime::now()
@@ -352,15 +358,15 @@ fn differential_same_image_and_budget() {
         let image = dir.join(format!("{i}.nbc"));
         fs::write(&image, bytes).unwrap();
         for backend in ["llvm", "cranelift"] {
-            let bin = dir.join(format!("{i}-{backend}"));
+            let bin = dir.join(format!("{i}-{backend}{suffix}"));
             let json = bin.with_extension("json");
-            let status = Command::new(aot.join("negu-aot"))
+            let status = Command::new(aot.join(format!("negu-aot{suffix}")))
                 .arg("build")
                 .arg(&image)
                 .arg("-o")
                 .arg(&bin)
                 .args(["--backend", backend, "--opt", "2", "--rt-lib"])
-                .arg(aot.join("libnegu_aot_rt.a"))
+                .arg(aot.join(runtime))
                 .arg("--report-json")
                 .arg(&json)
                 .status()

@@ -44,3 +44,13 @@ python -B benchmarks/experiments/p-cost.py
 $Campaign = Get-ChildItem benchmarks/results -Directory -Filter "p-cost-*" | Sort-Object Name -Descending | Select-Object -First 1
 Copy-Item -Recurse $Campaign.FullName $Evidence.FullName
 Get-Content (Join-Path $Campaign.FullName "report.md") | Add-Content $env:GITHUB_STEP_SUMMARY
+
+# El mismo bytecode debe conservar la salida y agotar la cuota en el mismo punto.
+clang --version
+cargo build --locked --release --manifest-path backends/negu-aot/Cargo.toml
+cargo test --locked --manifest-path $Manifest --test transition -- --ignored --exact differential_same_image_and_budget
+$Report = Get-ChildItem benchmarks/results/o5-*/results.tsv
+if (@($Report).Count -ne 1 -or @(Import-Csv -Delimiter "`t" -Path $Report.FullName).Count -ne 22) {
+  throw "Faltan resultados de las once imágenes con los dos emisores"
+}
+Copy-Item $Report.FullName "$Evidence/results.tsv"

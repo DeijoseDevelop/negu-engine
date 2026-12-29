@@ -20,12 +20,18 @@ La revisión inicial de referencia es 03ae3cc0c86eba58dc0f5b57d4b98bb945a0eb44. 
 |---|---|---|---|---|---|
 | Linux x86-64 | ubuntu-latest | release local | Piloto local, W^X, ABI System V y transición | Solo suma repetida | Una hoja por instancia, ADR-0088 |
 | Linux ARM64 | ubuntu-24.04-arm | release ee074c3 | AAPCS64, W^X, transición, ABI instalada | Sumas y llamadas pequeñas | [Resultados y límites](#piloto-nativo-en-linux-arm64) |
-| Windows x86-64 | windows-latest | release 798aa31 | W^X, transición, ABI instalada | Control funcional | [Piloto MSVC](https://github.com/DeijoseDevelop/negu-engine/actions/runs/52413832565/job/162132231546) |
-| Windows ARM64 | windows-11-arm | release 798aa31 | W^X, transición, ABI instalada | Control funcional | [Piloto MSVC](https://github.com/DeijoseDevelop/negu-engine/actions/runs/52413832565/job/162132231497) |
+| Windows x86-64 | windows-latest | release 798aa31 | W^X, transición, ABI instalada | [Informe x64](../benchmarks/q-windows-x64.md) | [Piloto MSVC](https://github.com/DeijoseDevelop/negu-engine/actions/runs/52413832565/job/162132231546) |
+| Windows ARM64 | windows-11-arm | release 798aa31 | W^X, transición, ABI instalada | [Informe ARM64](../benchmarks/q-windows-arm64.md) | [Piloto MSVC](https://github.com/DeijoseDevelop/negu-engine/actions/runs/52413832565/job/162132231497) |
 | macOS ARM64 | macos-15 | Pendiente | Pendiente | Sin medir | Falta emisor, firma y protección de escritura por hilo |
 | macOS x86-64 | macos-15-intel | Pendiente | Pendiente | Sin medir | Falta publicación y prueba de política restrictiva en Intel |
 
 En ambos artefactos de Windows de 798aa31 el diagnóstico instalado devolvió 42 con cero entradas al desactivar el JIT y una entrada al solicitarlo, sin desoptimización. Pasaron el cliente C actual y el heredado. El [piloto de Windows](adr/0092-piloto-t2-windows.md) usa la matriz de Q1 para ejecutar [las comprobaciones del paquete experimental](../scripts/verify-performance.ps1) tras validar permisos y arquitectura. Los CSV de esa revisión son controles funcionales de una ejecución. Las campañas posteriores repiten los cuatro modos con el mismo orden balanceado de P y verifican la cuota de instrucciones. Cada artefacto conserva muestras, entorno, curvas e informe. Comparar solo dentro del mismo ejecutor. Windows carece de la cuota de CPU de Linux, medición de RSS y diferencial AOT. macOS conserva el rechazo de T2. El flujo Release comprueba la arquitectura del ejecutor, el host de rustc, las dependencias y la ABI instalada de los paquetes ordinarios. Solo la opción manual pilot solicita además la prueba de Linux x86-64. El archivo experimental queda fuera de dist y de la publicación.
+
+## Amortización en Windows
+
+La [campaña de Windows](https://github.com/DeijoseDevelop/negu-engine/actions/runs/52415526065) utilizó 387edf69559fee00813852dd121022c5060d9fde con Rust 1.97.1 en release. Los artefactos piloto-x86_64-pc-windows-msvc y piloto-aarch64-pc-windows-msvc conservan el entorno y los CSV de cada proceso. Por arquitectura se analizaron 408 procesos después del calentamiento. Los tiempos incluyen publicación y ejecución de hojas. El protocolo de [ADR-0087](adr/0087-coste-y-amortizacion-t2.md) exige ahorro estable, cruce confirmado y al menos un 5 % de ahorro final mediano.
+
+En modo automático solo arithmetic-calls superó el criterio. El cruce se produjo en la llamada 33. El ahorro frente al T1 de cada ejecutor fue del 81,35 % en x86-64 (IC 95 % de 81,26 a 82,26 %) y del 73,25 % en ARM64 (72,03 a 73,80 %). En x86-64 el tiempo de type-switch aumentó un 6,50 % (4,59 a 7,93 %). Estas mediciones del piloto aislado no justifican activar Performance para aplicaciones.
 
 ## Piloto nativo en Linux ARM64
 

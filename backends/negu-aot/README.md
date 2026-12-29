@@ -14,6 +14,8 @@ Workspace aislado de compilación nativa Ahead-Of-Time para **Negu Engine**
 - **Aislamiento de `unsafe`:** el único archivo con `unsafe` dentro de
   `backends/negu-aot/` es [`crates/negu-aot-rt/src/abi.rs`](crates/negu-aot-rt/src/abi.rs).
 
+El [piloto MSVC](../../docs/adr/0095-diferencial-aot-msvc.md) requiere un entorno de desarrollo nativo de Visual Studio con Windows SDK y clang en PATH. En x86-64 y ARM64 los dos emisores usan clang para enlazar negu_aot_rt.lib. El [control de Windows](../../scripts/verify-performance.ps1) verifica la cuota exacta y el agotamiento antes de publicar results.tsv.
+
 ## Estructura
 
 | Crate | Rol | Dependencias externas |
