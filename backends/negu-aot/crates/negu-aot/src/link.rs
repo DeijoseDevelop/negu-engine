@@ -71,15 +71,14 @@ pub fn link_executable(
     let mut cmd = Command::new(&cc);
     cmd.arg(obj_path).arg(rt_lib);
     if let Some(target) = MSVC_TARGET {
-        cmd.arg(format!("--target={target}"))
-            .arg("-fms-runtime-lib=dll");
-        cmd.args([
-            "kernel32.lib",
-            "ntdll.lib",
-            "userenv.lib",
-            "ws2_32.lib",
-            "dbghelp.lib",
-        ]);
+        // Clang valida las entradas posicionales antes de que link.exe consulte LIB.
+        // El runtime estático de Rust usa el CRT dinámico también en release.
+        cmd.arg(format!("--target={target}")).arg("-nostdlib");
+        for lib in [
+            "msvcrt", "oldnames", "kernel32", "ntdll", "userenv", "ws2_32", "dbghelp",
+        ] {
+            cmd.arg("-Xlinker").arg(format!("/defaultlib:{lib}.lib"));
+        }
     }
     if gc_sections {
         #[cfg(target_os = "linux")]
