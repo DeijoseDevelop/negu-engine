@@ -17,10 +17,13 @@ const PRIMARY_DEPTH_COST: usize = 2;
 #[cfg(not(debug_assertions))]
 const PRIMARY_DEPTH_COST: usize = 1;
 
+const MAX_PRIMARY_DEPTH: usize = 120;
+
 pub struct Parser<'a> {
     lexer: Lexer<'a>,
     cur: Token,
     depth: usize,
+    primary_depth: usize,
     in_function: usize,
     in_non_arrow_fn: usize,
     in_generator: usize,
@@ -39,6 +42,7 @@ impl<'a> Parser<'a> {
             lexer,
             cur,
             depth: 0,
+            primary_depth: 0,
             in_function: 0,
             in_non_arrow_fn: 0,
             in_generator: 0,
@@ -2225,12 +2229,35 @@ impl<'a> Parser<'a> {
 
     fn parse_primary_expr(&mut self) -> Result<Expr, CompileError> {
         let start = self.cur.span;
+        // Cada primaria anidada conserva toda la cadena Pratt en la pila.
+        if self.primary_depth >= MAX_PRIMARY_DEPTH {
+            return Err(CompileError::recursion(start));
+        }
         self.enter_cost(start, PRIMARY_DEPTH_COST)?;
-        let res = self.parse_primary_inner();
+        self.primary_depth += 1;
+        let res = self.parse_primary_dispatch(start);
+        self.primary_depth -= 1;
         self.leave_cost(PRIMARY_DEPTH_COST);
         res
     }
 
+    fn parse_primary_dispatch(&mut self, start: Span) -> Result<Expr, CompileError> {
+        let kind = match self.cur.kind {
+            TokenKind::LParen => {
+                self.bump()?;
+                return self.parse_paren_arrow_or_expr(start, false);
+            }
+            TokenKind::LBracket => self.parse_array_literal()?,
+            TokenKind::LBrace => self.parse_object_literal()?,
+            _ => return self.parse_primary_inner(),
+        };
+        Ok(Expr {
+            kind,
+            span: start.merge(self.cur.span),
+        })
+    }
+
+    #[inline(never)]
     fn parse_array_literal(&mut self) -> Result<ExprKind, CompileError> {
         self.bump()?;
         let mut elems = Vec::new();
@@ -2422,6 +2449,8 @@ impl<'a> Parser<'a> {
         Ok(ExprKind::Object(props))
     }
 
+    // Evita reservar los temporales de tokens simples al descender por grupos.
+    #[inline(never)]
     fn parse_primary_inner(&mut self) -> Result<Expr, CompileError> {
         let start = self.cur.span;
         let kind = match &self.cur.kind {
@@ -2570,12 +2599,6 @@ impl<'a> Parser<'a> {
                 let (s, _) = self.bump_contextual_ident()?;
                 ExprKind::Ident(s)
             }
-            TokenKind::LParen => {
-                self.bump()?;
-                return self.parse_paren_arrow_or_expr(start, false);
-            }
-            TokenKind::LBracket => self.parse_array_literal()?,
-            TokenKind::LBrace => self.parse_object_literal()?,
             TokenKind::Function => {
                 let f = self.parse_function(false, false, false)?;
                 ExprKind::Function(Box::new(f))

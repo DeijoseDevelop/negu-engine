@@ -59,6 +59,17 @@ jobs:
           name: piloto-${{ matrix.target }}
           path: target/pilot-evidence/
 
+  verify-parser-stack:
+    name: Pila de 1 MiB en release con Rust 1.100.1
+    runs-on: ubuntu-latest
+    env:
+      CARGO_BUILD_JOBS: '1'
+      RUST_TEST_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.100.1 --profile minimal --no-self-update
+      - run: cargo +1.100.1 test --locked --release -p negu-engine --test audit_au3 --test embedder_safety --no-fail-fast
+
   verify-linux:
     name: P0 Linux (x86_64) — verificación y paquete
     runs-on: ubuntu-latest

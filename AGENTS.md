@@ -31,6 +31,8 @@ La [prueba de permisos de Q1](docs/adr/0089-comprobar-permisos-por-destino.md) c
 
 [ADR-0091](docs/adr/0091-limites-sintacticos-e-iteracion.md) propone proteger las ramas recursivas de ternarios y flechas, conservar nombres internos de clase y valores por defecto, y ampliar la resolución de promesas y la iteración. Core y Full incorporan map diferido en iteradores síncronos. La conversión de mayúsculas y el formato de fecha UTC tienen soporte regional limitado. Test262 sobre 3bdf15a6e251 registra 13 358 de 16 224 en Nano y 27 950 de 37 148 en Core y Full, sin pérdidas ni cierres inesperados.
 
+[ADR-0093](docs/adr/0093-pila-expresiones-primarias.md) propone limitar las expresiones primarias a 120 niveles como máximo. Las pruebas de pila de 1 MiB pasaron en Linux x86-64 en release con Rust 1.97.1 y 1.100.1.
+
 [ADR-0092](docs/adr/0092-piloto-t2-windows.md) prepara el piloto opcional de Windows MSVC. Su validación nativa sigue pendiente en ambas arquitecturas.
 
 Versión 0.1.0 — Fases 0, 1, 2, 3, 4, 5 y 6 con infraestructura completa;
