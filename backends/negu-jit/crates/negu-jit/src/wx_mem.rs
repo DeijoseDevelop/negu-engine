@@ -8,7 +8,7 @@
 
 use crate::abi::JitExecState;
 #[cfg(all(
-    target_os = "linux",
+    any(target_os = "linux", all(target_os = "windows", target_env = "msvc")),
     any(
         target_arch = "x86_64",
         all(target_arch = "aarch64", target_endian = "little")
@@ -291,8 +291,128 @@ mod imp {
     }
 }
 
+#[cfg(all(
+    target_os = "windows",
+    target_env = "msvc",
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    target_pointer_width = "64"
+))]
+mod imp {
+    use super::*;
+    use core::{ffi::c_void, mem::MaybeUninit, ptr};
+
+    const MEM_COMMIT: u32 = 0x1000;
+    const MEM_RESERVE: u32 = 0x2000;
+    const MEM_RELEASE: u32 = 0x8000;
+    const PAGE_READWRITE: u32 = 4;
+    const PAGE_EXECUTE_READ: u32 = 0x20;
+
+    #[repr(C)]
+    struct SystemInfo {
+        architecture: u16,
+        reserved: u16,
+        page_size: u32,
+        min_address: *mut c_void,
+        max_address: *mut c_void,
+        active_mask: usize,
+        processors: u32,
+        processor_type: u32,
+        allocation_granularity: u32,
+        processor_level: u16,
+        processor_revision: u16,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetSystemInfo(info: *mut SystemInfo);
+        fn VirtualAlloc(addr: *mut u8, len: usize, kind: u32, protect: u32) -> *mut u8;
+        fn VirtualProtect(addr: *mut u8, len: usize, protect: u32, previous: *mut u32) -> i32;
+        fn VirtualFree(addr: *mut u8, len: usize, kind: u32) -> i32;
+        fn GetCurrentProcess() -> *mut c_void;
+        fn FlushInstructionCache(process: *mut c_void, addr: *const u8, len: usize) -> i32;
+    }
+
+    pub fn page_size() -> usize {
+        let mut info = MaybeUninit::<SystemInfo>::uninit();
+        // SAFETY: GetSystemInfo inicializa el SYSTEM_INFO completo de la ABI de 64 bits.
+        unsafe {
+            GetSystemInfo(info.as_mut_ptr());
+            info.assume_init().page_size as usize
+        }
+    }
+
+    pub struct ExecutableCode {
+        ptr: *mut u8,
+        mapped_len: usize,
+        code_len: usize,
+    }
+
+    impl ExecutableCode {
+        pub fn publish(code: &[u8]) -> Result<Self, JitError> {
+            if code.is_empty() {
+                return Err(JitError::EmitError(String::from("búfer de código vacío")));
+            }
+            let mapped_len = code
+                .len()
+                .checked_next_multiple_of(page_size())
+                .ok_or(JitError::MemoryAllocFailed)?;
+            // SAFETY: reserva privada nueva, sin dirección solicitada y sin permiso de ejecución.
+            let ptr = unsafe {
+                VirtualAlloc(
+                    ptr::null_mut(),
+                    mapped_len,
+                    MEM_RESERVE | MEM_COMMIT,
+                    PAGE_READWRITE,
+                )
+            };
+            if ptr.is_null() {
+                return Err(JitError::MemoryAllocFailed);
+            }
+            let page = Self {
+                ptr,
+                mapped_len,
+                code_len: code.len(),
+            };
+            let mut previous = 0;
+            // SAFETY: la reserva exclusiva cubre el código y no solapa la fuente.
+            // El propietario libera también las publicaciones incompletas.
+            unsafe {
+                ptr::copy_nonoverlapping(code.as_ptr(), ptr, code.len());
+                if VirtualProtect(ptr, mapped_len, PAGE_EXECUTE_READ, &mut previous) == 0
+                    || previous != PAGE_READWRITE
+                    || FlushInstructionCache(GetCurrentProcess(), ptr, code.len()) == 0
+                {
+                    return Err(JitError::MemoryProtectFailed);
+                }
+            }
+            Ok(page)
+        }
+        pub fn call(&self, state: &mut JitExecState) -> u32 {
+            // SAFETY: solo se publica una hoja del emisor nativo, con la ABI del
+            // destino y el marco verificado por JitEngine antes de la entrada.
+            let entry: extern "C" fn(*mut JitExecState) -> u32 =
+                unsafe { core::mem::transmute(self.ptr) };
+            entry(state)
+        }
+        pub const fn mapped_len(&self) -> usize {
+            self.mapped_len
+        }
+        pub const fn code_len(&self) -> usize {
+            self.code_len
+        }
+    }
+    impl Drop for ExecutableCode {
+        fn drop(&mut self) {
+            // SAFETY: MEM_RELEASE exige la dirección original y longitud cero.
+            unsafe {
+                let _ = VirtualFree(self.ptr, 0, MEM_RELEASE);
+            }
+        }
+    }
+}
+
 #[cfg(not(all(
-    target_os = "linux",
+    any(target_os = "linux", all(target_os = "windows", target_env = "msvc")),
     any(
         target_arch = "x86_64",
         all(target_arch = "aarch64", target_endian = "little")
@@ -321,7 +441,7 @@ mod imp {
 
 pub use imp::ExecutableCode;
 #[cfg(all(
-    target_os = "linux",
+    any(target_os = "linux", all(target_os = "windows", target_env = "msvc")),
     any(
         target_arch = "x86_64",
         all(target_arch = "aarch64", target_endian = "little")

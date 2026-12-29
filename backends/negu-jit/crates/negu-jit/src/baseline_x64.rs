@@ -1,4 +1,4 @@
-//! Emisor baseline x86-64 System V de una sola pasada sin dependencias
+//! Emisor baseline x86-64 System V y Windows de una sola pasada sin dependencias
 //! externas y sin `unsafe` (`ADR-0081`).
 //!
 //! Convención interna fija (callee-saved preservados en prólogo/epílogo):
@@ -23,8 +23,15 @@ const RCX: u8 = 1;
 const RDX: u8 = 2;
 const RBX: u8 = 3;
 const RBP: u8 = 5;
-const RSI: u8 = 6;
-const RDI: u8 = 7;
+// RSI se conserva en Win64. El PC de salida solo vive en la ruta fría.
+#[cfg(not(windows))]
+const EXIT_PC_REG: u8 = 6;
+#[cfg(windows)]
+const EXIT_PC_REG: u8 = R8;
+#[cfg(not(windows))]
+const STATE_ARG: u8 = 7;
+#[cfg(windows)]
+const STATE_ARG: u8 = RCX;
 const R8: u8 = 8;
 const R10: u8 = 10;
 const R12: u8 = 12;
@@ -122,7 +129,7 @@ impl X64Asm {
         self.code.extend_from_slice(&[0x41, 0x54]); // push r12
         self.code.extend_from_slice(&[0x41, 0x55]); // push r13
         self.code.extend_from_slice(&[0x41, 0x56]); // push r14
-        self.mov_rr64(RBX, RDI);
+        self.mov_rr64(RBX, STATE_ARG);
         self.mov_rm_rbx64(RBP, OFF_REGS as i32);
         self.mov_rm_rbx64(R12, OFF_ACC as i32);
         self.mov_rm_rbx64(R13, OFF_BUDGET as i32);
@@ -908,7 +915,7 @@ pub(crate) fn scratch_bound(len: usize) -> usize {
 
 pub(crate) use compile_baseline_x64 as compile;
 
-/// Compila una `JitMirFunction` validada a código máquina x86-64 System V.
+/// Compila una `JitMirFunction` validada a código máquina x86-64 System V y Windows.
 pub fn compile_baseline_x64(mir: &JitMirFunction) -> Result<CompiledBuffer, JitError> {
     emit_function(
         mir,
@@ -1003,7 +1010,7 @@ pub(super) fn emit_function(
     asm.mov_mr_rbx64(OFF_ACC as i32, R12);
     asm.mov_mr_rbx64(OFF_BUDGET as i32, R13);
     asm.mov_mi_rbx32(OFF_EXIT_REASON as i32, EXIT_DEOPT);
-    asm.mov_mr_rbx32(OFF_EXIT_PC as i32, RSI);
+    asm.mov_mr_rbx32(OFF_EXIT_PC as i32, EXIT_PC_REG);
     asm.mov_ri32(RAX, EXIT_DEOPT);
     asm.emit_epilogue();
 
@@ -1012,7 +1019,7 @@ pub(super) fn emit_function(
     asm.mov_mr_rbx64(OFF_ACC as i32, R12);
     asm.mov_mr_rbx64(OFF_BUDGET as i32, R13);
     asm.mov_mi_rbx32(OFF_EXIT_REASON as i32, EXIT_INTERRUPT);
-    asm.mov_mr_rbx32(OFF_EXIT_PC as i32, RSI);
+    asm.mov_mr_rbx32(OFF_EXIT_PC as i32, EXIT_PC_REG);
     asm.mov_ri32(RAX, EXIT_INTERRUPT);
     asm.emit_epilogue();
 
@@ -1034,7 +1041,7 @@ pub(super) fn emit_function(
                     pos
                 } else {
                     let pos = asm.pos();
-                    asm.mov_ri32(RSI, bc_pc);
+                    asm.mov_ri32(EXIT_PC_REG, bc_pc);
                     asm.mov_ri32(RDX, charged);
                     let rel = (deopt_stub_pos as i64) - ((asm.pos() + 5) as i64);
                     let rel32 = i32::try_from(rel).map_err(|_| {
@@ -1051,7 +1058,7 @@ pub(super) fn emit_function(
                     pos
                 } else {
                     let pos = asm.pos();
-                    asm.mov_ri32(RSI, target_pc);
+                    asm.mov_ri32(EXIT_PC_REG, target_pc);
                     let rel = (interrupt_stub_pos as i64) - ((asm.pos() + 5) as i64);
                     let rel32 = i32::try_from(rel).map_err(|_| {
                         JitError::EmitError(String::from("stub interrupt fuera de rango"))
@@ -1083,12 +1090,16 @@ pub(super) fn emit_function(
 }
 
 #[test]
-fn system_v_leaf_balances_stack_and_saved_registers() {
+fn native_leaf_balances_stack_and_saved_registers() {
     let mut asm = X64Asm::new();
     asm.emit_prologue();
     // RBX, RBP, R12, R13, R14. R15 no se usa en el emisor.
     let saves = [0x53, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56];
     assert!(asm.code.starts_with(&saves));
+    #[cfg(windows)]
+    assert_eq!(&asm.code[8..11], &[0x48, 0x89, 0xcb]);
+    #[cfg(not(windows))]
+    assert_eq!(&asm.code[8..11], &[0x48, 0x89, 0xfb]);
     let pushes = saves.iter().filter(|&&byte| byte != 0x41).count();
     assert_eq!((8 + 8 * pushes) % 16, 0);
     let end = asm.pos();

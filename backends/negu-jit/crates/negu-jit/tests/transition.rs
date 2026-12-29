@@ -1,5 +1,5 @@
 #![cfg(all(
-    target_os = "linux",
+    any(target_os = "linux", all(target_os = "windows", target_env = "msvc")),
     any(
         target_arch = "x86_64",
         all(target_arch = "aarch64", target_endian = "little")

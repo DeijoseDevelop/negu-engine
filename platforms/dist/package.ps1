@@ -3,7 +3,8 @@
 param(
   [Parameter(Mandatory = $true)][string]$BuildDir,
   [Parameter(Mandatory = $true)][string]$OutDir,
-  [string]$Version = ""
+  [string]$Version = "",
+  [string]$PerformanceProbe = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -16,6 +17,9 @@ if ([string]::IsNullOrEmpty($Version)) {
 
 $Arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "aarch64" } else { "x86_64" }
 $PkgName = "negu-$Version-windows-$Arch"
+if ($PerformanceProbe) {
+  $PkgName = "negu-performance-experimental-$Version-windows-$Arch"
+}
 $StageDir = Join-Path ([System.IO.Path]::GetTempPath()) ("negu-stage-" + [System.Guid]::NewGuid().ToString("N"))
 $PkgRoot = Join-Path $StageDir $PkgName
 
@@ -37,6 +41,11 @@ try {
   Copy-Item (Join-Path $RepoRoot "sdk\cpp\examples\lifecycle.cpp") (Join-Path $PkgRoot "share\negu\examples\lifecycle.cpp")
   Copy-Item (Join-Path $RepoRoot "platforms\cmake\NeguConfig.cmake") (Join-Path $PkgRoot "lib\cmake\Negu\NeguConfig.cmake")
   Copy-Item (Join-Path $RepoRoot "README.md") (Join-Path $PkgRoot "README.md")
+
+  if ($PerformanceProbe) {
+    Copy-Item -LiteralPath $PerformanceProbe -Destination (Join-Path $PkgRoot "bin\negu-performance.exe")
+    Copy-Item (Join-Path $RepoRoot "docs\performance.md") (Join-Path $PkgRoot "PERFORMANCE.md")
+  }
 
   $ZipPath = Join-Path (Resolve-Path $OutDir).Path "$PkgName.zip"
   if (Test-Path $ZipPath) { Remove-Item $ZipPath -Force }

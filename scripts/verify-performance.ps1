@@ -1,0 +1,44 @@
+# El paso previo de CI valida el host nativo, las dependencias y los permisos.
+$ErrorActionPreference = "Stop"
+$PSNativeCommandUseErrorActionPreference = $true
+$env:CARGO_BUILD_JOBS = "1"
+$env:RUST_TEST_THREADS = "1"
+$Manifest = "backends/negu-jit/Cargo.toml"
+$Examples = "backends/negu-jit/target/release/examples"
+$Evidence = New-Item -ItemType Directory -Force -Path "target/pilot-evidence"
+$Root = Join-Path $env:RUNNER_TEMP ([System.Guid]::NewGuid().ToString("N"))
+$Archive = Join-Path $Root "archive"
+$Extract = Join-Path $Root "installed"
+
+git rev-parse HEAD | Set-Content "$Evidence/revision.txt"
+rustc -Vv | Set-Content "$Evidence/rustc.txt"
+cargo test --locked --manifest-path $Manifest --workspace
+cargo test --locked --manifest-path $Manifest --example cost --example promotion
+cargo build --locked --release --manifest-path $Manifest --example performance --example promotion --example cost
+cargo build --locked --release -p negu-cli -p negu-ffi
+& "$Examples/promotion.exe" | Set-Content "$Evidence/sweep.csv"
+foreach ($CaseName in "tiny-calls","type-switch","arithmetic-calls","cold-call","fibonacci","app-bundle","arithmetic-loop") {
+  foreach ($Mode in "t1","off","auto","forced") {
+    & "$Examples/cost.exe" $CaseName $Mode | Set-Content "$Evidence/$CaseName-$Mode.csv"
+  }
+}
+./platforms/dist/package.ps1 -BuildDir target/release -OutDir $Archive -PerformanceProbe "$Examples/performance.exe"
+$Zip = Get-ChildItem -Path $Archive -Filter "negu-performance-experimental-*.zip"
+Expand-Archive -LiteralPath $Zip.FullName -DestinationPath $Extract
+$Installed = Join-Path $Extract $Zip.BaseName
+$Diagnostic = Join-Path $Installed "bin/negu-performance.exe"
+$Caps = & $Diagnostic --capabilities
+$Disabled = & $Diagnostic
+$Enabled = & $Diagnostic --jit
+@($Caps, $Disabled, $Enabled) | Tee-Object -FilePath "$Evidence/probe.txt"
+$Backend = if ($env:RUNNER_ARCH -eq "ARM64") { "baseline-aarch64" } else { "baseline-x64" }
+if ($Caps -notmatch "jit_default=false backend=$Backend ffi_jit=false" -or
+    $Disabled -ne "result=42 native_entries=0 deopts=0 reason=disabled" -or
+    $Enabled -ne "result=42 native_entries=1 deopts=0 reason=none") {
+  throw "El diagnóstico instalado no verificó ambas rutas"
+}
+foreach ($Client in "c_abi","legacy_abi_client") {
+  $Binary = Join-Path $Installed "lib/$Client.exe"
+  cl /nologo /std:c11 /W4 /WX "/I$Installed/include" "crates/negu-ffi/tests/$Client.c" "$Installed/lib/negu.dll.lib" "/Fe:$Binary"
+  & $Binary
+}

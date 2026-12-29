@@ -49,6 +49,16 @@ jobs:
           .\check-pages.exe
       - run: cargo test --locked --manifest-path backends/negu-jit/Cargo.toml --test platform
 
+      - name: Piloto experimental de Windows y ABI instalada
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/verify-performance.ps1
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows' && always()
+        with:
+          name: piloto-${{ matrix.target }}
+          path: target/pilot-evidence/
+
   verify-linux:
     name: P0 Linux (x86_64) — verificación y paquete
     runs-on: ubuntu-latest

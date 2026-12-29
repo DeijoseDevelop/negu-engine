@@ -20,12 +20,12 @@ La revisión inicial de referencia es 03ae3cc0c86eba58dc0f5b57d4b98bb945a0eb44. 
 |---|---|---|---|---|---|
 | Linux x86-64 | ubuntu-latest | release local | Piloto local, W^X, ABI System V y transición | Solo suma repetida | Una hoja por instancia, ADR-0088 |
 | Linux ARM64 | ubuntu-24.04-arm | release ee074c3 | AAPCS64, W^X, transición, ABI instalada | Sumas y llamadas pequeñas | [Resultados y límites](#piloto-nativo-en-linux-arm64) |
-| Windows x86-64 | windows-latest | Pendiente | Pendiente | Sin medir | Falta ABI MSVC, permisos y sincronización |
-| Windows ARM64 | windows-11-arm | Pendiente | Pendiente | Sin medir | Falta emisor, ABI, retirada y cancelación en ARM64 |
+| Windows x86-64 | windows-latest | Pendiente | Pendiente | Sin medir | Adaptador MSVC y paquete preparados, falta validación nativa |
+| Windows ARM64 | windows-11-arm | Pendiente | Pendiente | Sin medir | Emisor ARM64 y paquete preparados, falta validación nativa |
 | macOS ARM64 | macos-15 | Pendiente | Pendiente | Sin medir | Falta emisor, firma y protección de escritura por hilo |
 | macOS x86-64 | macos-15-intel | Pendiente | Pendiente | Sin medir | Falta publicación y prueba de política restrictiva en Intel |
 
-Los emisores se limitan a Linux x86-64 y ARM64. Windows y macOS conservan el rechazo de T2. El flujo Release comprueba la arquitectura del ejecutor, el host de rustc, las dependencias y la ABI instalada de los paquetes ordinarios. Solo la opción manual pilot solicita además la prueba de Linux x86-64. El archivo experimental queda fuera de dist y de la publicación.
+Solo hay evidencia de ejecución T2 para Linux x86-64 y ARM64. El [piloto de Windows](adr/0092-piloto-t2-windows.md) usa la matriz de Q1 para ejecutar [las comprobaciones del paquete experimental](../scripts/verify-performance.ps1) tras validar permisos y arquitectura. Los CSV por modo son controles funcionales de una ejecución. El protocolo de amortización y el diferencial AOT siguen pendientes en Windows. macOS conserva el rechazo de T2. El flujo Release comprueba la arquitectura del ejecutor, el host de rustc, las dependencias y la ABI instalada de los paquetes ordinarios. Solo la opción manual pilot solicita además la prueba de Linux x86-64. El archivo experimental queda fuera de dist y de la publicación.
 
 ## Piloto nativo en Linux ARM64
 

@@ -5,7 +5,7 @@
 
 pub mod abi;
 #[cfg(all(
-    target_os = "linux",
+    any(target_os = "linux", all(target_os = "windows", target_env = "msvc")),
     target_arch = "x86_64",
     target_pointer_width = "64"
 ))]
@@ -21,28 +21,28 @@ pub mod cranelift_bench;
 mod wx_mem;
 
 #[cfg(all(
-    target_os = "linux",
+    any(target_os = "linux", all(target_os = "windows", target_env = "msvc")),
     target_arch = "aarch64",
     target_endian = "little",
     target_pointer_width = "64"
 ))]
 mod baseline_aarch64;
 #[cfg(all(
-    target_os = "linux",
+    any(target_os = "linux", all(target_os = "windows", target_env = "msvc")),
     target_arch = "aarch64",
     target_endian = "little",
     target_pointer_width = "64"
 ))]
 use baseline_aarch64 as baseline;
 #[cfg(all(
-    target_os = "linux",
+    any(target_os = "linux", all(target_os = "windows", target_env = "msvc")),
     target_arch = "x86_64",
     target_pointer_width = "64"
 ))]
 use baseline_x64 as baseline;
 use core::sync::atomic::AtomicBool;
 #[cfg(all(
-    target_os = "linux",
+    any(target_os = "linux", all(target_os = "windows", target_env = "msvc")),
     any(
         target_arch = "x86_64",
         all(target_arch = "aarch64", target_endian = "little")
@@ -53,7 +53,7 @@ use std::time::Instant;
 
 use negu_bytecode::VerifiedModule;
 #[cfg(all(
-    target_os = "linux",
+    any(target_os = "linux", all(target_os = "windows", target_env = "msvc")),
     any(
         target_arch = "x86_64",
         all(target_arch = "aarch64", target_endian = "little")
@@ -82,7 +82,7 @@ pub struct CompiledFnId {
 }
 
 #[cfg(all(
-    target_os = "linux",
+    any(target_os = "linux", all(target_os = "windows", target_env = "msvc")),
     any(
         target_arch = "x86_64",
         all(target_arch = "aarch64", target_endian = "little")
@@ -174,7 +174,7 @@ impl JitEngine {
     }
 
     #[cfg(all(
-        target_os = "linux",
+        any(target_os = "linux", all(target_os = "windows", target_env = "msvc")),
         any(
             target_arch = "x86_64",
             all(target_arch = "aarch64", target_endian = "little")
@@ -242,7 +242,7 @@ impl JitEngine {
     }
 
     #[cfg(all(
-        target_os = "linux",
+        any(target_os = "linux", all(target_os = "windows", target_env = "msvc")),
         any(
             target_arch = "x86_64",
             all(target_arch = "aarch64", target_endian = "little")
@@ -299,7 +299,7 @@ impl JitEngine {
             return Err(JitError::Disabled);
         }
         #[cfg(not(all(
-            target_os = "linux",
+            any(target_os = "linux", all(target_os = "windows", target_env = "msvc")),
             any(
                 target_arch = "x86_64",
                 all(target_arch = "aarch64", target_endian = "little")
@@ -312,7 +312,7 @@ impl JitEngine {
             Err(JitError::UnsupportedPlatform)
         }
         #[cfg(all(
-            target_os = "linux",
+            any(target_os = "linux", all(target_os = "windows", target_env = "msvc")),
             any(
                 target_arch = "x86_64",
                 all(target_arch = "aarch64", target_endian = "little")
@@ -339,7 +339,7 @@ impl JitEngine {
     }
 
     #[cfg(all(
-        target_os = "linux",
+        any(target_os = "linux", all(target_os = "windows", target_env = "msvc")),
         any(
             target_arch = "x86_64",
             all(target_arch = "aarch64", target_endian = "little")
@@ -457,7 +457,7 @@ impl JitEngine {
 
 #[cfg(all(
     test,
-    target_os = "linux",
+    any(target_os = "linux", all(target_os = "windows", target_env = "msvc")),
     any(
         target_arch = "x86_64",
         all(target_arch = "aarch64", target_endian = "little")

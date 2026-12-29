@@ -459,7 +459,8 @@ El auditor comunica que la cifra de bibliotecas compatibles siguió en 12 pese a
 **Avance de Q1–Q3.** [ADR-0088 propuesto](adr/0088-validacion-nativa-performance.md). En Linux x86-64 se repitieron N–P y se verificó el paquete experimental instalado. La [segunda campaña](../benchmarks/q-linux-x64.md) confirmó amortización automática en la llamada 35 de arithmetic-calls. El [emisor de Linux ARM64](adr/0090-emisor-baseline-linux-arm64.md) pasó las [pruebas nativas y de empaquetado](performance.md#piloto-nativo-en-linux-arm64).
 
 - [x] Q2 y Q3 en Linux x86-64 y Linux ARM64 para el piloto aislado.
-- [ ] Q2 y Q3 en Windows x86-64 y Windows ARM64. Faltan la adaptación de ABI, publicación y validación del backend. Los paquetes ordinarios ya pasaron.
+- [ ] Q2 y Q3 en Windows x86-64 y Windows ARM64. [ADR-0092](adr/0092-piloto-t2-windows.md) prepara la ABI, la publicación y el paquete experimental. Falta ejecutar y auditar las pruebas nativas de ambas arquitecturas, el diferencial AOT y las mediciones repetidas de amortización. Los paquetes ordinarios ya pasaron.
+
 **Q1 por destino.** Los [cuatro informes nativos](performance.md#permisos-y-retorno-al-intérprete) verifican 512 ciclos y el retorno a T1 bajo [ADR-0089](adr/0089-comprobar-permisos-por-destino.md). Las dos verificaciones de macOS se aplazan por disponibilidad de ejecutores y siguen pendientes para el cierre global. Los paquetes ordinarios pasaron en los cuatro destinos de la [matriz](performance.md#verificación-de-paquetes-en-github-actions).
 
 **Cierre.** La meta completa exige seis informes nativos satisfactorios. Un piloto operativo representa un avance parcial. Separar expresamente disponibilidad experimental, beneficio medido y recomendación de uso.
