@@ -494,3 +494,20 @@ fn c3_tail_trim_reclaims_metadata_capacity_after_transient_peak() {
         after.handle_capacity
     );
 }
+
+#[test]
+fn live_collections_and_grouping_under_gc() {
+    let src = r#"
+        const m = new Map([[{}, {n:1}],[{}, {n:2}]]);
+        m.forEach((v,k) => { m.delete(k); print([v].map(x=>x.n)[0]); });
+        const g = Object.groupBy([{n:1},{n:2}], v => ({toString(){return 'key';}}));
+        print(g.key[1].n);
+        const items = { [Symbol.iterator]() { return {
+            next(){ return {value:1,done:false}; },
+            return(){ return {value:{}}; }
+        }; }};
+        try { Object.groupBy(items, () => {throw {message:'ok'};}); }
+        catch (e) { print(e.message); }
+    "#;
+    assert_eq!(eval_with_zeal(src, 1).0, "1\n2\n2\nok\n");
+}

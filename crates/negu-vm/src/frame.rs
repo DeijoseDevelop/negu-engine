@@ -17,6 +17,7 @@ use crate::context::{Job, LoadedModule};
 #[derive(Clone, Copy, Debug)]
 pub enum PendingCompletion {
     Throw(Value),
+    Return(Value),
     Normal,
 }
 
@@ -185,7 +186,8 @@ impl<'a> TraceRoots for VmRoots<'a> {
             if let Some(go) = extra.generator_obj {
                 tracer.mark_object(go);
             }
-            if let Some(PendingCompletion::Throw(v)) = extra.pending {
+            if let Some(PendingCompletion::Throw(v) | PendingCompletion::Return(v)) = extra.pending
+            {
                 tracer.mark_value(v);
             }
             if let Some(args) = &extra.args {

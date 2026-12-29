@@ -68,6 +68,14 @@ impl JsBigInt {
         self.digits.is_empty()
     }
 
+    pub fn hash_fnv1a(&self) -> u64 {
+        self.digits
+            .iter()
+            .fold(0xcbf2_9ce4_8422_2325 ^ self.negative as u64, |h, &d| {
+                (h ^ d as u64).wrapping_mul(0x0100_0000_01b3)
+            })
+    }
+
     pub fn is_negative(&self) -> bool {
         self.negative && !self.digits.is_empty()
     }

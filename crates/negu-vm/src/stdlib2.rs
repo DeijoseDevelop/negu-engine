@@ -12,6 +12,7 @@ use negu_builtins::layer2::TYPED_ARRAY_KINDS;
 use negu_builtins::native;
 use negu_builtins::regexp::{self, RegexError};
 use negu_bytecode::op;
+use negu_gc::ordered::{OrderedCollection, integer_hash};
 use negu_gc::{NativeFnId, ObjectKind, TypedArrayKind};
 use negu_runtime::{
     AtomId, JsBigInt, JsErrorKind, JsString, ObjectHandle, PropertyAttrs, Value,
@@ -831,8 +832,10 @@ impl<const NANO: bool> Runner<'_, NANO> {
             }
             let k = match &self.ctx.heap.get_object(oh)?.kind {
                 ObjectKind::Array(_) => Kind::Array,
-                ObjectKind::Map(entries) if !NANO => Kind::Map(entries.as_ref().clone()),
-                ObjectKind::Set(values) if !NANO => Kind::Set(values.as_ref().clone()),
+                ObjectKind::Map(entries) if !NANO => Kind::Map(entries.iter().copied().collect()),
+                ObjectKind::Set(values) if !NANO => {
+                    Kind::Set(values.iter().map(|&(k, _)| k).collect())
+                }
                 ObjectKind::TypedArray(ta) if !NANO => Kind::TypedArray(ta.length),
                 _ => Kind::NotIterable,
             };
@@ -1490,6 +1493,10 @@ impl<const NANO: bool> Runner<'_, NANO> {
         }
 
         let res = match id {
+            native::OBJECT_GROUP_BY | native::MAP_GROUP_BY => {
+                let result = self.group_by(arg0, arg1, id == native::MAP_GROUP_BY);
+                self.handle_callback_err(result, stop_depth)
+            }
             native::OBJECT_GET_OWN_PROP_SYMBOLS => {
                 let Some(oh) = arg0.as_object() else {
                     return Some(Err(VmError::TypeError));
@@ -1595,41 +1602,37 @@ impl<const NANO: bool> Runner<'_, NANO> {
             native::SYMBOL_VALUE_OF => Ok(this_val),
 
             // --- Map ---
-            native::MAP_CTOR => self.map_ctor(arg0, is_construct, stop_depth),
-            native::MAP_SIZE => Ok(this_val
-                .as_object()
-                .and_then(|o| self.ctx.heap.get_object(o).ok())
-                .map(|o| match &o.kind {
-                    ObjectKind::Map(e) => Value::from_f64(e.len() as f64),
-                    _ => Value::from_int32(0),
-                })
-                .unwrap_or(Value::from_int32(0))),
+            native::MAP_CTOR => self.collection_ctor(arg0, is_construct, true),
+            native::MAP_SIZE => self
+                .collection(this_val, true)
+                .map(|c| Value::from_f64(c.len() as f64)),
             native::MAP_GET => self.map_get(this_val, arg0),
-            native::MAP_SET => self.map_set(this_val, arg0, arg1),
-            native::MAP_HAS => self.map_has(this_val, arg0),
-            native::MAP_DELETE => self.map_delete(this_val, arg0),
-            native::MAP_CLEAR => self.map_clear(this_val),
-            native::MAP_FOR_EACH => self.map_for_each(this_val, arg0),
+            native::MAP_SET => self.collection_put(this_val, arg0, Some(arg1)),
+            native::MAP_HAS => self.collection_has(this_val, true, arg0),
+            native::MAP_DELETE => self.collection_delete(this_val, true, arg0),
+            native::MAP_CLEAR => self.collection_clear(this_val, true),
+            native::MAP_FOR_EACH => {
+                let result = self.collection_for_each(this_val, true, arg0, arg1);
+                self.handle_callback_err(result, stop_depth)
+            }
             native::MAP_KEYS => self.alloc_collection_iter(this_val, 0, true),
             native::MAP_VALUES => self.alloc_collection_iter(this_val, 1, true),
             native::MAP_ENTRIES => self.alloc_collection_iter(this_val, 2, true),
             native::MAP_ITER_NEXT => self.collection_iter_next(this_val, true),
 
             // --- Set ---
-            native::SET_CTOR => self.set_ctor(arg0, is_construct, stop_depth),
-            native::SET_SIZE => Ok(this_val
-                .as_object()
-                .and_then(|o| self.ctx.heap.get_object(o).ok())
-                .map(|o| match &o.kind {
-                    ObjectKind::Set(e) => Value::from_f64(e.len() as f64),
-                    _ => Value::from_int32(0),
-                })
-                .unwrap_or(Value::from_int32(0))),
-            native::SET_ADD => self.set_add(this_val, arg0),
-            native::SET_HAS => self.set_has(this_val, arg0),
-            native::SET_DELETE => self.set_delete(this_val, arg0),
-            native::SET_CLEAR => self.set_clear(this_val),
-            native::SET_FOR_EACH => self.set_for_each(this_val, arg0),
+            native::SET_CTOR => self.collection_ctor(arg0, is_construct, false),
+            native::SET_SIZE => self
+                .collection(this_val, false)
+                .map(|c| Value::from_f64(c.len() as f64)),
+            native::SET_ADD => self.collection_put(this_val, arg0, None),
+            native::SET_HAS => self.collection_has(this_val, false, arg0),
+            native::SET_DELETE => self.collection_delete(this_val, false, arg0),
+            native::SET_CLEAR => self.collection_clear(this_val, false),
+            native::SET_FOR_EACH => {
+                let result = self.collection_for_each(this_val, false, arg0, arg1);
+                self.handle_callback_err(result, stop_depth)
+            }
             native::SET_VALUES => self.alloc_collection_iter(this_val, 0, false),
             native::SET_ENTRIES => self.alloc_collection_iter(this_val, 2, false),
             native::SET_ITER_NEXT => self.collection_iter_next(this_val, false),
@@ -2405,248 +2408,370 @@ impl<const NANO: bool> Runner<'_, NANO> {
         res
     }
 
-    fn collect_iterable_for_ctor(
+    fn consume_collection_items(
         &mut self,
-        iter: Value,
-        stop_depth: usize,
-    ) -> Result<Vec<Value>, VmError> {
-        if iter.is_null() || iter.is_undefined() {
-            return Ok(Vec::new());
-        }
-        let state = self.for_of_init(iter)?;
+        items: Value,
+        mut visit: impl FnMut(&mut Self, Value, u64) -> Result<(), VmError>,
+    ) -> Result<(), VmError> {
+        let Some(IterState::Custom {
+            iter_obj, next_fn, ..
+        }) = self.try_custom_iter(items)?
+        else {
+            return Err(VmError::TypeError);
+        };
         let id = self.iter_stack.len();
-        self.iter_stack.push(state);
-        let mut out = Vec::new();
-        let res = (|| -> Result<(), VmError> {
-            loop {
-                let step = match self.iter_stack.get(id).cloned() {
-                    Some(IterState::Custom {
-                        iter_obj,
-                        next_fn,
-                        done,
-                    }) => {
-                        if done {
-                            None
-                        } else {
-                            self.step_custom_iter(Some(id), iter_obj, next_fn)?
-                        }
-                    }
-                    Some(IterState::Array { obj, idx }) => {
-                        let len = self.ctx.heap.array_len(obj)?;
-                        if idx < len {
-                            let v = self.ctx.heap.array_get(obj, idx)?;
-                            if let Some(IterState::Array { idx: i, .. }) =
-                                self.iter_stack.get_mut(id)
-                            {
-                                *i = idx + 1;
-                            }
-                            Some(v)
-                        } else {
-                            None
-                        }
-                    }
-                    Some(IterState::Values { items, idx }) => {
-                        if idx < items.len() {
-                            let v = items[idx];
-                            if let Some(IterState::Values { idx: i, .. }) =
-                                self.iter_stack.get_mut(id)
-                            {
-                                *i = idx + 1;
-                            }
-                            Some(v)
-                        } else {
-                            None
-                        }
-                    }
-                    Some(IterState::String { str_h, idx }) => {
-                        let units = self.ctx.heap.flatten_string(str_h)?.to_utf16_vec();
-                        if let Some((chunk, next_idx)) =
-                            negu_builtins::string::next_utf16_codepoint(&units, idx)
-                        {
-                            let h = self
-                                .ctx
-                                .heap
-                                .alloc_string(JsString::from_utf16(chunk), &roots!(self))?;
-                            if let Some(IterState::String { idx: i, .. }) =
-                                self.iter_stack.get_mut(id)
-                            {
-                                *i = next_idx;
-                            }
-                            Some(Value::from_string(h))
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                };
-                match step {
-                    Some(v) => {
-                        self.ctx.roots.push(v);
-                        out.push(v);
-                    }
-                    None => break,
+        self.iter_stack.push(IterState::Custom {
+            iter_obj,
+            next_fn,
+            done: false,
+        });
+        let result = (|| {
+            let mut index = 0u64;
+            while let Some(item) = self.step_custom_iter(Some(id), iter_obj, next_fn)? {
+                let step = self.ctx.roots.open_scope();
+                self.ctx.roots.push(item);
+                let r = visit(self, item, index);
+                self.ctx.roots.close_scope(step);
+                if let Err(e) = r {
+                    let _ = self.close_iter(id, true);
+                    return Err(e);
                 }
+                index += 1;
             }
-            let _ = stop_depth;
             Ok(())
         })();
-        if res.is_err() {
-            let _ = self.close_iter(id, true);
-        }
-        if self.iter_stack.len() > id {
-            self.iter_stack.truncate(id);
-        }
-        res.map(|()| out)
+        self.iter_stack.truncate(id);
+        result
     }
 
-    fn map_ctor(
+    fn group_by(&mut self, items: Value, callback: Value, map: bool) -> Result<Value, VmError> {
+        if !crate::async_mod::is_callable(self.ctx, callback) {
+            return Err(VmError::TypeError);
+        }
+        let out = if map {
+            self.ctx
+                .heap
+                .alloc_map(Some(self.ctx.intrinsics.modern()?.map_proto), &roots!(self))?
+        } else {
+            self.ctx.heap.alloc_ordinary(None, &roots!(self))?
+        };
+        let scope = self.ctx.roots.open_scope();
+        self.ctx.roots.push(Value::from_object(out));
+        let result = self.consume_collection_items(items, |s, item, index| {
+            let key = s.invoke_callback(
+                callback,
+                Value::UNDEFINED,
+                &[item, Value::from_f64(index as f64)],
+            )?;
+            s.ctx.roots.push(key);
+            // Retener la excepción hasta que IteratorClose haya ejecutado return.
+            let atom = if map {
+                None
+            } else {
+                Some(s.descriptor_key(key, s.frames.len())?)
+            };
+            let existing = match atom {
+                Some(a) => s
+                    .ctx
+                    .heap
+                    .get_own_property(out, a)?
+                    .and_then(Value::as_object),
+                None => s.map_get(Value::from_object(out), key)?.as_object(),
+            };
+            let group = if let Some(array) = existing {
+                array
+            } else {
+                let array = s
+                    .ctx
+                    .heap
+                    .alloc_array(Some(s.ctx.intrinsics.array_proto), &roots!(s))?;
+                s.ctx.roots.push(Value::from_object(array));
+                if let Some(a) = atom {
+                    s.ctx
+                        .heap
+                        .set_property(out, a, Value::from_object(array), &roots!(s))?;
+                } else {
+                    s.collection_put(
+                        Value::from_object(out),
+                        key,
+                        Some(Value::from_object(array)),
+                    )?;
+                }
+                array
+            };
+            s.ctx.heap.array_push(group, item, &roots!(s))?;
+            Ok(())
+        });
+        self.ctx.roots.close_scope(scope);
+        result.map(|()| Value::from_object(out))
+    }
+
+    fn collection_ctor(
         &mut self,
         iter: Value,
         is_construct: bool,
-        stop_depth: usize,
+        map: bool,
     ) -> Result<Value, VmError> {
         if !is_construct {
-            self.throw_new_error(
-                JsErrorKind::TypeError,
-                "Constructor Map requires 'new'",
-                stop_depth,
-            )?;
-            return Ok(Value::UNDEFINED);
+            return Err(VmError::TypeError);
+        }
+        let modern = self.ctx.intrinsics.modern()?;
+        let proto = self.get_proto_from_new_target(
+            self.native_new_target,
+            if map {
+                modern.map_proto
+            } else {
+                modern.set_proto
+            },
+        )?;
+        let h = if map {
+            self.ctx.heap.alloc_map(Some(proto), &roots!(self))?
+        } else {
+            self.ctx.heap.alloc_set(Some(proto), &roots!(self))?
+        };
+        let out = Value::from_object(h);
+        if iter.is_null() || iter.is_undefined() {
+            return Ok(out);
         }
         let scope = self.ctx.roots.open_scope();
-        let res = (|| {
-            let proto = self.get_proto_from_new_target(
-                self.native_new_target,
-                self.ctx.intrinsics.modern()?.map_proto,
-            )?;
-            let m = self.ctx.heap.alloc_map(Some(proto), &roots!(self))?;
-            self.ctx.roots.push(Value::from_object(m));
-            let entries = self.collect_iterable_for_ctor(iter, stop_depth)?;
-            let a0 = self.ctx.atoms.intern_str("0");
-            let a1 = self.ctx.atoms.intern_str("1");
-            for entry in entries {
-                if !entry.is_object() {
-                    self.throw_new_error(
-                        JsErrorKind::TypeError,
-                        "Iterator value is not an entry object",
-                        stop_depth,
-                    )?;
-                    return Ok(Value::UNDEFINED);
-                }
-                let k = self.read_prop_value(entry, a0, stop_depth)?;
-                let v = self.read_prop_value(entry, a1, stop_depth)?;
-                let _ = self.map_set(Value::from_object(m), k, v)?;
+        self.ctx.roots.push(out);
+        let result = (|| {
+            let name = self.ctx.atoms.intern_str(if map { "set" } else { "add" });
+            let adder = self.read_prop_value(out, name, self.frames.len())?;
+            if !crate::async_mod::is_callable(self.ctx, adder) {
+                return Err(VmError::TypeError);
             }
-            Ok(Value::from_object(m))
+            self.ctx.roots.push(adder);
+            let builtin = if map {
+                native::MAP_SET
+            } else {
+                native::SET_ADD
+            };
+            let direct = if let Some(h) = adder.as_object()
+                && let ObjectKind::Function(f) = &self.ctx.heap.get_object(h)?.kind
+            {
+                matches!(f.target,negu_gc::FunctionTarget::Native(id) if id==builtin)
+            } else {
+                false
+            };
+            let zero = self.ctx.atoms.intern_str("0");
+            let one = self.ctx.atoms.intern_str("1");
+            self.consume_collection_items(iter, |s, item, _| {
+                if map {
+                    if !item.is_object() {
+                        return Err(VmError::TypeError);
+                    }
+                    let k = s.read_prop_value(item, zero, s.frames.len())?;
+                    s.ctx.roots.push(k);
+                    let v = s.read_prop_value(item, one, s.frames.len())?;
+                    if direct {
+                        s.collection_put(out, k, Some(v))?;
+                    } else {
+                        s.invoke_callback(adder, out, &[k, v])?;
+                    }
+                } else if direct {
+                    s.collection_put(out, item, None)?;
+                } else {
+                    s.invoke_callback(adder, out, &[item])?;
+                }
+                Ok(())
+            })
         })();
         self.ctx.roots.close_scope(scope);
-        res
+        result.map(|()| out)
     }
 
-    fn map_get(&self, this_val: Value, key: Value) -> Result<Value, VmError> {
-        let Some(oh) = this_val.as_object() else {
-            return Err(VmError::TypeError);
-        };
-        let entries = match &self.ctx.heap.get_object(oh)?.kind {
-            ObjectKind::Map(e) => e.as_ref().clone(),
-            _ => return Err(VmError::TypeError),
-        };
-        for (k, v) in entries {
-            if ops::same_value_zero(&self.ctx.heap, k, key)? {
-                return Ok(v);
+    #[inline]
+    fn collection(&self, receiver: Value, map: bool) -> Result<&OrderedCollection, VmError> {
+        let handle = receiver.as_object().ok_or(VmError::TypeError)?;
+        match (&self.ctx.heap.get_object(handle)?.kind, map) {
+            (ObjectKind::Map(c), true) | (ObjectKind::Set(c), false) => Ok(c),
+            _ => Err(VmError::TypeError),
+        }
+    }
+
+    #[inline]
+    fn collection_mut(
+        &mut self,
+        receiver: Value,
+        map: bool,
+    ) -> Result<&mut OrderedCollection, VmError> {
+        let handle = receiver.as_object().ok_or(VmError::TypeError)?;
+        match (&mut self.ctx.heap.get_object_mut(handle)?.kind, map) {
+            (ObjectKind::Map(c), true) | (ObjectKind::Set(c), false) => Ok(c),
+            _ => Err(VmError::TypeError),
+        }
+    }
+
+    #[inline]
+    fn collection_key(&self, key: Value) -> Result<(Value, u32), VmError> {
+        if let Some(i) = key.as_int32() {
+            return Ok((key, integer_hash(i)));
+        }
+        if let Some(n) = key.as_number() {
+            let i = n as i32;
+            if n == i as f64 {
+                return Ok((Value::from_int32(i), integer_hash(i)));
             }
         }
-        Ok(Value::UNDEFINED)
-    }
-
-    fn map_set(&mut self, this_val: Value, key: Value, val: Value) -> Result<Value, VmError> {
-        let Some(oh) = this_val.as_object() else {
-            return Err(VmError::TypeError);
-        };
-        let norm_key = if key.as_number() == Some(0.0) {
-            Value::from_int32(0)
+        if let Some(h) = key.as_object() {
+            return Ok((key, integer_hash(h.0 as i32)));
+        }
+        let bits = if let Some(h) = key.as_string() {
+            self.ctx.heap.get_string(h)?.hash_fnv1a()
+        } else if let Some(h) = key.as_bigint() {
+            self.ctx.heap.get_bigint(h)?.hash_fnv1a()
         } else {
-            key
+            key.raw_bits()
         };
-        let entries_len = match &self.ctx.heap.get_object(oh)?.kind {
-            ObjectKind::Map(e) => e.len(),
-            _ => return Err(VmError::TypeError),
-        };
-        for i in 0..entries_len {
-            let k = match &self.ctx.heap.get_object(oh)?.kind {
-                ObjectKind::Map(e) => e[i].0,
-                _ => return Err(VmError::TypeError),
-            };
-            if ops::same_value_zero(&self.ctx.heap, k, norm_key)? {
-                if let ObjectKind::Map(e) = &mut self.ctx.heap.get_object_mut(oh)?.kind {
-                    e[i].1 = val;
-                }
-                return Ok(this_val);
-            }
-        }
-        self.ctx
-            .heap
-            .charge_dynamic_bytes(core::mem::size_of::<Value>() * 2, &roots!(self))?;
-        if let ObjectKind::Map(e) = &mut self.ctx.heap.get_object_mut(oh)?.kind {
-            e.push((norm_key, val));
-        }
-        Ok(this_val)
+        Ok((key, integer_hash((bits ^ (bits >> 32)) as i32)))
     }
 
-    fn map_has(&self, this_val: Value, key: Value) -> Result<Value, VmError> {
-        let Some(oh) = this_val.as_object() else {
-            return Err(VmError::TypeError);
-        };
-        let entries = match &self.ctx.heap.get_object(oh)?.kind {
-            ObjectKind::Map(e) => e.as_ref().clone(),
-            _ => return Err(VmError::TypeError),
-        };
-        for (k, _) in entries {
-            if ops::same_value_zero(&self.ctx.heap, k, key)? {
-                return Ok(Value::TRUE);
-            }
-        }
-        Ok(Value::FALSE)
+    #[inline]
+    fn collection_find(
+        &self,
+        receiver: Value,
+        map: bool,
+        key: Value,
+    ) -> Result<Option<(usize, Value)>, VmError> {
+        let (key, hash) = self.collection_key(key)?;
+        self.collection(receiver, map)?
+            .find(key, hash, |k| ops::same_value_zero(&self.ctx.heap, k, key))
     }
 
-    fn map_delete(&mut self, this_val: Value, key: Value) -> Result<Value, VmError> {
-        let Some(oh) = this_val.as_object() else {
-            return Err(VmError::TypeError);
-        };
-        let entries = match &self.ctx.heap.get_object(oh)?.kind {
-            ObjectKind::Map(e) => e.as_ref().clone(),
-            _ => return Err(VmError::TypeError),
-        };
-        for (i, (k, _)) in entries.into_iter().enumerate() {
-            if ops::same_value_zero(&self.ctx.heap, k, key)? {
-                if let ObjectKind::Map(e) = &mut self.ctx.heap.get_object_mut(oh)?.kind {
-                    e.remove(i);
-                }
-                return Ok(Value::TRUE);
-            }
-        }
-        Ok(Value::FALSE)
+    #[inline]
+    fn map_get(&self, receiver: Value, key: Value) -> Result<Value, VmError> {
+        Ok(self
+            .collection_find(receiver, true, key)?
+            .map_or(Value::UNDEFINED, |(_, v)| v))
     }
 
-    fn map_clear(&mut self, this_val: Value) -> Result<Value, VmError> {
-        if let Some(oh) = this_val.as_object()
-            && let ObjectKind::Map(e) = &mut self.ctx.heap.get_object_mut(oh)?.kind
+    #[inline]
+    fn collection_has(&self, receiver: Value, map: bool, key: Value) -> Result<Value, VmError> {
+        Ok(Value::from_bool(
+            self.collection_find(receiver, map, key)?.is_some(),
+        ))
+    }
+
+    #[cold]
+    fn grow_collection(
+        &mut self,
+        receiver: Value,
+        map: bool,
+        key: Value,
+        value: Value,
+    ) -> Result<(), VmError> {
+        let c = self.collection(receiver, map)?;
+        let before = c.byte_len();
+        let bytes = c.growth(key)?;
+        let scope = self.ctx.roots.open_scope();
+        self.ctx.roots.push(receiver);
+        self.ctx.roots.push(key);
+        self.ctx.roots.push(value);
+        let charge = self.ctx.heap.charge_dynamic_bytes(bytes, &roots!(self));
+        self.ctx.roots.close_scope(scope);
+        charge?;
+        let c = self.collection_mut(receiver, map)?;
+        if let Err(e) = c.reserve(key) {
+            let unused = (before + bytes).saturating_sub(c.byte_len());
+            self.ctx.heap.release_collection_bytes(unused);
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn collection_put(
+        &mut self,
+        receiver: Value,
+        key: Value,
+        value: Option<Value>,
+    ) -> Result<Value, VmError> {
+        let map = value.is_some();
+        let (key, hash) = self.collection_key(key)?;
+        let c = self.collection(receiver, map)?;
+        if let Some((pos, _)) =
+            c.find(key, hash, |k| ops::same_value_zero(&self.ctx.heap, k, key))?
         {
-            e.clear();
+            if let Some(v) = value {
+                self.collection_mut(receiver, map)?.update(pos, v);
+            }
+        } else {
+            let v = value.unwrap_or(key);
+            if !c.has_room(key) {
+                self.grow_collection(receiver, map, key, v)?;
+            }
+            self.collection_mut(receiver, map)?.append(hash, key, v);
         }
+        Ok(receiver)
+    }
+
+    fn collection_delete(
+        &mut self,
+        receiver: Value,
+        map: bool,
+        key: Value,
+    ) -> Result<Value, VmError> {
+        let Some((pos, _)) = self.collection_find(receiver, map, key)? else {
+            return Ok(Value::FALSE);
+        };
+        let c = self.collection_mut(receiver, map)?;
+        let before = c.byte_len();
+        c.remove(pos);
+        let freed = before - c.byte_len();
+        self.ctx.heap.release_collection_bytes(freed);
+        Ok(Value::TRUE)
+    }
+
+    fn collection_clear(&mut self, receiver: Value, map: bool) -> Result<Value, VmError> {
+        let c = self.collection_mut(receiver, map)?;
+        let bytes = c.byte_len();
+        c.clear();
+        self.ctx.heap.release_collection_bytes(bytes);
         Ok(Value::UNDEFINED)
     }
 
-    fn map_for_each(&mut self, this_val: Value, cb: Value) -> Result<Value, VmError> {
-        let Some(oh) = this_val.as_object() else {
+    // Solo llamadas directas al builtin ya resuelto, sin coerciones ni callbacks.
+    #[inline]
+    pub(crate) fn collection_call(
+        &mut self,
+        id: NativeFnId,
+        receiver: Value,
+        start: usize,
+        argc: usize,
+    ) -> Option<Result<Value, VmError>> {
+        let args = self.regs.get(start..start.checked_add(argc)?)?;
+        let key = args.first().copied().unwrap_or(Value::UNDEFINED);
+        Some(match id {
+            native::MAP_GET => self.map_get(receiver, key),
+            native::MAP_HAS => self.collection_has(receiver, true, key),
+            native::SET_HAS => self.collection_has(receiver, false, key),
+            native::MAP_SET => self.collection_put(
+                receiver,
+                key,
+                Some(args.get(1).copied().unwrap_or(Value::UNDEFINED)),
+            ),
+            native::SET_ADD => self.collection_put(receiver, key, None),
+            native::MAP_DELETE => self.collection_delete(receiver, true, key),
+            native::SET_DELETE => self.collection_delete(receiver, false, key),
+            _ => return None,
+        })
+    }
+
+    fn collection_for_each(
+        &mut self,
+        receiver: Value,
+        map: bool,
+        cb: Value,
+        this_arg: Value,
+    ) -> Result<Value, VmError> {
+        if !crate::async_mod::is_callable(self.ctx, cb) {
             return Err(VmError::TypeError);
-        };
-        let entries = match &self.ctx.heap.get_object(oh)?.kind {
-            ObjectKind::Map(e) => e.as_ref().clone(),
-            _ => return Err(VmError::TypeError),
-        };
-        for (k, v) in entries {
-            self.invoke_callback(cb, Value::UNDEFINED, &[v, k, this_val])?;
+        }
+        let mut cursor = 0;
+        while let Some((next, k, v)) = self.collection(receiver, map)?.next_from(cursor) {
+            cursor = next;
+            self.invoke_callback(cb, this_arg, &[v, k, receiver])?;
         }
         Ok(Value::UNDEFINED)
     }
@@ -2754,7 +2879,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
         let a_idx = self.ctx.atoms.intern_str("\0idx");
         let a_kind = self.ctx.atoms.intern_str("\0kind");
         let col_v = self.ctx.heap.get_property(ih, a_col)?;
-        let idx = ops::to_number(&self.ctx.heap, self.ctx.heap.get_property(ih, a_idx)?) as usize;
+        let idx = ops::to_number(&self.ctx.heap, self.ctx.heap.get_property(ih, a_idx)?) as u64;
         let mode = ops::to_number(&self.ctx.heap, self.ctx.heap.get_property(ih, a_kind)?) as i32;
         let make_res = |s: &mut Self, value: Value, done: bool| -> Result<Value, VmError> {
             let scope = s.ctx.roots.open_scope();
@@ -2776,70 +2901,37 @@ impl<const NANO: bool> Runner<'_, NANO> {
             s.ctx.roots.close_scope(scope);
             r
         };
-        let Some(coh) = col_v.as_object() else {
+        if !col_v.is_object() {
             return make_res(self, Value::UNDEFINED, true);
-        };
+        }
         let scope = self.ctx.roots.open_scope();
-        self.ctx.roots.push(Value::from_object(ih));
+        self.ctx.roots.push(this_val);
         let out = (|| -> Result<Value, VmError> {
-            let item = if is_map {
-                let entry = match &self.ctx.heap.get_object(coh)?.kind {
-                    ObjectKind::Map(e) => e.get(idx).copied(),
-                    _ => return Err(VmError::TypeError),
-                };
-                let Some((k, v)) = entry else {
-                    self.ctx
-                        .heap
-                        .set_property(ih, a_col, Value::UNDEFINED, &roots!(self))?;
-                    return make_res(self, Value::UNDEFINED, true);
-                };
-                self.ctx.roots.push(k);
-                self.ctx.roots.push(v);
-                match mode {
-                    0 => k,
-                    1 => v,
-                    _ => {
-                        let pair = self
-                            .ctx
-                            .heap
-                            .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?;
-                        self.ctx.roots.push(Value::from_object(pair));
-                        self.ctx.heap.array_push(pair, k, &roots!(self))?;
-                        self.ctx.heap.array_push(pair, v, &roots!(self))?;
-                        Value::from_object(pair)
-                    }
-                }
-            } else {
-                let val_opt = match &self.ctx.heap.get_object(coh)?.kind {
-                    ObjectKind::Set(e) => e.get(idx).copied(),
-                    _ => return Err(VmError::TypeError),
-                };
-                let Some(v) = val_opt else {
-                    self.ctx
-                        .heap
-                        .set_property(ih, a_col, Value::UNDEFINED, &roots!(self))?;
-                    return make_res(self, Value::UNDEFINED, true);
-                };
-                self.ctx.roots.push(v);
-                if mode == 2 {
+            let Some((next, k, v)) = self.collection(col_v, is_map)?.next_from(idx) else {
+                self.ctx
+                    .heap
+                    .set_property(ih, a_col, Value::UNDEFINED, &roots!(self))?;
+                return make_res(self, Value::UNDEFINED, true);
+            };
+            self.ctx.roots.push(k);
+            self.ctx.roots.push(v);
+            let item = match mode {
+                0 => k,
+                1 => v,
+                _ => {
                     let pair = self
                         .ctx
                         .heap
                         .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?;
                     self.ctx.roots.push(Value::from_object(pair));
-                    self.ctx.heap.array_push(pair, v, &roots!(self))?;
+                    self.ctx.heap.array_push(pair, k, &roots!(self))?;
                     self.ctx.heap.array_push(pair, v, &roots!(self))?;
                     Value::from_object(pair)
-                } else {
-                    v
                 }
             };
-            self.ctx.heap.set_property(
-                ih,
-                a_idx,
-                Value::from_f64((idx + 1) as f64),
-                &roots!(self),
-            )?;
+            self.ctx
+                .heap
+                .set_property(ih, a_idx, Value::from_f64(next as f64), &roots!(self))?;
             make_res(self, item, false)
         })();
         self.ctx.roots.close_scope(scope);
@@ -3030,126 +3122,6 @@ impl<const NANO: bool> Runner<'_, NANO> {
         out
     }
 
-    #[allow(dead_code)]
-    fn map_collect(&mut self, this_val: Value, mode: u8) -> Result<Value, VmError> {
-        let Some(oh) = this_val.as_object() else {
-            return Err(VmError::TypeError);
-        };
-        let entries = match &self.ctx.heap.get_object(oh)?.kind {
-            ObjectKind::Map(e) => e.as_ref().clone(),
-            _ => return Err(VmError::TypeError),
-        };
-        let scope = self.ctx.roots.open_scope();
-        let res = (|| {
-            let arr = self
-                .ctx
-                .heap
-                .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?;
-            self.ctx.roots.push(Value::from_object(arr));
-            for &(k, v) in &entries {
-                self.ctx.roots.push(k);
-                self.ctx.roots.push(v);
-            }
-            for (k, v) in entries {
-                let iter_scope = self.ctx.roots.open_scope();
-                let item = match mode {
-                    0 => k,
-                    1 => v,
-                    _ => {
-                        let pair = self
-                            .ctx
-                            .heap
-                            .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?;
-                        self.ctx.roots.push(Value::from_object(pair));
-                        self.ctx.heap.array_push(pair, k, &roots!(self))?;
-                        self.ctx.heap.array_push(pair, v, &roots!(self))?;
-                        Value::from_object(pair)
-                    }
-                };
-                self.ctx.heap.array_push(arr, item, &roots!(self))?;
-                self.ctx.roots.close_scope(iter_scope);
-            }
-            Ok(Value::from_object(arr))
-        })();
-        self.ctx.roots.close_scope(scope);
-        res
-    }
-
-    fn set_ctor(
-        &mut self,
-        iter: Value,
-        is_construct: bool,
-        stop_depth: usize,
-    ) -> Result<Value, VmError> {
-        if !is_construct {
-            self.throw_new_error(
-                JsErrorKind::TypeError,
-                "Constructor Set requires 'new'",
-                stop_depth,
-            )?;
-            return Ok(Value::UNDEFINED);
-        }
-        let scope = self.ctx.roots.open_scope();
-        let res = (|| {
-            let proto = self.get_proto_from_new_target(
-                self.native_new_target,
-                self.ctx.intrinsics.modern()?.set_proto,
-            )?;
-            let s = self.ctx.heap.alloc_set(Some(proto), &roots!(self))?;
-            self.ctx.roots.push(Value::from_object(s));
-            let vals = self.collect_iterable_for_ctor(iter, stop_depth)?;
-            for v in vals {
-                let _ = self.set_add(Value::from_object(s), v)?;
-            }
-            Ok(Value::from_object(s))
-        })();
-        self.ctx.roots.close_scope(scope);
-        res
-    }
-
-    fn set_add(&mut self, this_val: Value, val: Value) -> Result<Value, VmError> {
-        let Some(oh) = this_val.as_object() else {
-            return Err(VmError::TypeError);
-        };
-        let norm = if val.as_number() == Some(0.0) {
-            Value::from_int32(0)
-        } else {
-            val
-        };
-        let vals = match &self.ctx.heap.get_object(oh)?.kind {
-            ObjectKind::Set(v) => v.as_ref().clone(),
-            _ => return Err(VmError::TypeError),
-        };
-        for existing in vals {
-            if ops::same_value_zero(&self.ctx.heap, existing, norm)? {
-                return Ok(this_val);
-            }
-        }
-        self.ctx
-            .heap
-            .charge_dynamic_bytes(core::mem::size_of::<Value>(), &roots!(self))?;
-        if let ObjectKind::Set(v) = &mut self.ctx.heap.get_object_mut(oh)?.kind {
-            v.push(norm);
-        }
-        Ok(this_val)
-    }
-
-    fn set_has(&self, this_val: Value, val: Value) -> Result<Value, VmError> {
-        let Some(oh) = this_val.as_object() else {
-            return Err(VmError::TypeError);
-        };
-        let vals = match &self.ctx.heap.get_object(oh)?.kind {
-            ObjectKind::Set(v) => v.as_ref().clone(),
-            _ => return Err(VmError::TypeError),
-        };
-        for existing in vals {
-            if ops::same_value_zero(&self.ctx.heap, existing, val)? {
-                return Ok(Value::TRUE);
-            }
-        }
-        Ok(Value::FALSE)
-    }
-
     fn set_record_iter(&mut self, other: Value, keys_fn: Value) -> Result<IterState, VmError> {
         let iter_v = self.invoke_callback(keys_fn, other, &[])?;
         self.ctx.roots.push(iter_v);
@@ -3174,33 +3146,6 @@ impl<const NANO: bool> Runner<'_, NANO> {
             next_fn,
             done: false,
         })
-    }
-
-    fn set_contains_svz(
-        heap: &negu_gc::Heap,
-        vals: &[Value],
-        needle: Value,
-    ) -> Result<bool, VmError> {
-        for &existing in vals {
-            if ops::same_value_zero(heap, existing, needle)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    fn set_remove_svz(
-        heap: &negu_gc::Heap,
-        vals: &mut Vec<Value>,
-        needle: Value,
-    ) -> Result<bool, VmError> {
-        for (i, &existing) in vals.iter().enumerate() {
-            if ops::same_value_zero(heap, existing, needle)? {
-                vals.remove(i);
-                return Ok(true);
-            }
-        }
-        Ok(false)
     }
 
     #[inline]
@@ -3302,10 +3247,12 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 } else {
                     elem
                 };
+                let scope = self.ctx.roots.open_scope();
                 self.ctx.roots.push(elem);
-                let cont = f(self, elem)?;
-                if !cont {
-                    let _ = self.close_iter(iter_id, false);
+                let cont = f(self, elem);
+                self.ctx.roots.close_scope(scope);
+                if !cont? {
+                    self.close_iter(iter_id, false)?;
                     break;
                 }
             }
@@ -3330,255 +3277,105 @@ impl<const NANO: bool> Runner<'_, NANO> {
             )?;
             return Ok(Value::UNDEFINED);
         };
-        let this_vals = match &self.ctx.heap.get_object(this_oh)?.kind {
-            ObjectKind::Set(v) => v.as_ref().clone(),
-            _ => {
-                self.throw_new_error(
-                    JsErrorKind::TypeError,
-                    "Method Set.prototype called on incompatible receiver",
-                    stop_depth,
-                )?;
-                return Ok(Value::UNDEFINED);
-            }
-        };
+        if !matches!(self.ctx.heap.get_object(this_oh)?.kind, ObjectKind::Set(_)) {
+            return Err(VmError::TypeError);
+        }
         let scope = self.ctx.roots.open_scope();
         self.ctx.roots.push(this_val);
         self.ctx.roots.push(other);
-        for &v in &this_vals {
-            self.ctx.roots.push(v);
-        }
         let res = (|| -> Result<Value, VmError> {
             let (other_size, has_fn, keys_fn) = self.get_set_record(other, stop_depth)?;
             self.ctx.roots.push(has_fn);
             self.ctx.roots.push(keys_fn);
-            let this_len = this_vals.len() as f64;
-            let make_result_set = |s: &mut Self, vals: Vec<Value>| -> Result<Value, VmError> {
-                let out = s
+            let len = self.collection(this_val, false)?.len() as f64;
+            if (op_kind == 4 && len > other_size) || (op_kind == 5 && len < other_size) {
+                return Ok(Value::FALSE);
+            }
+            let out = if op_kind < 4 {
+                let h = self
                     .ctx
                     .heap
-                    .alloc_set(Some(s.ctx.intrinsics.modern()?.set_proto), &roots!(s))?;
-                s.ctx.roots.push(Value::from_object(out));
-                let byte_cost = vals.len().saturating_mul(core::mem::size_of::<Value>());
-                if byte_cost > 0 {
-                    s.ctx.heap.charge_dynamic_bytes(byte_cost, &roots!(s))?;
+                    .alloc_set(Some(self.ctx.intrinsics.modern()?.set_proto), &roots!(self))?;
+                let out = Value::from_object(h);
+                self.ctx.roots.push(out);
+                if op_kind != 1 {
+                    let mut cursor = 0;
+                    while let Some((next, k, _)) =
+                        self.collection(this_val, false)?.next_from(cursor)
+                    {
+                        cursor = next;
+                        self.collection_put(out, k, None)?;
+                    }
                 }
-                if let ObjectKind::Set(dst) = &mut s.ctx.heap.get_object_mut(out)?.kind {
-                    **dst = vals;
-                }
-                Ok(Value::from_object(out))
+                out
+            } else {
+                Value::TRUE
             };
-            match op_kind {
-                // union
-                0 => {
-                    let mut out = this_vals.clone();
-                    self.for_each_set_record_key(other, keys_fn, |s, elem| {
-                        if !Self::set_contains_svz(&s.ctx.heap, &out, elem)? {
-                            s.ctx.roots.push(elem);
-                            out.push(elem);
+            if op_kind == 4 || (matches!(op_kind, 1 | 2 | 6) && len <= other_size) {
+                // difference recorre la copia. Los demás métodos observan
+                // mutaciones del receptor durante las llamadas a other.has.
+                let source = if op_kind == 2 { out } else { this_val };
+                let mut cursor = 0;
+                while let Some((next, k, _)) = self.collection(source, false)?.next_from(cursor) {
+                    cursor = next;
+                    let step = self.ctx.roots.open_scope();
+                    self.ctx.roots.push(k);
+                    let r = self.invoke_callback(has_fn, other, &[k]);
+                    self.ctx.roots.close_scope(step);
+                    let has = ops::to_boolean(&self.ctx.heap, r?);
+                    match op_kind {
+                        1 if has => {
+                            self.collection_put(out, k, None)?;
                         }
-                        Ok(true)
-                    })?;
-                    make_result_set(self, out)
-                }
-                // intersection
-                1 => {
-                    let mut out = Vec::new();
-                    if this_len <= other_size {
-                        for elem in this_vals {
-                            let r = self.invoke_callback(has_fn, other, &[elem])?;
-                            if ops::to_boolean(&self.ctx.heap, r)
-                                && !Self::set_contains_svz(&self.ctx.heap, &out, elem)?
-                            {
-                                out.push(elem);
-                            }
+                        2 if has => {
+                            self.collection_delete(out, false, k)?;
                         }
-                    } else {
-                        self.for_each_set_record_key(other, keys_fn, |s, elem| {
-                            if Self::set_contains_svz(&s.ctx.heap, &this_vals, elem)?
-                                && !Self::set_contains_svz(&s.ctx.heap, &out, elem)?
-                            {
-                                s.ctx.roots.push(elem);
-                                out.push(elem);
-                            }
-                            Ok(true)
-                        })?;
-                    }
-                    make_result_set(self, out)
-                }
-                // difference
-                2 => {
-                    let mut out = this_vals.clone();
-                    if this_len <= other_size {
-                        for elem in this_vals {
-                            let r = self.invoke_callback(has_fn, other, &[elem])?;
-                            if ops::to_boolean(&self.ctx.heap, r) {
-                                let _ = Self::set_remove_svz(&self.ctx.heap, &mut out, elem)?;
-                            }
-                        }
-                    } else {
-                        self.for_each_set_record_key(other, keys_fn, |s, elem| {
-                            let _ = Self::set_remove_svz(&s.ctx.heap, &mut out, elem)?;
-                            Ok(true)
-                        })?;
-                    }
-                    make_result_set(self, out)
-                }
-                // symmetricDifference
-                3 => {
-                    let mut out = this_vals.clone();
-                    self.for_each_set_record_key(other, keys_fn, |s, elem| {
-                        let in_this = Self::set_contains_svz(&s.ctx.heap, &this_vals, elem)?;
-                        if in_this {
-                            let _ = Self::set_remove_svz(&s.ctx.heap, &mut out, elem)?;
-                        } else if !Self::set_contains_svz(&s.ctx.heap, &out, elem)? {
-                            s.ctx.roots.push(elem);
-                            out.push(elem);
-                        }
-                        Ok(true)
-                    })?;
-                    make_result_set(self, out)
-                }
-                // isSubsetOf
-                4 => {
-                    if this_len > other_size {
-                        return Ok(Value::FALSE);
-                    }
-                    for elem in this_vals {
-                        let r = self.invoke_callback(has_fn, other, &[elem])?;
-                        if !ops::to_boolean(&self.ctx.heap, r) {
-                            return Ok(Value::FALSE);
-                        }
-                    }
-                    Ok(Value::TRUE)
-                }
-                // isSupersetOf
-                5 => {
-                    if this_len < other_size {
-                        return Ok(Value::FALSE);
-                    }
-                    let mut ok = true;
-                    self.for_each_set_record_key(other, keys_fn, |s, elem| {
-                        if !Self::set_contains_svz(&s.ctx.heap, &this_vals, elem)? {
-                            ok = false;
-                            return Ok(false);
-                        }
-                        Ok(true)
-                    })?;
-                    Ok(Value::from_bool(ok))
-                }
-                // isDisjointFrom
-                _ => {
-                    if this_len <= other_size {
-                        for elem in this_vals {
-                            let r = self.invoke_callback(has_fn, other, &[elem])?;
-                            if ops::to_boolean(&self.ctx.heap, r) {
-                                return Ok(Value::FALSE);
-                            }
-                        }
-                        Ok(Value::TRUE)
-                    } else {
-                        let mut disjoint = true;
-                        self.for_each_set_record_key(other, keys_fn, |s, elem| {
-                            if Self::set_contains_svz(&s.ctx.heap, &this_vals, elem)? {
-                                disjoint = false;
-                                return Ok(false);
-                            }
-                            Ok(true)
-                        })?;
-                        Ok(Value::from_bool(disjoint))
+                        4 if !has => return Ok(Value::FALSE),
+                        6 if has => return Ok(Value::FALSE),
+                        _ => {}
                     }
                 }
+                return Ok(out);
             }
+            let mut result = out;
+            self.for_each_set_record_key(other, keys_fn, |s, k| {
+                let member = matches!(op_kind, 1 | 3 | 5 | 6)
+                    && s.collection_find(this_val, false, k)?.is_some();
+                match op_kind {
+                    0 => {
+                        s.collection_put(out, k, None)?;
+                    }
+                    1 if member => {
+                        s.collection_put(out, k, None)?;
+                    }
+                    2 => {
+                        s.collection_delete(out, false, k)?;
+                    }
+                    3 if member => {
+                        s.collection_delete(out, false, k)?;
+                    }
+                    3 => {
+                        s.collection_put(out, k, None)?;
+                    }
+                    5 if !member => {
+                        result = Value::FALSE;
+                        return Ok(false);
+                    }
+                    6 if member => {
+                        result = Value::FALSE;
+                        return Ok(false);
+                    }
+                    _ => {}
+                }
+                Ok(true)
+            })?;
+            Ok(result)
         })();
         self.ctx.roots.close_scope(scope);
         match res {
             Ok(v) => Ok(v),
             Err(e) => self.handle_callback_err(Err(e), stop_depth),
         }
-    }
-
-    fn set_delete(&mut self, this_val: Value, val: Value) -> Result<Value, VmError> {
-        let Some(oh) = this_val.as_object() else {
-            return Err(VmError::TypeError);
-        };
-        let vals = match &self.ctx.heap.get_object(oh)?.kind {
-            ObjectKind::Set(v) => v.as_ref().clone(),
-            _ => return Err(VmError::TypeError),
-        };
-        for (i, existing) in vals.into_iter().enumerate() {
-            if ops::same_value_zero(&self.ctx.heap, existing, val)? {
-                if let ObjectKind::Set(v) = &mut self.ctx.heap.get_object_mut(oh)?.kind {
-                    v.remove(i);
-                }
-                return Ok(Value::TRUE);
-            }
-        }
-        Ok(Value::FALSE)
-    }
-
-    fn set_clear(&mut self, this_val: Value) -> Result<Value, VmError> {
-        if let Some(oh) = this_val.as_object()
-            && let ObjectKind::Set(v) = &mut self.ctx.heap.get_object_mut(oh)?.kind
-        {
-            v.clear();
-        }
-        Ok(Value::UNDEFINED)
-    }
-
-    fn set_for_each(&mut self, this_val: Value, cb: Value) -> Result<Value, VmError> {
-        let Some(oh) = this_val.as_object() else {
-            return Err(VmError::TypeError);
-        };
-        let vals = match &self.ctx.heap.get_object(oh)?.kind {
-            ObjectKind::Set(v) => v.as_ref().clone(),
-            _ => return Err(VmError::TypeError),
-        };
-        for v in vals {
-            self.invoke_callback(cb, Value::UNDEFINED, &[v, v, this_val])?;
-        }
-        Ok(Value::UNDEFINED)
-    }
-
-    #[allow(dead_code)]
-    fn set_collect(&mut self, this_val: Value, entries: bool) -> Result<Value, VmError> {
-        let Some(oh) = this_val.as_object() else {
-            return Err(VmError::TypeError);
-        };
-        let vals = match &self.ctx.heap.get_object(oh)?.kind {
-            ObjectKind::Set(v) => v.as_ref().clone(),
-            _ => return Err(VmError::TypeError),
-        };
-        let scope = self.ctx.roots.open_scope();
-        let res = (|| {
-            let arr = self
-                .ctx
-                .heap
-                .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?;
-            self.ctx.roots.push(Value::from_object(arr));
-            for &v in &vals {
-                self.ctx.roots.push(v);
-            }
-            for v in vals {
-                let iter_scope = self.ctx.roots.open_scope();
-                let item = if entries {
-                    let pair = self
-                        .ctx
-                        .heap
-                        .alloc_array(Some(self.ctx.intrinsics.array_proto), &roots!(self))?;
-                    self.ctx.roots.push(Value::from_object(pair));
-                    self.ctx.heap.array_push(pair, v, &roots!(self))?;
-                    self.ctx.heap.array_push(pair, v, &roots!(self))?;
-                    Value::from_object(pair)
-                } else {
-                    v
-                };
-                self.ctx.heap.array_push(arr, item, &roots!(self))?;
-                self.ctx.roots.close_scope(iter_scope);
-            }
-            self.alloc_array_iter(Value::from_object(arr), 0)
-        })();
-        self.ctx.roots.close_scope(scope);
-        res
     }
 
     fn wm_get(&self, this_val: Value, key: Value) -> Result<Value, VmError> {
@@ -6970,8 +6767,8 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 NotIterable,
             }
             let kind = match &self.ctx.heap.get_object(oh)?.kind {
-                ObjectKind::Map(entries) => Kind::Map(entries.as_ref().clone()),
-                ObjectKind::Set(values) => Kind::Set(values.as_ref().clone()),
+                ObjectKind::Map(entries) => Kind::Map(entries.iter().copied().collect()),
+                ObjectKind::Set(values) => Kind::Set(values.iter().map(|&(k, _)| k).collect()),
                 ObjectKind::TypedArray(ta) => Kind::TypedArray(ta.length),
                 _ => Kind::NotIterable,
             };

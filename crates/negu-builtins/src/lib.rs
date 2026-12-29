@@ -473,6 +473,8 @@ pub mod native {
     pub const OBJECT_DEFINE_GETTER: NativeFnId = NativeFnId(581);
     pub const OBJECT_DEFINE_SETTER: NativeFnId = NativeFnId(582);
     pub const OBJECT_LOOKUP_GETTER: NativeFnId = NativeFnId(583);
+    pub const MAP_GROUP_BY: NativeFnId = NativeFnId(586);
+    pub const OBJECT_GROUP_BY: NativeFnId = NativeFnId(585);
     pub const OBJECT_LOOKUP_SETTER: NativeFnId = NativeFnId(584);
     pub const FUNCTION_TO_STRING: NativeFnId = NativeFnId(477);
 }

@@ -16,7 +16,9 @@ use negu_gc::{
 };
 use negu_runtime::{AtomId, JsErrorKind, ObjectHandle, PropertyAttrs, Value};
 
-use crate::frame::{CallFrame, FRAME_HAS_EXTRA, FRAME_HAS_GENERATOR_OBJ, FrameExtra, IterState};
+use crate::frame::{
+    CallFrame, FRAME_HAS_EXTRA, FRAME_HAS_GENERATOR_OBJ, FrameExtra, IterState, PendingCompletion,
+};
 use crate::{Job, Runner, VmContext, VmError, ops};
 
 macro_rules! roots {
@@ -576,6 +578,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
             args: Some(args.to_vec()),
             saved_iters: Vec::new(),
             async_promise,
+            saved_return: None,
             is_async_gen,
             last_suspend_was_await: false,
         };
@@ -839,6 +842,16 @@ impl<const NANO: bool> Runner<'_, NANO> {
         sent: Value,
         is_throw: bool,
     ) -> Result<ResumeOutcome, VmError> {
+        self.resume_generator_completion(gen_h, sent, is_throw, false)
+    }
+
+    fn resume_generator_completion(
+        &mut self,
+        gen_h: ObjectHandle,
+        sent: Value,
+        is_throw: bool,
+        returning: bool,
+    ) -> Result<ResumeOutcome, VmError> {
         let (state, module_id, fn_idx, pc, closure, this_val) =
             match &self.ctx.heap.get_object(gen_h)?.kind {
                 ObjectKind::Generator(gd) => (
@@ -867,7 +880,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
             return Err(VmError::StackOverflow);
         }
         let was_yield = state == GeneratorState::SuspendedYield;
-        let (gen_regs, gen_saved_iters, gen_args) =
+        let (gen_regs, gen_saved_iters, gen_args, saved_return) =
             match &mut self.ctx.heap.get_object_mut(gen_h)?.kind {
                 ObjectKind::Generator(gd) => {
                     gd.state = GeneratorState::Executing;
@@ -875,6 +888,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
                         core::mem::take(&mut gd.regs),
                         core::mem::take(&mut gd.saved_iters),
                         gd.args.take(),
+                        gd.saved_return.take(),
                     )
                 }
                 _ => return Err(VmError::TypeError),
@@ -930,9 +944,12 @@ impl<const NANO: bool> Runner<'_, NANO> {
         let extra = self.frame_extra_mut(frame_idx);
         extra.generator_obj = Some(gen_h);
         extra.args = gen_args;
+        extra.pending = saved_return.map(PendingCompletion::Return);
         let prev_native_depth = self.ctx.active_native_depth;
         self.ctx.active_native_depth = prev_native_depth + 1;
-        let run_res = if is_throw && was_yield {
+        let run_res = if returning && !self.enter_return_finally(frame_idx, sent) {
+            Ok(sent)
+        } else if is_throw && was_yield {
             match self.unwind(sent, stop_depth) {
                 Ok(true) => self.run_until_depth(stop_depth),
                 Ok(false) => Err(VmError::TypeError),
@@ -973,11 +990,12 @@ impl<const NANO: bool> Runner<'_, NANO> {
             return Err(VmError::TypeError);
         };
         let popped = self.frames.pop().ok_or(VmError::InvalidBytecode)?;
-        let popped_args = if (popped.flags & FRAME_HAS_EXTRA) != 0 {
-            self.pop_frame_extra(self.frames.len()).and_then(|e| e.args)
-        } else {
-            None
+        let extra = self.pop_frame_extra(self.frames.len());
+        let saved_return = match extra.as_ref().and_then(|e| e.pending) {
+            Some(PendingCompletion::Return(value)) => Some(value),
+            _ => None,
         };
+        let popped_args = extra.and_then(|e| e.args);
         self.truncate_frame_extras(self.frames.len());
         let regs_slice = self.regs.split_off(popped.reg_base);
         let iter_snaps = snapshot_iters(&self.iter_stack);
@@ -987,6 +1005,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
             gd.pc = pc;
             gd.regs = regs_slice;
             gd.args = popped_args;
+            gd.saved_return = saved_return;
             gd.saved_iters = iter_snaps;
             gd.last_suspend_was_await = is_await;
         }
@@ -1192,6 +1211,9 @@ impl<const NANO: bool> Runner<'_, NANO> {
         };
         let scope = self.ctx.roots.open_scope();
         self.ctx.roots.push(Value::from_object(iter_obj));
+        if let Some(value) = saved_thrown {
+            self.ctx.roots.push(value);
+        }
         let res = (|| -> Result<(), VmError> {
             let a_ret = self.ctx.atoms.intern_str("return");
             let ret_fn =
@@ -2024,10 +2046,27 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 let Some(gh) = this_val.as_object() else {
                     return Some(Err(VmError::TypeError));
                 };
-                let is_async_gen = matches!(
-                    &self.ctx.heap.get_object(gh).map(|o| &o.kind),
-                    Ok(ObjectKind::Generator(gd)) if gd.is_async_gen
-                );
+                let (is_async_gen, state) = match self.ctx.heap.get_object(gh).map(|o| &o.kind) {
+                    Ok(ObjectKind::Generator(g)) => (g.is_async_gen, g.state),
+                    _ => return Some(Err(VmError::TypeError)),
+                };
+                if !is_async_gen
+                    && matches!(
+                        state,
+                        GeneratorState::SuspendedYield | GeneratorState::Executing
+                    )
+                {
+                    return Some(
+                        match self.resume_generator_completion(gh, arg0, false, true) {
+                            Ok(ResumeOutcome::Stepped(v, done)) => {
+                                let s = snap!(self);
+                                make_iter_result(self.ctx, v, done, Some(&s))
+                            }
+                            Ok(ResumeOutcome::AlreadyRunning) => Err(VmError::TypeError),
+                            Err(e) => Err(e),
+                        },
+                    );
+                }
                 if let Ok(ObjectKind::Generator(gd)) =
                     self.ctx.heap.get_object_mut(gh).map(|o| &mut o.kind)
                 {

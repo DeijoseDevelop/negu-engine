@@ -41,6 +41,8 @@ Negu Engine es un motor ECMAScript independiente y biblioteca embebible escrita 
 
 ## Estado actual
 
+Core y Full incorporan [colecciones ordenadas con índice diferido](docs/adr/0109-colecciones-ordenadas.md), iteración viva en `Map` y `Set`, `Map.groupBy` y `Object.groupBy`. [Pruebas y mediciones por tipo de clave](benchmarks/colecciones.md). ADR-0109 propuesto.
+
 **Consolidación previa a Fase 7 en curso.** [Perfiles y comandos de verificación](docs/perfiles.md).
 Core conserva T0/T1. Nano ejecuta bytecode externo con despacho T0 especializado sin reservar los prototipos de capa 2.
 Con `fixed-handles`, Nano permite limitar y preasignar las tablas de objetos, cadenas y shapes y los vectores de marcado. El resto del heap sigue siendo dinámico.

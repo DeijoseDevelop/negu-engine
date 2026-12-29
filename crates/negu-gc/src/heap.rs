@@ -3,6 +3,7 @@
 
 extern crate alloc;
 
+use crate::ordered::OrderedCollection;
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -644,8 +645,8 @@ pub enum ObjectKind {
     /// Par getter/setter almacenado bajo `PropertyAttrs::ACCESSOR` (`ADR-0021`).
     Accessor(Box<AccessorData>),
     /// Colecciones `Map`/`Set` con orden de inserción (`SameValueZero`, `ADR-0022`).
-    Map(Box<Vec<(Value, Value)>>),
-    Set(Box<Vec<Value>>),
+    Map(Box<OrderedCollection>),
+    Set(Box<OrderedCollection>),
     /// Colecciones débiles rastreadas mediante ephemerons en `Heap::collect`.
     WeakMap(Box<Vec<(ObjectHandle, Value)>>),
     WeakSet(Box<Vec<ObjectHandle>>),
@@ -707,6 +708,7 @@ pub struct GeneratorData {
     pub args: Option<Vec<Value>>,
     pub saved_iters: Vec<(u8, Vec<Value>, usize)>,
     pub async_promise: Option<ObjectHandle>,
+    pub saved_return: Option<Value>,
     pub is_async_gen: bool,
     pub last_suspend_was_await: bool,
 }
@@ -736,12 +738,8 @@ fn object_extra_bytes(kind: &ObjectKind) -> usize {
             core::mem::size_of::<BoundFunctionData>()
                 + b.bound_args.len() * core::mem::size_of::<Value>()
         }
-        ObjectKind::Map(entries) => {
-            core::mem::size_of::<Vec<(Value, Value)>>()
-                + entries.len() * (core::mem::size_of::<Value>() * 2)
-        }
-        ObjectKind::Set(values) => {
-            core::mem::size_of::<Vec<Value>>() + values.len() * core::mem::size_of::<Value>()
+        ObjectKind::Map(entries) | ObjectKind::Set(entries) => {
+            core::mem::size_of::<OrderedCollection>() + entries.byte_len()
         }
         ObjectKind::WeakMap(entries) => {
             core::mem::size_of::<Vec<(ObjectHandle, Value)>>()
@@ -1028,7 +1026,7 @@ impl TraceRoots for AllocRoots<'_> {
                 }
             }
             ObjectKind::Set(values) => {
-                for &v in values.iter() {
+                for &(v, _) in values.iter() {
                     tracer.mark_value(v);
                 }
             }
@@ -1076,6 +1074,9 @@ impl TraceRoots for AllocRoots<'_> {
                     tracer.mark_object(c);
                 }
                 tracer.mark_value(g.this_val);
+                if let Some(v) = g.saved_return {
+                    tracer.mark_value(v);
+                }
                 for &v in &g.regs {
                     tracer.mark_value(v);
                 }
@@ -1345,6 +1346,9 @@ impl Heap {
             .map(|s| {
                 let HandleSlot::Occupied(o) = s else { return 0 };
                 let overflow = o.overflow.as_deref().map_or(0, core::mem::size_of_val);
+                if matches!(o.kind, ObjectKind::Map(_) | ObjectKind::Set(_)) {
+                    return overflow + object_extra_bytes(&o.kind);
+                }
                 let ObjectKind::Array(a) = &o.kind else {
                     return overflow;
                 };
@@ -1777,6 +1781,10 @@ impl Heap {
         roots: &dyn TraceRoots,
     ) -> Result<(), GcError> {
         self.charge_bytes(additional, roots)
+    }
+
+    pub fn release_collection_bytes(&mut self, bytes: usize) {
+        self.allocated_bytes = self.allocated_bytes.saturating_sub(bytes);
     }
 
     pub fn alloc_ordinary(
@@ -3089,7 +3097,7 @@ impl Heap {
                             }
                         }
                         ObjectKind::Set(values) => {
-                            for &v in values.iter() {
+                            for &(v, _) in values.iter() {
                                 tracer.mark_value(v);
                             }
                         }
@@ -3136,6 +3144,9 @@ impl Heap {
                                 tracer.mark_object(c);
                             }
                             tracer.mark_value(g.this_val);
+                            if let Some(v) = g.saved_return {
+                                tracer.mark_value(v);
+                            }
                             for &v in &g.regs {
                                 tracer.mark_value(v);
                             }

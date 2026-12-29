@@ -4,6 +4,7 @@
 #![no_std]
 
 pub mod heap;
+pub mod ordered;
 pub mod roots;
 
 pub use heap::{

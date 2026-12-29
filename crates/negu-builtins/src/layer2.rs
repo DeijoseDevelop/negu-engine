@@ -138,6 +138,15 @@ pub fn bootstrap_layer2(
             native::OBJECT_GET_OWN_PROP_SYMBOLS,
             1,
         )?;
+        def_native(
+            heap,
+            atoms,
+            intrinsics,
+            obj_ctor,
+            "groupBy",
+            native::OBJECT_GROUP_BY,
+            2,
+        )?;
     }
     def_native(
         heap,
@@ -273,6 +282,15 @@ pub fn bootstrap_layer2(
         Value::from_object(map_ctor),
         PropertyAttrs::NON_ENUM,
         intrinsics,
+    )?;
+    def_native(
+        heap,
+        atoms,
+        intrinsics,
+        map_ctor,
+        "groupBy",
+        native::MAP_GROUP_BY,
+        2,
     )?;
     def_getter(
         heap,

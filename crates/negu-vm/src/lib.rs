@@ -549,7 +549,8 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             if let Some(go) = extra.generator_obj {
                 self.ctx.roots.push(Value::from_object(go));
             }
-            if let Some(PendingCompletion::Throw(v)) = extra.pending {
+            if let Some(PendingCompletion::Throw(v) | PendingCompletion::Return(v)) = extra.pending
+            {
                 self.ctx.roots.push(v);
             }
             if let Some(args) = &extra.args {
@@ -784,6 +785,25 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             }
         }
         out
+    }
+
+    // IteratorClose reanuda un generador con una terminación de retorno.
+    // Solo los bloques finally interceptan el retorno, nunca los catch.
+    fn enter_return_finally(&mut self, top: usize, value: Value) -> bool {
+        let f = &self.frames[top];
+        let module = &self.ctx.modules[f.module_id as usize].module;
+        let fd = &module.functions()[f.fn_idx as usize];
+        let pc = f.pc.saturating_sub(1) as u32;
+        let handlers =
+            &module.exceptions()[fd.exc_start as usize..(fd.exc_start + fd.exc_count) as usize];
+        let Some(h) = handlers.iter().find(|h| {
+            matches!(h.kind, HandlerKind::Finally) && h.try_start <= pc && pc < h.try_end
+        }) else {
+            return false;
+        };
+        self.frames[top].pc = h.handler_pc as usize;
+        self.frame_extra_mut(top).pending = Some(PendingCompletion::Return(value));
+        true
     }
 
     fn unwind(&mut self, exc_val: Value, stop_depth: usize) -> Result<bool, VmError> {
@@ -2889,7 +2909,11 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             let obj = self.ctx.heap.get_object(oh)?;
             let is_fast_kind = matches!(
                 obj.kind,
-                ObjectKind::Ordinary | ObjectKind::Array(_) | ObjectKind::Function(_)
+                ObjectKind::Ordinary
+                    | ObjectKind::Array(_)
+                    | ObjectKind::Function(_)
+                    | ObjectKind::Map(_)
+                    | ObjectKind::Set(_)
             );
             if is_fast_kind && atom != well_known::LENGTH {
                 let recv_shape = obj.shape;
@@ -5149,6 +5173,8 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                                     ObjectKind::Ordinary
                                         | ObjectKind::Array(_)
                                         | ObjectKind::Function(_)
+                                        | ObjectKind::Map(_)
+                                        | ObjectKind::Set(_)
                                 )
                             {
                                 skip_ic = true;
@@ -5325,6 +5351,38 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                         };
                         let callee = self.regs[r_callee];
                         let recv = self.regs[r_recv];
+                        if !NANO
+                            && let Some(h) = callee.as_object()
+                            && let Ok(obj) = self.ctx.heap.get_object(h)
+                            && let ObjectKind::Function(fd) = &obj.kind
+                            && let FunctionTarget::Native(id) = fd.target
+                            && matches!(
+                                id,
+                                native::MAP_GET
+                                    | native::MAP_SET
+                                    | native::MAP_HAS
+                                    | native::MAP_DELETE
+                                    | native::SET_ADD
+                                    | native::SET_HAS
+                                    | native::SET_DELETE
+                            )
+                        {
+                            self.frames[top].pc = pc;
+                            self.budget = budget;
+                            self.check_interrupt()?;
+                            if let Some(result) = self.collection_call(id, recv, args_start, argc) {
+                                match result {
+                                    Ok(v) => {
+                                        self.acc = v;
+                                        continue 'dispatch;
+                                    }
+                                    Err(e) => {
+                                        self.handle_callback_err(Err(e), stop_depth)?;
+                                        break 'dispatch;
+                                    }
+                                }
+                            }
+                        }
                         self.frames[top].pc = pc;
                         sync_call!(self.push_call_from_regs(
                             callee, recv, args_start, argc, false, stop_depth
@@ -6260,15 +6318,25 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             op::ENTER_FINALLY => {
                 *pc = read_jmp(self.ctx, pc)?;
             }
-            op::END_FINALLY => {
-                if let Some(PendingCompletion::Throw(exc)) =
-                    self.frame_extra_mut_if_present_pending(s.top)
-                {
+            op::END_FINALLY => match self.frame_extra_mut_if_present_pending(s.top) {
+                Some(PendingCompletion::Throw(exc)) => {
                     self.frames[s.top].pc = *pc;
                     self.unwind(exc, s.stop_depth)?;
                     reload_frame = true;
                 }
-            }
+                Some(PendingCompletion::Return(value)) => {
+                    self.frames[s.top].pc = *pc;
+                    if !self.enter_return_finally(s.top, value) {
+                        self.acc = value;
+                        let popped = self.frames.pop().ok_or(VmError::InvalidBytecode)?;
+                        if self.finish_ret_slow(popped, s.top, s.stop_depth)? {
+                            return Ok(ColdOutcome::Return);
+                        }
+                    }
+                    reload_frame = true;
+                }
+                _ => {}
+            },
             op::THROW => {
                 self.frames[s.top].pc = *pc;
                 let exc = self.acc;
