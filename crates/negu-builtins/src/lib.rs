@@ -466,6 +466,9 @@ pub mod native {
     pub const DV_GET_BIGI64: NativeFnId = NativeFnId(574);
     pub const DV_SET_BIGI64: NativeFnId = NativeFnId(575);
     pub const DV_GET_BIGU64: NativeFnId = NativeFnId(576);
+    pub const THENABLE_JOB: NativeFnId = NativeFnId(578);
+    pub const DATE_TO_LOCALE_DATE_STRING: NativeFnId = NativeFnId(580);
+    pub const ITER_MAP: NativeFnId = NativeFnId(579);
     pub const DV_SET_BIGU64: NativeFnId = NativeFnId(577);
     pub const FUNCTION_TO_STRING: NativeFnId = NativeFnId(477);
 }
@@ -522,6 +525,7 @@ pub struct ModernIntrinsics {
     pub typed_array_protos: [ObjectHandle; 11],
     pub regexp_proto: ObjectHandle,
     pub promise_proto: ObjectHandle,
+    pub iterator_proto: ObjectHandle,
     pub generator_proto: ObjectHandle,
     pub date_proto: ObjectHandle,
     pub array_values_fn: ObjectHandle,
@@ -580,6 +584,7 @@ impl TraceRoots for ModernIntrinsics {
         }
         tracer.mark_object(self.regexp_proto);
         tracer.mark_object(self.promise_proto);
+        tracer.mark_object(self.iterator_proto);
         tracer.mark_object(self.generator_proto);
         tracer.mark_object(self.date_proto);
         tracer.mark_object(self.array_values_fn);
@@ -749,7 +754,8 @@ pub fn bootstrap_with_library<const MODERN: bool>(
         ];
         let regexp_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
         let promise_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
-        let generator_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
+        let iterator_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
+        let generator_proto = heap.alloc_ordinary(Some(iterator_proto), &empty_roots)?;
         let date_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
         let eval_error_proto = heap.alloc_ordinary(Some(error_proto), &empty_roots)?;
         let uri_error_proto = heap.alloc_ordinary(Some(error_proto), &empty_roots)?;
@@ -779,6 +785,7 @@ pub fn bootstrap_with_library<const MODERN: bool>(
             typed_array_protos,
             regexp_proto,
             promise_proto,
+            iterator_proto,
             generator_proto,
             date_proto,
             array_values_fn: object_proto,
@@ -1228,6 +1235,7 @@ pub fn bootstrap_with_library<const MODERN: bool>(
         ("trimEnd", native::STRING_TRIM_END, 0),
         ("toLowerCase", native::STRING_TO_LOWER, 0),
         ("toUpperCase", native::STRING_TO_UPPER, 0),
+        ("toLocaleUpperCase", native::STRING_TO_UPPER, 0),
         ("split", native::STRING_SPLIT, 1),
         ("concat", native::STRING_CONCAT, 1),
         ("replace", native::STRING_REPLACE, 2),

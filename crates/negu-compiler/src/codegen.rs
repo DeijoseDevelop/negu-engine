@@ -2761,6 +2761,19 @@ impl Compiler {
         let instance_fields: Vec<ClassField> =
             c.fields.iter().filter(|f| !f.is_static).cloned().collect();
         let ctor_reg = self.fns[fn_idx].alloc_reg()?;
+        let class_cell = if let Some(name) = &c.name {
+            let cell = self.fns[fn_idx].alloc_reg()?;
+            self.fns[fn_idx].push_scope();
+            self.fns[fn_idx].emit_op(op::LD_UNDEF);
+            self.fns[fn_idx].emit_reg_op(op::MAKE_CELL, cell);
+            if let Some(scope) = self.fns[fn_idx].scopes.last_mut() {
+                scope.bindings.insert(name.clone(), Binding::Cell(cell));
+                scope.consts.insert(name.clone());
+            }
+            Some(cell)
+        } else {
+            None
+        };
         let ctor_fn = c.methods.iter().find(|m| m.is_constructor);
         let prev_super_binding = self.super_binding;
         self.super_binding = "\0super_proto";
@@ -2837,6 +2850,9 @@ impl Compiler {
         };
         self.fns[fn_idx].emit_u16_idx_op(op::MAKE_CLOSURE, ctor_idx as u32);
         self.fns[fn_idx].emit_reg_op(op::STA, ctor_reg);
+        if let Some(cell) = class_cell {
+            self.fns[fn_idx].emit_reg_op(op::STORE_CELL, cell);
+        }
 
         let proto_reg = self.fns[fn_idx].alloc_reg()?;
         let proto_atom = self.atoms.intern_str("prototype")?;
@@ -3010,6 +3026,9 @@ impl Compiler {
         }
         self.fns[fn_idx].free_to(static_this_cell);
         self.fns[fn_idx].pop_scope();
+        if class_cell.is_some() {
+            self.fns[fn_idx].pop_scope();
+        }
         self.static_this_reg = prev_static_this;
         self.super_binding = prev_super_binding;
         if has_super {

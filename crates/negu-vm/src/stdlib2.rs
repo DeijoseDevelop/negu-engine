@@ -2208,12 +2208,18 @@ impl<const NANO: bool> Runner<'_, NANO> {
                     .map(Value::from_string)
                     .map_err(VmError::from)
             }
-            native::DATE_TO_DATE_STRING => {
+            native::DATE_TO_DATE_STRING | native::DATE_TO_LOCALE_DATE_STRING => {
                 let ms = match self.date_get_ms(this_val, stop_depth) {
                     Ok(v) => v.as_number().unwrap_or(f64::NAN),
                     Err(e) => return Some(Err(e)),
                 };
-                let s = negu_builtins::date::to_date_string(ms);
+                let s = if id == native::DATE_TO_LOCALE_DATE_STRING
+                    && let Some(p) = negu_builtins::date::decompose(ms)
+                {
+                    alloc::format!("{}/{}/{}", p.month + 1, p.date, p.year)
+                } else {
+                    negu_builtins::date::to_date_string(ms)
+                };
                 self.ctx
                     .heap
                     .alloc_str(&s, &roots!(self))
@@ -2293,6 +2299,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
             native::ARRAY_VALUES => self.alloc_array_iter(this_val, 0),
             native::ARRAY_KEYS => self.alloc_array_iter(this_val, 1),
             native::ARRAY_ENTRIES => self.alloc_array_iter(this_val, 2),
+            native::ITER_MAP => self.map_iterator(this_val, arg0),
             native::ARRAY_ITER_NEXT => self.array_iter_next(this_val, stop_depth),
             native::ARRAY_FLAT_MAP => self.arr_flat_map(this_val, arg0, stop_depth),
             native::PROXY_REVOKE => {
@@ -2613,10 +2620,10 @@ impl<const NANO: bool> Runner<'_, NANO> {
         let scope = self.ctx.roots.open_scope();
         self.ctx.roots.push(this_val);
         let res = (|| -> Result<Value, VmError> {
-            let iter = self
-                .ctx
-                .heap
-                .alloc_ordinary(Some(self.ctx.intrinsics.object_proto), &roots!(self))?;
+            let iter = self.ctx.heap.alloc_ordinary(
+                Some(self.ctx.intrinsics.modern()?.iterator_proto),
+                &roots!(self),
+            )?;
             self.ctx.roots.push(Value::from_object(iter));
             let a_col = self.ctx.atoms.intern_str("\0col");
             let a_idx = self.ctx.atoms.intern_str("\0idx");
@@ -2797,10 +2804,10 @@ impl<const NANO: bool> Runner<'_, NANO> {
         let scope = self.ctx.roots.open_scope();
         self.ctx.roots.push(s_val);
         let res = (|| -> Result<Value, VmError> {
-            let iter = self
-                .ctx
-                .heap
-                .alloc_ordinary(Some(self.ctx.intrinsics.object_proto), &roots!(self))?;
+            let iter = self.ctx.heap.alloc_ordinary(
+                Some(self.ctx.intrinsics.modern()?.iterator_proto),
+                &roots!(self),
+            )?;
             self.ctx.roots.push(Value::from_object(iter));
             let a_str = self.ctx.atoms.intern_str("\0str");
             let a_idx = self.ctx.atoms.intern_str("\0idx");
@@ -6347,17 +6354,46 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
         Ok(Value::from_f64(next))
     }
 
+    fn map_iterator(&mut self, source: Value, mapper: Value) -> Result<Value, VmError> {
+        if !source.is_object() || !crate::async_mod::is_callable(self.ctx, mapper) {
+            return Err(VmError::TypeError);
+        }
+        let scope = self.ctx.roots.open_scope();
+        self.ctx.roots.push(source);
+        self.ctx.roots.push(mapper);
+        let result = (|| {
+            let next_atom = self.ctx.atoms.intern_str("next");
+            let next = self.read_prop_value(source, next_atom, self.frames.len())?;
+            self.ctx.roots.push(next);
+            let iter = self.alloc_array_iter(source, 4)?;
+            self.ctx.roots.push(iter);
+            let obj = iter.as_object().ok_or(VmError::TypeError)?;
+            for (key, val) in [("\0mapper", mapper), ("\0sourceNext", next)] {
+                let atom = self.ctx.atoms.intern_str(key);
+                self.ctx.heap.set_property_attrs(
+                    obj,
+                    atom,
+                    val,
+                    PropertyAttrs::NON_ENUM,
+                    &roots!(self),
+                )?;
+            }
+            Ok(iter)
+        })();
+        self.ctx.roots.close_scope(scope);
+        result
+    }
+
     fn alloc_array_iter(&mut self, target: Value, kind: i32) -> Result<Value, VmError> {
         if target.is_null() || target.is_undefined() {
             return Err(VmError::TypeError);
         }
         let scope = self.ctx.roots.open_scope();
         self.ctx.roots.push(target);
-        let iter = match self
-            .ctx
-            .heap
-            .alloc_ordinary(Some(self.ctx.intrinsics.object_proto), &roots!(self))
-        {
+        let iter = match self.ctx.heap.alloc_ordinary(
+            Some(self.ctx.intrinsics.modern()?.iterator_proto),
+            &roots!(self),
+        ) {
             Ok(h) => h,
             Err(e) => {
                 self.ctx.roots.close_scope(scope);
@@ -6461,6 +6497,45 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             s.ctx.roots.close_scope(scope);
             r
         };
+        if kind == 4 {
+            let Some(source) = target.as_object() else {
+                return make_res(self, Value::UNDEFINED, true);
+            };
+            let mapper_atom = self.ctx.atoms.intern_str("\0mapper");
+            let next_atom = self.ctx.atoms.intern_str("\0sourceNext");
+            let mapper = self.ctx.heap.get_property(ih, mapper_atom)?;
+            let next = self.ctx.heap.get_property(ih, next_atom)?;
+            let scope = self.ctx.roots.open_scope();
+            self.ctx.roots.push(target);
+            self.ctx.roots.push(mapper);
+            let result = (|| {
+                self.ctx
+                    .heap
+                    .set_property(ih, a_arr, Value::UNDEFINED, &roots!(self))?;
+                let Some(value) = self.step_custom_iter(None, source, next)? else {
+                    return make_res(self, Value::UNDEFINED, true);
+                };
+                self.ctx.roots.push(value);
+                let mapped = self.invoke_callback(
+                    mapper,
+                    Value::UNDEFINED,
+                    &[value, Value::from_f64(idx as f64)],
+                )?;
+                self.ctx.roots.push(mapped);
+                self.ctx.heap.set_property(
+                    ih,
+                    a_idx,
+                    Value::from_f64(idx as f64 + 1.0),
+                    &roots!(self),
+                )?;
+                self.ctx
+                    .heap
+                    .set_property(ih, a_arr, target, &roots!(self))?;
+                make_res(self, mapped, false)
+            })();
+            self.ctx.roots.close_scope(scope);
+            return result;
+        }
         if kind == 3 {
             let Some(h) = target.as_object() else {
                 return make_res(self, Value::UNDEFINED, true);

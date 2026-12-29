@@ -644,20 +644,10 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 }
                 Ok(ResumeOutcome::Stepped(awaited, false)) => {
                     self.ctx.roots.push(awaited);
-                    let p_obj = if let Some(oh) = awaited.as_object()
-                        && matches!(self.ctx.heap.get_object(oh)?.kind, ObjectKind::Promise(_))
-                    {
-                        oh
-                    } else {
-                        let p = self.ctx.heap.alloc_promise(
-                            Some(self.ctx.intrinsics.modern()?.promise_proto),
-                            &roots!(self),
-                        )?;
-                        self.ctx.roots.push(Value::from_object(p));
-                        let s = snap!(self);
-                        resolve_promise_in_ctx(self.ctx, p, awaited, Some(&s))?;
-                        p
-                    };
+                    let p_obj = self
+                        .promise_resolve_static(awaited)?
+                        .as_object()
+                        .ok_or(VmError::TypeError)?;
                     self.ctx.roots.push(Value::from_object(p_obj));
                     let s = snap!(self);
                     let ok_cb = push_internal_fn(
@@ -786,20 +776,10 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 }
                 Ok(ResumeOutcome::Stepped(awaited, false)) => {
                     self.ctx.roots.push(awaited);
-                    let p_obj = if let Some(oh) = awaited.as_object()
-                        && matches!(self.ctx.heap.get_object(oh)?.kind, ObjectKind::Promise(_))
-                    {
-                        oh
-                    } else {
-                        let p = self.ctx.heap.alloc_promise(
-                            Some(self.ctx.intrinsics.modern()?.promise_proto),
-                            &roots!(self),
-                        )?;
-                        self.ctx.roots.push(Value::from_object(p));
-                        let s = snap!(self);
-                        resolve_promise_in_ctx(self.ctx, p, awaited, Some(&s))?;
-                        p
-                    };
+                    let p_obj = self
+                        .promise_resolve_static(awaited)?
+                        .as_object()
+                        .ok_or(VmError::TypeError)?;
                     self.ctx.roots.push(Value::from_object(p_obj));
                     let s = snap!(self);
                     let ok_cb = push_internal_fn(
@@ -1495,6 +1475,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
         let arg0 = args.first().copied().unwrap_or(Value::UNDEFINED);
         let arg1 = args.get(1).copied().unwrap_or(Value::UNDEFINED);
         let res = match id {
+            native::THENABLE_JOB => self.run_thenable_job(fn_obj),
             native::PROMISE_REACTION_JOB => {
                 let uvs = match self.fn_upvalues(fn_obj) {
                     Ok(u) => u,
@@ -1598,7 +1579,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 }
                 let s = snap!(self);
                 let r = if id == native::PROMISE_RESOLVE_FN {
-                    resolve_promise_in_ctx(self.ctx, promise, arg0, Some(&s))
+                    self.resolve_value(promise, arg0)
                 } else {
                     settle_promise_in_ctx(self.ctx, promise, PromiseState::Rejected, arg0, Some(&s))
                 };
@@ -2244,6 +2225,70 @@ impl<const NANO: bool> Runner<'_, NANO> {
         res
     }
 
+    fn resolve_value(&mut self, promise: ObjectHandle, val: Value) -> Result<(), VmError> {
+        if let Some(oh) = val.as_object()
+            && !matches!(self.ctx.heap.get_object(oh)?.kind, ObjectKind::Promise(_))
+        {
+            let key = self.ctx.atoms.intern_str("then");
+            let then = match self.read_prop_value(val, key, self.frames.len()) {
+                Ok(v) => v,
+                Err(e @ VmError::UncaughtException { .. }) => {
+                    let reason = self.last_thrown.take().ok_or(e)?;
+                    let s = snap!(self);
+                    return settle_promise_in_ctx(
+                        self.ctx,
+                        promise,
+                        PromiseState::Rejected,
+                        reason,
+                        Some(&s),
+                    );
+                }
+                Err(e) => return Err(e),
+            };
+            if is_callable(self.ctx, then) {
+                let s = snap!(self);
+                let job = push_internal_fn(
+                    self.ctx,
+                    "resolveThenable",
+                    0,
+                    native::THENABLE_JOB,
+                    vec![Value::from_object(promise), val, then],
+                    Some(&s),
+                )?;
+                return self.ctx.enqueue_job(job, Value::UNDEFINED, Vec::new());
+            }
+        }
+        let s = snap!(self);
+        resolve_promise_in_ctx(self.ctx, promise, val, Some(&s))
+    }
+
+    fn run_thenable_job(&mut self, job: ObjectHandle) -> Result<Value, VmError> {
+        let captures = self.fn_upvalues(job)?;
+        let &[promise, receiver, then] = captures.as_slice() else {
+            return Err(VmError::TypeError);
+        };
+        let promise = promise.as_object().ok_or(VmError::TypeError)?;
+        let s = snap!(self);
+        let (resolve, reject) = make_resolve_reject(self.ctx, promise, Some(&s))?;
+        let scope = self.ctx.roots.open_scope();
+        self.ctx.roots.push(resolve);
+        self.ctx.roots.push(reject);
+        let result = (|| {
+            match self.invoke_callback(then, receiver, &[resolve, reject]) {
+                Ok(_) => {}
+                Err(e @ VmError::UncaughtException { .. }) => {
+                    let reason = self.last_thrown.take().ok_or(e)?;
+                    self.ctx.roots.push(reason);
+                    self.invoke_callback(reject, Value::UNDEFINED, &[reason])?;
+                }
+                Err(e) => return Err(e),
+            }
+            Ok(Value::UNDEFINED)
+        })();
+        self.ctx.roots.close_scope(scope);
+        result
+    }
+
     fn promise_resolve_static(&mut self, val: Value) -> Result<Value, VmError> {
         if let Some(oh) = val.as_object()
             && matches!(self.ctx.heap.get_object(oh)?.kind, ObjectKind::Promise(_))
@@ -2258,8 +2303,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 &roots!(self),
             )?;
             self.ctx.roots.push(Value::from_object(p));
-            let s = snap!(self);
-            resolve_promise_in_ctx(self.ctx, p, val, Some(&s))?;
+            self.resolve_value(p, val)?;
             Ok(Value::from_object(p))
         })();
         self.ctx.roots.close_scope(scope);

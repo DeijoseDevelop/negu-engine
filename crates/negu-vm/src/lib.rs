@@ -2178,6 +2178,11 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             ))),
             native::ARRAY_PUSH => {
                 let arr = this_val.as_object().ok_or(VmError::TypeError)?;
+                if !self.ctx.heap.is_extensible(arr)?
+                    && (!args.is_empty() || self.ctx.heap.is_frozen(arr)?)
+                {
+                    return Err(VmError::TypeError);
+                }
                 let mut len = self.ctx.heap.array_len(arr)?;
                 for &v in args {
                     len = self.ctx.heap.array_push(arr, v, &vm_roots!(self))?;

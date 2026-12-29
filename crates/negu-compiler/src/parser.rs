@@ -1,5 +1,5 @@
 //! Parser de descenso recursivo + Pratt para expresiones ECMAScript
-//! con ASI, `MAX_PARSE_DEPTH = 256` (§20), funciones flecha, destructuring,
+//! con ASI, `MAX_PARSE_DEPTH` (§20), funciones flecha, destructuring,
 //! `class`, template literals, `try`/`catch`/`finally` y etiquetas.
 
 use crate::ast::*;
@@ -1383,7 +1383,12 @@ impl<'a> Parser<'a> {
                     continue;
                 }
                 let mstart = self.cur.span;
-                let is_static = self.eat(&TokenKind::Static)?;
+                let static_key = self.eat(&TokenKind::Static)?;
+                let is_static = static_key
+                    && !matches!(
+                        self.cur.kind,
+                        TokenKind::Eq | TokenKind::Semi | TokenKind::RBrace | TokenKind::LParen
+                    );
                 if is_static && matches!(self.cur.kind, TokenKind::LBrace) {
                     let blk = self.parse_block()?;
                     for st in &blk {
@@ -1426,7 +1431,9 @@ impl<'a> Parser<'a> {
                         accessor_kind = if kw == "get" { 1 } else { 2 };
                     }
                 }
-                let (is_private, key) = if let TokenKind::PrivateIdent(_) = &self.cur.kind {
+                let (is_private, key) = if static_key && !is_static {
+                    (false, PropKey::Ident(String::from("static")))
+                } else if let TokenKind::PrivateIdent(_) = &self.cur.kind {
                     if let TokenKind::PrivateIdent(name) = self.bump()?.kind {
                         if name == "constructor" {
                             return Err(CompileError::syntax(
@@ -1587,6 +1594,13 @@ impl<'a> Parser<'a> {
         self.parse_assign_inner(allow_in)
     }
 
+    fn nested_assignment(&mut self, allow_in: bool) -> Result<Expr, CompileError> {
+        self.enter(self.cur.span)?;
+        let result = self.parse_assign_expr(allow_in);
+        self.leave();
+        result
+    }
+
     fn parse_assign_inner(&mut self, allow_in: bool) -> Result<Expr, CompileError> {
         let start = self.cur.span;
         let lhs = self.parse_cond_expr(allow_in)?;
@@ -1616,10 +1630,7 @@ impl<'a> Parser<'a> {
         };
         if let Some(op) = op {
             self.bump()?;
-            self.enter(start)?;
-            let right = self.parse_assign_expr(allow_in);
-            self.leave();
-            let right = right?;
+            let right = self.nested_assignment(allow_in)?;
             return Ok(Expr {
                 span: start.merge(right.span),
                 kind: ExprKind::Assign {
@@ -1658,7 +1669,7 @@ impl<'a> Parser<'a> {
         let result = if matches!(self.cur.kind, TokenKind::LBrace) {
             self.parse_fn_body_block().map(|b| (b, false))
         } else {
-            self.parse_assign_expr(allow_in).map(|e| {
+            self.nested_assignment(allow_in).map(|e| {
                 let sp = e.span;
                 (
                     vec![Stmt {
@@ -1741,7 +1752,7 @@ impl<'a> Parser<'a> {
                 });
             }
             let delegate = self.eat(&TokenKind::Star)?;
-            let arg = self.parse_assign_expr(allow_in)?;
+            let arg = self.nested_assignment(allow_in)?;
             return Ok(Expr {
                 span: start.merge(arg.span),
                 kind: ExprKind::Yield {
@@ -1752,9 +1763,9 @@ impl<'a> Parser<'a> {
         }
         let cond = self.parse_binary_expr(0, allow_in)?;
         if self.eat(&TokenKind::Question)? {
-            let then_expr = self.parse_assign_expr(true)?;
+            let then_expr = self.nested_assignment(true)?;
             self.expect(&TokenKind::Colon)?;
-            let else_expr = self.parse_assign_expr(allow_in)?;
+            let else_expr = self.nested_assignment(allow_in)?;
             Ok(Expr {
                 span: start.merge(else_expr.span),
                 kind: ExprKind::Conditional {
@@ -3322,15 +3333,28 @@ fn expr_items_to_arrow_params(items: Vec<Expr>) -> Result<Vec<Param>, CompileErr
 }
 
 fn expr_to_pattern(root: Expr) -> Result<Pattern, CompileError> {
+    fn split_default(mut expr: Expr) -> (Expr, Option<Expr>) {
+        if matches!(
+            expr.kind,
+            ExprKind::Assign {
+                op: AssignOp::Assign,
+                ..
+            }
+        ) && let ExprKind::Assign { left, right, .. } = expr.take_kind()
+        {
+            return (*left, Some(*right));
+        }
+        (expr, None)
+    }
     enum Task {
         Enter(Expr),
         BuildArray {
             span: Span,
-            meta: Vec<Option<bool>>,
+            meta: Vec<Option<(bool, Option<Expr>)>>,
         },
         BuildObject {
             span: Span,
-            meta: Vec<(PropKey, bool)>,
+            meta: Vec<(PropKey, bool, Option<Expr>)>,
         },
     }
     let mut tasks = vec![Task::Enter(root)];
@@ -3351,11 +3375,12 @@ fn expr_to_pattern(root: Expr) -> Result<Pattern, CompileError> {
                             match el {
                                 ArrayElem::Hole => meta.push(None),
                                 ArrayElem::Expr(e) => {
-                                    meta.push(Some(false));
+                                    let (e, default) = split_default(e);
+                                    meta.push(Some((false, default)));
                                     children.push(e);
                                 }
                                 ArrayElem::Spread(e) => {
-                                    meta.push(Some(true));
+                                    meta.push(Some((true, None)));
                                     children.push(e);
                                 }
                             }
@@ -3369,8 +3394,13 @@ fn expr_to_pattern(root: Expr) -> Result<Pattern, CompileError> {
                         let mut meta = Vec::with_capacity(props.len());
                         let mut children = Vec::new();
                         for p in props {
-                            meta.push((p.key, p.is_spread));
-                            children.push(p.value);
+                            let (value, default) = if p.is_spread {
+                                (p.value, None)
+                            } else {
+                                split_default(p.value)
+                            };
+                            meta.push((p.key, p.is_spread, default));
+                            children.push(value);
                         }
                         tasks.push(Task::BuildObject { span: sp, meta });
                         for child in children.into_iter().rev() {
@@ -3393,9 +3423,9 @@ fn expr_to_pattern(root: Expr) -> Result<Pattern, CompileError> {
                 for m in meta {
                     match m {
                         None => out.push(None),
-                        Some(is_rest) => out.push(Some(ArrayPatElem {
+                        Some((is_rest, default)) => out.push(Some(ArrayPatElem {
                             pattern: child_iter.next().unwrap(),
-                            default: None,
+                            default,
                             is_rest,
                         })),
                     }
@@ -3410,11 +3440,11 @@ fn expr_to_pattern(root: Expr) -> Result<Pattern, CompileError> {
                 let start = values.len() - meta.len();
                 let mut child_iter = values.drain(start..);
                 let mut out = Vec::with_capacity(meta.len());
-                for (key, is_rest) in meta {
+                for (key, is_rest, default) in meta {
                     out.push(ObjectPatProp {
                         key,
                         value: child_iter.next().unwrap(),
-                        default: None,
+                        default,
                         is_rest,
                     });
                 }

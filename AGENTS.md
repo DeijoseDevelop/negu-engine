@@ -29,6 +29,8 @@ este archivo.
 El [piloto T2 en Linux x86-64](backends/negu-jit/README.md#validación-del-piloto-n-y-o) verifica publicación y retirada de código y reanudación de hojas en T0 con `jit-hooks` en pruebas y diagnósticos. Las pruebas de cuota comparan T0, T1, T2 y los dos emisores AOT. ADR-0082, ADR-0083 y ADR-0084 están propuestos. Performance sigue sin activación para aplicaciones. El [diagnóstico experimental y la matriz de Q](docs/performance.md) separan el piloto de la ABI C (ADR-0088 propuesto). El laboratorio incorpora [controles de promoción](benchmarks/README.md#controles-de-promoción) con `--suite promotion` (ADR-0085 propuesto). El [barrido por entrada](docs/adr/0086-promocion-por-entrada.md) de P1 y P2 se limita al ejemplo aislado. El comando `negu-lab promotion-cost` mide [coste y amortización](docs/adr/0087-coste-y-amortizacion-t2.md) en el piloto de Linux x86-64 (ADR-0087 propuesto).
 La [prueba de permisos de Q1](docs/adr/0089-comprobar-permisos-por-destino.md) cubre Linux y Windows en CI. El piloto T2 incorpora [baseline-aarch64](docs/adr/0090-emisor-baseline-linux-arm64.md) para Linux ARM64 además de Linux x86-64. ADR-0090 propuesto.
 
+[ADR-0091](docs/adr/0091-limites-sintacticos-e-iteracion.md) propone proteger las ramas recursivas de ternarios y flechas, conservar nombres internos de clase y valores por defecto, y ampliar la resolución de promesas y la iteración. Core y Full incorporan map diferido en iteradores síncronos. La conversión de mayúsculas y el formato de fecha UTC tienen soporte regional limitado. Test262 sobre 3bdf15a6e251 registra 13 358 de 16 224 en Nano y 27 950 de 37 148 en Core y Full, sin pérdidas ni cierres inesperados.
+
 Versión 0.1.0 — Fases 0, 1, 2, 3, 4, 5 y 6 con infraestructura completa;
 conformidad ECMAScript todavía en progreso (sin declarar conformidad completa):
 (laboratorio + `Compact64` + handles indexados + VM de acumulador T0/T1
@@ -86,7 +88,7 @@ y verificador `.nbc`, incluyendo verificación sin `compiler` y target
 80/80 series y validación cruzada 10/10 en los 4 motores (incl. `richards` y
 `deltablue` standalone de Octane aisladas en `benchmarks/workloads/`), corrida real `tc39/test262`
 (`3bdf15a6e251`, incl. `flags: [async]` y `flags: [module]`):
-Nano 13 247 aprobadas de 16 224 ejecutadas en los 17 directorios base (`conformance/nano_passlist.txt`, sobre 12 812 históricas y 12 819 post-H, `ADR-0067`, `ADR-0077`).
+Referencia de ADR-0077 para Nano con 13 247 aprobadas de 16 224 ejecutadas en los 17 directorios base (`conformance/nano_passlist.txt`, sobre 12 812 históricas y 12 819 post-H, `ADR-0067`, `ADR-0077`).
 Core 20 177 aprobadas y 10 034 fallidas en la referencia base previa. Core y Full 27 773 aprobadas,
 9 375 fallidas y 1 052 omitidas en los 31 directorios ampliados (0 crashes; `ADR-0077`, +2 705 sobre 25 068 post-H).
 La lista histórica de regresión Test262 (`conformance/regression_passlist.txt`) verifica

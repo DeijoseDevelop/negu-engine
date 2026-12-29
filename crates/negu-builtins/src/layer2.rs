@@ -968,6 +968,15 @@ pub fn bootstrap_layer2(
         intrinsics,
     )?;
 
+    def_native(
+        heap,
+        atoms,
+        intrinsics,
+        modern.iterator_proto,
+        "map",
+        native::ITER_MAP,
+        1,
+    )?;
     // `Generator.prototype` (`ADR-0023`)
     for (name, id, arity) in [
         ("next", native::GEN_NEXT, 1),
@@ -1213,6 +1222,7 @@ pub fn bootstrap_layer2(
         ("toGMTString", native::DATE_TO_UTC_STRING, 0),
         ("toString", native::DATE_TO_STRING, 0),
         ("toDateString", native::DATE_TO_DATE_STRING, 0),
+        ("toLocaleDateString", native::DATE_TO_LOCALE_DATE_STRING, 0),
         ("toTimeString", native::DATE_TO_TIME_STRING, 0),
         ("toJSON", native::DATE_TO_JSON, 1),
     ] {

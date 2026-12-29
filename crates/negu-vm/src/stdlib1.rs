@@ -232,7 +232,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
             native::OBJECT_GET_OWN_PROP_DESC => self.obj_get_own_prop_desc(arg0, arg1, stop_depth),
             native::OBJECT_GET_OWN_PROP_DESCS => self.obj_descriptors(arg0, stop_depth),
             native::OBJECT_GET_OWN_PROP_NAMES => self.obj_get_own_prop_names(arg0),
-            native::OBJECT_FROM_ENTRIES => self.obj_from_entries(arg0),
+            native::OBJECT_FROM_ENTRIES => self.obj_from_entries(arg0, stop_depth),
             native::OBJECT_FREEZE => self.obj_freeze(arg0),
             native::OBJECT_IS_FROZEN => Ok(Value::from_bool(
                 arg0.as_object()
@@ -1320,8 +1320,10 @@ impl<const NANO: bool> Runner<'_, NANO> {
         Ok(Value::from_object(out))
     }
 
-    fn obj_from_entries(&mut self, iterable: Value) -> Result<Value, VmError> {
-        let arr = iterable.as_object().ok_or(VmError::TypeError)?;
+    fn obj_from_entries(&mut self, iterable: Value, stop_depth: usize) -> Result<Value, VmError> {
+        if iterable.is_null() || iterable.is_undefined() {
+            return Err(VmError::TypeError);
+        }
         let out = self
             .ctx
             .heap
@@ -1329,17 +1331,30 @@ impl<const NANO: bool> Runner<'_, NANO> {
         let scope = self.ctx.roots.open_scope();
         self.ctx.roots.push(Value::from_object(out));
         let res = (|| {
-            let len = self.ctx.heap.array_len(arr)?;
-            for i in 0..len {
+            let arr = if NANO {
+                iterable.as_object().ok_or(VmError::TypeError)?
+            } else {
+                self.iterable_array(iterable, stop_depth)?
+            };
+            let zero = self.ctx.atoms.intern_str("0");
+            let one = self.ctx.atoms.intern_str("1");
+            for i in 0..self.ctx.heap.array_len(arr)? {
                 let entry = self.ctx.heap.array_get(arr, i)?;
-                let Some(pair) = entry.as_object() else {
-                    continue;
-                };
-                let k = self.ctx.heap.array_get(pair, 0)?;
-                let v = self.ctx.heap.array_get(pair, 1)?;
-                let ks = ops::to_string_lossy(&self.ctx.heap, k);
-                let atom = self.ctx.atoms.intern_str(&ks);
-                self.ctx.heap.set_property(out, atom, v, &roots!(self))?;
+                if !entry.is_object() {
+                    return Err(VmError::TypeError);
+                }
+                let scope = self.ctx.roots.open_scope();
+                let step = (|| {
+                    let k = self.read_prop_value(entry, zero, stop_depth)?;
+                    self.ctx.roots.push(k);
+                    let v = self.read_prop_value(entry, one, stop_depth)?;
+                    self.ctx.roots.push(v);
+                    let atom = self.descriptor_key(k, stop_depth)?;
+                    self.ctx.heap.set_property(out, atom, v, &roots!(self))?;
+                    Ok::<_, VmError>(())
+                })();
+                self.ctx.roots.close_scope(scope);
+                step?;
             }
             Ok(Value::from_object(out))
         })();

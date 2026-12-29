@@ -681,3 +681,112 @@ fn au3_11_unicode_string_iteration() {
         "4|3|65,128512,66|65,128512,66|65,128512,66|88,55296,89"
     );
 }
+
+#[test]
+fn deep_branches_and_arrows_return_syntax_error() {
+    const CASE: &str = "NEGU_DEEP_EXPR_CASE";
+    if let Ok(case) = std::env::var(CASE) {
+        run_on_1mib_stack(move || {
+            let engine = Engine::new(500_000);
+            let expr = match case.as_str() {
+                "then" => format!("{}0{}", "1?".repeat(10_000), ":0".repeat(10_000)),
+                "else" => format!("{}0", "1?0:".repeat(10_000)),
+                _ => format!("{}0", "x=>".repeat(10_000)),
+            };
+            assert!(matches!(engine.eval(&expr), Err(Error::SyntaxError(_))));
+            let mut ctx = engine.create_context().unwrap();
+            let src = format!(
+                "var result; try {{ eval('{expr}') }} catch (e) {{ result = e.name }} result;"
+            );
+            let value = engine.eval_in(&mut ctx, &src).unwrap();
+            assert_eq!(ctx.format_value(value), "SyntaxError");
+        });
+        return;
+    }
+    for case in ["then", "else", "arrow"] {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "deep_branches_and_arrows_return_syntax_error"])
+            .env(CASE, case)
+            .status()
+            .unwrap();
+        assert!(status.success(), "{case}: {status}");
+    }
+}
+
+#[test]
+fn audit_semantics() {
+    let mut failures = Vec::new();
+    for (key, src) in [
+        (
+            "named",
+            "var X = class Y { static f(){ return new Y() } }; X.f() instanceof X && typeof Y === 'undefined'",
+        ),
+        (
+            "frozen",
+            "var a=Object.freeze([1]), ok=false; try { a.push(2) } catch(e) {ok=e instanceof TypeError} ok && a.length===1",
+        ),
+        ("entries", "Object.fromEntries(new Map([['q',1]])).q === 1"),
+        (
+            "await",
+            "var val; (async function(){ val = await { then(r){r(7)} } })();",
+        ),
+        ("static", "class A { static = 1; } new A().static === 1"),
+        ("defaults", "(({a:{b=5}={}}={})=>b)()===5"),
+    ] {
+        let engine = Engine::new(500_000);
+        let mut ctx = engine.create_context().unwrap();
+        let result = engine.eval_in(&mut ctx, src).and_then(|v| {
+            if key == "await" {
+                engine.poll_jobs(&mut ctx, 100)?;
+                engine.eval_in(&mut ctx, "val===7")
+            } else {
+                Ok(v)
+            }
+        });
+        if !matches!(result, Ok(v) if ctx.format_value(v)=="true") {
+            failures.push((key, format!("{result:?}")));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn await_thenable_job_semantics() {
+    let engine = Engine::new(500_000);
+    let mut ctx = engine.create_context().unwrap();
+    engine
+        .eval_in(
+            &mut ctx,
+            r#"
+        var log = "";
+        (async function(){
+          var t = {then(r,j){ log+="b"; r({then(r){r(7)}}); j(8); throw 9; }};
+          var v = await t; log += v;
+          try { await {then(){throw 3}} } catch(e) {log+=e}
+          try { await {get then(){throw 4}} } catch(e) {log+=e}
+        })();
+        log+="a";
+    "#,
+        )
+        .unwrap();
+    engine.poll_jobs(&mut ctx, 100).unwrap();
+    let val = engine.eval_in(&mut ctx, "log").unwrap();
+    assert_eq!(ctx.format_value(val), "ab734");
+}
+
+#[test]
+fn locale_methods_and_iterator_map() {
+    let engine = Engine::new(500_000);
+    let mut ctx = engine.create_context().unwrap();
+    for (src, expected) in [
+        ("'hola'.toLocaleUpperCase()", "HOLA"),
+        ("typeof new Date(0).toLocaleDateString()", "string"),
+        (
+            "var n=0; var it=[2,3].values().map((v,i)=>{n++;return v+i}); var before=n; [before,it.next().value,it.next().value,it.next().done,n].join(',')",
+            "0,2,4,true,2",
+        ),
+    ] {
+        let result = engine.eval_in(&mut ctx, src).unwrap();
+        assert_eq!(ctx.format_value(result), expected);
+    }
+}

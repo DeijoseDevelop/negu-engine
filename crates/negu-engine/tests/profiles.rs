@@ -14,6 +14,7 @@ fn nano_accepts_external_bytecode_and_isolates_its_globals() {
             "undefinedundefinedundefined",
         ),
         ("JSON.stringify([1,2]);", "[1,2]"),
+        ("Object.fromEntries([['q',1]]).q;", "1"),
     ] {
         let bytes = compiler.compile_to_nbc_compact(source).unwrap();
         let out = nano.run(Arc::from(bytes)).unwrap();
