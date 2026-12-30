@@ -726,3 +726,175 @@ fn arm64_republication_observes_new_code_and_respects_aapcs64() {
     assert_eq!(jit.stats().native_entries, 128);
     assert_eq!(jit.stats().deopt_exits, 0);
 }
+
+#[test]
+fn multi_function_promotion_respects_budgets_deopt_gc_and_retirement() {
+    use negu_engine::deopt::{LeafExit, call_with_leaf};
+
+    let src = r#"
+function addOne(x) {
+    return x + 1;
+}
+function sumLoop(n) {
+    let i = 0;
+    let s = 0;
+    while (i < n) {
+        s = s + i;
+        i = i + 1;
+    }
+    return s;
+}
+"#;
+    let budget = 500_000usize;
+    let engine = Engine::builder()
+        .execution_tier(ExecutionTier::T1)
+        .instruction_budget(budget)
+        .build();
+    let mut ctx = engine.create_context().unwrap();
+    let nbc = engine.compile_to_nbc(src).unwrap();
+    let module = engine.load_nbc(&nbc).unwrap();
+    let prog = engine.install_module(&mut ctx, module.clone()).unwrap();
+    engine.invoke(&mut ctx, prog).unwrap();
+
+    let f_add = ctx.get_global("addOne").unwrap();
+    let f_sum = ctx.get_global("sumLoop").unwrap();
+    let idx_add = find_fn_idx(&module, "addOne");
+    let idx_sum = find_fn_idx(&module, "sumLoop");
+
+    let cfg = JitConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    assert_eq!(cfg.max_compiled_functions, 256);
+    assert_eq!(cfg.max_code_bytes, 2 * 1024 * 1024);
+    assert_eq!(cfg.max_metadata_bytes, 4 * 1024 * 1024);
+
+    let mut jit = JitEngine::new(cfg);
+    let id_add = jit.compile_function(&module, idx_add).unwrap();
+    let code_after_first = jit.stats().code_bytes_used;
+    let meta_after_first = jit.stats().metadata_bytes_used;
+    assert!(code_after_first > 0 && meta_after_first > 0);
+
+    let id_sum = jit.compile_function(&module, idx_sum).unwrap();
+    assert_eq!(jit.stats().compiled_fns, 2);
+    assert!(jit.stats().code_bytes_used > code_after_first);
+    assert!(jit.stats().metadata_bytes_used > meta_after_first);
+    assert!(jit.stats().code_bytes_used <= cfg.max_code_bytes);
+    assert!(jit.stats().metadata_bytes_used <= cfg.max_metadata_bytes);
+
+    let enter_with =
+        |jit: &mut JitEngine, leaf: &mut negu_engine::deopt::LeafState<'_>, target_idx: u32, id| {
+            assert_eq!(leaf.function, target_idx);
+            match jit
+                .execute(
+                    id,
+                    leaf.regs,
+                    &mut leaf.acc,
+                    &mut leaf.budget,
+                    Some(leaf.interrupt),
+                )
+                .unwrap()
+            {
+                JitOutcome::Return(_) => LeafExit::Return,
+                JitOutcome::Interrupt { .. } => LeafExit::Interrupt,
+                JitOutcome::Deopt { pc } => LeafExit::Resume(pc),
+            }
+        };
+
+    // Llamadas repetidas alternadas con GC forzado entre ellas.
+    for round in 0..8 {
+        let r_add = call_with_leaf(
+            &mut ctx,
+            f_add,
+            Value::UNDEFINED,
+            &[Value::from_int32(round)],
+            budget,
+            |leaf| enter_with(&mut jit, leaf, idx_add, id_add),
+        )
+        .unwrap();
+        assert_eq!(r_add.as_number(), Some((round + 1) as f64));
+        ctx.collect_garbage();
+
+        let r_sum = call_with_leaf(
+            &mut ctx,
+            f_sum,
+            Value::UNDEFINED,
+            &[Value::from_int32(25)],
+            budget,
+            |leaf| enter_with(&mut jit, leaf, idx_sum, id_sum),
+        )
+        .unwrap();
+        assert_eq!(r_sum.as_number(), Some(300.0));
+        ctx.collect_garbage();
+    }
+    assert_eq!(jit.stats().native_entries, 16);
+    assert_eq!(jit.stats().deopt_exits, 0);
+
+    // Desoptimización en addOne("4") -> "41" con presupuesto exacto sin corromper sumLoop.
+    let s4 = ctx.alloc_string_utf8("4").unwrap();
+    ctx.set_global("s4", s4).unwrap();
+    let ref_add = engine
+        .call_function(&mut ctx, f_add, Value::UNDEFINED, &[s4])
+        .unwrap();
+    let expected_add = ctx.format_value(ref_add);
+    let exact_cost = budget - ctx.last_budget_left;
+    let actual_add = call_with_leaf(
+        &mut ctx,
+        f_add,
+        Value::UNDEFINED,
+        &[s4],
+        exact_cost,
+        |leaf| enter_with(&mut jit, leaf, idx_add, id_add),
+    )
+    .unwrap();
+    assert_eq!(ctx.format_value(actual_add), expected_add);
+    assert_eq!(expected_add, "41");
+    assert_eq!(ctx.last_budget_left, 0);
+    assert_eq!(jit.stats().deopt_exits, 1);
+
+    let still_ok = call_with_leaf(
+        &mut ctx,
+        f_sum,
+        Value::UNDEFINED,
+        &[Value::from_int32(10)],
+        budget,
+        |leaf| enter_with(&mut jit, leaf, idx_sum, id_sum),
+    )
+    .unwrap();
+    assert_eq!(still_ok.as_number(), Some(45.0));
+    assert_eq!(jit.stats().deopt_exits, 1);
+
+    // Agotamiento de presupuesto e interrupción cooperativa.
+    let oob = call_with_leaf(
+        &mut ctx,
+        f_sum,
+        Value::UNDEFINED,
+        &[Value::from_int32(50)],
+        2,
+        |leaf| enter_with(&mut jit, leaf, idx_sum, id_sum),
+    );
+    assert!(matches!(oob, Err(negu_engine::VmError::BudgetExceeded)));
+
+    ctx.interrupt_handle().request_interrupt();
+    let intr = call_with_leaf(
+        &mut ctx,
+        f_sum,
+        Value::UNDEFINED,
+        &[Value::from_int32(50)],
+        budget,
+        |leaf| enter_with(&mut jit, leaf, idx_sum, id_sum),
+    );
+    assert!(matches!(intr, Err(negu_engine::VmError::Interrupted)));
+
+    // Retirada conjunta devuelve ambos contadores a 0 e invalida los IDs previos.
+    jit.retire_all();
+    assert_eq!(jit.stats().compiled_fns, 0);
+    assert_eq!(jit.stats().code_bytes_used, 0);
+    assert_eq!(jit.stats().metadata_bytes_used, 0);
+    for stale in [id_add, id_sum] {
+        assert!(matches!(
+            jit.execute(stale, &mut [0; 64], &mut 0, &mut 50, None),
+            Err(JitError::InvalidFunctionId)
+        ));
+    }
+}

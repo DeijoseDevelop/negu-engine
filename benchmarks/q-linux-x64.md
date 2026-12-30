@@ -166,3 +166,38 @@ Programa completo con arranque en µs. Una compilación con enlace por carga. El
 | fibonacci | 422358.131 | 8374352 | 18127.840 | 11678.746 | 45695.363 | 45695.363 |
 | app-bundle | 15715074.044 | 9736640 | 3362.019 | 276.895 | 4011.898 | 4011.898 |
 | arithmetic-loop | 424435.013 | 8374320 | 133496.866 | 12636.275 | 157286.422 | 157286.422 |
+
+---
+
+## Revalidación posterior a Etapa 3B (`AB1`–`AB5`, `ADR-0110`)
+
+- **Campaña `p-cost`:** `benchmarks/results/p-cost-20261229T222947.974917Z/` (sobre `98ec1e7`, 30 procesos por modo en `cold-call`, 12 en las demás cargas, `0` divergencias de cuota/salida; `AMD Ryzen 7 7730U`, `rustc 1.97.1`, `run-limited.sh` 75 % de 1 núcleo, nice 15, sin swap).
+- **Diferencial de transición (`AB3`):** revalidado sobre `f42b540` (`benchmarks/results/stage4-ab/ab3-transition-f42b540.log`, evidencia `benchmarks/results/o5-1798588851340692122/`), `7/7` en verde incluyendo las `11` imágenes con T0, T1, T2 forzado, LLVM AOT y Cranelift AOT.
+- **Barrido de promoción (`AB1`):** `benchmarks/results/stage4-ab/ab1-promotion-sweep.tsv` (`20` filas, `cold`/`tiny`/`sum`/`mixed` × umbrales `1/8/32/128/512`).
+- **Cobertura `AB2`:** `benchmarks/results/stage4-ab/ab2-coverage.txt` (excluye las 4 cargas reservadas de `AF1`).
+
+### Resumen de amortización (`p-cost-20261229T222947.974917Z`)
+
+| Carga | Modo | Ahorro % | IC 95 % | Prevista | Cruce | Cumple |
+|---|---|---:|---|---:|---:|---|
+| `cold-call` | `off` / `forced` / `auto` | `21,32` / `-1790,32` / `-0,25` | `[11,93, 32,50]` / `[-2271,21, -1494,76]` / `[-48,46, 20,00]` | — | — | no |
+| `tiny-calls` | `off` / `forced` / `auto` | `-16,01` / `4,24` / `2,65` | `[-41,12, 7,44]` / `[-15,31, 7,93]` / `[-13,39, 12,13]` | — | — | no |
+| `type-switch` | `off` / `forced` / `auto` | `0,39` / `-10,00` / `-2,32` | `[-8,50, 13,81]` / `[-28,48, 16,24]` / `[-12,27, 24,17]` | — | — | no |
+| `arithmetic-calls` | `off` | `3,45` | `[-8,95, 13,11]` | — | — | no |
+| `arithmetic-calls` | **`forced`** | **`89,43`** | **`[87,99, 90,03]`** | `1` | `1` | **sí** |
+| `arithmetic-calls` | **`auto`** | **`77,18`** | **`[73,46, 79,24]`** | `33` | `34` | **sí** |
+| `fibonacci` | `off` / `forced` / `auto` | `2,87` / `-7,92` / `-3,35` | `[-19,34, 18,59]` / `[-31,08, 15,79]` / `[-11,57, 3,54]` | — | — | no |
+| `app-bundle` | `off` / `forced` / `auto` | `-6,61` / `-1,74` / `-3,09` | `[-21,89, 2,54]` / `[-7,21, -0,14]` / `[-23,31, 3,33]` | — | — | no |
+| `arithmetic-loop` | `off` / `forced` / `auto` | `-2,32` / `1,21` / `0,37` | `[-11,40, 4,73]` / `[-5,13, 5,07]` / `[-2,95, 4,75]` | — | — | no |
+
+Nota: frente al T1 histórico de `03ae3cc` (`17 253,6 µs` en `arithmetic-calls`, `1 127,2 ms` en `arithmetic-loop`), el T1 post-Etapa-3B bajó a `11 403,5 µs` (`-33,9 %`) y `487,3 ms` (`-56,8 %`) respectivamente; aun así, solo `arithmetic-calls` acredita amortización en T2 (`forced`: `1 230,5 µs`, `auto`: `2 593,4 µs`, `5 104 B` código+metadatos).
+
+### Cobertura `AB2` y ensayo multifunción (`ADR-0080`)
+
+- **`AC6`:** `json-roundtrip` `0/1` (`0,0 %`, `DECL_GLOBAL`), `plugin-sandbox` `0/3` (`0,0 %`, `has_exception_handlers`, `has_upvalues`, `MAKE_CELL`).
+- **Base (10 cargas no reservadas):** `0,0 %` de cuota ejecutada en entrada host-invocable (`array-ops` `1/2`, `app-bundle` `80/641` = `12,5 %`, `deltablue` `7/76` = `9,2 %` elegibles estáticamente, resto `0`).
+- **Promoción:** `cold-call`/`tiny-calls`/`arithmetic-calls` `100,0 %` de cuota host-invocable; `type-switch` `62,5 %` (`480/768`).
+- **Multifunción (`15` rondas emparejadas, `128` llamadas/fn, `8 192 B` código, `1 824/1 848 B` metadatos):**
+  - `stable-i32` (`sumRange + xorMix` acotado): `forced` **`+85,59 %` `[85,23, 86,73]`** (`256` entradas, `0` deopts, `2` fns), `auto` **`+64,29 %` `[63,72, 67,83]`** (`192` entradas, `0` deopts, `2` fns).
+  - `overflow-retire-all` (`sumRange + mixHash` con desbordamiento `i32` previo a `| 0`): `forced` `-1,01 %` `[-2,13, 0,72]`, `auto` `-0,44 %` `[-1,94, 0,17]` (`4` entradas, `2` deopts → `retire_all()` retiró también a `sumRange`).
+- **Dictamen `AB5` (Linux x86-64):** **no activar** Performance para aplicaciones (`has_jit = false` en Nano, Core y Full). Véase [ADR-0110](../docs/adr/0110-evaluacion-performance-t2-cobertura-y-decision-por-destino.md).
