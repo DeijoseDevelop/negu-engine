@@ -1,0 +1,140 @@
+{
+  "suite": "ag5-heldout",
+  "status": "sealed_for_aq",
+  "sealed_before_optimization": true,
+  "policy": "Solo se verifica c\u00f3digo de salida 0 y coincidencia de or\u00e1culo. Prohibido difundir tiempos, RSS o heap antes de AQ.",
+  "applications": [
+    {
+      "file": "heldout-data-transform.js",
+      "version": "1.0.0",
+      "domain": "",
+      "sha256": "222e7a2d7558acd4bbd3db1d0292894da3735a6687565fffcbfcbba9af80134d",
+      "expected_oracle": "800:38695758:4373741:830139",
+      "work_units": 0,
+      "warmup_batches": 1,
+      "batches": 1,
+      "compatible_targets": [
+        "boa-src",
+        "hermes-bc",
+        "jerryscript-snap",
+        "jsc-jit",
+        "jsc-jitless",
+        "mquickjs-bc",
+        "negu-core-t0-bc",
+        "negu-core-t1-bc",
+        "negu-full-t1-bc",
+        "negu-nano-t0-bc",
+        "quickjs-ng-bc",
+        "quickjs-ng-src",
+        "v8-node-jit",
+        "v8-node-jitless",
+        "xs-bc",
+        "xs-src"
+      ],
+      "profiles": [
+        "nano",
+        "core",
+        "full"
+      ]
+    },
+    {
+      "file": "heldout-host-integration.js",
+      "version": "1.0.0",
+      "domain": "",
+      "sha256": "ceec81bfaf2988c1d5e1af746c5a243595ac2d5a9f534eee626ffca740174cca",
+      "expected_oracle": "928:0:272:4600",
+      "work_units": 0,
+      "warmup_batches": 1,
+      "batches": 1,
+      "compatible_targets": [
+        "boa-src",
+        "hermes-bc",
+        "jerryscript-snap",
+        "jsc-jit",
+        "jsc-jitless",
+        "mquickjs-bc",
+        "negu-core-t0-bc",
+        "negu-core-t1-bc",
+        "negu-full-t1-bc",
+        "negu-nano-t0-bc",
+        "quickjs-ng-bc",
+        "quickjs-ng-src",
+        "v8-node-jit",
+        "v8-node-jitless",
+        "xs-bc",
+        "xs-src"
+      ],
+      "profiles": [
+        "nano",
+        "core",
+        "full"
+      ]
+    },
+    {
+      "file": "heldout-object-logic.js",
+      "version": "1.0.0",
+      "domain": "",
+      "sha256": "731dfdafaf60b273fc283fd6ebb864da1d32466473abc6dada7f30759a2cd341",
+      "expected_oracle": "830:1670:15122",
+      "work_units": 0,
+      "warmup_batches": 1,
+      "batches": 1,
+      "compatible_targets": [
+        "boa-src",
+        "hermes-bc",
+        "jerryscript-snap",
+        "jsc-jit",
+        "jsc-jitless",
+        "mquickjs-bc",
+        "negu-core-t0-bc",
+        "negu-core-t1-bc",
+        "negu-full-t1-bc",
+        "negu-nano-t0-bc",
+        "quickjs-ng-bc",
+        "quickjs-ng-src",
+        "v8-node-jit",
+        "v8-node-jitless",
+        "xs-bc",
+        "xs-src"
+      ],
+      "profiles": [
+        "nano",
+        "core",
+        "full"
+      ]
+    },
+    {
+      "file": "heldout-text-engine.js",
+      "version": "1.0.0",
+      "domain": "",
+      "sha256": "8e1f8399777b9e49a85c8e16932a2462ea85d111133f18479960f7b9da149da8",
+      "expected_oracle": "355:343295961",
+      "work_units": 0,
+      "warmup_batches": 1,
+      "batches": 1,
+      "compatible_targets": [
+        "boa-src",
+        "hermes-bc",
+        "jerryscript-snap",
+        "jsc-jit",
+        "jsc-jitless",
+        "mquickjs-bc",
+        "negu-core-t0-bc",
+        "negu-core-t1-bc",
+        "negu-full-t1-bc",
+        "negu-nano-t0-bc",
+        "quickjs-ng-bc",
+        "quickjs-ng-src",
+        "v8-node-jit",
+        "v8-node-jitless",
+        "xs-bc",
+        "xs-src"
+      ],
+      "profiles": [
+        "nano",
+        "core",
+        "full"
+      ]
+    }
+  ]
+}

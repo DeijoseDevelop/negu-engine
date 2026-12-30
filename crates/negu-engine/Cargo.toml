@@ -31,7 +31,7 @@ negu-vm = { path = "../negu-vm" }
 
 [[example]]
 name = "multi_instance"
-required-features = ["compiler"]
+required-features = ["compiler", "nano"]
 
 [[example]]
 name = "nano"
@@ -44,6 +44,9 @@ required-features = ["compiler", "nano", "gc-timing"]
 [[example]]
 name = "phase_bench"
 required-features = ["compiler", "nano"]
+
+[[example]]
+name = "empty_host"
 
 [[example]]
 name = "minimal_host"
@@ -79,3 +82,7 @@ required-features = ["compiler", "nano"]
 [[example]]
 name = "gc_cohort_audit"
 required-features = ["compiler", "gc-timing"]
+
+[[example]]
+name = "persistent_bench"
+required-features = ["compiler", "nano"]

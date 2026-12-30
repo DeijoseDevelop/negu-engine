@@ -1,0 +1,122 @@
+{
+  "suite": "ag4-persistent",
+  "version": "1.0.0",
+  "io_in_hot_path": false,
+  "host_callbacks": [
+    "hostChecksum(a,b)",
+    "hostTransform(tag,val,w)"
+  ],
+  "programs": [
+    {
+      "file": "dev-rules-batch.js",
+      "role": "dev",
+      "domain": "rules",
+      "sha256": "0356b7594690b78aa5b02f9f87be7c68b6549281903079ef083bbdc14e632a2c",
+      "warmup_batches": 2,
+      "batches": 20,
+      "work_units_per_batch": 250,
+      "profiles": [
+        "nano",
+        "core",
+        "full"
+      ],
+      "nano_status": "ok",
+      "expected_oracle": "1:355552"
+    },
+    {
+      "file": "dev-json-batch.js",
+      "role": "dev",
+      "domain": "json",
+      "sha256": "0641e432edf83a2c47ef7108f25a4b0649954a81769a463b8ae60ac2793ff8b5",
+      "warmup_batches": 2,
+      "batches": 20,
+      "work_units_per_batch": 60,
+      "profiles": [
+        "nano",
+        "core",
+        "full"
+      ],
+      "nano_status": "ok",
+      "expected_oracle": "1:42900332"
+    },
+    {
+      "file": "dev-plugin-events.js",
+      "role": "dev",
+      "domain": "plugins",
+      "sha256": "2c68ab3451527e4c2ca0f265a101ddc70b3ac73b167b7bc54065f63ca124e2a8",
+      "warmup_batches": 2,
+      "batches": 20,
+      "work_units_per_batch": 400,
+      "profiles": [
+        "nano",
+        "core",
+        "full"
+      ],
+      "nano_status": "ok",
+      "expected_oracle": "1:18993931"
+    },
+    {
+      "file": "dev-host-bridge.js",
+      "role": "dev",
+      "domain": "host_bridge",
+      "sha256": "8a2ffd15596e6da883fa0766989f9d1083b9923e0404828625850956f49c057c",
+      "warmup_batches": 2,
+      "batches": 20,
+      "work_units_per_batch": 2500,
+      "profiles": [
+        "nano",
+        "core",
+        "full"
+      ],
+      "nano_status": "ok",
+      "expected_oracle": "1:71752968"
+    },
+    {
+      "file": "ctrl-promises-batch.js",
+      "role": "control",
+      "domain": "promises",
+      "sha256": "e4d97ff049a53fd92c1837b34fcc5d4ce095dbdf9467e22ee4a20570365be0a3",
+      "warmup_batches": 2,
+      "batches": 20,
+      "work_units_per_batch": 200,
+      "profiles": [
+        "core",
+        "full"
+      ],
+      "nano_status": "rejected_rc_1",
+      "expected_oracle": "1:942800"
+    },
+    {
+      "file": "ctrl-reactivity-batch.js",
+      "role": "control",
+      "domain": "reactivity",
+      "sha256": "c7ddea2c0b728151888f8d5c40ddb82808ed5079457e6d08502bb01b5800f15f",
+      "warmup_batches": 2,
+      "batches": 20,
+      "work_units_per_batch": 200,
+      "profiles": [
+        "nano",
+        "core",
+        "full"
+      ],
+      "nano_status": "ok",
+      "expected_oracle": "1:4461408"
+    },
+    {
+      "file": "ctrl-deltablue-reuse.js",
+      "role": "control",
+      "domain": "solver",
+      "sha256": "3d9539cb38966d0d5800c5c4d73151920ce486892e945d012f3703f0944aaed0",
+      "warmup_batches": 1,
+      "batches": 5,
+      "work_units_per_batch": 10,
+      "profiles": [
+        "nano",
+        "core",
+        "full"
+      ],
+      "nano_status": "ok",
+      "expected_oracle": "1:1560"
+    }
+  ]
+}

@@ -871,14 +871,25 @@ fn cmd_measure(engines: &BTreeMap<String, Engine>, args: &[String]) -> io::Resul
                 continue;
             }
             let artifact = bc_dir.join(format!("{name}-{workload}.{}", engine.bc_ext));
-            let compiled = compile_bytecode(
-                engine,
-                &vendor,
-                name,
-                &workloads_dir,
-                &source_file,
-                &artifact,
-            );
+            let compiled = if name == "xs" {
+                paired::compile_xs_bytecode(
+                    engine,
+                    &vendor,
+                    &workloads_dir,
+                    &source_file,
+                    &artifact,
+                )
+                .then(|| (0.0, artifact.metadata().map(|m| m.len()).unwrap_or(0)))
+            } else {
+                compile_bytecode(
+                    engine,
+                    &vendor,
+                    name,
+                    &workloads_dir,
+                    &source_file,
+                    &artifact,
+                )
+            };
             let Some((compile_ns, artifact_bytes)) = compiled else {
                 let key = format!("{name}/{workload}@{}", engine.bc_ext);
                 log(&format!("{key}: compilación de bytecode fallida, se omite"));
@@ -1196,7 +1207,7 @@ fn main() -> io::Result<()> {
     let Some(command) = args.first() else {
         eprintln!(
             "negu-lab — laboratorio comparativo (Fase 0)\n\
-             uso: negu-lab promotion-cost | memory-gc | phases [--profile nano|core|full] [--tier t0|t1] [--runs N] [--workload W] | setup [motores...] | measure [--tier t0|t1] [--suite base|extended|promotion] [--workload W] [negu|negu-nano|negu-full|otros...] | paired --base <spec> --cand <spec> [--mode source|bytecode] [--suite base|extended|promotion] [--workload W] [--pairs N] [--startup-pairs N] [--warmup W] [--seed S] [--bootstrap B] [--margin M] [--reg-margin R] [--bonferroni-m K] [--out-name TAG]\n\
+             uso: negu-lab promotion-cost | memory-gc | phases [--profile nano|core|full] [--tier t0|t1] [--runs N] [--workload W] | setup [motores...] | measure [--tier t0|t1] [--suite base|extended|promotion] [--workload W] [negu|negu-nano|negu-full|otros...] | paired --base <spec> --cand <spec> [--mode source|bytecode] [--suite base|extended|promotion] [--workload W] [--pairs N] [--startup-pairs N] [--warmup W] [--seed S] [--bootstrap B] [--margin M] [--reg-margin R] [--bonferroni-m K] [--negu-compiler PATH] [--out-name TAG] | analyze-pairs --input <json> [--bonferroni-m K] [--bootstrap B] [--seed S] [--out <json>] | verify-af [--dirs-tsv <ruta>]\n\
              sin motores: todos los del manifiesto"
         );
         return Ok(());
@@ -1231,6 +1242,8 @@ fn main() -> io::Result<()> {
         "memory-gc" => memory_gc(),
         "phases" => cmd_phases(&args[1..]),
         "paired" => paired::cmd_paired(&mut engines, &args[1..]),
+        "analyze-pairs" => paired::cmd_analyze_pairs(&args[1..]),
+        "verify-af" => paired::cmd_verify_af(&args[1..]),
         "setup" => cmd_setup(&engines, &args[1..]),
         "measure" => cmd_measure(&engines, &args[1..]),
         "report" => Err(io::Error::new(

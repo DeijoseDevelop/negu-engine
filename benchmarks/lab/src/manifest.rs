@@ -24,6 +24,7 @@ pub struct Engine {
     pub run_bc_bin: String,
     pub run_bc_args: Vec<String>,
     pub bc_ext: String,
+    pub license: String,
 }
 
 impl Engine {
@@ -215,6 +216,7 @@ pub fn parse(text: &str) -> io::Result<BTreeMap<String, Engine>> {
             "run_bc_bin" => engine.run_bc_bin = parse_string(line_no, value)?,
             "run_bc_args" => engine.run_bc_args = parse_array(line_no, value)?,
             "bc_ext" => engine.bc_ext = parse_string(line_no, value)?,
+            "license" => engine.license = parse_string(line_no, value)?,
             other => return Err(error(line_no, format!("clave desconocida: {other}")).into()),
         }
     }

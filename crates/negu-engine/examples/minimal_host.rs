@@ -48,6 +48,9 @@ fn main() -> Result<(), String> {
         let res = engine
             .run_module(&mut ctx, module)
             .map_err(|e| format!("Error en Engine: {e:?}"))?;
+        let _ = engine
+            .poll_jobs(&mut ctx, 65_536)
+            .map_err(|e| format!("Error en poll_jobs: {e:?}"))?;
         if !printed.get() && !res.is_undefined() {
             println!("{}", ctx.format_value(res));
         }

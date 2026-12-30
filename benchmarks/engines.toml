@@ -88,5 +88,68 @@ ref = "5ecb509b60e88d3313044f8f2c725e4d14c06b88"
 ref_type = "commit"
 build = "make-xs"
 binary = "src/build/bin/lin/release/xst"
+extra_measure_files = ["src/build/bin/lin/release/xsc", "src/build/bin/lin/release/xs-bcrun"]
 capabilities = ["print", "json", "es6"]
 run_args = ["-s"]
+compile_bin = "src/build/bin/lin/release/xsc"
+compile_args = ["-p", "-e", "-o", "{out_dir}", "{src}"]
+run_bc_bin = "src/build/bin/lin/release/xs-bcrun"
+bc_ext = "xsb"
+license = "GPL-3.0-or-later / LGPL-3.0-or-later"
+
+[engines.jerryscript]
+family = "compactos"
+repo = "https://github.com/jerryscript-project/jerryscript.git"
+ref = "v3.0.0"
+ref_type = "tag"
+build = "cmake-jerry"
+binary = "build/bin/jerry"
+extra_measure_files = ["build/bin/jerry-snapshot"]
+capabilities = ["print", "json", "es6"]
+compile_bin = "build/bin/jerry-snapshot"
+compile_args = ["generate", "-o", "{out}", "{src}"]
+run_bc_args = ["--exec-snapshot"]
+bc_ext = "snap"
+license = "Apache-2.0"
+
+[engines.jsc]
+family = "jit"
+repo = "https://webkit.org/"
+ref = "libjavascriptcoregtk-4.1-2.52.6"
+ref_type = "system"
+build = "local-c"
+binary = "../tools/jsc-run"
+capabilities = ["print", "json", "es2023"]
+license = "LGPL-2.0-or-later / BSD-2-Clause"
+
+[engines.jsc-jitless]
+family = "jit"
+repo = "https://webkit.org/"
+ref = "libjavascriptcoregtk-4.1-2.52.6"
+ref_type = "system"
+build = "local-c"
+binary = "../tools/jsc-run"
+run_args = ["--jitless"]
+capabilities = ["print", "json", "es2023"]
+license = "LGPL-2.0-or-later / BSD-2-Clause"
+
+[engines.v8-node]
+family = "jit"
+repo = "https://nodejs.org/"
+ref = "node-26.14.0/v8-14.6.202.34-node.58"
+ref_type = "system"
+build = "local-c"
+binary = "../tools/v8-node-run"
+capabilities = ["print", "json", "es2023"]
+license = "MIT / BSD-3-Clause"
+
+[engines.v8-node-jitless]
+family = "jit"
+repo = "https://nodejs.org/"
+ref = "node-26.14.0/v8-14.6.202.34-node.58"
+ref_type = "system"
+build = "local-c"
+binary = "../tools/v8-node-run"
+run_args = ["--jitless"]
+capabilities = ["print", "json", "es2023"]
+license = "MIT / BSD-3-Clause"

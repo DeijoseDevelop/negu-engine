@@ -299,6 +299,26 @@ pub fn build_engine(
         )?;
         return Ok(git_head(workspace_root));
     }
+    if engine.build == "local-c" {
+        if name == "jsc" || name == "jsc-jitless" {
+            let out = vendor.join("tools/jsc-run");
+            let src = workspace_root.join("benchmarks/loaders/jsc-run.c");
+            if !out.exists() || is_newer(&src, &out) {
+                build_jsc_run(&src, &out)?;
+            }
+            return Ok(engine.reference.clone());
+        }
+        if name == "v8-node" || name == "v8-node-jitless" {
+            let out = vendor.join("tools/v8-node-run");
+            let src = workspace_root.join("benchmarks/loaders/v8-node-run.c");
+            let preload = workspace_root.join("benchmarks/loaders/v8-node-preload.cjs");
+            if !out.exists() || is_newer(&src, &out) {
+                build_v8_node_run(&src, &preload, &out)?;
+            }
+            return Ok(engine.reference.clone());
+        }
+        return Err(io::Error::other(format!("local-c desconocido: {name}")));
+    }
     if engine.build == "prebuilt" {
         let provenance = vendor.join(name).join("PROVENANCE.txt");
         let text = fs::read_to_string(&provenance).map_err(|_| {
@@ -345,6 +365,10 @@ pub fn build_engine(
             let cmake = bootstrap_cmake(vendor)?;
             build_cmake(name, &src, &cmake)?;
         }
+        "cmake-jerry" => {
+            let cmake = bootstrap_cmake(vendor)?;
+            build_cmake_jerry(&src, &cmake)?;
+        }
         "auto" => {
             if src.join("CMakeLists.txt").exists() {
                 let cmake = bootstrap_cmake(vendor)?;
@@ -371,6 +395,10 @@ pub fn build_engine(
     }
     if name == "quickjs-ng" {
         build_qjs_bcrun(vendor, workspace_root)?;
+    }
+    if name == "xs" {
+        build_xs_xsc(vendor)?;
+        build_xs_bcrun(vendor, workspace_root)?;
     }
     Ok(sha)
 }
@@ -441,6 +469,197 @@ fn build_qjs_bcrun(vendor: &Path, workspace_root: &Path) -> io::Result<()> {
             "-lm",
             "-lpthread",
             "-ldl",
+        ],
+        None,
+    )
+}
+
+fn build_jsc_run(src: &Path, out: &Path) -> io::Result<()> {
+    let flags = Command::new("pkg-config")
+        .args(["--cflags", "--libs", "javascriptcoregtk-4.1"])
+        .output()?;
+    if !flags.status.success() {
+        return Err(io::Error::other(
+            "pkg-config javascriptcoregtk-4.1 no disponible",
+        ));
+    }
+    let flags_str = String::from_utf8_lossy(&flags.stdout);
+    let mut cmd = Command::new("gcc");
+    cmd.args(["-O3", "-DNDEBUG", "-Wall", "-Wextra", "-o"])
+        .arg(out)
+        .arg(src);
+    for tok in flags_str.split_whitespace() {
+        cmd.arg(tok);
+    }
+    let status = cmd.status()?;
+    if !status.success() {
+        return Err(io::Error::other(format!(
+            "falló compilación de jsc-run ({status})"
+        )));
+    }
+    Ok(())
+}
+
+fn build_xs_xsc(vendor: &Path) -> io::Result<()> {
+    let xs_root = vendor.join("xs/src").canonicalize()?;
+    let out_dir = xs_root.join("build/bin/lin/release");
+    fs::create_dir_all(&out_dir)?;
+    let out = out_dir.join("xsc");
+    let src_dir = xs_root.join("xs/sources");
+    let tools_dir = xs_root.join("xs/tools");
+    let mut cmd = Command::new("gcc");
+    cmd.args([
+        "-O3",
+        "-DNDEBUG",
+        "-fno-common",
+        "-DmxCompile=1",
+        "-Dmx32bitID=1",
+        "-DmxKeysGarbageCollection=1",
+        "-DmxCESU8=1",
+        "-DmxExplicitResourceManagement=1",
+        "-DmxImmutableArrayBuffers=1",
+        "-DmxModuleStuff=1",
+        "-DmxNative=0",
+        "-Wno-misleading-indentation",
+        "-Wno-implicit-fallthrough",
+        "-o",
+    ])
+    .arg(&out)
+    .arg(format!("-I{}", xs_root.join("xs/includes").display()))
+    .arg(format!("-I{}", xs_root.join("xs/platforms").display()))
+    .arg(format!("-I{}", src_dir.display()))
+    .arg(format!("-I{}", tools_dir.display()));
+    for name in [
+        "xsBigInt.c",
+        "xsCode.c",
+        "xsCommon.c",
+        "xsdtoa.c",
+        "xsLexical.c",
+        "xsre.c",
+        "xsScope.c",
+        "xsScript.c",
+        "xsSourceMap.c",
+        "xsSyntaxical.c",
+        "xsTree.c",
+    ] {
+        cmd.arg(src_dir.join(name));
+    }
+    cmd.arg(tools_dir.join("xsc.c"))
+        .args(["-lm", "-ldl", "-latomic", "-lpthread"]);
+    let status = cmd.status()?;
+    if !status.success() {
+        return Err(io::Error::other(format!(
+            "falló compilación de xsc ({status})"
+        )));
+    }
+    Ok(())
+}
+
+fn build_xs_bcrun(vendor: &Path, workspace_root: &Path) -> io::Result<()> {
+    let xs_root = vendor.join("xs/src").canonicalize()?;
+    let tmp_dir = xs_root.join("build/tmp/lin/release/xst");
+    let out = xs_root.join("build/bin/lin/release/xs-bcrun");
+    let loader = workspace_root.join("benchmarks/loaders/xs-bcrun.c");
+    let mut cmd = Command::new("gcc");
+    cmd.args([
+        "-O3",
+        "-DNDEBUG",
+        "-fno-common",
+        "-DINCLUDE_XSPLATFORM",
+        "-DXSPLATFORM=\"xst.h\"",
+        "-DmxDebug=1",
+        "-DmxNoConsole=1",
+        "-DmxProfile=1",
+        "-DmxStringInfoCacheLength=4",
+        "-DmxMultipleThreads=1",
+        "-o",
+    ])
+    .arg(&out)
+    .arg(&loader)
+    .arg(format!("-I{}", xs_root.join("xs/includes").display()))
+    .arg(format!("-I{}", xs_root.join("xs/platforms").display()))
+    .arg(format!("-I{}", xs_root.join("xs/sources").display()))
+    .arg(format!("-I{}", xs_root.join("xs/tools").display()))
+    .arg(format!("-I{}", xs_root.join("xs/tools/fdlibm").display()))
+    .arg(format!("-I{}", xs_root.join("xs/tools/yaml").display()))
+    .arg(format!("-I{}", tmp_dir.display()));
+    for entry in fs::read_dir(&tmp_dir)? {
+        let p = entry?.path();
+        if p.extension().and_then(|s| s.to_str()) != Some("o") {
+            continue;
+        }
+        let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if matches!(
+            fname,
+            "xst.o" | "xst262.o" | "xstBundle.o" | "xstCoverage.o" | "xstFuzz.o"
+        ) {
+            continue;
+        }
+        cmd.arg(p);
+    }
+    cmd.args(["-ldl", "-lm", "-lpthread", "-latomic"]);
+    let status = cmd.status()?;
+    if !status.success() {
+        return Err(io::Error::other(format!(
+            "falló compilación de xs-bcrun ({status})"
+        )));
+    }
+    Ok(())
+}
+
+fn build_v8_node_run(src: &Path, preload: &Path, out: &Path) -> io::Result<()> {
+    let preload_abs = preload.canonicalize()?;
+    let define = format!("-DV8_NODE_PRELOAD_PATH=\"{}\"", preload_abs.display());
+    let status = Command::new("gcc")
+        .args(["-O3", "-DNDEBUG", "-Wall", "-Wextra", &define, "-o"])
+        .arg(out)
+        .arg(src)
+        .status()?;
+    if !status.success() {
+        return Err(io::Error::other(format!(
+            "falló compilación de v8-node-run ({status})"
+        )));
+    }
+    Ok(())
+}
+
+fn build_cmake_jerry(src: &Path, cmake: &Path) -> io::Result<()> {
+    let build = src.parent().expect("vendor/jerryscript/src").join("build");
+    if !build.join("build.ninja").exists() {
+        let cmake_bin = cmake.to_str().expect("utf-8").to_string();
+        run(
+            &[
+                &cmake_bin,
+                "-S",
+                src.to_str().expect("utf-8"),
+                "-B",
+                build.to_str().expect("utf-8"),
+                "-G",
+                "Ninja",
+                "-DCMAKE_BUILD_TYPE=Release",
+                "-DJERRY_SNAPSHOT_SAVE=ON",
+                "-DJERRY_SNAPSHOT_EXEC=ON",
+                "-DJERRY_CMDLINE=ON",
+                "-DJERRY_CMDLINE_SNAPSHOT=ON",
+                "-DJERRY_ERROR_MESSAGES=ON",
+                "-DJERRY_PROFILE=es.next",
+                "-DJERRY_CPOINTER_32_BIT=ON",
+                "-DJERRY_GLOBAL_HEAP_SIZE=65536",
+                "-DCMAKE_C_FLAGS=-O3 -DNDEBUG -Wno-unterminated-string-initialization",
+            ],
+            None,
+        )?;
+    }
+    run(
+        &[
+            "nice",
+            "-n",
+            "19",
+            "ninja",
+            "-C",
+            build.to_str().expect("utf-8"),
+            "-j",
+            &jobs(),
         ],
         None,
     )
