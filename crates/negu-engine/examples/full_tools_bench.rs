@@ -114,11 +114,19 @@ fn run_mode(
 }
 
 fn main() {
+    let mut images: Option<PathBuf> = None;
+    let mut t1_only = false;
     let mut json_out: Option<PathBuf> = None;
     let args: Vec<String> = std::env::args().collect();
     let mut i = 1;
     while i < args.len() {
-        if args[i] == "--json" {
+        if args[i] == "--t1" {
+            t1_only = true;
+            i += 1;
+        } else if args[i] == "--images" {
+            images = Some(PathBuf::from(args.get(i + 1).expect("ruta para --images")));
+            i += 2;
+        } else if args[i] == "--json" {
             json_out = Some(PathBuf::from(args.get(i + 1).expect("ruta para --json")));
             i += 2;
         } else {
@@ -150,8 +158,24 @@ fn main() {
         let path = format!("benchmarks/workloads/{workload}.js");
         let src = fs::read_to_string(&path).unwrap_or_else(|e| panic!("leer {path}: {e}"));
         let nbc = compiler.compile_to_nbc(&src).expect("compile");
+        if let Some(dir) = &images {
+            fs::create_dir_all(dir).expect("directorio de imágenes");
+            let path = dir.join(format!("{workload}.nbc"));
+            if path.exists() {
+                assert_eq!(
+                    fs::read(path).expect("imagen"),
+                    nbc,
+                    "imagen distinta en {workload}"
+                );
+            } else {
+                fs::write(path, &nbc).expect("imagen");
+            }
+        }
         let module = compiler.load_nbc(&nbc).expect("load_nbc");
         for (tier_name, tier) in [("t0", ExecutionTier::T0), ("t1", ExecutionTier::T1)] {
+            if t1_only && tier_name != "t1" {
+                continue;
+            }
             let engine = Engine::builder()
                 .instruction_budget(BUDGET)
                 .execution_tier(tier)
@@ -171,14 +195,15 @@ fn main() {
                 for _ in 0..runs {
                     times.push(run_mode(&engine, &module, mode));
                 }
+                let raw = format!("{times:?}");
                 let s = summarize(&mut times);
                 println!(
                     "{profile:<4} {workload:<16} {tier_name} {mode:<18} med={:8.3}ms p95={:8.3}ms min={:8.3}ms",
                     s.median_ms, s.p95_ms, s.min_ms
                 );
                 rows.push(format!(
-                    "    {{\"profile\":\"{profile}\",\"workload\":\"{workload}\",\"tier\":\"{tier_name}\",\"mode\":\"{mode}\",\"median_ms\":{:.4},\"p95_ms\":{:.4},\"min_ms\":{:.4}}}",
-                    s.median_ms, s.p95_ms, s.min_ms
+                    "    {{\"profile\":\"{profile}\",\"workload\":\"{workload}\",\"tier\":\"{tier_name}\",\"mode\":\"{mode}\",\"warmup\":{warmup},\"runs\":{runs},\"raw_ms\":{raw},\"p99_ms\":{},\"median_ms\":{:.4},\"p95_ms\":{:.4},\"min_ms\":{:.4}}}",
+                    times[runs-1],s.median_ms, s.p95_ms, s.min_ms
                 ));
             }
         }
