@@ -1,0 +1,71 @@
+diff --git a/crates/negu-compiler/src/codegen.rs b/crates/negu-compiler/src/codegen.rs
+index fe94389..f2ab6cd 100644
+--- a/crates/negu-compiler/src/codegen.rs
++++ b/crates/negu-compiler/src/codegen.rs
+@@ -405,15 +405,13 @@ impl FnBuilder {
+ }
+ 
+ struct AtomPool {
+-    entries: Vec<AtomEntry>,
+     latin1_map: BTreeMap<Box<[u8]>, u32>,
+-    utf16_map: BTreeMap<Vec<u16>, u32>,
++    utf16_map: BTreeMap<Box<[u16]>, u32>,
+ }
+ 
+ impl AtomPool {
+     fn new() -> Self {
+         Self {
+-            entries: Vec::new(),
+             latin1_map: BTreeMap::new(),
+             utf16_map: BTreeMap::new(),
+         }
+@@ -423,10 +421,9 @@ impl AtomPool {
+         if let Some(&id) = self.latin1_map.get(bytes) {
+             return Ok(id);
+         }
+-        let id = u32::try_from(self.entries.len())
++        let id = u32::try_from(self.latin1_map.len() + self.utf16_map.len())
+             .map_err(|_| CompileError::resource(Span::default(), "tabla de átomos llena"))?;
+         let owned: Box<[u8]> = Box::from(bytes);
+-        self.entries.push(AtomEntry::Latin1(owned.clone()));
+         self.latin1_map.insert(owned, id);
+         Ok(id)
+     }
+@@ -439,14 +436,25 @@ impl AtomPool {
+         if let Some(&id) = self.utf16_map.get(units) {
+             return Ok(id);
+         }
+-        let id = u32::try_from(self.entries.len())
++        let id = u32::try_from(self.latin1_map.len() + self.utf16_map.len())
+             .map_err(|_| CompileError::resource(Span::default(), "tabla de átomos llena"))?;
+         let owned: Box<[u16]> = Box::from(units);
+-        self.entries.push(AtomEntry::Utf16(owned));
+-        self.utf16_map.insert(units.to_vec(), id);
++        self.utf16_map.insert(owned, id);
+         Ok(id)
+     }
+ 
++    fn into_entries(self) -> Vec<AtomEntry> {
++        let mut entries =
++            vec![AtomEntry::Latin1(Box::default()); self.latin1_map.len() + self.utf16_map.len()];
++        for (bytes, id) in self.latin1_map {
++            entries[id as usize] = AtomEntry::Latin1(bytes);
++        }
++        for (units, id) in self.utf16_map {
++            entries[id as usize] = AtomEntry::Utf16(units);
++        }
++        entries
++    }
++
+     fn intern_str(&mut self, s: &str) -> Result<u32, CompileError> {
+         if s.is_ascii() {
+             return self.intern_latin1_bytes(s.as_bytes());
+@@ -760,7 +768,7 @@ pub(crate) fn compile_inner_opt(
+     let module = Module {
+         features: 0,
+         entry_fn: 0,
+-        atoms: compiler.atoms.entries,
++        atoms: compiler.atoms.into_entries(),
+         constants: compiler.consts.entries,
+         functions,
+         upvalues,

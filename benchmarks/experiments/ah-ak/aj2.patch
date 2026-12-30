@@ -1,0 +1,24 @@
+diff --git a/crates/negu-vm/src/lib.rs b/crates/negu-vm/src/lib.rs
+index ec25ed0..3f3d05a 100644
+--- a/crates/negu-vm/src/lib.rs
++++ b/crates/negu-vm/src/lib.rs
+@@ -1163,11 +1163,15 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
+                 };
+                 let reg_base = self.regs.len();
+                 let copy_n = arity.min(frame_size).min(argc);
+-                self.regs.resize(reg_base + frame_size, Value::UNDEFINED);
+-                if copy_n > 0 {
+-                    self.regs
+-                        .copy_within(args_start..args_start + copy_n, reg_base);
++                self.regs.reserve(frame_size);
++                match copy_n {
++                    0 => {}
++                    1 => self.regs.push(self.regs[args_start]),
++                    _ => self
++                        .regs
++                        .extend_from_within(args_start..args_start + copy_n),
+                 }
++                self.regs.resize(reg_base + frame_size, Value::UNDEFINED);
+                 let effective_this = if (flags & (fn_flags::STRICT | fn_flags::ARROW)) == 0
+                     && (this_val.is_null() || this_val.is_undefined())
+                 {

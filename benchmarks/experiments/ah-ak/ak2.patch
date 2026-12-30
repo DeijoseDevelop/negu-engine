@@ -1,0 +1,57 @@
+diff --git a/crates/negu-gc/src/heap.rs b/crates/negu-gc/src/heap.rs
+--- a/crates/negu-gc/src/heap.rs
++++ b/crates/negu-gc/src/heap.rs
+@@ -2569,11 +2620,8 @@ impl Heap {
+             let o = self.get_object(handle)?;
+             (o.shape, o.is_extensible())
+         };
+-        let old_shape = self
+-            .shapes
+-            .get(shape_id)
+-            .ok_or(GcError::InvalidHandle)?
+-            .clone();
++        let old_shape = self.shapes.get(shape_id).ok_or(GcError::InvalidHandle)?;
++        let is_dictionary = old_shape.is_dictionary;
+         if let Some(existing) = old_shape.lookup(name) {
+             if !existing.attrs.is_configurable()
+                 && !(existing.attrs.is_writable()
+@@ -2581,8 +2629,7 @@ impl Heap {
+             {
+                 return Ok(false);
+             }
+-            let is_dictionary = old_shape.is_dictionary;
+-            let mut next = old_shape;
++            let mut next = old_shape.clone();
+             next.transitions.clear();
+             for p in &mut next.properties {
+                 if p.name == name {
+@@ -2631,7 +2678,7 @@ impl Heap {
+             obj.shape = new_shape;
+             (obj.set_slot(slot as usize, value)?, obj.is_proto())
+         };
+-        if was_proto || old_shape.is_dictionary {
++        if was_proto || is_dictionary {
+             self.bump_proto_epoch();
+         }
+         if added > 0 {
+diff --git a/crates/negu-runtime/src/shape.rs b/crates/negu-runtime/src/shape.rs
+index c71a1ef..37f615e 100644
+--- a/crates/negu-runtime/src/shape.rs
++++ b/crates/negu-runtime/src/shape.rs
+@@ -343,7 +343,15 @@ impl ShapeTable {
+             .transitions
+             .get(&(name, attrs))
+         {
+-            let slot = self.shapes.get(existing.0 as usize)?.lookup(name)?.slot;
++            // Sólo se cachean adiciones al final de formas no diccionario.
++            let target = self.shapes.get(existing.0 as usize)?;
++            let slot = target
++                .properties
++                .last()
++                .filter(|p| p.name == name)
++                .copied()
++                .or_else(|| target.lookup(name))?
++                .slot;
+             return Some((*existing, slot));
+         }
+         let is_dict = self.shapes.get(id.0 as usize)?.is_dictionary;

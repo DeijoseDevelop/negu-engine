@@ -1,0 +1,555 @@
+diff --git a/crates/negu-builtins/src/lib.rs b/crates/negu-builtins/src/lib.rs
+index 43a6bc2..c9894d5 100644
+--- a/crates/negu-builtins/src/lib.rs
++++ b/crates/negu-builtins/src/lib.rs
+@@ -838,6 +838,42 @@ pub fn bootstrap_with_library<const MODERN: bool>(
+         modern,
+     };
+ 
++    // Estas formas todavía no se han publicado ni tienen IC. Construirlas en
++    // privado evita conservar una forma por cada prefijo de sus propiedades.
++    let common = [
++        global_obj,
++        object_proto,
++        function_proto,
++        array_proto,
++        string_proto,
++        number_proto,
++        math_obj,
++        json_obj,
++    ];
++    let extra = modern.map(|m| {
++        [
++            m.symbol_proto,
++            m.map_proto,
++            m.set_proto,
++            m.data_view_proto,
++            m.typed_array_base_proto,
++            m.regexp_proto,
++            m.promise_proto,
++            m.date_proto,
++            m.iterator_proto,
++        ]
++    });
++    let builders = common.into_iter().chain(extra.into_iter().flatten());
++    for handle in builders.clone() {
++        let mut private = negu_runtime::Shape::empty(heap.get_prototype(handle)?);
++        private.is_dictionary = true;
++        let id = heap
++            .shapes
++            .try_alloc_shape(private)
++            .ok_or(GcError::OutOfMemory)?;
++        heap.get_object_mut(handle)?.shape = id;
++    }
++
+     // Globales básicas.
+     let a_undefined = atoms.intern_str("undefined");
+     let a_nan = atoms.intern_str("NaN");
+@@ -1569,6 +1605,16 @@ pub fn bootstrap_with_library<const MODERN: bool>(
+         intl::bootstrap_intl(heap, atoms, &intrinsics)?;
+     }
+ 
++    for handle in builders {
++        let id = heap.get_object(handle)?.shape;
++        let shape = heap.shapes.get_mut(id).ok_or(GcError::InvalidHandle)?;
++        // Se conserva el índice para los diccionarios grandes. Las formas
++        // pequeñas vuelven al régimen normal de transiciones inmutables.
++        if shape.prop_count() < negu_runtime::DICT_THRESHOLD {
++            shape.is_dictionary = false;
++            shape.dict = None;
++        }
++    }
+     Ok(intrinsics)
+ }
+ 
+diff --git a/crates/negu-compiler/src/parser.rs b/crates/negu-compiler/src/parser.rs
+index 524d224..4268300 100644
+--- a/crates/negu-compiler/src/parser.rs
++++ b/crates/negu-compiler/src/parser.rs
+@@ -95,19 +95,19 @@ impl<'a> Parser<'a> {
+         }
+     }
+ 
+-    fn bump_contextual_ident(&mut self) -> Result<(String, Token), CompileError> {
++    fn bump_contextual_ident(&mut self) -> Result<(String, Span), CompileError> {
+         let tok = self.bump()?;
+         self.check_escaped_ident(&tok)?;
+-        let name = match &tok.kind {
++        let name = match tok.kind {
+             TokenKind::Ident(s)
+                 if !is_escaped_reserved_word(
+-                    s,
++                    &s,
+                     self.in_async > 0 || self.is_module,
+                     self.in_generator > 0,
+                     self.is_strict,
+                 ) =>
+             {
+-                s.clone()
++                s
+             }
+             TokenKind::Of => String::from("of"),
+             TokenKind::Static if !self.is_strict => String::from("static"),
+@@ -118,7 +118,7 @@ impl<'a> Parser<'a> {
+                 ));
+             }
+         };
+-        Ok((name, tok))
++        Ok((name, tok.span))
+     }
+ 
+     fn parse_paren_arrow_or_expr(
+@@ -622,16 +622,16 @@ impl<'a> Parser<'a> {
+     fn parse_pattern_inner(&mut self, start: Span) -> Result<Pattern, CompileError> {
+         let kind = match &self.cur.kind {
+             TokenKind::Ident(_) | TokenKind::Of => {
+-                let (name, tok) = self.bump_contextual_ident()?;
++                let (name, span) = self.bump_contextual_ident()?;
+                 if self.in_async > 0 && name == "await" {
+                     return Err(CompileError::syntax(
+-                        tok.span,
++                        span,
+                         "identificador 'await' no permitido en función async",
+                     ));
+                 }
+                 if self.in_generator > 0 && name == "yield" {
+                     return Err(CompileError::syntax(
+-                        tok.span,
++                        span,
+                         "identificador 'yield' no permitido en generador",
+                     ));
+                 }
+@@ -2664,8 +2664,7 @@ impl<'a> Parser<'a> {
+                     self.bump()?;
+                     return self.parse_paren_arrow_or_expr(start, true);
+                 } else if self.is_contextual_ident() && !matches!(self.cur.kind, TokenKind::Of) {
+-                    let (param_name, ptok) = self.bump_contextual_ident()?;
+-                    let pspan = ptok.span;
++                    let (param_name, pspan) = self.bump_contextual_ident()?;
+                     if matches!(self.cur.kind, TokenKind::Arrow) && !self.cur.had_newline_before {
+                         self.bump()?;
+                         let param = Param {
+@@ -2706,16 +2705,16 @@ impl<'a> Parser<'a> {
+                 }
+             }
+             TokenKind::Ident(_) | TokenKind::Of => {
+-                let (s, tok) = self.bump_contextual_ident()?;
++                let (s, span) = self.bump_contextual_ident()?;
+                 if self.in_generator > 0 && s == "yield" {
+                     return Err(CompileError::syntax(
+-                        tok.span,
++                        span,
+                         "identificador 'yield' no permitido en generador",
+                     ));
+                 }
+                 if self.in_async > 0 && s == "await" {
+                     return Err(CompileError::syntax(
+-                        tok.span,
++                        span,
+                         "identificador 'await' no permitido en función async",
+                     ));
+                 }
+diff --git a/crates/negu-gc/src/heap.rs b/crates/negu-gc/src/heap.rs
+index e3b9733..e96a8a8 100644
+--- a/crates/negu-gc/src/heap.rs
++++ b/crates/negu-gc/src/heap.rs
+@@ -25,6 +25,8 @@ const STRING_HEADER_BYTES: usize = 24;
+ const BIGINT_HEADER_BYTES: usize = 24;
+ const CONS_NODE_BYTES: usize = 24;
+ const CONS_MIN_LEN: usize = 32;
++// En 64 bits caben longitud, handle, ocupación y diez bytes en el espacio de un Vec.
++const TAIL_BYTES: usize = 10;
+ const SPARSE_ARRAY_MIN_LEN: usize = 1024;
+ const SPARSE_ARRAY_ENTRY_BYTES: usize = 24;
+ 
+@@ -82,6 +84,12 @@ impl TypedArrayKind {
+ /// para concatenación `O(1)` y aplanado iterativo en `ADR-0020`.
+ #[derive(Clone, Debug)]
+ enum StringEntry {
++    Tail {
++        left: StringHandle,
++        bytes: [u8; TAIL_BYTES],
++        used: u8,
++        len: usize,
++    },
+     Flat(JsString),
+     Cons {
+         left: StringHandle,
+@@ -96,7 +104,7 @@ impl StringEntry {
+     fn len(&self) -> usize {
+         match self {
+             Self::Flat(s) => s.len(),
+-            Self::Cons { len, .. } => *len,
++            Self::Tail { len, .. } | Self::Cons { len, .. } => *len,
+         }
+     }
+ 
+@@ -104,6 +112,7 @@ impl StringEntry {
+     fn is_latin1(&self) -> bool {
+         match self {
+             Self::Flat(s) => s.is_latin1(),
++            Self::Tail { .. } => true,
+             Self::Cons { latin1, .. } => *latin1,
+         }
+     }
+@@ -112,7 +121,7 @@ impl StringEntry {
+     fn byte_cost(&self) -> usize {
+         match self {
+             Self::Flat(s) => s.byte_len(),
+-            Self::Cons { .. } => CONS_NODE_BYTES,
++            Self::Tail { .. } | Self::Cons { .. } => CONS_NODE_BYTES,
+         }
+     }
+ }
+@@ -135,7 +144,7 @@ impl Default for HeapConfig {
+     fn default() -> Self {
+         Self {
+             heap_limit_bytes: 64 * 1024 * 1024,
+-            initial_gc_threshold: 1024 * 1024,
++            initial_gc_threshold: 384 * 1024,
+             growth_factor_pct: 200,
+         }
+     }
+@@ -2085,7 +2094,7 @@ impl Heap {
+         let size = STRING_HEADER_BYTES.saturating_add(entry.byte_cost());
+         let cat = match &entry {
+             StringEntry::Flat(_) => AllocCategory::String,
+-            StringEntry::Cons { .. } => AllocCategory::Rope,
++            StringEntry::Tail { .. } | StringEntry::Cons { .. } => AllocCategory::Rope,
+         };
+         self.charge_bytes(size, roots)?;
+         let res = if self.free_str_head != FREE_END {
+@@ -2140,10 +2149,11 @@ impl Heap {
+         text: &str,
+         roots: &dyn TraceRoots,
+     ) -> Result<StringHandle, GcError> {
++        let ascii = text.is_ascii();
+         if let Some(i) = self
+             .strings
+             .iter()
+-            .position(|s| matches!(s,HandleSlot::Occupied(StringEntry::Flat(v)) if v.eq_str(text)))
++            .position(|s| matches!(s,HandleSlot::Occupied(StringEntry::Flat(v)) if (!ascii || v.len() == text.len()) && v.eq_str(text)))
+         {
+             return Ok(StringHandle(i as u32));
+         }
+@@ -2176,45 +2186,63 @@ impl Heap {
+         len: usize,
+         latin1: bool,
+     ) -> Result<JsString, GcError> {
+-        let mut stack = Vec::new();
+-        stack.push(handle);
+-        if latin1 {
++        // Recorrer primero la derecha mantiene la pila corta para s += fragmento.
++        let mut flat = if latin1 {
+             let mut buf = Vec::new();
+-            buf.try_reserve(len).map_err(|_| GcError::OutOfMemory)?;
+-            while let Some(cur) = stack.pop() {
+-                match self.get_string_entry(cur)? {
+-                    StringEntry::Flat(JsString::Latin1(bytes)) => buf.extend_from_slice(bytes),
+-                    StringEntry::Flat(JsString::Utf16(units)) => {
+-                        for &u in units {
+-                            buf.push(u as u8);
+-                        }
+-                    }
+-                    StringEntry::Cons { left, right, .. } => {
+-                        stack.push(*right);
+-                        stack.push(*left);
+-                    }
+-                }
+-            }
+-            Ok(JsString::Latin1(buf))
++            buf.try_reserve_exact(len)
++                .map_err(|_| GcError::OutOfMemory)?;
++            buf.resize(len, 0);
++            JsString::Latin1(buf)
+         } else {
+             let mut buf = Vec::new();
+-            buf.try_reserve(len).map_err(|_| GcError::OutOfMemory)?;
+-            while let Some(cur) = stack.pop() {
+-                match self.get_string_entry(cur)? {
+-                    StringEntry::Flat(JsString::Latin1(bytes)) => {
+-                        for &b in bytes {
+-                            buf.push(b as u16);
++            buf.try_reserve_exact(len)
++                .map_err(|_| GcError::OutOfMemory)?;
++            buf.resize(len, 0);
++            JsString::Utf16(buf)
++        };
++        let mut end = len;
++        let mut stack = alloc::vec![handle];
++        while let Some(cur) = stack.pop() {
++            let bytes = match self.get_string_entry(cur)? {
++                StringEntry::Flat(JsString::Latin1(b)) => b.as_slice(),
++                StringEntry::Flat(JsString::Utf16(u)) => {
++                    let start = end - u.len();
++                    match &mut flat {
++                        JsString::Utf16(out) => out[start..end].copy_from_slice(u),
++                        JsString::Latin1(out) => {
++                            for (dst, src) in out[start..end].iter_mut().zip(u) {
++                                *dst = *src as u8;
++                            }
+                         }
+                     }
+-                    StringEntry::Flat(JsString::Utf16(units)) => buf.extend_from_slice(units),
+-                    StringEntry::Cons { left, right, .. } => {
+-                        stack.push(*right);
+-                        stack.push(*left);
++                    end = start;
++                    continue;
++                }
++                StringEntry::Cons { left, right, .. } => {
++                    stack.push(*left);
++                    stack.push(*right);
++                    continue;
++                }
++                StringEntry::Tail {
++                    left, bytes, used, ..
++                } => {
++                    stack.push(*left);
++                    &bytes[..*used as usize]
++                }
++            };
++            let start = end - bytes.len();
++            match &mut flat {
++                JsString::Latin1(out) => out[start..end].copy_from_slice(bytes),
++                JsString::Utf16(out) => {
++                    for (dst, src) in out[start..end].iter_mut().zip(bytes) {
++                        *dst = u16::from(*src);
+                     }
+                 }
+             }
+-            Ok(JsString::Utf16(buf))
++            end = start;
+         }
++        debug_assert_eq!(end, 0);
++        Ok(flat)
+     }
+ 
+     /// Aplana in-place un nodo rope (`Cons`) de forma iterativa para que
+@@ -2227,7 +2255,7 @@ impl Heap {
+                     _ => Err(GcError::InvalidHandle),
+                 };
+             }
+-            StringEntry::Cons { len, latin1, .. } => (*len, *latin1),
++            entry => (entry.len(), entry.is_latin1()),
+         };
+         let byte_len = if latin1 {
+             len
+@@ -2283,6 +2311,29 @@ impl Heap {
+             local: &pinned,
+         };
+         if total_len >= CONS_MIN_LEN {
++            if lat_a
++                && let StringEntry::Flat(JsString::Latin1(fragment)) = self.get_string_entry(b)?
++                && fragment.len() <= TAIL_BYTES
++            {
++                // Copiar sólo el bloque final. El prefijo anterior puede seguir vivo.
++                let (left, mut bytes, start) = match self.get_string_entry(a)? {
++                    StringEntry::Tail {
++                        left, bytes, used, ..
++                    } if *used as usize + len_b <= bytes.len() => (*left, *bytes, *used as usize),
++                    _ => (a, [0; TAIL_BYTES], 0),
++                };
++                let end = start + len_b;
++                bytes[start..end].copy_from_slice(fragment);
++                return self.alloc_string_entry(
++                    StringEntry::Tail {
++                        left,
++                        bytes,
++                        used: end as u8,
++                        len: total_len,
++                    },
++                    &combined,
++                );
++            }
+             return self.alloc_string_entry(
+                 StringEntry::Cons {
+                     left: a,
+@@ -2321,9 +2372,11 @@ impl Heap {
+     pub fn get_string(&self, handle: StringHandle) -> Result<Cow<'_, JsString>, GcError> {
+         match self.get_string_entry(handle)? {
+             StringEntry::Flat(s) => Ok(Cow::Borrowed(s)),
+-            StringEntry::Cons { len, latin1, .. } => {
+-                Ok(Cow::Owned(self.materialize_cons(handle, *len, *latin1)?))
+-            }
++            entry => Ok(Cow::Owned(self.materialize_cons(
++                handle,
++                entry.len(),
++                entry.is_latin1(),
++            )?)),
+         }
+     }
+ 
+@@ -3289,16 +3342,20 @@ impl Heap {
+                     }
+                 }
+                 while let Some(sh) = str_worklist.pop() {
+-                    if let Some(HandleSlot::Occupied(StringEntry::Cons { left, right, .. })) =
+-                        self.strings.get(sh.0 as usize)
+-                    {
+-                        let (l, r) = (*left, *right);
+-                        if bitset_set(&mut str_marks, l.0 as usize) {
+-                            str_worklist.push(l);
+-                        }
+-                        if bitset_set(&mut str_marks, r.0 as usize) {
+-                            str_worklist.push(r);
++                    let (l, r) = match self.strings.get(sh.0 as usize) {
++                        Some(HandleSlot::Occupied(StringEntry::Cons { left, right, .. })) => {
++                            (*left, Some(*right))
+                         }
++                        Some(HandleSlot::Occupied(StringEntry::Tail { left, .. })) => (*left, None),
++                        _ => continue,
++                    };
++                    if bitset_set(&mut str_marks, l.0 as usize) {
++                        str_worklist.push(l);
++                    }
++                    if let Some(r) = r
++                        && bitset_set(&mut str_marks, r.0 as usize)
++                    {
++                        str_worklist.push(r);
+                     }
+                 }
+             }
+@@ -3696,3 +3753,37 @@ mod cohort_tests {
+         assert_eq!(c2.young_objs_survived, 1);
+     }
+ }
++
++#[test]
++fn packed_tails_preserve_shared_prefixes_and_utf16_after_gc() {
++    use crate::roots::RootStack;
++    let mut heap = Heap::new(HeapConfig::default());
++    let mut roots = RootStack::new();
++    let mut h = heap
++        .alloc_str("abcdefghijklmnopqrstuvwxyz012345", &roots)
++        .unwrap();
++    let fragment = heap.alloc_str("é", &roots).unwrap();
++    let first = heap.concat_strings(h, fragment, &roots).unwrap();
++    roots.push(Value::from_string(first));
++    h = first;
++    for _ in 1..120 {
++        h = heap.concat_strings(h, fragment, &roots).unwrap();
++    }
++    roots.push(Value::from_string(h));
++    heap.collect(&roots);
++    assert!(heap.live_strings <= 2 + 120_usize.div_ceil(TAIL_BYTES));
++    assert!(
++        heap.get_string(first)
++            .unwrap()
++            .eq_str("abcdefghijklmnopqrstuvwxyz012345é")
++    );
++    let lone = heap
++        .alloc_string(JsString::from_utf16(&[0xd800]), &roots)
++        .unwrap();
++    let mixed = heap.concat_strings(h, lone, &roots).unwrap();
++    let expected = heap.get_string(mixed).unwrap().to_utf16_vec();
++    assert_eq!(expected.len(), 153);
++    assert!(expected[32..152].iter().all(|&u| u == 233));
++    assert_eq!(expected[152], 0xd800);
++    assert_eq!(heap.flatten_string(mixed).unwrap().to_utf16_vec(), expected);
++}
+diff --git a/crates/negu-vm/src/debug.rs b/crates/negu-vm/src/debug.rs
+index 27c4865..0857c50 100644
+--- a/crates/negu-vm/src/debug.rs
++++ b/crates/negu-vm/src/debug.rs
+@@ -164,7 +164,7 @@ fn run_debug_session<'a>(
+ ) -> Result<RunOutcome<'a>, VmError> {
+     let mut stop_reason: Option<DebugStopReason> = None;
+     let mut skipped = false;
+-    let res = runner.dispatch_until(0, |m, f, pc, depth, coop| {
++    let res = runner.dispatch_until::<false>(0, |m, f, pc, depth, coop| {
+         if skip_first && !skipped {
+             skipped = true;
+             return false;
+diff --git a/crates/negu-vm/src/deopt.rs b/crates/negu-vm/src/deopt.rs
+index c4199ad..983d9d3 100644
+--- a/crates/negu-vm/src/deopt.rs
++++ b/crates/negu-vm/src/deopt.rs
+@@ -114,7 +114,7 @@ pub fn capture_deopt_at(
+     }
+     let mut runner = super::entry_runner::<false>(ctx, id, budget)?;
+     let mut captured = false;
+-    runner.dispatch_until(0, |m, f, pc, _, _| {
++    runner.dispatch_until::<false>(0, |m, f, pc, _, _| {
+         captured = m == id && f == point.function && pc == point.pc as usize;
+         captured
+     })?;
+diff --git a/crates/negu-vm/src/lib.rs b/crates/negu-vm/src/lib.rs
+index ec25ed0..a8c711c 100644
+--- a/crates/negu-vm/src/lib.rs
++++ b/crates/negu-vm/src/lib.rs
+@@ -3918,7 +3918,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
+     }
+     #[inline(never)]
+     fn run_until_depth(&mut self, stop_depth: usize) -> Result<Value, VmError> {
+-        self.dispatch_until(stop_depth, |_, _, _, _, _| false)
++        self.dispatch_until::<true>(stop_depth, |_, _, _, _, _| false)
+     }
+ 
+     #[cold]
+@@ -4326,7 +4326,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
+         })
+     }
+ 
+-    fn dispatch_until(
++    fn dispatch_until<const PAIRS: bool>(
+         &mut self,
+         stop_depth: usize,
+         mut pause: impl FnMut(u32, u32, usize, usize, bool) -> bool,
+@@ -4390,6 +4390,21 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
+                 }
+             };
+         }
++        // Sólo unir en caída secuencial. Mantener el PC original para saltos,
++        // pausas, observadores y el siguiente control periódico de presupuesto.
++        macro_rules! store_next {
++            () => {
++                if PAIRS
++                    && !step_hooks
++                    && budget & 255 != 0
++                    && let Some([op::STA, reg]) = code.get(pc..pc + 2)
++                {
++                    self.regs[reg_base + *reg as usize] = self.acc;
++                    pc += 2;
++                    budget -= 1;
++                }
++            };
++        }
+         macro_rules! reload_frame {
+             () => {{
+                 top = self.frames.len() - 1;
+@@ -4525,6 +4540,18 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
+                             && entry != context::GLOBAL_SLOT_UNRESOLVED
+                         {
+                             self.acc = obj.get_slot((entry & context::GLOBAL_SLOT_MASK) as usize);
++                            if PAIRS
++                                && !step_hooks
++                                && budget & 255 != 0
++                                && let Some([op::MUL_I8, imm]) = code.get(pc..pc + 2)
++                                && (*imm as i8) > 0
++                                && let Some(value) = self.acc.as_int32()
++                                && let Some(product) = value.checked_mul(*imm as i32)
++                            {
++                                self.acc = Value::from_int32(product);
++                                pc += 2;
++                                budget -= 1;
++                            }
+                             continue 'dispatch;
+                         }
+                         let atom = loaded.atom_map[a_idx];
+@@ -5188,6 +5215,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
+                                     match hit {
+                                         tier1::GetIcHit::Own(slot) => {
+                                             self.acc = obj.get_slot(slot);
++                                            store_next!();
+                                             continue 'dispatch;
+                                         }
+                                         tier1::GetIcHit::Proto {
+@@ -5199,6 +5227,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
+                                                 && hobj.shape == holder_shape
+                                             {
+                                                 self.acc = hobj.get_slot(slot);
++                                                store_next!();
+                                                 continue 'dispatch;
+                                             }
+                                         }

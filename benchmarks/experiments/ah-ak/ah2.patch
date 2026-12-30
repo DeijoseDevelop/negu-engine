@@ -1,0 +1,16 @@
+diff --git a/crates/negu-gc/src/heap.rs b/crates/negu-gc/src/heap.rs
+--- a/crates/negu-gc/src/heap.rs
++++ b/crates/negu-gc/src/heap.rs
+@@ -2140,10 +2147,11 @@ impl Heap {
+         text: &str,
+         roots: &dyn TraceRoots,
+     ) -> Result<StringHandle, GcError> {
++        let ascii = text.is_ascii();
+         if let Some(i) = self
+             .strings
+             .iter()
+-            .position(|s| matches!(s,HandleSlot::Occupied(StringEntry::Flat(v)) if v.eq_str(text)))
++            .position(|s| matches!(s,HandleSlot::Occupied(StringEntry::Flat(v)) if (!ascii || v.len() == text.len()) && v.eq_str(text)))
+         {
+             return Ok(StringHandle(i as u32));
+         }

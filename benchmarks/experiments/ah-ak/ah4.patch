@@ -1,0 +1,121 @@
+diff --git a/crates/negu-engine/tests/profiles.rs b/crates/negu-engine/tests/profiles.rs
+index d7ad75c..b9e767a 100644
+--- a/crates/negu-engine/tests/profiles.rs
++++ b/crates/negu-engine/tests/profiles.rs
+@@ -237,3 +237,26 @@ fn profile_bootstrap_sizes() {
+     );
+     assert!(d.allocated_bytes > n.allocated_bytes);
+ }
++
++#[test]
++fn core_skips_unused_bigint_storage_and_preserves_constant_indices() {
++    let engine = Engine::new(10000);
++    let mut ctx = engine.create_context().unwrap();
++    Engine::register_native(
++        &mut ctx,
++        "inspect",
++        0,
++        Engine::make_host_callback(|ctx, _, _| {
++            assert!(ctx.modules.iter().all(|m| m.bigint_consts.capacity() == 0));
++            Ok(negu_engine::Value::UNDEFINED)
++        }),
++    )
++    .unwrap();
++    engine
++        .eval_in(&mut ctx, "var s = 'café'; inspect();")
++        .unwrap();
++    let result = engine
++        .eval_in(&mut ctx, "s + 21n + '中' + 34n + 'é';")
++        .unwrap();
++    assert_eq!(ctx.format_value(result), "café21中34é");
++}
+diff --git a/crates/negu-runtime/src/atom.rs b/crates/negu-runtime/src/atom.rs
+index 0fb9579..540014f 100644
+--- a/crates/negu-runtime/src/atom.rs
++++ b/crates/negu-runtime/src/atom.rs
+@@ -183,7 +183,7 @@ impl AtomTable {
+         self.get(id).map(JsString::to_utf8_lossy)
+     }
+ 
+-    fn lookup_ascii(&self, bytes: &[u8]) -> Option<AtomId> {
++    fn lookup_latin1(&self, bytes: &[u8]) -> Option<AtomId> {
+         if self.slots.is_empty() {
+             return None;
+         }
+@@ -205,9 +205,14 @@ impl AtomTable {
+         }
+     }
+ 
++    pub fn intern_latin1(&mut self, bytes: &[u8]) -> AtomId {
++        self.lookup_latin1(bytes)
++            .unwrap_or_else(|| self.intern_js(JsString::from_latin1(bytes.to_vec())))
++    }
++
+     pub fn intern_str(&mut self, text: &str) -> AtomId {
+         if text.is_ascii()
+-            && let Some(id) = self.lookup_ascii(text.as_bytes())
++            && let Some(id) = self.lookup_latin1(text.as_bytes())
+         {
+             return id;
+         }
+@@ -286,7 +291,7 @@ impl AtomTable {
+ 
+     pub fn lookup_str(&self, text: &str) -> Option<AtomId> {
+         if text.is_ascii() {
+-            return self.lookup_ascii(text.as_bytes());
++            return self.lookup_latin1(text.as_bytes());
+         }
+         let needle = JsString::from_utf8(text);
+         self.lookup_js(&needle)
+diff --git a/crates/negu-vm/src/context.rs b/crates/negu-vm/src/context.rs
+index a188bcc..b18d9e5 100644
+--- a/crates/negu-vm/src/context.rs
++++ b/crates/negu-vm/src/context.rs
+@@ -1233,16 +1233,15 @@ impl VmContext {
+     ) -> Result<InstalledProgram, VmError> {
+         let mut atom_map = Vec::with_capacity(module.atoms().len());
+         for entry in module.atoms() {
+-            let js = match entry {
+-                AtomEntry::Latin1(bytes) => JsString::from_latin1(bytes.to_vec()),
+-                AtomEntry::Utf16(units) => JsString::from_utf16(units),
+-            };
+-            atom_map.push(self.atoms.intern_js(js));
++            atom_map.push(match entry {
++                AtomEntry::Latin1(bytes) => self.atoms.intern_latin1(bytes),
++                AtomEntry::Utf16(units) => self.atoms.intern_js(JsString::from_utf16(units)),
++            });
+         }
+ 
+         let mut string_consts = Vec::with_capacity(module.constants().len());
+-        let mut bigint_consts = Vec::with_capacity(if NANO { 0 } else { module.constants().len() });
+-        for c in module.constants() {
++        let mut bigint_consts = Vec::new();
++        for (index, c) in module.constants().iter().enumerate() {
+             let roots = ContextRoots {
+                 intrinsics: &self.intrinsics,
+                 extra: &self.roots,
+@@ -1262,9 +1261,6 @@ impl VmContext {
+                     let handle = self.heap.alloc_string(s, &roots)?;
+                     self.roots.push(Value::from_string(handle));
+                     string_consts.push(Some(handle));
+-                    if !NANO {
+-                        bigint_consts.push(None);
+-                    }
+                 }
+                 Constant::BigInt(atom_idx) if !NANO => {
+                     let s = match &module.atoms()[atom_idx as usize] {
+@@ -1276,13 +1272,11 @@ impl VmContext {
+                     let handle = self.heap.alloc_bigint(bi, &roots)?;
+                     self.roots.push(Value::from_bigint(handle));
+                     string_consts.push(None);
++                    bigint_consts.resize(index, None);
+                     bigint_consts.push(Some(handle));
+                 }
+                 _ => {
+                     string_consts.push(None);
+-                    if !NANO {
+-                        bigint_consts.push(None);
+-                    }
+                 }
+             }
+         }

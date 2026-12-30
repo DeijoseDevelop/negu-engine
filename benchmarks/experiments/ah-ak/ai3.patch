@@ -1,0 +1,267 @@
+diff --git a/crates/negu-gc/src/heap.rs b/crates/negu-gc/src/heap.rs
+--- a/crates/negu-gc/src/heap.rs
++++ b/crates/negu-gc/src/heap.rs
+@@ -82,6 +82,12 @@ impl TypedArrayKind {
+ /// para concatenación `O(1)` y aplanado iterativo en `ADR-0020`.
+ #[derive(Clone, Debug)]
+ enum StringEntry {
++    Tail {
++        left: StringHandle,
++        bytes: [u8; 12],
++        used: u8,
++        len: usize,
++    },
+     Flat(JsString),
+     Cons {
+         left: StringHandle,
+@@ -96,7 +102,7 @@ impl StringEntry {
+     fn len(&self) -> usize {
+         match self {
+             Self::Flat(s) => s.len(),
+-            Self::Cons { len, .. } => *len,
++            Self::Tail { len, .. } | Self::Cons { len, .. } => *len,
+         }
+     }
+ 
+@@ -104,6 +110,7 @@ impl StringEntry {
+     fn is_latin1(&self) -> bool {
+         match self {
+             Self::Flat(s) => s.is_latin1(),
++            Self::Tail { .. } => true,
+             Self::Cons { latin1, .. } => *latin1,
+         }
+     }
+@@ -112,7 +119,7 @@ impl StringEntry {
+     fn byte_cost(&self) -> usize {
+         match self {
+             Self::Flat(s) => s.byte_len(),
+-            Self::Cons { .. } => CONS_NODE_BYTES,
++            Self::Tail { .. } | Self::Cons { .. } => CONS_NODE_BYTES,
+         }
+     }
+ }
+@@ -2085,7 +2092,7 @@ impl Heap {
+         let size = STRING_HEADER_BYTES.saturating_add(entry.byte_cost());
+         let cat = match &entry {
+             StringEntry::Flat(_) => AllocCategory::String,
+-            StringEntry::Cons { .. } => AllocCategory::Rope,
++            StringEntry::Tail { .. } | StringEntry::Cons { .. } => AllocCategory::Rope,
+         };
+         self.charge_bytes(size, roots)?;
+         let res = if self.free_str_head != FREE_END {
+@@ -2176,45 +2184,63 @@ impl Heap {
+         len: usize,
+         latin1: bool,
+     ) -> Result<JsString, GcError> {
+-        let mut stack = Vec::new();
+-        stack.push(handle);
+-        if latin1 {
++        // Recorrer primero la derecha mantiene la pila corta para s += fragmento.
++        let mut flat = if latin1 {
+             let mut buf = Vec::new();
+-            buf.try_reserve(len).map_err(|_| GcError::OutOfMemory)?;
+-            while let Some(cur) = stack.pop() {
+-                match self.get_string_entry(cur)? {
+-                    StringEntry::Flat(JsString::Latin1(bytes)) => buf.extend_from_slice(bytes),
+-                    StringEntry::Flat(JsString::Utf16(units)) => {
+-                        for &u in units {
+-                            buf.push(u as u8);
+-                        }
+-                    }
+-                    StringEntry::Cons { left, right, .. } => {
+-                        stack.push(*right);
+-                        stack.push(*left);
+-                    }
+-                }
+-            }
+-            Ok(JsString::Latin1(buf))
++            buf.try_reserve_exact(len)
++                .map_err(|_| GcError::OutOfMemory)?;
++            buf.resize(len, 0);
++            JsString::Latin1(buf)
+         } else {
+             let mut buf = Vec::new();
+-            buf.try_reserve(len).map_err(|_| GcError::OutOfMemory)?;
+-            while let Some(cur) = stack.pop() {
+-                match self.get_string_entry(cur)? {
+-                    StringEntry::Flat(JsString::Latin1(bytes)) => {
+-                        for &b in bytes {
+-                            buf.push(b as u16);
++            buf.try_reserve_exact(len)
++                .map_err(|_| GcError::OutOfMemory)?;
++            buf.resize(len, 0);
++            JsString::Utf16(buf)
++        };
++        let mut end = len;
++        let mut stack = alloc::vec![handle];
++        while let Some(cur) = stack.pop() {
++            let bytes = match self.get_string_entry(cur)? {
++                StringEntry::Flat(JsString::Latin1(b)) => b.as_slice(),
++                StringEntry::Flat(JsString::Utf16(u)) => {
++                    let start = end - u.len();
++                    match &mut flat {
++                        JsString::Utf16(out) => out[start..end].copy_from_slice(u),
++                        JsString::Latin1(out) => {
++                            for (dst, src) in out[start..end].iter_mut().zip(u) {
++                                *dst = *src as u8;
++                            }
+                         }
+                     }
+-                    StringEntry::Flat(JsString::Utf16(units)) => buf.extend_from_slice(units),
+-                    StringEntry::Cons { left, right, .. } => {
+-                        stack.push(*right);
+-                        stack.push(*left);
++                    end = start;
++                    continue;
++                }
++                StringEntry::Cons { left, right, .. } => {
++                    stack.push(*left);
++                    stack.push(*right);
++                    continue;
++                }
++                StringEntry::Tail {
++                    left, bytes, used, ..
++                } => {
++                    stack.push(*left);
++                    &bytes[..*used as usize]
++                }
++            };
++            let start = end - bytes.len();
++            match &mut flat {
++                JsString::Latin1(out) => out[start..end].copy_from_slice(bytes),
++                JsString::Utf16(out) => {
++                    for (dst, src) in out[start..end].iter_mut().zip(bytes) {
++                        *dst = u16::from(*src);
+                     }
+                 }
+             }
+-            Ok(JsString::Utf16(buf))
++            end = start;
+         }
++        debug_assert_eq!(end, 0);
++        Ok(flat)
+     }
+ 
+     /// Aplana in-place un nodo rope (`Cons`) de forma iterativa para que
+@@ -2227,7 +2253,7 @@ impl Heap {
+                     _ => Err(GcError::InvalidHandle),
+                 };
+             }
+-            StringEntry::Cons { len, latin1, .. } => (*len, *latin1),
++            entry => (entry.len(), entry.is_latin1()),
+         };
+         let byte_len = if latin1 {
+             len
+@@ -2283,6 +2309,29 @@ impl Heap {
+             local: &pinned,
+         };
+         if total_len >= CONS_MIN_LEN {
++            if lat_a
++                && let StringEntry::Flat(JsString::Latin1(fragment)) = self.get_string_entry(b)?
++                && fragment.len() <= 12
++            {
++                // Copiar sólo el bloque final. El prefijo anterior puede seguir vivo.
++                let (left, mut bytes, start) = match self.get_string_entry(a)? {
++                    StringEntry::Tail {
++                        left, bytes, used, ..
++                    } if *used as usize + len_b <= bytes.len() => (*left, *bytes, *used as usize),
++                    _ => (a, [0; 12], 0),
++                };
++                let end = start + len_b;
++                bytes[start..end].copy_from_slice(fragment);
++                return self.alloc_string_entry(
++                    StringEntry::Tail {
++                        left,
++                        bytes,
++                        used: end as u8,
++                        len: total_len,
++                    },
++                    &combined,
++                );
++            }
+             return self.alloc_string_entry(
+                 StringEntry::Cons {
+                     left: a,
+@@ -2321,9 +2370,11 @@ impl Heap {
+     pub fn get_string(&self, handle: StringHandle) -> Result<Cow<'_, JsString>, GcError> {
+         match self.get_string_entry(handle)? {
+             StringEntry::Flat(s) => Ok(Cow::Borrowed(s)),
+-            StringEntry::Cons { len, latin1, .. } => {
+-                Ok(Cow::Owned(self.materialize_cons(handle, *len, *latin1)?))
+-            }
++            entry => Ok(Cow::Owned(self.materialize_cons(
++                handle,
++                entry.len(),
++                entry.is_latin1(),
++            )?)),
+         }
+     }
+ 
+@@ -3289,16 +3336,20 @@ impl Heap {
+                     }
+                 }
+                 while let Some(sh) = str_worklist.pop() {
+-                    if let Some(HandleSlot::Occupied(StringEntry::Cons { left, right, .. })) =
+-                        self.strings.get(sh.0 as usize)
+-                    {
+-                        let (l, r) = (*left, *right);
+-                        if bitset_set(&mut str_marks, l.0 as usize) {
+-                            str_worklist.push(l);
+-                        }
+-                        if bitset_set(&mut str_marks, r.0 as usize) {
+-                            str_worklist.push(r);
++                    let (l, r) = match self.strings.get(sh.0 as usize) {
++                        Some(HandleSlot::Occupied(StringEntry::Cons { left, right, .. })) => {
++                            (*left, Some(*right))
+                         }
++                        Some(HandleSlot::Occupied(StringEntry::Tail { left, .. })) => (*left, None),
++                        _ => continue,
++                    };
++                    if bitset_set(&mut str_marks, l.0 as usize) {
++                        str_worklist.push(l);
++                    }
++                    if let Some(r) = r
++                        && bitset_set(&mut str_marks, r.0 as usize)
++                    {
++                        str_worklist.push(r);
+                     }
+                 }
+             }
+@@ -3696,3 +3747,37 @@ mod cohort_tests {
+         assert_eq!(c2.young_objs_survived, 1);
+     }
+ }
++
++#[test]
++fn packed_tails_preserve_shared_prefixes_and_utf16_after_gc() {
++    use crate::roots::RootStack;
++    let mut heap = Heap::new(HeapConfig::default());
++    let mut roots = RootStack::new();
++    let mut h = heap
++        .alloc_str("abcdefghijklmnopqrstuvwxyz012345", &roots)
++        .unwrap();
++    let fragment = heap.alloc_str("é", &roots).unwrap();
++    let first = heap.concat_strings(h, fragment, &roots).unwrap();
++    roots.push(Value::from_string(first));
++    h = first;
++    for _ in 1..120 {
++        h = heap.concat_strings(h, fragment, &roots).unwrap();
++    }
++    roots.push(Value::from_string(h));
++    heap.collect(&roots);
++    assert!(heap.live_strings <= 12);
++    assert!(
++        heap.get_string(first)
++            .unwrap()
++            .eq_str("abcdefghijklmnopqrstuvwxyz012345é")
++    );
++    let lone = heap
++        .alloc_string(JsString::from_utf16(&[0xd800]), &roots)
++        .unwrap();
++    let mixed = heap.concat_strings(h, lone, &roots).unwrap();
++    let expected = heap.get_string(mixed).unwrap().to_utf16_vec();
++    assert_eq!(expected.len(), 153);
++    assert!(expected[32..152].iter().all(|&u| u == 233));
++    assert_eq!(expected[152], 0xd800);
++    assert_eq!(heap.flatten_string(mixed).unwrap().to_utf16_vec(), expected);
++}
