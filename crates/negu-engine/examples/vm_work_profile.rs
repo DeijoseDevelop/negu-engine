@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use negu_bytecode::opcodes::{self, op};
 use negu_engine::{
-    AllocCategory, Engine, ExecutionTier, GcCycleStats, HeapConfig, Nano, Observer, Value,
+    AllocCategory, Engine, ExecutionTier, GcCycleStats, HeapConfig, Observer, Value, VmContext,
 };
 
 const ALL_CATEGORIES: [AllocCategory; AllocCategory::COUNT] = [
@@ -157,47 +157,21 @@ fn run_workload(
         .load_nbc(&nbc)
         .map_err(|e| format!("{workload}: {e:?}"))?;
 
-    if profile == "nano" {
-        let mut wall_samples = Vec::with_capacity(runs);
-        let mut last_alloc = 0usize;
-        let mut last_peak = 0usize;
-        let mut last_collections = 0u64;
-        let mut last_reclaimed = 0u64;
-        for _ in 0..runs {
-            let mut nano =
-                Nano::new(budget, HeapConfig::default()).map_err(|e| format!("{e:?}"))?;
-            nano.register_native(
-                "print",
-                1,
-                Engine::make_host_callback(|_, _, _| Ok(Value::UNDEFINED)),
-            )
-            .map_err(|e| format!("{e:?}"))?;
-            let t0 = Instant::now();
-            let _ = nano
-                .run_module(Arc::clone(&module))
-                .map_err(|e| format!("{workload}: {e:?}"))?;
-            wall_samples.push(t0.elapsed().as_nanos());
-            let d = nano.heap_diagnostics();
-            last_alloc = d.allocated_bytes;
-            last_peak = d.peak_bytes;
-            last_collections = d.total_collections;
-            last_reclaimed = d.total_reclaimed_bytes;
-        }
-        return Ok(format!(
-            "{{\"workload\":\"{workload}\",\"profile\":\"nano\",\"tier\":\"t0\",\"counters_enabled\":false,\
-             \"runs\":{runs},\"wall_ns_median\":{},\"instructions_executed\":null,\
-             \"heap_allocated_bytes\":{last_alloc},\"heap_peak_bytes\":{last_peak},\
-             \"gc_collections\":{last_collections},\"gc_reclaimed_bytes\":{last_reclaimed}}}",
-            median_u128(wall_samples),
-        ));
+    let nano = profile == "nano";
+    if nano && module.requires_modern_runtime() {
+        return Err(format!("{workload}: requiere biblioteca moderna"));
     }
-
+    let tier_str = if nano { "t0" } else { tier_str };
     let mut wall_samples = Vec::with_capacity(runs);
     let mut cpu_samples = Vec::with_capacity(runs);
     let mut last_json = String::new();
 
     for r in 0..runs {
-        let mut ctx = compiler.create_context().map_err(|e| format!("{e:?}"))?;
+        let mut ctx = if nano {
+            VmContext::nano(HeapConfig::default()).map_err(|e| format!("{e:?}"))?
+        } else {
+            compiler.create_context().map_err(|e| format!("{e:?}"))?
+        };
         Engine::register_native(
             &mut ctx,
             "print",
@@ -214,7 +188,9 @@ fn run_workload(
             let origin = Instant::now();
             ctx.set_clock(Rc::new(move || origin.elapsed().as_secs_f64() * 1000.0));
             ctx.set_alloc_profiling(true);
-            ctx.tier1.set_counters_enabled(true);
+            if !nano {
+                ctx.tier1.set_counters_enabled(true);
+            }
             let gc_ref = Rc::clone(&gc_events);
             ctx.heap.set_gc_hook(Some(Box::new(move |st| {
                 gc_ref.borrow_mut().push(st);
@@ -231,12 +207,17 @@ fn run_workload(
 
         let cpu0 = read_cpu_ns();
         let t0 = Instant::now();
-        let _ = compiler
-            .run_module(&mut ctx, Arc::clone(&module))
-            .map_err(|e| format!("{workload}: {e:?}"))?;
-        let _ = compiler
-            .poll_jobs(&mut ctx, 10_000)
-            .map_err(|e| format!("{workload}: {e:?}"))?;
+        if nano {
+            negu_vm::execute_nano(&mut ctx, Arc::clone(&module), budget)
+                .map_err(|e| format!("{workload}: {e:?}"))?;
+        } else {
+            let _ = compiler
+                .run_module(&mut ctx, Arc::clone(&module))
+                .map_err(|e| format!("{workload}: {e:?}"))?;
+            let _ = compiler
+                .poll_jobs(&mut ctx, 10_000)
+                .map_err(|e| format!("{workload}: {e:?}"))?;
+        }
         let wall_ns = t0.elapsed().as_nanos();
         let cpu_ns = match (cpu0, read_cpu_ns()) {
             (Some(a), Some(b)) => b.saturating_sub(a) as u128,

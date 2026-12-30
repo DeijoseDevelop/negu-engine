@@ -1032,10 +1032,10 @@ impl<'buf> Arena<'buf> {
 
     #[inline]
     pub fn check_alloc_fault(&mut self) -> Result<(), FixedError> {
-        if let Some(limit) = self.fail_after_allocs {
-            if self.alloc_count >= limit {
-                return Err(FixedError::OutOfMemory);
-            }
+        if let Some(limit) = self.fail_after_allocs
+            && self.alloc_count >= limit
+        {
+            return Err(FixedError::OutOfMemory);
         }
         self.alloc_count = self.alloc_count.saturating_add(1);
         Ok(())
@@ -2226,45 +2226,45 @@ impl<'buf> Arena<'buf> {
     ) -> Result<(), FixedError> {
         let len = self.array_len(obj);
         let is_val = self.array_is_val(obj);
-        if !is_val && idx <= len {
-            if let Some(n) = val.as_int32() {
-                let cap = self.array_cap(obj);
-                if idx == len && len == cap {
-                    let mark = self.root_len;
-                    self.push_root(Value::from_object(obj))?;
-                    let new_cap = cap.saturating_mul(2).max(4);
-                    let bytes = new_cap.checked_mul(4).ok_or_else(|| {
-                        self.truncate_roots(mark);
-                        FixedError::OutOfMemory
-                    })?;
-                    let new_rel =
-                        match self.alloc_slab_block(OWNER_OBJ_ARRAY_I32, obj.0, bytes, true) {
-                            Ok(r) => r,
-                            Err(e) => {
-                                self.truncate_roots(mark);
-                                return Err(e);
-                            }
-                        };
+        if !is_val
+            && idx <= len
+            && let Some(n) = val.as_int32()
+        {
+            let cap = self.array_cap(obj);
+            if idx == len && len == cap {
+                let mark = self.root_len;
+                self.push_root(Value::from_object(obj))?;
+                let new_cap = cap.saturating_mul(2).max(4);
+                let bytes = new_cap.checked_mul(4).ok_or_else(|| {
                     self.truncate_roots(mark);
-                    let off = self.obj_off(obj);
-                    let old_rel = rd_u32(self.buf, off + OFF_KIND_OFF);
-                    if old_rel != NONE_U32 && len > 0 {
-                        let src = self.slab_payload_abs(old_rel);
-                        let dst = self.slab_payload_abs(new_rel);
-                        self.buf.copy_within(src..src + len * 4, dst);
-                        self.free_slab_block(old_rel);
+                    FixedError::OutOfMemory
+                })?;
+                let new_rel = match self.alloc_slab_block(OWNER_OBJ_ARRAY_I32, obj.0, bytes, true) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        self.truncate_roots(mark);
+                        return Err(e);
                     }
-                    wr_u32(self.buf, off + OFF_KIND_OFF, new_rel);
-                    wr_u32(self.buf, off + OFF_KIND_B, (new_cap as u32) << 1);
-                }
+                };
+                self.truncate_roots(mark);
                 let off = self.obj_off(obj);
-                let rel = rd_u32(self.buf, off + OFF_KIND_OFF);
-                wr_u32(self.buf, self.slab_payload_abs(rel) + idx * 4, n as u32);
-                if idx == len {
-                    wr_u32(self.buf, off + OFF_KIND_A, (len + 1) as u32);
+                let old_rel = rd_u32(self.buf, off + OFF_KIND_OFF);
+                if old_rel != NONE_U32 && len > 0 {
+                    let src = self.slab_payload_abs(old_rel);
+                    let dst = self.slab_payload_abs(new_rel);
+                    self.buf.copy_within(src..src + len * 4, dst);
+                    self.free_slab_block(old_rel);
                 }
-                return Ok(());
+                wr_u32(self.buf, off + OFF_KIND_OFF, new_rel);
+                wr_u32(self.buf, off + OFF_KIND_B, (new_cap as u32) << 1);
             }
+            let off = self.obj_off(obj);
+            let rel = rd_u32(self.buf, off + OFF_KIND_OFF);
+            wr_u32(self.buf, self.slab_payload_abs(rel) + idx * 4, n as u32);
+            if idx == len {
+                wr_u32(self.buf, off + OFF_KIND_A, (len + 1) as u32);
+            }
+            return Ok(());
         }
         let mark = self.root_len;
         self.push_root(val)?;

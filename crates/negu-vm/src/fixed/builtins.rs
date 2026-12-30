@@ -1921,14 +1921,13 @@ pub fn call_native(
             }
             let n = vm.arena.own_prop_count(h);
             for i in 0..n {
-                if let Some((_, attrs, _)) = vm.arena.own_prop_at(h, i) {
-                    if attrs.is_configurable()
+                if let Some((_, attrs, _)) = vm.arena.own_prop_at(h, i)
+                    && (attrs.is_configurable()
                         || (id == native::OBJECT_IS_FROZEN
                             && !attrs.is_accessor()
-                            && attrs.is_writable())
-                    {
-                        return Ok(Value::FALSE);
-                    }
+                            && attrs.is_writable()))
+                {
+                    return Ok(Value::FALSE);
                 }
             }
             Ok(Value::TRUE)

@@ -285,7 +285,7 @@ impl<'img> BorrowedExec<'img> {
                         s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
                     ]))
                 }
-                0x05 | 0x06 | 0x07 => {
+                0x05..=0x07 => {
                     let s = self.consts_data.get(pos..pos.checked_add(4)?)?;
                     pos += 4;
                     let v = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
@@ -1051,14 +1051,14 @@ impl<'a, 'buf, 'img> FixedVm<'a, 'buf, 'img> {
                 let prim = rd_val(self.arena.buf, self.arena.obj_off(oh) + OFF_VAL0);
                 return self.to_number(prim);
             }
-            if let Ok(pv) = self.to_primitive_hint(oh, false) {
+            if let Ok(pv) = self.coerce_primitive_with_hint(oh, false) {
                 return self.to_number(pv);
             }
         }
         f64::NAN
     }
 
-    fn to_primitive_hint(
+    fn coerce_primitive_with_hint(
         &mut self,
         oh: ObjectHandle,
         prefer_str: bool,
@@ -1120,7 +1120,7 @@ impl<'a, 'buf, 'img> FixedVm<'a, 'buf, 'img> {
                 let prim = rd_val(self.arena.buf, self.arena.obj_off(oh) + OFF_VAL0);
                 return self.to_string_handle(prim);
             }
-            let pv = self.to_primitive_hint(oh, true)?;
+            let pv = self.coerce_primitive_with_hint(oh, true)?;
             return self.to_string_handle(pv);
         }
         Ok(self.arena.empty_str)
@@ -1201,11 +1201,11 @@ impl<'a, 'buf, 'img> FixedVm<'a, 'buf, 'img> {
             return self.abstract_eq(a, Value::from_int32(b.as_bool().unwrap_or(false) as i32));
         }
         if a.is_object() && (b.is_number() || b.is_string()) {
-            let p = self.to_primitive_hint(a.as_object().unwrap(), false)?;
+            let p = self.coerce_primitive_with_hint(a.as_object().unwrap(), false)?;
             return self.abstract_eq(p, b);
         }
         if b.is_object() && (a.is_number() || a.is_string()) {
-            let p = self.to_primitive_hint(b.as_object().unwrap(), false)?;
+            let p = self.coerce_primitive_with_hint(b.as_object().unwrap(), false)?;
             return self.abstract_eq(a, p);
         }
         Ok(false)
@@ -1638,8 +1638,8 @@ impl<'a, 'buf, 'img> FixedVm<'a, 'buf, 'img> {
                 for i in 0..frame_size {
                     self.arena.set_reg(reg_base + i, Value::UNDEFINED);
                 }
-                for i in 0..(fd.arity as usize).min(args.len()) {
-                    self.arena.set_reg(reg_base + i, args[i]);
+                for (i, &arg) in args.iter().take(fd.arity as usize).enumerate() {
+                    self.arena.set_reg(reg_base + i, arg);
                 }
                 let is_derived = (fd.flags & fn_flags::DERIVED_CTOR) != 0;
                 let mut cobj = NONE_U32;
@@ -2842,12 +2842,12 @@ impl<'a, 'buf, 'img> FixedVm<'a, 'buf, 'img> {
         }
         if lhs.is_object() || rhs.is_object() {
             let lp = if let Some(h) = lhs.as_object() {
-                self.to_primitive_hint(h, false)?
+                self.coerce_primitive_with_hint(h, false)?
             } else {
                 lhs
             };
             let rp = if let Some(h) = rhs.as_object() {
-                self.to_primitive_hint(h, false)?
+                self.coerce_primitive_with_hint(h, false)?
             } else {
                 rhs
             };
