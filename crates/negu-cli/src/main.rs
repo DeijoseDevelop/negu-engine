@@ -358,26 +358,28 @@ fn format_number(number: f64) -> String {
 }
 
 fn make_cli_rng() -> Rc<dyn Fn() -> f64> {
-    let mut seed = 0u64;
-    #[cfg(unix)]
-    if let Ok(mut f) = fs::File::open("/dev/urandom") {
-        use std::io::Read;
-        let mut buf = [0u8; 8];
-        if f.read_exact(&mut buf).is_ok() {
-            seed = u64::from_le_bytes(buf);
-        }
-    }
-    if seed == 0 {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0x9e37_79b9_7f4a_7c15);
-        seed = nanos ^ (std::process::id() as u64).rotate_left(32);
-    }
-    let state = std::cell::Cell::new(seed);
+    let state = std::cell::Cell::new(0u64);
     Rc::new(move || {
-        let mut z = state.get().wrapping_add(0x9e37_79b9_7f4a_7c15);
-        state.set(z);
+        let mut s = state.get();
+        if s == 0 {
+            #[cfg(unix)]
+            if let Ok(mut f) = fs::File::open("/dev/urandom") {
+                use std::io::Read;
+                let mut buf = [0u8; 8];
+                if f.read_exact(&mut buf).is_ok() {
+                    s = u64::from_le_bytes(buf);
+                }
+            }
+            if s == 0 {
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0x9e37_79b9_7f4a_7c15);
+                s = (nanos ^ (std::process::id() as u64).rotate_left(32)) | 1;
+            }
+        }
+        let mut z = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        state.set(if z == 0 { 1 } else { z });
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         z ^= z >> 31;
@@ -586,7 +588,9 @@ fn run_file(
 
     let run_start = Instant::now();
     let value = if is_nbc_input(&path, &bytes) {
-        let module = engine.load_nbc(&bytes).map_err(format_error)?;
+        let module = engine
+            .load_nbc_arc(std::sync::Arc::from(bytes))
+            .map_err(format_error)?;
         #[cfg(feature = "full")]
         if let Some(map) = parsed_map {
             let id = engine
@@ -974,10 +978,13 @@ fn build_target(
 
 fn inspect_nbc(path: PathBuf) -> Result<(), String> {
     let bytes = fs::read(&path).map_err(|e| format!("{path:?}: {e}"))?;
+    let len = bytes.len();
     let engine = Engine::builder().build();
-    let module = engine.load_nbc(&bytes).map_err(format_error)?;
+    let module = engine
+        .load_nbc_arc(std::sync::Arc::from(bytes))
+        .map_err(format_error)?;
     let header = module.header();
-    println!("Archivo: {} ({} bytes)", path.display(), bytes.len());
+    println!("Archivo: {} ({} bytes)", path.display(), len);
     println!(
         "Cabecera: .nbc v{}.{}, features=0x{:x}, entry_fn={}, funciones={}, átomos={}, constantes={}, código={} B, excepciones={}, debug={} B",
         header.major,

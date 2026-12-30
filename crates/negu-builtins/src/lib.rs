@@ -21,9 +21,14 @@ pub mod regexp;
 pub mod string;
 pub mod unicode_norm;
 
+use alloc::vec;
 use alloc::vec::Vec;
-use negu_gc::{FunctionTarget, GcError, Heap, NativeFnId, TraceRoots, Tracer};
-use negu_runtime::{AtomTable, JsErrorKind, ObjectHandle, PropertyAttrs, Value};
+use negu_gc::{GcError, Heap, NativeFnId, TraceRoots, Tracer};
+use negu_runtime::{
+    AtomTable, DICT_THRESHOLD, JsErrorKind, ObjectHandle, PropertyAttrs, Shape, ShapeId,
+    StringHandle, Value,
+    atom::{fnv1a_bytes, well_known},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BuiltinError {
@@ -623,68 +628,127 @@ impl TraceRoots for DefNativeRoots<'_> {
     }
 }
 
+pub(crate) struct BootstrapCache {
+    fn_shape: ShapeId,
+    name_slots: Vec<u32>,
+    name_hashes: Vec<u64>,
+    name_count: usize,
+}
+
+impl BootstrapCache {
+    fn new(fn_shape: ShapeId, expected: usize) -> Self {
+        let cap = ((expected.saturating_mul(10)) / 7)
+            .saturating_add(1)
+            .max(64)
+            .next_power_of_two();
+        Self {
+            fn_shape,
+            name_slots: vec![u32::MAX; cap],
+            name_hashes: vec![0; cap],
+            name_count: 0,
+        }
+    }
+
+    fn intern_name(
+        &mut self,
+        heap: &mut Heap,
+        text: &str,
+        roots: &dyn TraceRoots,
+    ) -> Result<StringHandle, GcError> {
+        let hash = fnv1a_bytes(text.as_bytes());
+        let mask = self.name_slots.len() - 1;
+        let mut idx = (hash as usize) & mask;
+        loop {
+            let raw = self.name_slots[idx];
+            if raw == u32::MAX {
+                break;
+            }
+            if self.name_hashes[idx] == hash {
+                let sh = StringHandle(raw);
+                if heap.get_string(sh).is_ok_and(|s| s.eq_str(text)) {
+                    return Ok(sh);
+                }
+            }
+            idx = (idx + 1) & mask;
+        }
+        let sh = heap.alloc_str(text, roots)?;
+        if (self.name_count + 1) * 10 >= self.name_slots.len() * 7 {
+            let new_len = self.name_slots.len() * 2;
+            let mut ns = vec![u32::MAX; new_len];
+            let mut nh = vec![0u64; new_len];
+            let nmask = new_len - 1;
+            for i in 0..self.name_slots.len() {
+                if self.name_slots[i] != u32::MAX {
+                    let h = self.name_hashes[i];
+                    let mut p = (h as usize) & nmask;
+                    while ns[p] != u32::MAX {
+                        p = (p + 1) & nmask;
+                    }
+                    ns[p] = self.name_slots[i];
+                    nh[p] = h;
+                }
+            }
+            let mut p = (hash as usize) & nmask;
+            while ns[p] != u32::MAX {
+                p = (p + 1) & nmask;
+            }
+            ns[p] = sh.0;
+            nh[p] = hash;
+            self.name_slots = ns;
+            self.name_hashes = nh;
+        } else {
+            self.name_slots[idx] = sh.0;
+            self.name_hashes[idx] = hash;
+        }
+        self.name_count += 1;
+        Ok(sh)
+    }
+}
+
 pub(crate) fn alloc_native_fn_with_atom(
     heap: &mut Heap,
-    atoms: &mut AtomTable,
+    boot: &mut BootstrapCache,
     intrinsics: &Intrinsics,
     name_atom: negu_runtime::AtomId,
     display_name: &str,
     id: NativeFnId,
     arity: u8,
 ) -> Result<ObjectHandle, GcError> {
-    let func = heap.alloc_function(
-        Some(intrinsics.function_proto),
-        name_atom,
-        arity,
-        FunctionTarget::Native(id),
-        Vec::new(),
-        intrinsics,
-    )?;
-    let a_len = atoms.intern_str("length");
-    let a_name = atoms.intern_str("name");
-    let roots_fn = DefNativeRoots {
-        intrinsics,
-        func,
-        name_sh: None,
-    };
-    let name_sh = heap.builtin_name(display_name, &roots_fn)?;
+    let name_sh = boot.intern_name(heap, display_name, intrinsics)?;
     let roots = DefNativeRoots {
         intrinsics,
-        func,
+        func: intrinsics.function_proto,
         name_sh: Some(name_sh),
     };
-    let _ = heap.define_property(
-        func,
-        a_len,
-        Value::from_int32(arity as i32),
-        PropertyAttrs(PropertyAttrs::CONFIGURABLE),
+    heap.alloc_native_fn_fast(
+        boot.fn_shape,
+        intrinsics.function_proto,
+        name_atom,
+        arity,
+        id,
+        name_sh,
         &roots,
-    )?;
-    let _ = heap.define_property(
-        func,
-        a_name,
-        Value::from_string(name_sh),
-        PropertyAttrs(PropertyAttrs::CONFIGURABLE),
-        &roots,
-    )?;
-    Ok(func)
+    )
 }
 
 pub(crate) fn alloc_native_fn(
     heap: &mut Heap,
     atoms: &mut AtomTable,
+    boot: &mut BootstrapCache,
     intrinsics: &Intrinsics,
     prop_name: &str,
     id: NativeFnId,
     arity: u8,
 ) -> Result<ObjectHandle, GcError> {
     let atom = atoms.intern_str(prop_name);
-    alloc_native_fn_with_atom(heap, atoms, intrinsics, atom, prop_name, id, arity)
+    alloc_native_fn_with_atom(heap, boot, intrinsics, atom, prop_name, id, arity)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn def_native(
     heap: &mut Heap,
     atoms: &mut AtomTable,
+    boot: &mut BootstrapCache,
     intrinsics: &Intrinsics,
     target: ObjectHandle,
     prop_name: &str,
@@ -692,7 +756,7 @@ fn def_native(
     arity: u8,
 ) -> Result<(), GcError> {
     let atom = atoms.intern_str(prop_name);
-    let func = alloc_native_fn_with_atom(heap, atoms, intrinsics, atom, prop_name, id, arity)?;
+    let func = alloc_native_fn_with_atom(heap, boot, intrinsics, atom, prop_name, id, arity)?;
     let roots = DefNativeRoots {
         intrinsics,
         func,
@@ -716,9 +780,36 @@ pub fn bootstrap_with_library<const MODERN: bool>(
     heap: &mut Heap,
     atoms: &mut AtomTable,
 ) -> Result<Intrinsics, GcError> {
+    if MODERN {
+        heap.reserve_bootstrap(498, 329, 136);
+    } else {
+        heap.reserve_bootstrap(192, 160, 48);
+    }
     let empty_roots = ();
     let object_proto = heap.alloc_ordinary(None, &empty_roots)?;
     let function_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
+    heap.mark_is_proto(function_proto);
+    let fn_root = heap
+        .shapes
+        .try_create_with_proto(Some(function_proto))
+        .ok_or(GcError::OutOfMemory)?;
+    let (fn_len_shape, _) = heap
+        .shapes
+        .transition_add(
+            fn_root,
+            well_known::LENGTH,
+            PropertyAttrs(PropertyAttrs::CONFIGURABLE),
+        )
+        .ok_or(GcError::OutOfMemory)?;
+    let (native_fn_shape, _) = heap
+        .shapes
+        .transition_add(
+            fn_len_shape,
+            well_known::NAME,
+            PropertyAttrs(PropertyAttrs::CONFIGURABLE),
+        )
+        .ok_or(GcError::OutOfMemory)?;
+    let mut boot = BootstrapCache::new(native_fn_shape, if MODERN { 352 } else { 192 });
     let array_proto = heap.alloc_ordinary(Some(object_proto), &empty_roots)?;
     let empty_str = heap.alloc_str("", &empty_roots)?;
     let string_proto = heap.alloc_primitive_wrapper(
@@ -838,6 +929,71 @@ pub fn bootstrap_with_library<const MODERN: bool>(
         modern,
     };
 
+    // Formas privadas temporales durante el bootstrap: evita conservar una shape
+    // por cada prefijo de propiedades en los prototipos y globales integrados.
+    let common = [
+        global_obj,
+        object_proto,
+        function_proto,
+        array_proto,
+        string_proto,
+        number_proto,
+        boolean_proto,
+        error_proto,
+        math_obj,
+        json_obj,
+    ];
+    let extra = modern.map(|m| {
+        [
+            m.symbol_proto,
+            m.map_proto,
+            m.set_proto,
+            m.weak_map_proto,
+            m.weak_set_proto,
+            m.weak_ref_proto,
+            m.finalization_registry_proto,
+            m.bigint_proto,
+            m.array_buffer_proto,
+            m.shared_array_buffer_proto,
+            m.data_view_proto,
+            m.typed_array_base_proto,
+            m.regexp_proto,
+            m.promise_proto,
+            m.date_proto,
+            m.iterator_proto,
+            m.generator_proto,
+        ]
+    });
+    let builders = common.into_iter().chain(extra.into_iter().flatten());
+    for handle in builders.clone() {
+        let mut private = Shape::empty(heap.get_prototype(handle)?);
+        private.is_dictionary = true;
+        let id = heap
+            .shapes
+            .try_alloc_shape(private)
+            .ok_or(GcError::OutOfMemory)?;
+        heap.get_object_mut(handle)?.shape = id;
+    }
+
+    let mut extra_builders: Vec<ObjectHandle> = Vec::with_capacity(4);
+    let privatize_ctor = |heap: &mut Heap,
+                          handle: ObjectHandle,
+                          list: &mut Vec<ObjectHandle>|
+     -> Result<(), GcError> {
+        let sid = heap.get_object(handle)?.shape;
+        let mut private = heap.shapes.get(sid).ok_or(GcError::InvalidHandle)?.clone();
+        private.transitions.clear();
+        private.is_dictionary = true;
+        private.dict = None;
+        let id = heap
+            .shapes
+            .try_alloc_shape(private)
+            .ok_or(GcError::OutOfMemory)?;
+        heap.get_object_mut(handle)?.shape = id;
+        list.push(handle);
+        Ok(())
+    };
+
     // Globales básicas.
     let a_undefined = atoms.intern_str("undefined");
     let a_nan = atoms.intern_str("NaN");
@@ -873,6 +1029,7 @@ pub fn bootstrap_with_library<const MODERN: bool>(
     def_native(
         heap,
         atoms,
+        &mut boot,
         &intrinsics,
         global_obj,
         "isNaN",
@@ -882,6 +1039,7 @@ pub fn bootstrap_with_library<const MODERN: bool>(
     def_native(
         heap,
         atoms,
+        &mut boot,
         &intrinsics,
         global_obj,
         "isFinite",
@@ -891,6 +1049,7 @@ pub fn bootstrap_with_library<const MODERN: bool>(
     def_native(
         heap,
         atoms,
+        &mut boot,
         &intrinsics,
         global_obj,
         "parseInt",
@@ -900,6 +1059,7 @@ pub fn bootstrap_with_library<const MODERN: bool>(
     def_native(
         heap,
         atoms,
+        &mut boot,
         &intrinsics,
         global_obj,
         "parseFloat",
@@ -909,6 +1069,7 @@ pub fn bootstrap_with_library<const MODERN: bool>(
     def_native(
         heap,
         atoms,
+        &mut boot,
         &intrinsics,
         global_obj,
         "encodeURI",
@@ -918,6 +1079,7 @@ pub fn bootstrap_with_library<const MODERN: bool>(
     def_native(
         heap,
         atoms,
+        &mut boot,
         &intrinsics,
         global_obj,
         "decodeURI",
@@ -927,6 +1089,7 @@ pub fn bootstrap_with_library<const MODERN: bool>(
     def_native(
         heap,
         atoms,
+        &mut boot,
         &intrinsics,
         global_obj,
         "encodeURIComponent",
@@ -936,6 +1099,7 @@ pub fn bootstrap_with_library<const MODERN: bool>(
     def_native(
         heap,
         atoms,
+        &mut boot,
         &intrinsics,
         global_obj,
         "decodeURIComponent",
@@ -946,6 +1110,7 @@ pub fn bootstrap_with_library<const MODERN: bool>(
         def_native(
             heap,
             atoms,
+            &mut boot,
             &intrinsics,
             global_obj,
             "eval",
@@ -954,10 +1119,19 @@ pub fn bootstrap_with_library<const MODERN: bool>(
         )?;
     }
     // `Object` y `Object.prototype`.
-    let a_proto = atoms.intern_str("prototype");
-    let a_ctor = atoms.intern_str("constructor");
+    let a_proto = well_known::PROTOTYPE;
+    let a_ctor = well_known::CONSTRUCTOR;
     let a_obj = atoms.intern_str("Object");
-    let object_ctor = alloc_native_fn(heap, atoms, &intrinsics, "Object", native::OBJECT_CTOR, 1)?;
+    let object_ctor = alloc_native_fn(
+        heap,
+        atoms,
+        &mut boot,
+        &intrinsics,
+        "Object",
+        native::OBJECT_CTOR,
+        1,
+    )?;
+    privatize_ctor(heap, object_ctor, &mut extra_builders)?;
     heap.set_property(
         object_ctor,
         a_proto,
@@ -1002,7 +1176,16 @@ pub fn bootstrap_with_library<const MODERN: bool>(
         ("preventExtensions", native::OBJECT_PREVENT_EXT, 1),
         ("isExtensible", native::OBJECT_IS_EXTENSIBLE, 1),
     ] {
-        def_native(heap, atoms, &intrinsics, object_ctor, name, id, arity)?;
+        def_native(
+            heap,
+            atoms,
+            &mut boot,
+            &intrinsics,
+            object_ctor,
+            name,
+            id,
+            arity,
+        )?;
     }
     for (name, id, arity) in [
         ("hasOwnProperty", native::OBJECT_HAS_OWN, 1),
@@ -1016,7 +1199,16 @@ pub fn bootstrap_with_library<const MODERN: bool>(
         ("__lookupGetter__", native::OBJECT_LOOKUP_GETTER, 1),
         ("__lookupSetter__", native::OBJECT_LOOKUP_SETTER, 1),
     ] {
-        def_native(heap, atoms, &intrinsics, object_proto, name, id, arity)?;
+        def_native(
+            heap,
+            atoms,
+            &mut boot,
+            &intrinsics,
+            object_proto,
+            name,
+            id,
+            arity,
+        )?;
     }
     heap.set_property(
         global_obj,
@@ -1030,6 +1222,7 @@ pub fn bootstrap_with_library<const MODERN: bool>(
     let fn_ctor = alloc_native_fn(
         heap,
         atoms,
+        &mut boot,
         &intrinsics,
         "Function",
         native::FUNCTION_CTOR,
@@ -1052,6 +1245,7 @@ pub fn bootstrap_with_library<const MODERN: bool>(
     def_native(
         heap,
         atoms,
+        &mut boot,
         &intrinsics,
         function_proto,
         "call",
@@ -1061,6 +1255,7 @@ pub fn bootstrap_with_library<const MODERN: bool>(
     def_native(
         heap,
         atoms,
+        &mut boot,
         &intrinsics,
         function_proto,
         "apply",
@@ -1070,6 +1265,7 @@ pub fn bootstrap_with_library<const MODERN: bool>(
     def_native(
         heap,
         atoms,
+        &mut boot,
         &intrinsics,
         function_proto,
         "bind",
@@ -1079,6 +1275,7 @@ pub fn bootstrap_with_library<const MODERN: bool>(
     def_native(
         heap,
         atoms,
+        &mut boot,
         &intrinsics,
         function_proto,
         "toString",
@@ -1088,7 +1285,15 @@ pub fn bootstrap_with_library<const MODERN: bool>(
 
     // `Boolean` y `Boolean.prototype`.
     let a_bool = atoms.intern_str("Boolean");
-    let bool_ctor = alloc_native_fn(heap, atoms, &intrinsics, "Boolean", native::BOOLEAN_CTOR, 1)?;
+    let bool_ctor = alloc_native_fn(
+        heap,
+        atoms,
+        &mut boot,
+        &intrinsics,
+        "Boolean",
+        native::BOOLEAN_CTOR,
+        1,
+    )?;
     heap.set_property(
         bool_ctor,
         a_proto,
@@ -1105,6 +1310,7 @@ pub fn bootstrap_with_library<const MODERN: bool>(
     def_native(
         heap,
         atoms,
+        &mut boot,
         &intrinsics,
         boolean_proto,
         "toString",
@@ -1114,6 +1320,7 @@ pub fn bootstrap_with_library<const MODERN: bool>(
     def_native(
         heap,
         atoms,
+        &mut boot,
         &intrinsics,
         boolean_proto,
         "valueOf",
@@ -1129,7 +1336,16 @@ pub fn bootstrap_with_library<const MODERN: bool>(
 
     // `Array` y `Array.prototype`.
     let a_arr = atoms.intern_str("Array");
-    let array_ctor = alloc_native_fn(heap, atoms, &intrinsics, "Array", native::ARRAY_CTOR, 1)?;
+    let array_ctor = alloc_native_fn(
+        heap,
+        atoms,
+        &mut boot,
+        &intrinsics,
+        "Array",
+        native::ARRAY_CTOR,
+        1,
+    )?;
+    privatize_ctor(heap, array_ctor, &mut extra_builders)?;
     heap.set_property(
         array_ctor,
         a_proto,
@@ -1148,7 +1364,16 @@ pub fn bootstrap_with_library<const MODERN: bool>(
         ("from", native::ARRAY_FROM, 1),
         ("of", native::ARRAY_OF, 0),
     ] {
-        def_native(heap, atoms, &intrinsics, array_ctor, name, id, arity)?;
+        def_native(
+            heap,
+            atoms,
+            &mut boot,
+            &intrinsics,
+            array_ctor,
+            name,
+            id,
+            arity,
+        )?;
     }
     for (name, id, arity) in [
         ("push", native::ARRAY_PUSH, 1),
@@ -1186,7 +1411,16 @@ pub fn bootstrap_with_library<const MODERN: bool>(
         ("fill", native::ARRAY_FILL, 1),
         ("at", native::ARRAY_AT, 1),
     ] {
-        def_native(heap, atoms, &intrinsics, array_proto, name, id, arity)?;
+        def_native(
+            heap,
+            atoms,
+            &mut boot,
+            &intrinsics,
+            array_proto,
+            name,
+            id,
+            arity,
+        )?;
     }
     heap.set_property(
         global_obj,
@@ -1197,7 +1431,16 @@ pub fn bootstrap_with_library<const MODERN: bool>(
 
     // `String` y `String.prototype`.
     let a_str = atoms.intern_str("String");
-    let string_ctor = alloc_native_fn(heap, atoms, &intrinsics, "String", native::STRING_CTOR, 1)?;
+    let string_ctor = alloc_native_fn(
+        heap,
+        atoms,
+        &mut boot,
+        &intrinsics,
+        "String",
+        native::STRING_CTOR,
+        1,
+    )?;
+    privatize_ctor(heap, string_ctor, &mut extra_builders)?;
     heap.set_property(
         string_ctor,
         a_proto,
@@ -1214,6 +1457,7 @@ pub fn bootstrap_with_library<const MODERN: bool>(
     def_native(
         heap,
         atoms,
+        &mut boot,
         &intrinsics,
         string_ctor,
         "fromCharCode",
@@ -1223,6 +1467,7 @@ pub fn bootstrap_with_library<const MODERN: bool>(
     def_native(
         heap,
         atoms,
+        &mut boot,
         &intrinsics,
         string_ctor,
         "fromCodePoint",
@@ -1259,7 +1504,16 @@ pub fn bootstrap_with_library<const MODERN: bool>(
         ("valueOf", native::STRING_VALUE_OF, 0),
         ("toString", native::STRING_VALUE_OF, 0),
     ] {
-        def_native(heap, atoms, &intrinsics, string_proto, name, id, arity)?;
+        def_native(
+            heap,
+            atoms,
+            &mut boot,
+            &intrinsics,
+            string_proto,
+            name,
+            id,
+            arity,
+        )?;
     }
     for (alias, name) in [("trimLeft", "trimStart"), ("trimRight", "trimEnd")] {
         let f = heap.get_property(string_proto, atoms.intern_str(name))?;
@@ -1280,7 +1534,16 @@ pub fn bootstrap_with_library<const MODERN: bool>(
 
     // `Number` y `Number.prototype`.
     let a_num = atoms.intern_str("Number");
-    let number_ctor = alloc_native_fn(heap, atoms, &intrinsics, "Number", native::NUMBER_CTOR, 1)?;
+    let number_ctor = alloc_native_fn(
+        heap,
+        atoms,
+        &mut boot,
+        &intrinsics,
+        "Number",
+        native::NUMBER_CTOR,
+        1,
+    )?;
+    privatize_ctor(heap, number_ctor, &mut extra_builders)?;
     heap.set_property(
         number_ctor,
         a_proto,
@@ -1302,11 +1565,21 @@ pub fn bootstrap_with_library<const MODERN: bool>(
         ("parseInt", native::GLOBAL_PARSE_INT, 2),
         ("parseFloat", native::GLOBAL_PARSE_FLOAT, 1),
     ] {
-        def_native(heap, atoms, &intrinsics, number_ctor, name, id, arity)?;
+        def_native(
+            heap,
+            atoms,
+            &mut boot,
+            &intrinsics,
+            number_ctor,
+            name,
+            id,
+            arity,
+        )?;
     }
     def_native(
         heap,
         atoms,
+        &mut boot,
         &intrinsics,
         number_proto,
         "toString",
@@ -1316,6 +1589,7 @@ pub fn bootstrap_with_library<const MODERN: bool>(
     def_native(
         heap,
         atoms,
+        &mut boot,
         &intrinsics,
         number_proto,
         "toLocaleString",
@@ -1325,6 +1599,7 @@ pub fn bootstrap_with_library<const MODERN: bool>(
     def_native(
         heap,
         atoms,
+        &mut boot,
         &intrinsics,
         number_proto,
         "toFixed",
@@ -1334,6 +1609,7 @@ pub fn bootstrap_with_library<const MODERN: bool>(
     def_native(
         heap,
         atoms,
+        &mut boot,
         &intrinsics,
         number_proto,
         "toPrecision",
@@ -1343,6 +1619,7 @@ pub fn bootstrap_with_library<const MODERN: bool>(
     def_native(
         heap,
         atoms,
+        &mut boot,
         &intrinsics,
         number_proto,
         "toExponential",
@@ -1352,6 +1629,7 @@ pub fn bootstrap_with_library<const MODERN: bool>(
     def_native(
         heap,
         atoms,
+        &mut boot,
         &intrinsics,
         number_proto,
         "valueOf",
@@ -1439,7 +1717,16 @@ pub fn bootstrap_with_library<const MODERN: bool>(
         ("pow", native::MATH_POW, 2),
         ("random", native::MATH_RANDOM, 0),
     ] {
-        def_native(heap, atoms, &intrinsics, math_obj, name, id, arity)?;
+        def_native(
+            heap,
+            atoms,
+            &mut boot,
+            &intrinsics,
+            math_obj,
+            name,
+            id,
+            arity,
+        )?;
     }
     let a_math = atoms.intern_str("Math");
     heap.set_property(
@@ -1453,6 +1740,7 @@ pub fn bootstrap_with_library<const MODERN: bool>(
     def_native(
         heap,
         atoms,
+        &mut boot,
         &intrinsics,
         json_obj,
         "parse",
@@ -1462,6 +1750,7 @@ pub fn bootstrap_with_library<const MODERN: bool>(
     def_native(
         heap,
         atoms,
+        &mut boot,
         &intrinsics,
         json_obj,
         "stringify",
@@ -1477,9 +1766,9 @@ pub fn bootstrap_with_library<const MODERN: bool>(
     )?;
 
     // Constructores de `Error`.
-    let a_name = atoms.intern_str("name");
-    let a_message = atoms.intern_str("message");
-    let a_ctor = atoms.intern_str("constructor");
+    let a_name = well_known::NAME;
+    let a_message = well_known::MESSAGE;
+    let a_ctor = well_known::CONSTRUCTOR;
     let empty_msg = heap.alloc_str("", &intrinsics)?;
     let mut base_error_ctor: Option<ObjectHandle> = None;
     for (name, id, proto) in [
@@ -1494,13 +1783,13 @@ pub fn bootstrap_with_library<const MODERN: bool>(
         ),
     ] {
         let atom = atoms.intern_str(name);
-        let ctor = alloc_native_fn(heap, atoms, &intrinsics, name, id, 1)?;
+        let ctor = alloc_native_fn(heap, atoms, &mut boot, &intrinsics, name, id, 1)?;
         if let Some(err_ctor) = base_error_ctor {
             heap.set_prototype(ctor, Some(err_ctor))?;
         } else {
             base_error_ctor = Some(ctor);
         }
-        let name_str = heap.builtin_name(name, &intrinsics)?;
+        let name_str = boot.intern_name(heap, name, &intrinsics)?;
         heap.set_property_attrs(
             proto,
             a_name,
@@ -1528,6 +1817,7 @@ pub fn bootstrap_with_library<const MODERN: bool>(
     let get = alloc_native_fn(
         heap,
         atoms,
+        &mut boot,
         &intrinsics,
         "get stack",
         native::ERROR_STACK_GET,
@@ -1536,6 +1826,7 @@ pub fn bootstrap_with_library<const MODERN: bool>(
     let set = alloc_native_fn(
         heap,
         atoms,
+        &mut boot,
         &intrinsics,
         "set stack",
         native::ERROR_STACK_SET,
@@ -1556,6 +1847,7 @@ pub fn bootstrap_with_library<const MODERN: bool>(
     def_native(
         heap,
         atoms,
+        &mut boot,
         &intrinsics,
         error_proto,
         "toString",
@@ -1564,9 +1856,18 @@ pub fn bootstrap_with_library<const MODERN: bool>(
     )?;
 
     if MODERN {
-        layer2::bootstrap_layer2(heap, atoms, &mut intrinsics)?;
+        layer2::bootstrap_layer2(heap, atoms, &mut boot, &mut intrinsics)?;
         #[cfg(feature = "intl")]
-        intl::bootstrap_intl(heap, atoms, &intrinsics)?;
+        intl::bootstrap_intl(heap, atoms, &mut boot, &intrinsics)?;
+    }
+
+    for handle in builders.chain(extra_builders) {
+        let id = heap.get_object(handle)?.shape;
+        let shape = heap.shapes.get_mut(id).ok_or(GcError::InvalidHandle)?;
+        if shape.prop_count() < DICT_THRESHOLD {
+            shape.is_dictionary = false;
+            shape.dict = None;
+        }
     }
 
     Ok(intrinsics)

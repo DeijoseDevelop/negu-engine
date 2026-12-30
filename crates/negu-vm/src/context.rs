@@ -718,7 +718,7 @@ impl VmContext {
         tier: ExecutionTier,
         ic_budget_bytes: usize,
     ) -> Result<Self, VmError> {
-        let mut atoms = AtomTable::with_builtins();
+        let mut atoms = AtomTable::with_builtins_capacity(if MODERN { 512 } else { 256 });
         let intrinsics = bootstrap_with_library::<MODERN>(&mut heap, &mut atoms)?;
         let base_proto_epoch = heap.proto_epoch();
         Ok(Self {
@@ -1233,16 +1233,25 @@ impl VmContext {
     ) -> Result<InstalledProgram, VmError> {
         let mut atom_map = Vec::with_capacity(module.atoms().len());
         for entry in module.atoms() {
-            let js = match entry {
-                AtomEntry::Latin1(bytes) => JsString::from_latin1(bytes.to_vec()),
-                AtomEntry::Utf16(units) => JsString::from_utf16(units),
+            let id = match entry {
+                AtomEntry::Latin1(bytes) => self.atoms.intern_latin1_slice(bytes),
+                AtomEntry::Utf16(units) => self.atoms.intern_js(JsString::from_utf16(units)),
             };
-            atom_map.push(self.atoms.intern_js(js));
+            atom_map.push(id);
         }
 
         let mut string_consts = Vec::with_capacity(module.constants().len());
-        let mut bigint_consts = Vec::with_capacity(if NANO { 0 } else { module.constants().len() });
-        for c in module.constants() {
+        let bigint_len = if NANO {
+            0
+        } else {
+            module
+                .constants()
+                .iter()
+                .rposition(|c| matches!(c, Constant::BigInt(_)))
+                .map_or(0, |last| last + 1)
+        };
+        let mut bigint_consts = Vec::with_capacity(bigint_len);
+        for (idx, c) in module.constants().iter().enumerate() {
             let roots = ContextRoots {
                 intrinsics: &self.intrinsics,
                 extra: &self.roots,
@@ -1262,7 +1271,7 @@ impl VmContext {
                     let handle = self.heap.alloc_string(s, &roots)?;
                     self.roots.push(Value::from_string(handle));
                     string_consts.push(Some(handle));
-                    if !NANO {
+                    if idx < bigint_len {
                         bigint_consts.push(None);
                     }
                 }
@@ -1280,7 +1289,7 @@ impl VmContext {
                 }
                 _ => {
                     string_consts.push(None);
-                    if !NANO {
+                    if idx < bigint_len {
                         bigint_consts.push(None);
                     }
                 }

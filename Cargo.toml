@@ -11,6 +11,10 @@ publish = false
 [workspace.lints.rust]
 unsafe_code = "deny"
 
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
 [profile.release-size]
 inherits = "release"
 opt-level = "z"

@@ -1923,6 +1923,80 @@ impl Heap {
         )
     }
 
+    /// Prerreserva exacta para el bootstrap inicial (no-op en modo fijo).
+    pub fn reserve_bootstrap(&mut self, objects: usize, strings: usize, shapes: usize) {
+        #[cfg(feature = "fixed-handles")]
+        if self.fixed_limits.is_some() {
+            return;
+        }
+        if self.objects.len() < objects {
+            let _ = self.objects.try_reserve_exact(objects - self.objects.len());
+        }
+        if self.strings.len() < strings {
+            let _ = self.strings.try_reserve_exact(strings - self.strings.len());
+        }
+        self.shapes.reserve_exact_bootstrap(shapes);
+    }
+
+    /// Marca un objeto como prototipo (necesario cuando se comparte una shape).
+    #[inline]
+    pub fn mark_is_proto(&mut self, handle: ObjectHandle) {
+        if let Some(HandleSlot::Occupied(p)) = self.objects.get_mut(handle.0 as usize) {
+            p.flags |= OBJ_FLAG_IS_PROTO;
+        }
+    }
+
+    /// Asigna una función nativa usando una `Shape` preconstruida (`length`, `name`)
+    /// sin clonar formas ni disparar transiciones en el bootstrap.
+    #[allow(clippy::too_many_arguments)]
+    pub fn alloc_native_fn_fast(
+        &mut self,
+        shape: ShapeId,
+        proto: ObjectHandle,
+        name: AtomId,
+        arity: u8,
+        id: NativeFnId,
+        name_sh: StringHandle,
+        roots: &dyn TraceRoots,
+    ) -> Result<ObjectHandle, GcError> {
+        #[cfg(feature = "fixed-handles")]
+        if self
+            .fixed_limits
+            .is_some_and(|(limit, _)| self.live_objects >= limit)
+        {
+            return Err(GcError::HandleTableExhausted);
+        }
+        let kind = ObjectKind::Function(Box::new(FunctionData {
+            name,
+            arity,
+            target: FunctionTarget::Native(id),
+            upvalues: Box::new([]),
+        }));
+        let size = OBJECT_HEADER_BYTES.saturating_add(object_extra_bytes(&kind));
+        if self.will_collect(size)? {
+            let alloc_roots = AllocRoots {
+                outer: roots,
+                proto: Some(proto),
+                kind: &kind,
+            };
+            self.collect(&alloc_roots);
+        }
+        self.charge_bytes_checked(size)?;
+        let mut obj = HeapObject::new(shape, kind, size);
+        obj.inline_slots[0] = Value::from_int32(arity as i32);
+        obj.inline_slots[1] = Value::from_string(name_sh);
+        match self.insert_object(obj) {
+            Ok(h) => {
+                self.record_alloc(AllocCategory::Function, size);
+                Ok(h)
+            }
+            Err(e) => {
+                self.allocated_bytes = self.allocated_bytes.saturating_sub(size);
+                Err(e)
+            }
+        }
+    }
+
     pub fn alloc_function(
         &mut self,
         prototype: Option<ObjectHandle>,
@@ -2569,20 +2643,22 @@ impl Heap {
             let o = self.get_object(handle)?;
             (o.shape, o.is_extensible())
         };
-        let old_shape = self
-            .shapes
-            .get(shape_id)
-            .ok_or(GcError::InvalidHandle)?
-            .clone();
-        if let Some(existing) = old_shape.lookup(name) {
+        let (existing, old_is_dict) = {
+            let s = self.shapes.get(shape_id).ok_or(GcError::InvalidHandle)?;
+            (s.lookup(name), s.is_dictionary)
+        };
+        if let Some(existing) = existing {
             if !existing.attrs.is_configurable()
                 && !(existing.attrs.is_writable()
                     && attrs.0 == existing.attrs.0 & !PropertyAttrs::WRITABLE)
             {
                 return Ok(false);
             }
-            let is_dictionary = old_shape.is_dictionary;
-            let mut next = old_shape;
+            let mut next = self
+                .shapes
+                .get(shape_id)
+                .ok_or(GcError::InvalidHandle)?
+                .clone();
             next.transitions.clear();
             for p in &mut next.properties {
                 if p.name == name {
@@ -2602,7 +2678,7 @@ impl Heap {
                 obj.shape = new_shape_id;
                 (obj.set_slot(existing.slot as usize, value)?, obj.is_proto())
             };
-            if was_proto || is_dictionary {
+            if was_proto || old_is_dict {
                 self.bump_proto_epoch();
             }
             if added > 0 {
@@ -2631,7 +2707,7 @@ impl Heap {
             obj.shape = new_shape;
             (obj.set_slot(slot as usize, value)?, obj.is_proto())
         };
-        if was_proto || old_shape.is_dictionary {
+        if was_proto || old_is_dict {
             self.bump_proto_epoch();
         }
         if added > 0 {

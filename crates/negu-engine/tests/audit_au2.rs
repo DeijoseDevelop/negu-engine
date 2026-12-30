@@ -372,3 +372,53 @@ fn one_million_await_suspensions_bounded_heap() {
         "heap grew monotonically across 4 await windows: {live_after:?}"
     );
 }
+
+#[test]
+#[ignore = "AI4: ejecutar en release con --ignored --nocapture"]
+fn ai4_await_four_windows() {
+    let engine = Engine::builder()
+        .instruction_budget(200_000_000)
+        .heap_limit(64 * 1024 * 1024)
+        .build();
+    let mut ctx = engine.create_context().unwrap();
+    let start = std::time::Instant::now();
+    ctx.heap.set_clock(Some(Rc::new(move || {
+        start.elapsed().as_secs_f64() * 1000.0
+    })));
+    engine
+        .eval_in(
+            &mut ctx,
+            "var count = 0; async function batch() { for (let i=0;i<250000;i++) count += await 1; }",
+        )
+        .unwrap();
+    let bytes = engine.compile_to_nbc_compact("batch();").unwrap();
+    let program = engine
+        .install_module(&mut ctx, engine.load_nbc(&bytes).unwrap())
+        .unwrap();
+    let query = engine.compile_to_nbc_compact("count;").unwrap();
+    let read_count = engine
+        .install_module(&mut ctx, engine.load_nbc(&query).unwrap())
+        .unwrap();
+    let mut second = 0;
+    for window in 1..=4 {
+        let before = ctx.heap.total_gc_pause_us();
+        engine.invoke(&mut ctx, program).unwrap();
+        while engine.poll_jobs(&mut ctx, 512).unwrap() != 0 {}
+        assert!(ctx.jobs.is_empty());
+        let count = engine.invoke(&mut ctx, read_count).unwrap();
+        assert_eq!(ctx.format_value(count), (window * 250_000).to_string());
+        ctx.collect_garbage();
+        let d = ctx.heap_diagnostics();
+        let pause = ctx.heap.total_gc_pause_us() - before;
+        println!(
+            "window={window} live={} peak_cumulative={} objects={} strings={} pause_us={pause}",
+            d.allocated_bytes, d.peak_bytes, d.live_objects, d.live_strings
+        );
+        if window == 2 {
+            second = d.allocated_bytes;
+        }
+        if window == 4 {
+            assert!(d.allocated_bytes * 100 <= second * 102);
+        }
+    }
+}

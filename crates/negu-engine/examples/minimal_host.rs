@@ -42,7 +42,9 @@ fn main() -> Result<(), String> {
     #[cfg(not(feature = "nano"))]
     {
         let engine = Engine::new(500_000_000);
-        let module = engine.load_nbc(&bytes).map_err(|e| format!("{e:?}"))?;
+        let module = engine
+            .load_nbc_arc(std::sync::Arc::from(bytes))
+            .map_err(|e| format!("{e:?}"))?;
         let mut ctx = engine.create_context().map_err(|e| format!("{e:?}"))?;
         Engine::register_native(&mut ctx, "print", 1, print_cb).map_err(|e| format!("{e:?}"))?;
         let res = engine

@@ -110,11 +110,18 @@ impl AtomTable {
     }
 
     pub fn with_builtins() -> Self {
+        Self::with_builtins_capacity(well_known::ALL.len())
+    }
+
+    pub fn with_builtins_capacity(expected_atoms: usize) -> Self {
+        let cap = expected_atoms.max(well_known::ALL.len());
+        let min_slots = ((cap.saturating_mul(10)) / 7).saturating_add(1);
+        let slot_cap = min_slots.max(32).next_power_of_two();
         let mut table = Self {
-            entries: Vec::with_capacity(well_known::ALL.len()),
-            hashes: Vec::with_capacity(well_known::ALL.len()),
-            flags: Vec::with_capacity(well_known::ALL.len()),
-            slots: alloc::vec![EMPTY_SLOT; 32],
+            entries: Vec::with_capacity(cap),
+            hashes: Vec::with_capacity(cap),
+            flags: Vec::with_capacity(cap),
+            slots: alloc::vec![EMPTY_SLOT; slot_cap],
             non_symbol_count: 0,
             symbols: None,
             static_count: 0,
@@ -212,6 +219,40 @@ impl AtomTable {
             return id;
         }
         self.intern_js(JsString::from_utf8(text))
+    }
+
+    /// Interna una secuencia Latin-1 sin clonar cuando ya existe en la tabla.
+    pub fn intern_latin1_slice(&mut self, bytes: &[u8]) -> AtomId {
+        let hash = fnv1a_bytes(bytes);
+        if !self.slots.is_empty() {
+            let mask = self.slots.len() - 1;
+            let mut idx = (hash as usize) & mask;
+            loop {
+                let raw = self.slots[idx];
+                if raw == EMPTY_SLOT {
+                    break;
+                }
+                let pos = raw as usize;
+                if self.hashes[pos] == hash
+                    && matches!(&self.entries[pos], JsString::Latin1(b) if b.as_slice() == bytes)
+                {
+                    return AtomId(raw);
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+        let s = JsString::from_latin1(bytes.to_vec());
+        let raw = self.entries.len() as u32;
+        let flag = if is_private_js_string(&s) {
+            ATOM_FLAG_PRIVATE
+        } else {
+            0
+        };
+        self.entries.push(s);
+        self.hashes.push(hash);
+        self.flags.push(flag);
+        self.insert_slot(raw, hash);
+        AtomId(raw)
     }
 
     pub fn intern_symbol(&mut self, sym: SymbolId) -> AtomId {

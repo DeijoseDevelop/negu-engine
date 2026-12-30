@@ -278,6 +278,12 @@ impl ShapeTable {
     pub fn storage_bytes(&self) -> usize {
         self.shapes.capacity() * core::mem::size_of::<Shape>()
     }
+
+    pub fn reserve_exact_bootstrap(&mut self, count: usize) {
+        if self.max_shapes.is_none() && self.shapes.len() < count {
+            let _ = self.shapes.try_reserve_exact(count - self.shapes.len());
+        }
+    }
     pub fn try_create_with_proto(&mut self, prototype: Option<ObjectHandle>) -> Option<ShapeId> {
         let key = prototype.map(|h| h.0);
         if let Some(&existing) = self.proto_roots.get(&key) {
@@ -359,7 +365,7 @@ impl ShapeTable {
                 .push(PropertyDescriptor { name, slot, attrs });
             if let Some(d) = &mut shape.dict {
                 d.index.insert(name, idx);
-            } else {
+            } else if shape.properties.len() >= DICT_THRESHOLD {
                 shape.rebuild_dict_index();
             }
             return Some((id, slot));

@@ -261,9 +261,11 @@ pub fn plural_select(n: f64, locale: &str, ordinal: bool) -> &'static str {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn def_intl_ctor(
     heap: &mut Heap,
     atoms: &mut AtomTable,
+    boot: &mut crate::BootstrapCache,
     intrinsics: &Intrinsics,
     intl_obj: ObjectHandle,
     name: &str,
@@ -271,17 +273,18 @@ fn def_intl_ctor(
     proto: ObjectHandle,
 ) -> Result<(), GcError> {
     let a_name = atoms.intern_str(name);
-    let a_proto = atoms.intern_str("prototype");
-    let a_ctor = atoms.intern_str("constructor");
-    let ctor = alloc_native_fn(heap, atoms, intrinsics, name, ctor_id, 1)?;
+    let a_proto = negu_runtime::atom::well_known::PROTOTYPE;
+    let a_ctor = negu_runtime::atom::well_known::CONSTRUCTOR;
+    let ctor = alloc_native_fn(heap, atoms, boot, intrinsics, name, ctor_id, 1)?;
     heap.set_property(ctor, a_proto, Value::from_object(proto), intrinsics)?;
     heap.set_property(proto, a_ctor, Value::from_object(ctor), intrinsics)?;
     heap.set_property(intl_obj, a_name, Value::from_object(ctor), intrinsics)
 }
 
-pub fn bootstrap_intl(
+pub(crate) fn bootstrap_intl(
     heap: &mut Heap,
     atoms: &mut AtomTable,
+    boot: &mut crate::BootstrapCache,
     intrinsics: &Intrinsics,
 ) -> Result<(), GcError> {
     let modern = intrinsics.modern()?;
@@ -289,6 +292,7 @@ pub fn bootstrap_intl(
     def_native(
         heap,
         atoms,
+        boot,
         intrinsics,
         intl_obj,
         "getCanonicalLocales",
@@ -299,6 +303,7 @@ pub fn bootstrap_intl(
     def_intl_ctor(
         heap,
         atoms,
+        boot,
         intrinsics,
         intl_obj,
         "Locale",
@@ -308,6 +313,7 @@ pub fn bootstrap_intl(
     def_native(
         heap,
         atoms,
+        boot,
         intrinsics,
         modern.intl_locale_proto,
         "toString",
@@ -318,6 +324,7 @@ pub fn bootstrap_intl(
     def_intl_ctor(
         heap,
         atoms,
+        boot,
         intrinsics,
         intl_obj,
         "NumberFormat",
@@ -327,6 +334,7 @@ pub fn bootstrap_intl(
     def_native(
         heap,
         atoms,
+        boot,
         intrinsics,
         modern.intl_number_format_proto,
         "format",
@@ -336,6 +344,7 @@ pub fn bootstrap_intl(
     def_native(
         heap,
         atoms,
+        boot,
         intrinsics,
         modern.intl_number_format_proto,
         "resolvedOptions",
@@ -346,6 +355,7 @@ pub fn bootstrap_intl(
     def_intl_ctor(
         heap,
         atoms,
+        boot,
         intrinsics,
         intl_obj,
         "Collator",
@@ -355,6 +365,7 @@ pub fn bootstrap_intl(
     def_native(
         heap,
         atoms,
+        boot,
         intrinsics,
         modern.intl_collator_proto,
         "compare",
@@ -364,6 +375,7 @@ pub fn bootstrap_intl(
     def_native(
         heap,
         atoms,
+        boot,
         intrinsics,
         modern.intl_collator_proto,
         "resolvedOptions",
@@ -374,6 +386,7 @@ pub fn bootstrap_intl(
     def_intl_ctor(
         heap,
         atoms,
+        boot,
         intrinsics,
         intl_obj,
         "PluralRules",
@@ -383,6 +396,7 @@ pub fn bootstrap_intl(
     def_native(
         heap,
         atoms,
+        boot,
         intrinsics,
         modern.intl_plural_rules_proto,
         "select",
@@ -392,6 +406,7 @@ pub fn bootstrap_intl(
     def_native(
         heap,
         atoms,
+        boot,
         intrinsics,
         modern.intl_plural_rules_proto,
         "resolvedOptions",
