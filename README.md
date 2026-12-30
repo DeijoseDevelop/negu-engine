@@ -192,6 +192,8 @@ La cuarta carga reservada usa `Promise` y queda fuera de Nano. La [campaña comp
 
 ## Desarrollo
 
+El [plan maestro AG–AQ](docs/plan-maestro-negu-ventaja-por-perfil.md) propone metas de rendimiento, memoria y arranque frente a cada competidor. La [primera campaña](docs/plan-maestro-negu-ventaja-por-perfil.md#primera-campaña) separa el arranque de proceso de la primera respuesta del motor y del trabajo sostenido.
+
 - [Especificación de arquitectura v4.0](Negu%20Engine%20%E2%80%94%20Especificaci%C3%B3n%20T%C3%A9cnica%20de%20Arquitectura%20v4.0.pdf) y [decisiones de arquitectura](docs/adr)
 - [Guía de contribución y verificación](AGENTS.md) y [flujo de integración continua](.github/workflows/ci.yml)
 
