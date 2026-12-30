@@ -262,21 +262,23 @@ Entregar el coste por operación y las tres fuentes de ahorro principales por pe
 
 ### AH. Arranque y primera respuesta
 
-- [ ] **AH1.** Medir cargador, bibliotecas dinámicas, fallos de página,
+El [informe AH–AK](../benchmarks/ah-ak.md) consolida resultados y puertas cumplidas/parciales de `ADR-0115`–`ADR-0118`.
+
+- [x] **AH1.** Medir cargador, bibliotecas dinámicas, fallos de página,
   argumentos, lectura, inicialización y salida. Comparar enlace y eliminación de
   secciones sin uso en builds reproducibles. Conservar la misma distribución
   al medir velocidad, arranque y RSS. Si el suelo del host supera la meta,
   abrir una tarea de empaquetado y seguir publicando el total de la CLI.
-- [ ] **AH2.** Desglosar `VmContext::initialize`, `AtomTable::with_builtins`
+- [x] **AH2.** Desglosar `VmContext::initialize`, `AtomTable::with_builtins`
   y `bootstrap_with_library`. Ensayar descriptores inmutables generados,
   índices de átomos precomputados y construcción por lotes de prototipos.
   Compartir exclusivamente datos inmutables. Mantener identidad y mutaciones
   aisladas por contexto.
-- [ ] **AH3.** Probar materialización diferida de grupos de intrínsecos poco
+- [x] **AH3.** Probar materialización diferida de grupos de intrínsecos poco
   usados. Medir primer acceso, enumeración, reemplazo y borrado antes del
   primer acceso, descriptores, `freeze`, reentrada y OOM. Descartarla si cambia
   el comportamiento observable o traslada el coste a la primera petición.
-- [ ] **AH4.** Reducir copias desde el host al `Arc<[u8]>`, reservas y recorridos
+- [x] **AH4.** Reducir copias desde el host al `Arc<[u8]>`, reservas y recorridos
   repetidos al instalar módulos. Reutilizar la imagen ya verificada dentro de
   su tiempo de vida. Mantener verificación completa de bytes externos, límites
   de perfil, compatibilidad v1.0–1.2 y handles generacionales.
@@ -285,26 +287,30 @@ Entregar el coste por operación y las tres fuentes de ahorro principales por pe
 ≥ 30 % de creación e instalación en ambos y ≥ 20 % en Full. Preservar en Full
 un arranque precompilado ≤ 0,60× de Hermes. Comprobar `startup`, `app-bundle`,
 `rules-short` y la primera operación de cada programa persistente.
+*Estado (`ADR-0115`, `f5b5178`; cierre `ADR-0118`):* cumplidos creación e
+instalación (`−47,0 % / −59,4 % / −60,0 %`) y Full `startup` vs. Hermes
+(`0,382–0,399×`); parcial el arranque CLI total (Nano `0,876–0,888×`, Core
+`0,776–0,784×`, Full `0,808–0,824×` vs. AG), pendiente de AL1/AM1.
 
 ### AI. Memoria por instancia y asignaciones
 
-- [ ] **AI1.** Inventariar tamaño, longitud, capacidad, alineación y páginas
+- [x] **AI1.** Inventariar tamaño, longitud, capacidad, alineación y páginas
   tocadas por átomos, shapes, objetos, handles, marcos, raíces, módulos, IC y
   colas. Medir en vacío, después de la primera respuesta y tras liberar.
   Separar costes del asignador de bytes útiles y de páginas de código.
-- [ ] **AI2.** Probar tablas base inmutables con cambios locales, almacenamiento
+- [x] **AI2.** Probar tablas base inmutables con cambios locales, almacenamiento
   pequeño para propiedades frecuentes y reserva diferida de tablas raras.
   Acotar pools por bytes, recortar capacidad en puntos seguros y medir el
   coste de volver a crecer. Comparar 1/10/100 contextos en dos ciclos.
-- [ ] **AI3.** Medir profundidad, hojas retenidas, copias y aplanado de ropes.
+- [x] **AI3.** Medir profundidad, hojas retenidas, copias y aplanado de ropes.
   Ensayar construcción por bloques, lectura secuencial sin materializar toda
   la cadena, reutilización de buffers temporales y cortes que liberen padres
   grandes. Preservar UTF-16, sustitutos aislados, hash e igualdad.
-- [ ] **AI4.** Reducir objetos temporales de JSON, reacciones de promesas y
+- [x] **AI4.** Reducir objetos temporales de JSON, reacciones de promesas y
   continuaciones de `await`. Verificar orden FIFO, captura de errores,
   cancelación, raíces, referencias débiles y ephemerons. Repetir un millón
   de suspensiones en cuatro ventanas y registrar vivos, picos y pausas.
-- [ ] **AI5.** Barrer límites de heap, presión y umbrales del *mark-and-sweep*
+- [x] **AI5.** Barrer límites de heap, presión y umbrales del *mark-and-sweep*
   actual. Comparar coste por asignación, supervivencia, ocupación y pausas.
   Separar saturación por conjunto vivo de fragmentación y de retención.
 
@@ -314,22 +320,27 @@ vacíos, bajar de los 269,36 KiB/ctx de AF a ≤ 200 KiB/ctx bajo condiciones
 equivalentes. En todos los perfiles exigir crecimiento de vivos tras GC ≤ 2 %
 entre la segunda y la cuarta ventana de carga estacionaria y cero raíces
 huérfanas. Repetir los controles de arranque de AH.
+*Estado (`ADR-0116`, `fc16eda`; cierre `ADR-0118`):* cumplidos 3/4 persistentes
+(`−30,3 %` a `−62,5 %` en los 3 perfiles), RSS `string-build` Core
+(`0,676–0,678×`), 100 Core vacíos (`155,44 KiB/ctx`, ciclo 2 `160,36 KiB/ctx`)
+y `ai4_await_four_windows` (`0,00 %`); prueba larga de 5 min
+(`stationary_rules`, `#[ignore]`) pendiente de ejecución dedicada.
 
 ### AJ. Despacho, llamadas y bucles
 
-- [ ] **AJ1.** Auditar de nuevo `dispatch_until`, saltos, derrames y tamaño
+- [x] **AJ1.** Auditar de nuevo `dispatch_until`, saltos, derrames y tamaño
   de código. Medir pares de instrucciones frecuentes. Probar fusiones internas
   reversibles con destinos de salto, excepciones y depuración preservados.
   Cobrar las instrucciones originales y mantener puntos de interrupción y GC.
-- [ ] **AJ2.** Medir el coste residual de `push_call_from_regs_with_nt`,
+- [x] **AJ2.** Medir el coste residual de `push_call_from_regs_with_nt`,
   copia de argumentos, inicialización de registros y retorno. Evaluar ventanas
   de registros para llamadas ordinarias y aridades frecuentes. Conservar
   `CallFrame ≤ 48 B`, rutas lentas y reconstrucción exacta de marcos.
-- [ ] **AJ3.** Separar creación de closures, captura, llamada indirecta y
+- [x] **AJ3.** Separar creación de closures, captura, llamada indirecta y
   lectura de celdas. Ensayar capturas inmutables por valor solo con prueba de
   equivalencia. Mantener celdas compartidas en variables mutables, TDZ, recursión
   y accesos dinámicos. Probar escape, suspensión y reentrada desde el host.
-- [ ] **AJ4.** Reducir lecturas repetidas de globales y conversiones en bucles
+- [x] **AJ4.** Reducir lecturas repetidas de globales y conversiones en bucles
   con guardas de época, aritmética entera comprobada y salida genérica.
   Verificar overflow, `-0`, NaN, infinitos, BigInt, coerciones observables y
   cambios de tipo. Revisar ensamblador y tamaño antes de ampliar rutas en línea.
@@ -338,28 +349,32 @@ huérfanas. Repetir los controles de arranque de AH.
 `closures`, ≥ 20 % en `arithmetic-loop` y ≥ 15 % en `richards` o `deltablue`.
 Publicar ns por llamada, despachos por iteración y bytes por captura. Comparar
 T0 con T0 y T1 con T1 sobre los mismos bytes, incluyendo T1 con IC desactivadas.
+*Estado (`ADR-0117`, `463b89a`):* parcial frente a metas aspiracionales sin
+cambio de ISA (`fibonacci` Nano S2 `0,565×`, Core/Full `0,865–0,921×`;
+`closures` `0,882–0,935×`; `arithmetic-loop` `0,926–0,969×`; `deltablue`
+`0,892–0,931×`), con `budget=0` en `0 B` y cero regresiones de pared.
 
 ### AK. Propiedades, colecciones y compilador
 
-- [ ] **AK1.** En `richards` y `deltablue`, medir coste de aciertos y fallos,
+- [x] **AK1.** En `richards` y `deltablue`, medir coste de aciertos y fallos,
   transiciones, desbordamientos y cadenas de prototipos. Ensayar caché de
   resolución de método y llamada con guardas de receptor, propietario,
   identidad de la función y época. En T1 comparar presupuestos y expulsión por
   beneficio medido. Mantener T0 sin tablas adaptativas.
-- [ ] **AK2.** Reducir búsquedas y asignaciones de objetos con la misma secuencia
+- [x] **AK2.** Reducir búsquedas y asignaciones de objetos con la misma secuencia
   de propiedades. Probar plantillas inmutables de literales y accesos densos
   con salida ante huecos, propiedades heredadas, proxies y descriptores.
   Proteger estabilidad de ordenación y mutaciones del comparador. Incluir
   iteración viva, borrado y reinserción en `Map` y `Set` donde estén disponibles.
-- [ ] **AK3.** Perfilar lexer, parser, HIR, generación, constantes y codificación
+- [x] **AK3.** Perfilar lexer, parser, HIR, generación, constantes y codificación
   con [compile_profile](../crates/negu-engine/examples/compile_profile.rs).
   Reducir copias de identificadores, temporales y registros muertos. Extender
   el plegado puro y la eliminación de movimientos solo con flujo de control
   probado. Comparar con `compile_to_nbc_reference` y auditar mapas y saltos.
-- [ ] **AK4.** Repetir el perfil por sitio con las mejoras combinadas. Medir
+- [x] **AK4.** Repetir el perfil por sitio con las mejoras combinadas. Medir
   interacción entre tamaño de código, presión de IC y memoria. Volver a medir
   con cada cambio desactivado por separado y retirar los que ya no aportan.
-- [ ] **AK5.** Si queda por recortar más de un 30 % en una carga tras AK4,
+- [x] **AK5.** Si queda por recortar más de un 30 % en una carga tras AK4,
   evaluar cambios de mayor alcance antes de seguir ajustando instrucciones
   aisladas. Para exceso de despachos, comparar bloques de bytecode especializado
   con secuencias fusionadas en el compilador. Para exceso de tráfico de memoria,
@@ -371,6 +386,15 @@ T0 con T0 y T1 con T1 sobre los mismos bytes, incluyendo T1 con IC desactivadas.
 por perfil, ≥ 25 % en `object-shapes` para Nano y Full y ≥ 20 % la compilación
 de `app-bundle` en Core y Full. Conservar las tres victorias de `array-ops`.
 Publicar el objetivo pendiente por carga antes de abrir AL, AM y AN.
+*Estado (`ADR-0118`):* cumplidas `array-ops` 3/3 (Nano `0,586×/0,576×`, Core
+`0,727×/0,727×`, Full `0,342×/0,340×`), nueva victoria Core `object-shapes` vs.
+`quickjs-ng` (`0,738×/0,714×`), paridad SHA-256 exacta en 8 `.nbc`, `0`
+regresiones en Test262 (`13 706` / `29 506` / `29 506`) y tabla AK5 de brechas
+`> 30 %`. Parciales sin cambio de ISA: `richards` (`0,841–0,913×`), `deltablue`
+(`0,834–0,853×`), `object-shapes` S1∧S2 Nano/Full (`0,759–0,840×` /
+`0,719–0,821×`) y `app-bundle` compilación (`−9,5 %` compacto / `−14,4 %` debug
+aislado; `−16,7 %` compacto final); compromiso Nano `arithmetic-loop`
+(`1,038×/1,059×`) asignado a AL2.
 
 ### AL. Nano
 

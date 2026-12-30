@@ -1912,6 +1912,61 @@ impl Heap {
         self.allocated_bytes = self.allocated_bytes.saturating_sub(bytes);
     }
 
+    /// Ruta rápida de asignación de objeto ordinario sin GC, sin hook y sin
+    /// crecimiento de la tabla de handles.
+    #[inline]
+    pub fn try_alloc_ordinary_fast(
+        &mut self,
+        base_shape: negu_runtime::ShapeId,
+    ) -> Option<ObjectHandle> {
+        #[cfg(feature = "fixed-handles")]
+        if self
+            .fixed_limits
+            .is_some_and(|(limit, _)| self.live_objects >= limit)
+        {
+            return None;
+        }
+        if self.gc_zeal != 0 || self.alloc_hook.is_some() {
+            return None;
+        }
+        let projected = self.allocated_bytes.checked_add(OBJECT_HEADER_BYTES)?;
+        if projected > self.next_gc_threshold || projected > self.config.heap_limit_bytes {
+            return None;
+        }
+        let obj = HeapObject::new(base_shape, ObjectKind::Ordinary, OBJECT_HEADER_BYTES);
+        let handle = if self.free_obj_head != FREE_END {
+            let idx = self.free_obj_head as usize;
+            let next = match &self.objects[idx] {
+                HandleSlot::Free(next) => *next,
+                HandleSlot::Occupied(_) => return None,
+            };
+            self.objects[idx] = HandleSlot::Occupied(obj);
+            #[cfg(feature = "gc-cohort-stats")]
+            if idx < self.obj_born_cycle.len() {
+                self.obj_born_cycle[idx] = self.collections;
+            }
+            self.free_obj_head = next;
+            ObjectHandle(idx as u32)
+        } else {
+            let len = self.objects.len();
+            if len >= self.objects.capacity() || len >= u32::MAX as usize {
+                return None;
+            }
+            self.objects.push(HandleSlot::Occupied(obj));
+            #[cfg(feature = "gc-cohort-stats")]
+            self.obj_born_cycle.push(self.collections);
+            ObjectHandle(len as u32)
+        };
+        self.live_objects += 1;
+        self.allocated_bytes = projected;
+        if projected > self.peak_bytes {
+            self.peak_bytes = projected;
+        }
+        self.alloc_summary
+            .record(AllocCategory::Ordinary, OBJECT_HEADER_BYTES);
+        Some(handle)
+    }
+
     pub fn alloc_ordinary(
         &mut self,
         prototype: Option<ObjectHandle>,
@@ -2949,6 +3004,53 @@ impl Heap {
         self.get_object_mut(handle)?.shape = new_shape;
         self.bump_proto_epoch();
         Ok(())
+    }
+
+    /// Ruta rápida de `Array.prototype.push(v)` cuando el almacenamiento ya
+    /// tiene capacidad libre y no requiere promoción, GC ni hooks.
+    #[inline]
+    pub fn try_array_push_fast(
+        &mut self,
+        handle: ObjectHandle,
+        value: Value,
+        array_base_shape: negu_runtime::ShapeId,
+    ) -> Option<usize> {
+        if self.gc_zeal != 0 || self.alloc_hook.is_some() {
+            return None;
+        }
+        let est = core::mem::size_of::<Value>();
+        if self.allocated_bytes.saturating_add(est) > self.config.heap_limit_bytes {
+            return None;
+        }
+        let (delta, len) = match self.objects.get_mut(handle.0 as usize)? {
+            HandleSlot::Occupied(obj)
+                if obj.shape == array_base_shape && !obj.is_proto() && obj.is_extensible() =>
+            {
+                let ObjectKind::Array(arr) = &mut obj.kind else {
+                    return None;
+                };
+                match arr.as_mut() {
+                    ArrayStorage::UnboxedI32(v) if v.len() < v.capacity() => {
+                        let i = value.as_int32()?;
+                        v.push(i);
+                        (core::mem::size_of::<i32>(), v.len())
+                    }
+                    ArrayStorage::Compact64(v) if v.len() < v.capacity() && !value.is_hole() => {
+                        v.push(value);
+                        (core::mem::size_of::<Value>(), v.len())
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        #[cfg(feature = "gc-cohort-stats")]
+        self.write_barrier(handle, value);
+        self.allocated_bytes = self.allocated_bytes.saturating_add(delta);
+        if self.allocated_bytes > self.peak_bytes {
+            self.peak_bytes = self.allocated_bytes;
+        }
+        Some(len)
     }
 
     pub fn array_push(

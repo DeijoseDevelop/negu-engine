@@ -490,6 +490,7 @@ pub mod native {
 pub struct Intrinsics {
     pub global_obj: ObjectHandle,
     pub object_proto: ObjectHandle,
+    pub object_base_shape: negu_runtime::ShapeId,
     pub function_proto: ObjectHandle,
     pub array_proto: ObjectHandle,
     pub array_base_shape: negu_runtime::ShapeId,
@@ -910,6 +911,10 @@ pub fn bootstrap_with_library<const MODERN: bool>(
     let mut intrinsics = Intrinsics {
         global_obj,
         object_proto,
+        object_base_shape: heap
+            .shapes
+            .try_create_with_proto(Some(object_proto))
+            .ok_or(GcError::OutOfMemory)?,
         function_proto,
         array_proto,
         array_base_shape: heap

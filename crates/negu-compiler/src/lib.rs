@@ -4,6 +4,7 @@
 pub mod ast;
 pub mod codegen;
 pub mod error;
+mod fxhash;
 pub mod hir;
 pub mod lexer;
 pub mod parser;

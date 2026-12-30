@@ -95,19 +95,19 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn bump_contextual_ident(&mut self) -> Result<(String, Token), CompileError> {
+    fn bump_contextual_ident(&mut self) -> Result<(String, Span), CompileError> {
         let tok = self.bump()?;
         self.check_escaped_ident(&tok)?;
-        let name = match &tok.kind {
+        let name = match tok.kind {
             TokenKind::Ident(s)
                 if !is_escaped_reserved_word(
-                    s,
+                    &s,
                     self.in_async > 0 || self.is_module,
                     self.in_generator > 0,
                     self.is_strict,
                 ) =>
             {
-                s.clone()
+                s
             }
             TokenKind::Of => String::from("of"),
             TokenKind::Static if !self.is_strict => String::from("static"),
@@ -118,7 +118,7 @@ impl<'a> Parser<'a> {
                 ));
             }
         };
-        Ok((name, tok))
+        Ok((name, tok.span))
     }
 
     fn parse_paren_arrow_or_expr(
@@ -622,16 +622,16 @@ impl<'a> Parser<'a> {
     fn parse_pattern_inner(&mut self, start: Span) -> Result<Pattern, CompileError> {
         let kind = match &self.cur.kind {
             TokenKind::Ident(_) | TokenKind::Of => {
-                let (name, tok) = self.bump_contextual_ident()?;
+                let (name, span) = self.bump_contextual_ident()?;
                 if self.in_async > 0 && name == "await" {
                     return Err(CompileError::syntax(
-                        tok.span,
+                        span,
                         "identificador 'await' no permitido en función async",
                     ));
                 }
                 if self.in_generator > 0 && name == "yield" {
                     return Err(CompileError::syntax(
-                        tok.span,
+                        span,
                         "identificador 'yield' no permitido en generador",
                     ));
                 }
@@ -2664,8 +2664,7 @@ impl<'a> Parser<'a> {
                     self.bump()?;
                     return self.parse_paren_arrow_or_expr(start, true);
                 } else if self.is_contextual_ident() && !matches!(self.cur.kind, TokenKind::Of) {
-                    let (param_name, ptok) = self.bump_contextual_ident()?;
-                    let pspan = ptok.span;
+                    let (param_name, pspan) = self.bump_contextual_ident()?;
                     if matches!(self.cur.kind, TokenKind::Arrow) && !self.cur.had_newline_before {
                         self.bump()?;
                         let param = Param {
@@ -2706,16 +2705,16 @@ impl<'a> Parser<'a> {
                 }
             }
             TokenKind::Ident(_) | TokenKind::Of => {
-                let (s, tok) = self.bump_contextual_ident()?;
+                let (s, span) = self.bump_contextual_ident()?;
                 if self.in_generator > 0 && s == "yield" {
                     return Err(CompileError::syntax(
-                        tok.span,
+                        span,
                         "identificador 'yield' no permitido en generador",
                     ));
                 }
                 if self.in_async > 0 && s == "await" {
                     return Err(CompileError::syntax(
-                        tok.span,
+                        span,
                         "identificador 'await' no permitido en función async",
                     ));
                 }

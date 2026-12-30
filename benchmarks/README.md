@@ -144,6 +144,7 @@ El subcomando admite `--suite base|extended|promotion`, `--workload <nombre>` re
 
 ## Informes de resultados (AG–AQ, R–AF, piloto Q y colecciones)
 
+- [ah-ak.md](ah-ak.md) — informe consolidado de las etapas `AH`–`AK` (`ADR-0115`–`ADR-0118`): arranque/bootstrap, ropes `Tail` y umbral GC `384 KiB`, despacho/llamadas/capturas inmutables (`reg_top`), rutas rápidas IC/`NEW_OBJ`/`ARRAY_PUSH` y compilador `FxHash` sin copia, campañas S1/S2 frente a AG y rivales, y tabla AK5 de brechas residuales.
 - [ag-linea-base.md](ag-linea-base.md) — línea base `AG1`–`AG7` sobre `eeb4165` (`ADR-0114`: reproducción `verify-af`, 56 corridas emparejadas S1/S2 incl. AG6 y `minimal_host`, calibración `≤ 0,25 %`, arranque frío explicado `96,75 %–100,45 %`, multi-instancia `1/10/100`, AG4 persistente, registro sellado AG5 y atribución AG7 con top 3 fuentes de ahorro por perfil).
 - [certificacion-perfiles-af.md](certificacion-perfiles-af.md) — certificación final `AF1`–`AF4` sobre `e6958cc` (cargas reservadas, dos sesiones S1/S2, modo fuente, `phase_bench`, `multi_instance`, ABI/SDKs/paquete, AOT LLVM vs. Cranelift y dictamen por perfil; [ADR-0113](../docs/adr/0113-certificacion-comparativa-por-perfil-y-cierre-plan.md)).
 - [r-diagnostico.md](r-diagnostico.md) — línea base `R1`–`R6`, atribuciones de tiempo y priorización empírica.

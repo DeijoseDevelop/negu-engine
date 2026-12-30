@@ -3756,50 +3756,59 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
         module: u32,
         function: u32,
         pc: usize,
+        val: Value,
         global: bool,
     ) -> Result<bool, VmError> {
-        let o = self.ctx.heap.get_object(h)?;
-        if o.is_proto()
-            || !global
-                && !matches!(
-                    o.kind,
-                    ObjectKind::Ordinary | ObjectKind::Array(_) | ObjectKind::Function(_)
-                )
-        {
-            return Ok(false);
-        }
-        let hit =
-            self.ctx
-                .tier1
-                .lookup_set(module, function, pc, o.shape, self.ctx.heap.proto_epoch());
-        let (slot, shape) = match hit {
-            Some(tier1::SetIcHit::Own(i)) => (i, None),
-            Some(tier1::SetIcHit::Transition { to_shape, slot })
-                if !global && o.is_extensible() =>
+        let epoch = self.ctx.heap.proto_epoch();
+        let overflow_tx = {
+            let o = self.ctx.heap.get_object_mut(h)?;
+            if o.is_proto()
+                || !global
+                    && !matches!(
+                        o.kind,
+                        ObjectKind::Ordinary | ObjectKind::Array(_) | ObjectKind::Function(_)
+                    )
             {
-                if slot >= negu_runtime::INLINE_SLOTS {
-                    self.inline_store_overflow_transition(h, to_shape, slot, self.acc)?;
-                    return Ok(true);
-                }
-                (slot, Some(to_shape))
+                return Ok(false);
             }
-            _ => return Ok(false),
+            let hit = self
+                .ctx
+                .tier1
+                .lookup_set(module, function, pc, o.shape, epoch);
+            match hit {
+                Some(tier1::SetIcHit::Own(slot)) => {
+                    if slot < negu_runtime::INLINE_SLOTS {
+                        o.inline_slots[slot] = val;
+                    } else if let Some(v) = o
+                        .overflow
+                        .as_mut()
+                        .and_then(|v| v.get_mut(slot - negu_runtime::INLINE_SLOTS))
+                    {
+                        *v = val;
+                    } else {
+                        return Ok(false);
+                    }
+                    None
+                }
+                Some(tier1::SetIcHit::Transition { to_shape, slot })
+                    if !global && o.is_extensible() =>
+                {
+                    if slot >= negu_runtime::INLINE_SLOTS {
+                        Some((to_shape, slot))
+                    } else {
+                        o.shape = to_shape;
+                        o.inline_slots[slot] = val;
+                        None
+                    }
+                }
+                _ => return Ok(false),
+            }
         };
-        self.ctx.heap.write_barrier(h, self.acc);
-        let o = self.ctx.heap.get_object_mut(h)?;
-        if let Some(shape) = shape {
-            o.shape = shape
-        }
-        if slot < negu_runtime::INLINE_SLOTS {
-            o.inline_slots[slot] = self.acc
-        } else if let Some(v) = o
-            .overflow
-            .as_mut()
-            .and_then(|v| v.get_mut(slot - negu_runtime::INLINE_SLOTS))
-        {
-            *v = self.acc
+        if let Some((to_shape, slot)) = overflow_tx {
+            self.inline_store_overflow_transition(h, to_shape, slot, val)?;
         } else {
-            return Ok(false);
+            #[cfg(feature = "gc-cohort-stats")]
+            self.ctx.heap.write_barrier(h, val);
         }
         Ok(true)
     }
@@ -5382,7 +5391,6 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     }
                     op::GET_PROP => {
                         let a_idx = fetch_u16!() as usize;
-                        let atom = self.ctx.modules[mod_id as usize].atom_map[a_idx];
                         if acc.is_null() || acc.is_undefined() {
                             sync_call!(self.throw_hot_err(
                                 JsErrorKind::TypeError,
@@ -5392,11 +5400,49 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                                 stop_depth,
                             ));
                             break 'dispatch;
-                        } else {
-                            let mut skip_ic = false;
-                            if let Some(oh) = acc.as_object()
-                                && let Ok(obj) = self.ctx.heap.get_object(oh)
-                            {
+                        }
+                        let mut skip_ic = false;
+                        if let Some(oh) = acc.as_object()
+                            && let Ok(obj) = self.ctx.heap.get_object(oh)
+                        {
+                            let is_fast_kind = matches!(
+                                obj.kind,
+                                ObjectKind::Ordinary
+                                    | ObjectKind::Array(_)
+                                    | ObjectKind::Function(_)
+                                    | ObjectKind::Map(_)
+                                    | ObjectKind::Set(_)
+                            );
+                            if tier1_on && is_fast_kind {
+                                if let Some(hit) = self.ctx.tier1.lookup_get(
+                                    mod_id,
+                                    fn_idx,
+                                    site_pc,
+                                    obj.shape,
+                                    self.ctx.heap.proto_epoch(),
+                                ) {
+                                    match hit {
+                                        tier1::GetIcHit::Own(slot) => {
+                                            acc = obj.get_slot(slot);
+                                            store_next!();
+                                            continue 'dispatch;
+                                        }
+                                        tier1::GetIcHit::Proto {
+                                            holder,
+                                            holder_shape,
+                                            slot,
+                                        } => {
+                                            if let Ok(hobj) = self.ctx.heap.get_object(holder)
+                                                && hobj.shape == holder_shape
+                                            {
+                                                acc = hobj.get_slot(slot);
+                                                store_next!();
+                                                continue 'dispatch;
+                                            }
+                                        }
+                                    }
+                                }
+                                let atom = self.ctx.modules[mod_id as usize].atom_map[a_idx];
                                 if atom == well_known::LENGTH
                                     && let ObjectKind::Array(arr) = &obj.kind
                                     && arr.len() <= i32::MAX as usize
@@ -5405,48 +5451,37 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                                     store_next!();
                                     continue 'dispatch;
                                 }
-                                if tier1_on
-                                    && atom != well_known::LENGTH
-                                    && !self.ctx.atoms.is_private_atom(atom)
-                                    && matches!(
-                                        obj.kind,
-                                        ObjectKind::Ordinary
-                                            | ObjectKind::Array(_)
-                                            | ObjectKind::Function(_)
-                                            | ObjectKind::Map(_)
-                                            | ObjectKind::Set(_)
-                                    )
-                                {
-                                    skip_ic = true;
-                                    if let Some(hit) = self.ctx.tier1.lookup_get(
-                                        mod_id,
-                                        fn_idx,
-                                        site_pc,
-                                        obj.shape,
-                                        self.ctx.heap.proto_epoch(),
-                                    ) {
-                                        match hit {
-                                            tier1::GetIcHit::Own(slot) => {
-                                                acc = obj.get_slot(slot);
-                                                store_next!();
-                                                continue 'dispatch;
-                                            }
-                                            tier1::GetIcHit::Proto {
-                                                holder,
-                                                holder_shape,
-                                                slot,
-                                            } => {
-                                                if let Ok(hobj) = self.ctx.heap.get_object(holder)
-                                                    && hobj.shape == holder_shape
-                                                {
-                                                    acc = hobj.get_slot(slot);
-                                                    store_next!();
-                                                    continue 'dispatch;
-                                                }
-                                            }
-                                        }
-                                    }
+                                skip_ic = atom != well_known::LENGTH
+                                    && !self.ctx.atoms.is_private_atom(atom);
+                                self.frames[top].pc = pc;
+                                acc = sync_val!(self.read_prop_cached_inner(
+                                    acc, atom, mod_id, fn_idx, site_pc, stop_depth, skip_ic,
+                                ));
+                                if self.frames.len() - 1 != top || self.frames[top].pc != pc {
+                                    break 'dispatch;
                                 }
+                                continue 'dispatch;
+                            }
+                            let atom = self.ctx.modules[mod_id as usize].atom_map[a_idx];
+                            if atom == well_known::LENGTH
+                                && let ObjectKind::Array(arr) = &obj.kind
+                                && arr.len() <= i32::MAX as usize
+                            {
+                                acc = Value::from_int32(arr.len() as i32);
+                                store_next!();
+                                continue 'dispatch;
+                            }
+                            if !tier1_on
+                                && matches!(obj.kind, ObjectKind::Ordinary)
+                                && atom != well_known::LENGTH
+                                && !self.ctx.atoms.is_private_atom(atom)
+                                && let Some(shape) = self.ctx.heap.shapes.get(obj.shape)
+                                && let Some(desc) = shape.lookup(atom)
+                                && !desc.attrs.is_accessor()
+                            {
+                                acc = obj.get_slot(desc.slot as usize);
+                                store_next!();
+                                continue 'dispatch;
                             }
                             self.frames[top].pc = pc;
                             acc = sync_val!(self.read_prop_cached_inner(
@@ -5455,20 +5490,28 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                             if self.frames.len() - 1 != top || self.frames[top].pc != pc {
                                 break 'dispatch;
                             }
+                            continue 'dispatch;
+                        }
+                        let atom = self.ctx.modules[mod_id as usize].atom_map[a_idx];
+                        self.frames[top].pc = pc;
+                        acc = sync_val!(self.read_prop_cached_inner(
+                            acc, atom, mod_id, fn_idx, site_pc, stop_depth, skip_ic,
+                        ));
+                        if self.frames.len() - 1 != top || self.frames[top].pc != pc {
+                            break 'dispatch;
                         }
                     }
                     op::SET_PROP => {
                         let r_obj = reg_base + fetch_u8!() as usize;
                         let a_idx = fetch_u16!() as usize;
-                        let atom = self.ctx.modules[mod_id as usize].atom_map[a_idx];
                         if let Some(obj) = self.regs[r_obj].as_object() {
-                            let skip_ic = tier1_on && atom != well_known::LENGTH;
-                            if skip_ic {
-                                self.acc = acc;
-                                if self.inline_store(obj, mod_id, fn_idx, site_pc, false)? {
-                                    continue 'dispatch;
-                                }
+                            if tier1_on
+                                && self.inline_store(obj, mod_id, fn_idx, site_pc, acc, false)?
+                            {
+                                continue 'dispatch;
                             }
+                            let atom = self.ctx.modules[mod_id as usize].atom_map[a_idx];
+                            let skip_ic = tier1_on && atom != well_known::LENGTH;
                             self.frames[top].pc = pc;
                             sync_call!(self.write_prop_inner(
                                 obj, atom, acc, mod_id, fn_idx, site_pc, None, stop_depth, skip_ic,
@@ -5488,6 +5531,19 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                                 stop_depth,
                             ));
                             break 'dispatch;
+                        }
+                    }
+                    op::NEW_OBJ => {
+                        if let Some(h) = self
+                            .ctx
+                            .heap
+                            .try_alloc_ordinary_fast(self.ctx.intrinsics.object_base_shape)
+                        {
+                            acc = Value::from_object(h);
+                            store_next!();
+                        } else {
+                            self.frames[top].pc = pc;
+                            acc = sync_val!(self.alloc_plain_obj_slow());
                         }
                     }
                     op::GET_ELEM => {
@@ -5684,6 +5740,24 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                                         continue 'dispatch;
                                     }
                                 }
+                                FunctionTarget::Native(native::ARRAY_PUSH)
+                                    if argc == 1 && args_start < self.reg_top =>
+                                {
+                                    if let Some(arr_h) = recv.as_object()
+                                        && let Some(len) = self.ctx.heap.try_array_push_fast(
+                                            arr_h,
+                                            self.regs[args_start],
+                                            self.ctx.intrinsics.array_base_shape,
+                                        )
+                                    {
+                                        acc = if len <= i32::MAX as usize {
+                                            Value::from_int32(len as i32)
+                                        } else {
+                                            Value::from_f64(len as f64)
+                                        };
+                                        continue 'dispatch;
+                                    }
+                                }
                                 FunctionTarget::Native(id)
                                     if !NANO
                                         && matches!(
@@ -5816,6 +5890,16 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             }
             reload_frame!();
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_plain_obj_slow(&mut self) -> Result<Value, VmError> {
+        let h = self
+            .ctx
+            .heap
+            .alloc_ordinary(Some(self.ctx.intrinsics.object_proto), &vm_roots!(self))?;
+        Ok(Value::from_object(h))
     }
 
     #[cold]

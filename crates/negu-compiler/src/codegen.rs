@@ -19,6 +19,7 @@ use negu_bytecode::{
 
 use crate::ast::*;
 use crate::error::CompileError;
+use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::hir::{self, FnAnalysis, ScopeAnalysis};
 use crate::span::{LineIndex, Span};
 
@@ -38,8 +39,8 @@ enum Binding {
 struct Scope {
     start_pc: u32,
     bindings: BTreeMap<String, Binding>,
-    tdz: BTreeSet<String>,
-    consts: BTreeSet<String>,
+    tdz: FxHashSet<String>,
+    consts: FxHashSet<String>,
 }
 
 struct LoopCtx {
@@ -86,12 +87,12 @@ struct FnBuilder {
     is_strict: bool,
     is_arrow: bool,
     var_scope_base: usize,
-    captured: BTreeSet<String>,
-    captured_by_value: BTreeSet<String>,
+    captured: FxHashSet<String>,
+    captured_by_value: FxHashSet<String>,
     local_debug_names: Option<Vec<negu_bytecode::LocalVarSpan>>,
     scopes: Vec<Scope>,
     upvalues: Vec<UpvalueDesc>,
-    upvalue_map: BTreeMap<String, (u16, bool)>,
+    upvalue_map: FxHashMap<String, (u16, bool)>,
     code: Vec<u8>,
     exceptions: Vec<ExceptionHandler>,
     debug: Vec<(u32, u32, u32)>,
@@ -115,7 +116,7 @@ impl FnBuilder {
         parent_idx: Option<usize>,
         is_script: bool,
         is_strict: bool,
-        captured: BTreeSet<String>,
+        captured: FxHashSet<String>,
     ) -> Self {
         Self {
             name_atom,
@@ -128,16 +129,16 @@ impl FnBuilder {
             is_arrow: (flags & fn_flags::ARROW) != 0,
             var_scope_base: 0,
             captured,
-            captured_by_value: BTreeSet::new(),
+            captured_by_value: FxHashSet::default(),
             local_debug_names: None,
             scopes: vec![Scope {
                 start_pc: 0,
                 bindings: BTreeMap::new(),
-                tdz: BTreeSet::new(),
-                consts: BTreeSet::new(),
+                tdz: FxHashSet::default(),
+                consts: FxHashSet::default(),
             }],
             upvalues: Vec::new(),
-            upvalue_map: BTreeMap::new(),
+            upvalue_map: FxHashMap::default(),
             code: Vec::new(),
             exceptions: Vec::new(),
             debug: Vec::new(),
@@ -186,8 +187,8 @@ impl FnBuilder {
         self.scopes.push(Scope {
             start_pc: self.debug_pc(),
             bindings: BTreeMap::new(),
-            tdz: BTreeSet::new(),
-            consts: BTreeSet::new(),
+            tdz: FxHashSet::default(),
+            consts: FxHashSet::default(),
         });
     }
 
@@ -407,17 +408,15 @@ impl FnBuilder {
 }
 
 struct AtomPool {
-    entries: Vec<AtomEntry>,
-    latin1_map: BTreeMap<Box<[u8]>, u32>,
-    utf16_map: BTreeMap<Vec<u16>, u32>,
+    latin1_map: FxHashMap<Box<[u8]>, u32>,
+    utf16_map: FxHashMap<Box<[u16]>, u32>,
 }
 
 impl AtomPool {
     fn new() -> Self {
         Self {
-            entries: Vec::new(),
-            latin1_map: BTreeMap::new(),
-            utf16_map: BTreeMap::new(),
+            latin1_map: FxHashMap::default(),
+            utf16_map: FxHashMap::default(),
         }
     }
 
@@ -425,10 +424,9 @@ impl AtomPool {
         if let Some(&id) = self.latin1_map.get(bytes) {
             return Ok(id);
         }
-        let id = u32::try_from(self.entries.len())
+        let id = u32::try_from(self.latin1_map.len() + self.utf16_map.len())
             .map_err(|_| CompileError::resource(Span::default(), "tabla de átomos llena"))?;
         let owned: Box<[u8]> = Box::from(bytes);
-        self.entries.push(AtomEntry::Latin1(owned.clone()));
         self.latin1_map.insert(owned, id);
         Ok(id)
     }
@@ -441,12 +439,23 @@ impl AtomPool {
         if let Some(&id) = self.utf16_map.get(units) {
             return Ok(id);
         }
-        let id = u32::try_from(self.entries.len())
+        let id = u32::try_from(self.latin1_map.len() + self.utf16_map.len())
             .map_err(|_| CompileError::resource(Span::default(), "tabla de átomos llena"))?;
         let owned: Box<[u16]> = Box::from(units);
-        self.entries.push(AtomEntry::Utf16(owned));
-        self.utf16_map.insert(units.to_vec(), id);
+        self.utf16_map.insert(owned, id);
         Ok(id)
+    }
+
+    fn into_entries(self) -> Vec<AtomEntry> {
+        let mut entries =
+            vec![AtomEntry::Latin1(Box::default()); self.latin1_map.len() + self.utf16_map.len()];
+        for (bytes, id) in self.latin1_map {
+            entries[id as usize] = AtomEntry::Latin1(bytes);
+        }
+        for (units, id) in self.utf16_map {
+            entries[id as usize] = AtomEntry::Utf16(units);
+        }
+        entries
     }
 
     fn intern_str(&mut self, s: &str) -> Result<u32, CompileError> {
@@ -464,10 +473,10 @@ impl AtomPool {
 
 struct ConstPool {
     entries: Vec<Constant>,
-    map: BTreeMap<ConstKey, u32>,
+    map: FxHashMap<ConstKey, u32>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum ConstKey {
     Float64(u64),
     Int32(i32),
@@ -483,7 +492,7 @@ impl ConstPool {
     fn new() -> Self {
         Self {
             entries: Vec::new(),
-            map: BTreeMap::new(),
+            map: FxHashMap::default(),
         }
     }
 
@@ -538,7 +547,7 @@ pub fn compile_module_to_nbc(
 fn collect_module_meta(
     stmts: &[Stmt],
     exported_locals: &mut BTreeMap<String, Vec<String>>,
-    extra_captured: &mut BTreeSet<String>,
+    extra_captured: &mut FxHashSet<String>,
 ) {
     for s in stmts {
         match &s.kind {
@@ -762,7 +771,7 @@ pub(crate) fn compile_inner_opt(
     let module = Module {
         features: 0,
         entry_fn: 0,
-        atoms: compiler.atoms.entries,
+        atoms: compiler.atoms.into_entries(),
         constants: compiler.consts.entries,
         functions,
         upvalues,
@@ -781,13 +790,13 @@ struct Compiler {
     atoms: AtomPool,
     consts: ConstPool,
     fns: Vec<FnBuilder>,
-    fn_analyses: BTreeMap<(u32, u32), FnAnalysis>,
+    fn_analyses: FxHashMap<(u32, u32), FnAnalysis>,
     lines: Option<LineIndex>,
     imports: Vec<ModuleImport>,
     exports: Vec<ModuleExport>,
     exported_locals: BTreeMap<String, Vec<String>>,
     next_class_id: u32,
-    private_scopes: Vec<(u32, BTreeMap<String, String>)>,
+    private_scopes: Vec<(u32, FxHashMap<String, String>)>,
     static_this_reg: Option<u16>,
     pending_ctor_fields: Option<(u32, Vec<ClassField>)>,
     super_binding: &'static str,
@@ -1580,7 +1589,7 @@ impl Compiler {
             }
 
             // Enlazar parámetros (promoviendo a Cell si fueron capturados).
-            let mut seen_params = BTreeSet::new();
+            let mut seen_params = FxHashSet::default();
             for param in &func.params {
                 if let PatternKind::Ident(ref name) = param.pattern.kind {
                     if (self.fns[child_idx].is_strict || func.is_arrow)
@@ -2811,7 +2820,7 @@ impl Compiler {
     ) -> Result<u16, CompileError> {
         let class_id = self.next_class_id;
         self.next_class_id += 1;
-        let mut pmap = BTreeMap::new();
+        let mut pmap = FxHashMap::default();
         for f in &c.fields {
             if f.is_private
                 && let PropKey::Ident(name) = &f.key
@@ -5317,20 +5326,20 @@ mod tests {
         }
 
         // Direct unit check on FnBuilder invalidation across pc()/patch_jump/push_exception.
-        let mut fb = FnBuilder::new(NO_ATOM, 0, 0, None, false, false, BTreeSet::new());
+        let mut fb = FnBuilder::new(NO_ATOM, 0, 0, None, false, false, FxHashSet::default());
         fb.emit_reg_op(op::STA, 0);
         let _ = fb.pc();
         fb.emit_reg_op(op::LDA, 0);
         assert!(fb.code.windows(2).any(|w| w == [op::LDA, 0]));
 
-        let mut fb2 = FnBuilder::new(NO_ATOM, 0, 0, None, false, false, BTreeSet::new());
+        let mut fb2 = FnBuilder::new(NO_ATOM, 0, 0, None, false, false, FxHashSet::default());
         let jmp = fb2.emit_jump(op::JMP);
         fb2.emit_reg_op(op::STA, 1);
         fb2.patch_jump(jmp, 0);
         fb2.emit_reg_op(op::LDA, 1);
         assert!(fb2.code.windows(2).any(|w| w == [op::LDA, 1]));
 
-        let mut fb3 = FnBuilder::new(NO_ATOM, 0, 0, None, false, false, BTreeSet::new());
+        let mut fb3 = FnBuilder::new(NO_ATOM, 0, 0, None, false, false, FxHashSet::default());
         fb3.emit_reg_op(op::STA, 2);
         fb3.push_exception(ExceptionHandler {
             try_start: 0,
