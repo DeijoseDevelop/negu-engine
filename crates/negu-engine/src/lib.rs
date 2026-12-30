@@ -20,6 +20,8 @@ pub use negu_gc::{
     AllocCategory, AllocCategoryStats, AllocationSummary, GcCycleStats, HeapConfig,
     HeapDiagnostics, HeapStats,
 };
+#[cfg(feature = "gc-cohort-stats")]
+pub use negu_gc::{CohortCategoryStats, CohortCycleSample, CohortStats};
 pub use negu_runtime::Value;
 #[cfg(feature = "debug")]
 pub use negu_vm::debug::{

@@ -14,4 +14,6 @@ pub use heap::{
     HeapConfig, HeapDiagnostics, HeapObject, HeapStats, HostFnId, NativeFnId, ObjectKind,
     PromiseData, PromiseReaction, PromiseState, RegExpData, TypedArrayData, TypedArrayKind,
 };
+#[cfg(feature = "gc-cohort-stats")]
+pub use heap::{CohortCategoryStats, CohortCycleSample, CohortStats};
 pub use roots::{CombinedRoots, RootScope, RootStack, TraceRoots, Tracer};

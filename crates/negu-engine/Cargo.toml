@@ -9,6 +9,7 @@ workspace = true
 
 [features]
 gc-timing = ["negu-gc/gc-timing"]
+gc-cohort-stats = ["negu-gc/gc-cohort-stats", "negu-vm/gc-cohort-stats"]
 nano = ["negu-vm/nano"]
 fixed-handles = ["nano", "negu-gc/fixed-handles", "negu-vm/fixed-handles"]
 aot-hooks = ["negu-vm/aot-hooks"]
@@ -74,3 +75,7 @@ required-features = ["compiler"]
 [[example]]
 name = "vm_work_profile"
 required-features = ["compiler", "nano"]
+
+[[example]]
+name = "gc_cohort_audit"
+required-features = ["compiler", "gc-timing"]

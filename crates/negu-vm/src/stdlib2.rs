@@ -2695,6 +2695,10 @@ impl<const NANO: bool> Runner<'_, NANO> {
         {
             if let Some(v) = value {
                 self.collection_mut(receiver, map)?.update(pos, v);
+                #[cfg(feature = "gc-cohort-stats")]
+                if let Some(oh) = receiver.as_object() {
+                    self.ctx.heap.record_write(oh, v);
+                }
             }
         } else {
             let v = value.unwrap_or(key);
@@ -2702,6 +2706,13 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 self.grow_collection(receiver, map, key, v)?;
             }
             self.collection_mut(receiver, map)?.append(hash, key, v);
+            #[cfg(feature = "gc-cohort-stats")]
+            if let Some(oh) = receiver.as_object() {
+                self.ctx.heap.record_write(oh, key);
+                if value.is_some() {
+                    self.ctx.heap.record_write(oh, v);
+                }
+            }
         }
         Ok(receiver)
     }

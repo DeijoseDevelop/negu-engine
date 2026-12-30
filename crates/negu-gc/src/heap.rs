@@ -254,6 +254,49 @@ pub struct HeapDiagnostics {
     pub free_handles: usize,
 }
 
+#[cfg(feature = "gc-cohort-stats")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CohortCategoryStats {
+    pub young_total: u64,
+    pub young_survived: u64,
+    pub old_total: u64,
+    pub old_survived: u64,
+}
+
+#[cfg(feature = "gc-cohort-stats")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CohortCycleSample {
+    pub cycle: u64,
+    pub young_objs_total: u64,
+    pub young_objs_survived: u64,
+    pub old_objs_total: u64,
+    pub old_objs_survived: u64,
+    pub young_strs_total: u64,
+    pub young_strs_survived: u64,
+    pub old_strs_total: u64,
+    pub old_strs_survived: u64,
+    pub pause_us: u64,
+    pub reclaimed_bytes: usize,
+    pub before_bytes: usize,
+    pub after_bytes: usize,
+    pub ephemeron_passes: u32,
+}
+
+#[cfg(feature = "gc-cohort-stats")]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CohortStats {
+    pub cycles: Vec<CohortCycleSample>,
+    pub by_category: [CohortCategoryStats; AllocCategory::COUNT],
+    pub young_str_total: u64,
+    pub young_str_survived: u64,
+    pub old_str_total: u64,
+    pub old_str_survived: u64,
+    pub total_ref_writes: u64,
+    pub old_to_young_writes: u64,
+    pub old_to_old_writes: u64,
+    pub young_to_any_writes: u64,
+}
+
 /// Almacenamiento interno de arrays densos y dispersos (con ruta `UnboxedI32`
 /// conforme a la evidencia de `ADR-0006`).
 #[derive(Clone, Debug)]
@@ -948,6 +991,14 @@ pub struct Heap {
     gc_zeal_counter: u32,
     adaptive_headroom_bytes: usize,
     max_growth_factor_pct: usize,
+    #[cfg(feature = "gc-cohort-stats")]
+    obj_born_cycle: Vec<u64>,
+    #[cfg(feature = "gc-cohort-stats")]
+    str_born_cycle: Vec<u64>,
+    #[cfg(feature = "gc-cohort-stats")]
+    bigint_born_cycle: Vec<u64>,
+    #[cfg(feature = "gc-cohort-stats")]
+    cohort_stats: CohortStats,
 }
 
 struct AllocRoots<'a> {
@@ -1134,6 +1185,14 @@ impl Heap {
             gc_zeal_counter: 0,
             adaptive_headroom_bytes: 0,
             max_growth_factor_pct: config.growth_factor_pct,
+            #[cfg(feature = "gc-cohort-stats")]
+            obj_born_cycle: Vec::new(),
+            #[cfg(feature = "gc-cohort-stats")]
+            str_born_cycle: Vec::new(),
+            #[cfg(feature = "gc-cohort-stats")]
+            bigint_born_cycle: Vec::new(),
+            #[cfg(feature = "gc-cohort-stats")]
+            cohort_stats: CohortStats::default(),
         }
     }
 
@@ -1437,10 +1496,55 @@ impl Heap {
         self.config
     }
 
-    /// Hook de barrera de escritura (no-op en Fase 2; reserva el contrato
-    /// para marcado tricolor/generacional según §14 y `ADR-0009`).
+    /// Hook de barrera de escritura (no-op por defecto; instrumentado bajo
+    /// `gc-cohort-stats` para medir escrituras inter-cohorte sin alterar el
+    /// perfil base).
     #[inline]
-    pub fn write_barrier(&mut self, _owner: ObjectHandle, _value: Value) {}
+    pub fn write_barrier(&mut self, owner: ObjectHandle, value: Value) {
+        #[cfg(feature = "gc-cohort-stats")]
+        self.record_write(owner, value);
+        #[cfg(not(feature = "gc-cohort-stats"))]
+        let _ = (owner, value);
+    }
+
+    #[cfg(feature = "gc-cohort-stats")]
+    pub fn cohort_stats(&self) -> &CohortStats {
+        &self.cohort_stats
+    }
+
+    #[cfg(feature = "gc-cohort-stats")]
+    pub fn record_write(&mut self, target: ObjectHandle, val: Value) {
+        let val_born = if let Some(oh) = val.as_object() {
+            self.obj_born_cycle.get(oh.0 as usize).copied()
+        } else if let Some(sh) = val.as_string() {
+            self.str_born_cycle.get(sh.0 as usize).copied()
+        } else if let Some(bh) = val.as_bigint() {
+            self.bigint_born_cycle.get(bh.0 as usize).copied()
+        } else {
+            return;
+        };
+        let Some(val_born) = val_born else {
+            return;
+        };
+        let owner_born = self
+            .obj_born_cycle
+            .get(target.0 as usize)
+            .copied()
+            .unwrap_or(self.collections);
+        self.cohort_stats.total_ref_writes = self.cohort_stats.total_ref_writes.saturating_add(1);
+        if owner_born < self.collections {
+            if val_born == self.collections {
+                self.cohort_stats.old_to_young_writes =
+                    self.cohort_stats.old_to_young_writes.saturating_add(1);
+            } else {
+                self.cohort_stats.old_to_old_writes =
+                    self.cohort_stats.old_to_old_writes.saturating_add(1);
+            }
+        } else {
+            self.cohort_stats.young_to_any_writes =
+                self.cohort_stats.young_to_any_writes.saturating_add(1);
+        }
+    }
 
     fn charge_bytes(&mut self, additional: usize, roots: &dyn TraceRoots) -> Result<(), GcError> {
         if self.will_collect(additional)? {
@@ -1468,6 +1572,10 @@ impl Heap {
                 HandleSlot::Occupied(_) => return Err(GcError::InvalidHandle),
             };
             self.objects[idx] = HandleSlot::Occupied(obj);
+            #[cfg(feature = "gc-cohort-stats")]
+            if idx < self.obj_born_cycle.len() {
+                self.obj_born_cycle[idx] = self.collections;
+            }
             self.free_obj_head = next;
             self.live_objects += 1;
             return Ok(ObjectHandle(idx as u32));
@@ -1477,6 +1585,8 @@ impl Heap {
             .try_reserve(1)
             .map_err(|_| GcError::OutOfMemory)?;
         self.objects.push(HandleSlot::Occupied(obj));
+        #[cfg(feature = "gc-cohort-stats")]
+        self.obj_born_cycle.push(self.collections);
         self.live_objects += 1;
         Ok(ObjectHandle(idx))
     }
@@ -1555,6 +1665,10 @@ impl Heap {
                 }
             };
             self.bigints[idx] = HandleSlot::Occupied(value);
+            #[cfg(feature = "gc-cohort-stats")]
+            if idx < self.bigint_born_cycle.len() {
+                self.bigint_born_cycle[idx] = self.collections;
+            }
             self.free_bigint_head = next;
             self.live_bigints += 1;
             Ok(BigIntHandle(idx as u32))
@@ -1565,6 +1679,8 @@ impl Heap {
                 .try_reserve(1)
                 .map_err(|_| GcError::OutOfMemory)?;
             self.bigints.push(HandleSlot::Occupied(value));
+            #[cfg(feature = "gc-cohort-stats")]
+            self.bigint_born_cycle.push(self.collections);
             self.live_bigints += 1;
             Ok(BigIntHandle(idx))
         };
@@ -1982,6 +2098,10 @@ impl Heap {
                 }
             };
             self.strings[idx] = HandleSlot::Occupied(entry);
+            #[cfg(feature = "gc-cohort-stats")]
+            if idx < self.str_born_cycle.len() {
+                self.str_born_cycle[idx] = self.collections;
+            }
             self.free_str_head = next;
             self.live_strings += 1;
             Ok(StringHandle(idx as u32))
@@ -1992,6 +2112,8 @@ impl Heap {
                 .try_reserve(1)
                 .map_err(|_| GcError::OutOfMemory)?;
             self.strings.push(HandleSlot::Occupied(entry));
+            #[cfg(feature = "gc-cohort-stats")]
+            self.str_born_cycle.push(self.collections);
             self.live_strings += 1;
             Ok(StringHandle(idx))
         };
@@ -3223,9 +3345,37 @@ impl Heap {
         let mut live_bytes = 0usize;
         let mut live_objs = 0usize;
         let mut last_live_obj: Option<usize> = None;
+        #[cfg(feature = "gc-cohort-stats")]
+        let mut cohort_sample = CohortCycleSample::default();
         for (idx, slot) in self.objects.iter_mut().enumerate() {
             if let HandleSlot::Occupied(obj) = slot {
-                if bitset_get(&obj_marks, idx) {
+                let survived = bitset_get(&obj_marks, idx);
+                #[cfg(feature = "gc-cohort-stats")]
+                {
+                    let born = self
+                        .obj_born_cycle
+                        .get(idx)
+                        .copied()
+                        .unwrap_or(self.collections);
+                    let cat = classify_object_kind(&obj.kind) as usize;
+                    let cs = &mut self.cohort_stats.by_category[cat];
+                    if born == self.collections {
+                        cohort_sample.young_objs_total += 1;
+                        cs.young_total += 1;
+                        if survived {
+                            cohort_sample.young_objs_survived += 1;
+                            cs.young_survived += 1;
+                        }
+                    } else {
+                        cohort_sample.old_objs_total += 1;
+                        cs.old_total += 1;
+                        if survived {
+                            cohort_sample.old_objs_survived += 1;
+                            cs.old_survived += 1;
+                        }
+                    }
+                }
+                if survived {
                     live_objs += 1;
                     last_live_obj = Some(idx);
                     let ov_bytes = obj
@@ -3289,6 +3439,8 @@ impl Heap {
             let new_obj_len = last_live_obj.map_or(0, |i| i + 1);
             if new_obj_len < self.objects.len() {
                 self.objects.truncate(new_obj_len);
+                #[cfg(feature = "gc-cohort-stats")]
+                self.obj_born_cycle.truncate(new_obj_len);
                 let mut head = FREE_END;
                 for (i, slot) in self.objects.iter_mut().enumerate().rev() {
                     if matches!(slot, HandleSlot::Free(_)) {
@@ -3304,7 +3456,31 @@ impl Heap {
         let mut last_live_str: Option<usize> = None;
         for (idx, slot) in self.strings.iter_mut().enumerate() {
             if let HandleSlot::Occupied(s) = slot {
-                if bitset_get(&str_marks, idx) {
+                let survived = bitset_get(&str_marks, idx);
+                #[cfg(feature = "gc-cohort-stats")]
+                {
+                    let born = self
+                        .str_born_cycle
+                        .get(idx)
+                        .copied()
+                        .unwrap_or(self.collections);
+                    if born == self.collections {
+                        cohort_sample.young_strs_total += 1;
+                        self.cohort_stats.young_str_total += 1;
+                        if survived {
+                            cohort_sample.young_strs_survived += 1;
+                            self.cohort_stats.young_str_survived += 1;
+                        }
+                    } else {
+                        cohort_sample.old_strs_total += 1;
+                        self.cohort_stats.old_str_total += 1;
+                        if survived {
+                            cohort_sample.old_strs_survived += 1;
+                            self.cohort_stats.old_str_survived += 1;
+                        }
+                    }
+                }
+                if survived {
                     live_strs += 1;
                     last_live_str = Some(idx);
                     live_bytes = live_bytes
@@ -3321,6 +3497,8 @@ impl Heap {
             let new_str_len = last_live_str.map_or(0, |i| i + 1);
             if new_str_len < self.strings.len() {
                 self.strings.truncate(new_str_len);
+                #[cfg(feature = "gc-cohort-stats")]
+                self.str_born_cycle.truncate(new_str_len);
                 let mut head = FREE_END;
                 for (i, slot) in self.strings.iter_mut().enumerate().rev() {
                     if matches!(slot, HandleSlot::Free(_)) {
@@ -3391,6 +3569,16 @@ impl Heap {
             pause_us,
         };
         self.last_cycle = Some(cycle_stats);
+        #[cfg(feature = "gc-cohort-stats")]
+        {
+            cohort_sample.cycle = self.collections;
+            cohort_sample.pause_us = pause_us;
+            cohort_sample.reclaimed_bytes = reclaimed;
+            cohort_sample.before_bytes = before_bytes;
+            cohort_sample.after_bytes = live_bytes;
+            cohort_sample.ephemeron_passes = ephemeron_passes;
+            self.cohort_stats.cycles.push(cohort_sample);
+        }
         if let Some(hook) = self.gc_hook.as_mut() {
             (hook.0)(cycle_stats);
         }
@@ -3467,4 +3655,44 @@ pub fn sort_ordinary_own_keys(atoms: &AtomTable, keys: &mut [AtomId]) {
             (1, 0)
         }
     })
+}
+
+#[cfg(all(test, feature = "gc-cohort-stats"))]
+mod cohort_tests {
+    use super::*;
+    use crate::roots::RootStack;
+
+    #[test]
+    fn tracks_young_death_old_promotion_and_old_to_young_writes() {
+        let mut heap = Heap::new(HeapConfig::default());
+        let roots = RootStack::new();
+        let owner = heap.alloc_ordinary(None, &roots).unwrap();
+        let mut pinned = RootStack::new();
+        pinned.push(Value::from_object(owner));
+
+        // 20 objetos jóvenes efímeros que mueren en el primer ciclo.
+        for _ in 0..20 {
+            let _ = heap.alloc_ordinary(None, &pinned).unwrap();
+        }
+        heap.collect(&pinned);
+
+        let c1 = heap.cohort_stats().cycles[0];
+        assert_eq!(c1.young_objs_total, 21);
+        assert_eq!(c1.young_objs_survived, 1);
+
+        // `owner` ahora pertenece a la cohorte antigua; asignar un hijo joven incrementa old_to_young.
+        let child = heap.alloc_ordinary(None, &pinned).unwrap();
+        pinned.push(Value::from_object(child));
+        heap.set_property(owner, AtomId(1), Value::from_object(child), &pinned)
+            .unwrap();
+        assert_eq!(heap.cohort_stats().total_ref_writes, 1);
+        assert_eq!(heap.cohort_stats().old_to_young_writes, 1);
+
+        heap.collect(&pinned);
+        let c2 = heap.cohort_stats().cycles[1];
+        assert_eq!(c2.old_objs_total, 1);
+        assert_eq!(c2.old_objs_survived, 1);
+        assert_eq!(c2.young_objs_total, 1);
+        assert_eq!(c2.young_objs_survived, 1);
+    }
 }

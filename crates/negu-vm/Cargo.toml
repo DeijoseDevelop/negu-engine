@@ -13,6 +13,7 @@ fixed-handles = ["nano"]
 debug = []
 aot-hooks = []
 jit-hooks = ["debug"]
+gc-cohort-stats = ["negu-gc/gc-cohort-stats"]
 default = []
 intl = ["negu-builtins/intl"]
 
