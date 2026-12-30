@@ -398,15 +398,23 @@ aislado; `−16,7 %` compacto final); compromiso Nano `arithmetic-loop`
 
 ### AL. Nano
 
+[Primera campaña AL–AO](../benchmarks/al-ao.md) · [ADR-0119](adr/0119-medir-minimos-de-fixed-nano.md).
+AL1 y AL2 permanecen abiertos. El host mínimo excede la referencia de tamaño
+de AF. En AL3 se cubren las once cargas de escritorio sin extrapolar a placas.
+
 - [ ] **AL1.** Separar coste de arranque del ejecutable y de T0. Medir símbolos,
   reubicaciones, páginas ejecutadas y caminos fríos. Probar tablas constantes
   de la biblioteca esencial, inicialización por demanda y menores reservas
   iniciales según AI. Preservar `no_std`, T0 sin IC y compilador externo.
+  - [x] Separar arranque, contar símbolos y reubicaciones y ensayar la reserva de 192 átomos.
+  - [ ] Medir páginas ejecutadas y rutas frías. Probar tablas constantes e inicialización diferida.
 - [ ] **AL2.** Enlazar los resultados de AJ y AK con la mezcla de instrucciones
   de Nano. Reducir indirecciones en llamadas simples, lectura de propiedades
   propias y acceso a registros. Medir el efecto de cada variante en tamaño,
   pila y caché de instrucciones. Proteger `string-build` y `array-ops`.
-- [ ] **AL3.** Ejecutar [fixed_nano_sweep](../crates/negu-engine/examples/fixed_nano_sweep.rs)
+  - [x] Medir la mezcla T0 y cribar dos variantes con pila de 1 MiB y controles de salida.
+  - [ ] Variar la fase del muestreo, reducir indirecciones y medir pila máxima y caché de instrucciones.
+- [x] **AL3.** Ejecutar [fixed_nano_sweep](../crates/negu-engine/examples/fixed_nano_sweep.rs)
   entre 32 y 512 KiB y buscar el mínimo por carga compatible. Separar memoria
   del host, verificador y buffer. Probar un buffer insuficiente, recuperación,
   cero asignaciones globales y `check-nano-symbols.sh`. Medir en placa antes
@@ -423,18 +431,28 @@ persistentes de desarrollo por rival. Enviar a AQ la ruta dinámica. La ruta
 
 ### AM. Core
 
+[Diagnóstico AM](../benchmarks/al-ao.md#am-core) · [ADR-0120](adr/0120-acotar-reservas-de-ic-y-argumentos.md).
+Se midieron las fases de arranque y la ABI C en dos series de frontera.
+Quedan las comparaciones por rival y el impacto de las IC en programas largos.
+
 - [ ] **AM1.** Atacar la diferencia con `qjs-bcrun` tanto en la CLI como en
   hosts equivalentes. Medir el coste de mantener el compilador vinculado,
   la lectura de imágenes y la inicialización de la biblioteca moderna.
   Medir `runtime-only` como opción embebida independiente.
+  - [x] Medir CLI, hosts mínimos, runtime-only y qjs-bcrun en 100 lanzamientos por fila.
+  - [ ] Aislar el coste de vincular el compilador con binarios de la misma revisión y repetir el contraste.
 - [ ] **AM2.** Optimizar `closures`, bucles aritméticos y cadenas según el
   coste residual de AJ–AK. Ajustar la reserva de IC a sitios activos y eliminar
   trabajo duplicado entre acceso a propiedad y llamada. Verificar programas
   polimórficos, cambios de prototipo y desactivación por presupuesto.
+  - [x] Reducir la reserva inicial de IC a 16 entradas y verificar polimorfismo, colisiones y presupuesto cero.
+  - [ ] Eliminar trabajo duplicado entre acceso y llamada y confirmar el impacto en cierres, bucles y cadenas.
 - [ ] **AM3.** Medir cruce C vacío, paso de valores, excepciones, reentrada,
   reutilización de `InstalledProgram`, drenado de trabajos y destrucción.
   Reducir copias y asignaciones de frontera manteniendo ABI 1.2 y clientes
   heredados. Contrastar con QuickJS-ng y validar el modo fuente frente a Boa.
+  - [x] Completar las dos series de nueve sondas C y validar ABI 1.2 y clientes heredados.
+  - [ ] Contrastar la frontera con QuickJS-ng y validar fuente frente a Boa.
 
 **Hito intermedio.** Frente a QuickJS-ng en bytecode, ≥ 6/10 victorias de
 tiempo y RSS, arranque ≤ 1,00× y ≥ 4/6 extendidas en tiempo. Exigir además
@@ -448,20 +466,30 @@ y ≥ 20 % más trabajo/s en las series especificadas. Repetir en AQ.
 
 ### AN. Full
 
-- [ ] **AN1.** Comparar Core y Full con el mismo T1 y las mismas imágenes,
+[Diagnóstico AN](../benchmarks/al-ao.md#an-full) · [ADR-0121](adr/0121-comparar-full-con-imagenes-verificadas.md).
+Cuatro imágenes idénticas en T1, ciclo de depuración validado y dieciséis
+combinaciones AOT con paridad. Pendiente ampliar la matriz con herramientas.
+
+- [x] **AN1.** Comparar Core y Full con el mismo T1 y las mismas imágenes,
   primero en reposo y después con observación, perfiles y depuración activos.
   Mantener mapas, puntos de interrupción y metadatos fuera de la ruta común
   cuando estén inactivos. Validar activar, pausar, reanudar y retirar.
+  - [x] Comparar cuatro imágenes idénticas en T1 y validar pausa, reanudación y retirada de herramientas.
+  - La comparación en reposo de las diez cargas corresponde al hito del 5 %.
 - [ ] **AN2.** Concentrar las siguientes iteraciones en `richards`,
   `deltablue`, `fibonacci`, `object-shapes` y `closures`. Probar resolución
   de métodos heredados, reducción de temporales y reutilización de registros.
   Medir el efecto combinado de AJ y AK en las otras dos cargas perdedoras,
   `string-build` y `arithmetic-loop`.
+  - [x] Medir en T1 richards, fibonacci, object-shapes y arithmetic-loop con herramientas apagadas y activas.
+  - [ ] Ensayar métodos heredados, temporales y registros y completar la matriz de cargas.
 - [ ] **AN3.** Comparar eventos, reactividad, serialización y un plugin de larga
   duración en hosts equivalentes con Hermes. Registrar primera respuesta,
   p95 entre eventos, pausas, memoria retenida y trabajo/s. Mantener cualquier
   adaptador de Elur fuera del motor.
-- [ ] **AN4.** Auditar AOT LLVM y Cranelift por separado, con la misma entrada
+  - [x] Verificar 120 oráculos y medir primera respuesta, p95 por lote, memoria tras GC y trabajo por segundo.
+  - [ ] Medir pausas y p95 entre eventos individuales y prolongar la ejecución del plugin.
+- [x] **AN4.** Auditar AOT LLVM y Cranelift por separado, con la misma entrada
   y optimización. Publicar compilación, enlace, tamaño, funciones nativas,
   retornos al intérprete y punto de amortización. Conservar las 8/8 de AF3
   con salida idéntica y cero retornos al intérprete. Una victoria AOT solo
@@ -478,20 +506,29 @@ por separado el coste con herramientas activas y verificar la ventaja en AQ.
 
 ### AO. Performance
 
-- [ ] **AO1.** En el [piloto aislado](../backends/negu-jit/README.md),
+[Piloto AO](../benchmarks/al-ao.md#ao-performance) · [ADR-0122](adr/0122-retirar-generaciones-y-despachar-hojas-t2.md).
+Se ensayan la retirada selectiva, la desoptimización por desbordamiento y
+las hojas invocadas desde JS. AO4 sigue condicionado al hito interno.
+
+- [x] **AO1.** En el [piloto aislado](../backends/negu-jit/README.md),
   retirar código por función y generación, conservar las demás entradas y
   resolver desbordamiento `i32 → f64`. Probar código invalidado con marcos
   activos. Exigir cero saltos a memoria retirada y cero páginas RWX.
+  - [x] Validar en Linux x86-64 la retirada por generación con el llamador JS activo, el retorno a T0 por desbordamiento, los identificadores caducados y las transiciones RW → RX.
 - [ ] **AO2.** Habilitar experimentalmente llamadas JS→T2 de funciones elegibles,
   después recursión, propiedades y arrays con guardas, y por último capturas.
   Por cada extensión exigir mapas de pila, puntos seguros, excepciones,
   reconstrucción en T0 y cuota exacta. Mantener el código ejecutable y su
   gestión de permisos en el backend opcional.
+  - [x] Habilitar hojas elegibles mediante CALL y CALL_METHOD en el mismo módulo y validar excepciones y cuota.
+  - [ ] Extender el piloto a recursión, propiedades, arrays y capturas con las garantías de cada transición.
 - [ ] **AO3.** Medir fracción dinámica de tiempo caliente cubierta, coste de
   compilar, publicar y retirar, entradas, salidas y bytes de código y metadatos.
   Comparar promoción apagada, forzada y automática. Limitar el presupuesto por
   instancia, evitar recompilar sitios inestables y retrasar la compilación en
   programas cortos. Medir cuándo el ahorro acumulado paga todos los costes.
+  - [x] Medir entradas, salidas, compilación, publicación, retirada y bytes, y comparar los modos en controles sintéticos.
+  - [ ] Medir cobertura de tiempo caliente y amortización en aplicaciones reales antes de abrir AO4.
 - [ ] **AO4.** Solo tras validar la transición y la rentabilidad, ejecutar los
   programas completos contra cada referencia con JIT de producción. Separar
   modos sin JIT, registrar uso de hilos y comprobar cuotas idénticas del grupo.

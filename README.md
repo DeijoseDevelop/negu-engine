@@ -166,6 +166,12 @@ La [compilación nativa AOT](backends/negu-aot/README.md) con LLVM o Cranelift e
 
 ## Laboratorio
 
+La [primera campaña AL–AO](benchmarks/al-ao.md) registra el barrido de
+FixedNano, las mediciones de la ABI C, los costes de herramientas y AOT y
+la retirada selectiva del piloto T2. Las metas por rival siguen abiertas.
+
+El [informe AH–AK](benchmarks/ah-ak.md) documenta los experimentos de arranque, memoria, llamadas y compilación por perfil.
+
 ### Conformidad con ECMAScript
 
 Negu aún no implementa todo ECMAScript. La [evaluación de Test262](docs/adr/0107-conformidad-test262-excepciones-clases-y-builtins.md#4-evidencia) usa la revisión `3bdf15a6e251`. Nano cubre 17 directorios y los otros perfiles, 31. Los porcentajes excluyen las pruebas omitidas.
