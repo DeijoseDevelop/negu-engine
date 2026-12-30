@@ -5,6 +5,10 @@ proyecto. Las reglas operativas de desarrollo están en `AGENTS.md` (raíz).
 
 ## Guías
 
+- [Plan maestro de rendimiento y madurez · R–AF](plan-maestro-negu-rendimiento-y-madurez.md) — cerrado en [ADR-0113](adr/0113-certificacion-comparativa-por-perfil-y-cierre-plan.md) y [certificacion-perfiles-af.md](../benchmarks/certificacion-perfiles-af.md): diagnóstico del motor, optimizaciones compartidas, conformidad Test262, corpus de 50 bibliotecas, evaluación T2/GC/Fase 8 y certificación por perfil.
+- [Plan maestro de perfiles y T2 · A–Q](plan-maestro-negu-perfiles-t2.md) — auditoría, contratos de producto y validación del piloto nativo (macOS aplazado en Q).
+- [Perfiles de Negu](perfiles.md) — contratos de Nano, Core, Full y Performance, memoria fija `FixedNano`, Test262 y costes marginales `minimal_host`.
+- [Performance experimental](performance.md) — piloto T2 por destino, permisos W^X, diferencial AOT en Windows y revalidación post-3B (`ADR-0110`, `ADR-0112`).
 - `guia-metricas-fase-1.md` — explicación directa de las tres VMs, las seis
   cargas, las métricas técnicas (bytecode, despachos, LLVM, `%rsp`, frame,
   RSS) y los casos del estudio de referencias de heap.
@@ -175,3 +179,56 @@ ADRs existentes:
 - [ADR-0058](adr/0058-conformidad-fase5-objetos-destructuring-promise-regexp-set.md) — métodos de objeto, patrones, Promise, RegExp, Set y cobertura por perfil.
 - [ADR-0059](adr/0059-superinstrucciones-t1-y-laboratorio-completo-s21.md) — inmediatos, saltos fusionados y [laboratorio](laboratorio-0059.md).
 - [ADR-0060](adr/0060-contrato-desoptimizacion-safepoints-y-puerta-fase-7.md) — ámbitos por PC, memoria indirecta y reanudación T0 con GC.
+- [ADR-0061](adr/0061-au1-array-length-resolucion-globales-e-iterables.md) — corregir `array.length`, resolución de globales e iterables en `Array.from`.
+- [ADR-0062](adr/0062-au2-continuaciones-trazables-y-capacidad-cola-jobs.md) — eliminar retención en continuaciones `async` y ajustar capacidad de cola de jobs.
+- [ADR-0063](adr/0063-au3a-profundidad-compilador-y-sintaxis-es.md) — profundidad del compilador, rest en arrows, `of`/`static` y `__proto__`.
+- [ADR-0064](adr/0064-au3b-new-target-y-subclases-integradas.md) — `new.target` y subclases de `Array`, `Map` y `Set`.
+- [ADR-0065](adr/0065-au3c-math-random-substr-normalize-for-in-json-unicode.md) — `Math.random`, `substr`, `normalize`, `for..in`, errores `JSON.parse` e iteración Unicode (AU3-C).
+- [ADR-0066](adr/0066-au4-corpus-bibliotecas-y-auditoria-continua-ci.md) — corpus independiente de bibliotecas reales y auditoría continua en CI (AU4).
+- [ADR-0067](adr/0067-etapa-a-laboratorio-regresiones-densidad-y-test262-por-perfil.md) — laboratorio de fases, aislamiento de regresiones, densidad y Test262 por perfil (Etapa A).
+- [ADR-0068](adr/0068-etapa-b-contratos-de-perfil-capacidades-y-matriz-de-costes.md) — contratos de perfil, capacidades y matriz de costes (Etapa B).
+- [ADR-0069](adr/0069-modelo-almacenamiento-fijo-nano-y-oom.md) — modelo de almacenamiento fijo por instancia y manejo de OOM en Nano.
+- [ADR-0070](adr/0070-optimizacion-gc-marcado-compactacion-y-umbrales.md) — optimización del GC compartido (bitsets, fast-paths, recorte de cola y umbrales opt-in).
+- [ADR-0071](adr/0071-verificador-acotado-instalacion-reutilizable-modulos-y-densidad-nbc.md) — verificador acotado sin asignaciones, instalación reutilizable, módulos ES y densidad `.nbc`.
+- [ADR-0072](adr/0072-cierre-ruta-fija-nano-verificacion-y-cero-asignaciones.md) — cierre de la ruta fija de Nano, verificación sin asignaciones y auditoría C4.
+- [ADR-0073](adr/0073-optimizacion-compilador-plegado-puro-y-presupuesto.md) — instrumentación del compilador, internado rápido y plegado puro de constantes.
+- [ADR-0074](adr/0074-optimizacion-interprete-t0-y-pools-de-ejecucion.md) — optimización del intérprete T0, pools acotados de ejecución y control del host.
+- [ADR-0075](adr/0075-especializacion-t1-reserva-tardia-y-politica-ic.md) — especialización T1 con reserva tardía, política polimórfica/megamórfica y diagnóstico.
+- [ADR-0076](adr/0076-optimizacion-runtime-biblioteca-y-correccion-semantica-h.md) — optimización del runtime, biblioteca y correcciones semánticas H1–H6.
+- [ADR-0077](adr/0077-conformidad-ecmascript-taxonomia-y-lotes-compartidos.md) — taxonomía Test262 y lotes compartidos de conformidad ECMAScript.
+- [ADR-0078](adr/0078-full-herramientas-perfilado-y-pausa-reanudacion.md) — herramientas de perfilado, memoria y pausa/reanudación en Full.
+- [ADR-0079](adr/0079-equivalencia-aot-abi-1-2-sdk-y-paquetes.md) — equivalencia AOT, ABI C 1.2, alineación SDK y verificación de paquetes.
+- [ADR-0080](adr/0080-dictamen-apertura-fase-7-y-piloto-t2.md) — dictamen de apertura de Fase 7 y condiciones del piloto T2.
+- [ADR-0081](adr/0081-seleccion-backend-t2-y-aislamiento-negu-jit.md) — selección de backend T2 y aislamiento de `backends/negu-jit/`.
+- [ADR-0082](adr/0082-publicacion-y-retirada-t2.md) — aislar la publicación y retirada de hojas T2.
+- [ADR-0083](adr/0083-reanudacion-hojas-t2.md) — reanudar una hoja T2 en el marco capturado de T0.
+- [ADR-0084](adr/0084-presupuesto-aot-por-pc.md) — cobrar el bytecode ejecutado en LLVM y Cranelift.
+- [ADR-0085](adr/0085-controles-de-promocion.md) — separar las cargas de promoción del conjunto base.
+- [ADR-0086](adr/0086-promocion-por-entrada.md) — ensayar promoción por entrada y retirar hojas inestables.
+- [ADR-0087](adr/0087-coste-y-amortizacion-t2.md) — medir el coste acumulado y la amortización de T2.
+- [ADR-0088](adr/0088-validacion-nativa-performance.md) — separar el diagnóstico nativo de Performance de la distribución ordinaria.
+- [ADR-0089](adr/0089-comprobar-permisos-por-destino.md) — comprobar permisos y retorno al intérprete por destino.
+- [ADR-0090](adr/0090-emisor-baseline-linux-arm64.md) — emitir hojas T2 para Linux ARM64.
+- [ADR-0091](adr/0091-limites-sintacticos-e-iteracion.md) — contabilizar la recursión de expresiones y reutilizar iteración y trabajos.
+- [ADR-0092](adr/0092-piloto-t2-windows.md) — adaptar las hojas T2 al piloto experimental de Windows MSVC.
+- [ADR-0093](adr/0093-pila-expresiones-primarias.md) — acotar la pila de expresiones primarias en el parser.
+- [ADR-0094](adr/0094-indices-de-array-y-proxies.md) — unificar escrituras de índices y respetar los proxies de arrays.
+- [ADR-0095](adr/0095-diferencial-aot-msvc.md) — enlazar el diferencial AOT del piloto con MSVC.
+- [ADR-0096](adr/0096-referencias-coff-arm64.md) — usar referencias de datos de 64 bits en COFF ARM64.
+- [ADR-0097](adr/0097-ensayos-emparejados-negu-lab.md) — añadir ensayos emparejados con remuestreo a `negu-lab`.
+- [ADR-0098](adr/0098-cache-global-por-modulo-y-sondeo-ic.md) — caché global por módulo y sondeo lineal en cachés IC.
+- [ADR-0099](adr/0099-optimizacion-bucle-despacho-t0.md) — optimización del bucle de despacho T0 y eliminación de derrames.
+- [ADR-0100](adr/0100-marcos-ligeros-y-ruta-rapida-llamada-retorno.md) — marcos de llamada compactos y ruta rápida de llamada/retorno.
+- [ADR-0101](adr/0101-rutas-rapidas-aritmetica-y-fronteras-ieee754.md) — rutas rápidas aritméticas y fronteras IEEE 754.
+- [ADR-0102](adr/0102-optimizacion-arrays-ordenacion-y-cadenas.md) — optimización de arrays, ordenación estable y cadenas.
+- [ADR-0103](adr/0103-ic-transicion-desbordamiento-y-paridad-full.md) — IC de transición en slots de desbordamiento y paridad de `VmContext`.
+- [ADR-0104](adr/0104-recorte-tamano-nano-y-ruta-fija.md) — separación de rutas Nano / `FixedNano` y recorte de tamaño sin regresión semántica.
+- [ADR-0105](adr/0105-peephole-codegen-y-auditoria-bytecode.md) — peephole sensible a destinos de salto en `codegen` y auditoría de `.nbc`.
+- [ADR-0106](adr/0106-compactacion-shapes-atomos-y-politica-gc.md) — compactación de `Shape` / `AtomTable` con `flags` O(1) y evaluación de política GC.
+- [ADR-0107](adr/0107-conformidad-test262-excepciones-clases-y-builtins.md) — conformidad Test262: excepciones, clases, iteración asíncrona y builtins.
+- [ADR-0108](adr/0108-ampliacion-corpus-50-bibliotecas.md) — ampliación del corpus independiente de bibliotecas puras a 50 paquetes.
+- [ADR-0109](adr/0109-colecciones-ordenadas.md) — indexar `Map` y `Set` y conservar el orden al mutar.
+- [ADR-0110](adr/0110-evaluacion-performance-t2-cobertura-y-decision-por-destino.md) — evaluación de Performance (T2), cobertura útil y decisión por destino.
+- [ADR-0111](adr/0111-analisis-necesidad-gc-generacional.md) — análisis empírico de necesidad de GC generacional.
+- [ADR-0112](adr/0112-dictamen-fase-8-t3-osr-y-gc.md) — dictamen formal de Fase 8 para T3, OSR y evolución del GC.
+- [ADR-0113](adr/0113-certificacion-comparativa-por-perfil-y-cierre-plan.md) — certificación comparativa por perfil y cierre del plan de madurez.

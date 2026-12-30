@@ -18,7 +18,7 @@ La revisión inicial de referencia es 03ae3cc0c86eba58dc0f5b57d4b98bb945a0eb44. 
 
 | Sistema | Ejecutor previsto | Compilación T2 | Prueba nativa y corrección | Rendimiento | Restricción y evidencia |
 |---|---|---|---|---|---|
-| Linux x86-64 | ubuntu-latest | release local | Piloto local, W^X, ABI System V y transición | Solo suma repetida | Una hoja por instancia, ADR-0088 |
+| Linux x86-64 | ubuntu-latest | release local (`f42b540` / `ADR-0110`) | Piloto local (`pilot_m 9/9`, `transition 7/7`, 11 imágenes AOT), W^X y ABI System V | Solo `arithmetic-calls` amortiza (`+77,18 %` auto); `0,0 %` cobertura host-invocable en `AC6` y 10 base | Restringido/experimental, [q-linux-x64.md](../benchmarks/q-linux-x64.md), [ADR-0110](adr/0110-evaluacion-performance-t2-cobertura-y-decision-por-destino.md) |
 | Linux ARM64 | ubuntu-24.04-arm | release ee074c3 | AAPCS64, W^X, transición, ABI instalada | Sumas y llamadas pequeñas | [Resultados y límites](#piloto-nativo-en-linux-arm64) |
 | Windows x86-64 | windows-latest | release 798aa31 | W^X, transición, ABI instalada | [Informe x64](../benchmarks/q-windows-x64.md) | [Piloto MSVC](https://github.com/DeijoseDevelop/negu-engine/actions/runs/52413832565/job/162132231546) |
 | Windows ARM64 | windows-11-arm | release 798aa31 | W^X, transición, ABI instalada | [Informe ARM64](../benchmarks/q-windows-arm64.md) | [Piloto MSVC](https://github.com/DeijoseDevelop/negu-engine/actions/runs/52413832565/job/162132231497) |
@@ -79,3 +79,12 @@ scripts/limit-load.sh bash scripts/verify-performance.sh
 ```
 
 El script imprime la ruta temporal del paquete, comprueba su SHA-256, lo extrae fuera del repositorio y ejecuta las pruebas. Repetir la campaña de rendimiento por separado con la receta de benchmarks/README.md. Los resultados de Q se encuentran en benchmarks/q-linux-x64.md. El inventario local y las limitaciones se documentan en docs/adr/0088-validacion-nativa-performance.md.
+
+## Revalidación post-3B y dictamen de activación (`AB` y `AE`)
+
+La Etapa 4 ([etapa4-ab-ad-ae.md](../benchmarks/etapa4-ab-ad-ae.md), [ADR-0110](adr/0110-evaluacion-performance-t2-cobertura-y-decision-por-destino.md) y [ADR-0112](adr/0112-dictamen-fase-8-t3-osr-y-gc.md)) revalidó el piloto de Linux x86-64 sobre `f42b540` tras las optimizaciones de T0/T1 de las Etapas 2–3B:
+
+- **Amortización (`p-cost-20261229T222947.974917Z`):** `0` divergencias de salida o cuota. Solo `arithmetic-calls` supera el criterio (`forced +89,43 %`, `auto +77,18 %`, cruce `34`, `5 104 B`), mientras T1 ya redujo su tiempo `-33,9 %` en `arithmetic-calls` y `-56,8 %` en `arithmetic-loop` frente a `03ae3cc`.
+- **Cobertura real (`ab2_coverage`):** `0,0 %` de cuota host-invocable en `AC6` (`json-roundtrip`, `plugin-sandbox`) y en las 10 cargas base. El ensayo multifunción `ADR-0080` logra `forced +85,59 %` / `auto +64,29 %` (`0` deopts) en `stable-i32`, pero cae a `-1,01 %`/`-0,44 %` en `overflow-retire-all` al retirar todas las hojas mediante `retire_all()`.
+- **Transición y diferencial (`ab3-transition-f42b540.log`):** `transition -- --include-ignored` `7/7` (11 imágenes idénticas entre T0, T1, T2 forzado, LLVM AOT y Cranelift AOT) y `pilot_m` `9/9`.
+- **Decisión por destino (`AB5` y Fase 8):** **no activar** Performance para aplicaciones (`has_jit = false` en Nano, Core y Full). Linux x86-64 queda restringido/experimental post-3B; Linux ARM64 y Windows x64/ARM64 quedan restringidos/experimentales pendientes de re-ejecución post-3B; **macOS ARM64/x86-64 permanece aplazado**. La Fase 7 sigue abierta y la Fase 8 (T3 y OSR) permanece aplazada hasta resolver la transición JS→T2 y la retirada por función ([certificacion-perfiles-af.md](../benchmarks/certificacion-perfiles-af.md)).

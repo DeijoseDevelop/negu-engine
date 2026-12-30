@@ -1,5 +1,7 @@
 # Plan maestro de Negu Engine · Perfiles, motor compartido y JIT T2
 
+**Continuación.** El [plan de rendimiento y madurez · R–AF](plan-maestro-negu-rendimiento-y-madurez.md) recoge las siguientes entregas. Las validaciones de macOS aplazadas siguen registradas en [Q](#q-performance-multiplataforma).
+
 Quien integre Negu podrá elegir el perfil según la memoria disponible, la carga de trabajo y las capacidades que necesite. Nano podrá ejecutar bytecode con memoria fija, Core se adaptará a la actividad de cada instancia y Full combinará alto rendimiento con diagnóstico avanzado. Cuando la evidencia justifique la Fase 7, Performance incorporará un compilador JIT experimental con despliegue progresivo en seis plataformas.
 
 **Punto de partida.** Versión 0.1.0, commit `9cbfc31409a5891cd0b49a2f5eeaf660911f150b`, ADR-0060. Este documento especifica trabajo futuro. Las casillas indican tareas pendientes. Las cifras históricas proceden de las mediciones enlazadas y deben renovarse antes de decidir sobre rendimiento.

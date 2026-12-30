@@ -128,3 +128,27 @@ scripts/limit-load.sh target/release/negu-lab promotion-cost
 ```
 
 El comando imprime el directorio de campaña. Allí quedan los CSV, RSS, entorno, resultados AOT, curvas completas, summary.json y report.md. Para recalcular los agregados sin repetir la medición, pasar ese directorio a `scripts/limit-load.sh python3 -B benchmarks/experiments/p-cost.py`. Las pruebas de cálculo se ejecutan con `scripts/limit-load.sh python3 -B -m unittest discover -s benchmarks/experiments -p test_promotion_report.py`.
+
+## Ensayos emparejados (`negu-lab paired`)
+
+[ADR-0097](../docs/adr/0097-ensayos-emparejados-negu-lab.md) añade el subcomando `paired` para comparar pares independientes con orden AB/BA equilibrado y barajado por semilla, remuestreo de pares completos (IC 95 % e IC simultáneo Bonferroni 99,5 %), validación estricta de `stdout` y soporte de binarios congelados (`bin:<ruta>:{nano,t0,t1}`):
+
+```sh
+scripts/limit-load.sh target/release/negu-lab paired \
+  --base quickjs-ng --cand bin:target/release/negu:t1 \
+  --mode bytecode --suite base --pairs 30 --startup-pairs 100 \
+  --seed 0x4e45475541460101 --out-name core-qjs-bc
+```
+
+El subcomando admite `--suite base|extended|promotion`, `--workload <nombre>` repetible y genera `environment.json`, `paired_raw.json`, `paired_summary.json` y `paired_report.md` en `benchmarks/results/`.
+
+## Informes de resultados (R–AF, piloto Q y colecciones)
+
+- [certificacion-perfiles-af.md](certificacion-perfiles-af.md) — certificación final `AF1`–`AF4` sobre `e6958cc` (cargas reservadas, dos sesiones S1/S2, modo fuente, `phase_bench`, `multi_instance`, ABI/SDKs/paquete, AOT LLVM vs. Cranelift y dictamen por perfil; [ADR-0113](../docs/adr/0113-certificacion-comparativa-por-perfil-y-cierre-plan.md)).
+- [r-diagnostico.md](r-diagnostico.md) — línea base `R1`–`R6`, atribuciones de tiempo y priorización empírica.
+- [etapa2-nucleo-v-s-t-u.md](etapa2-nucleo-v-s-t-u.md) — optimizaciones compartidas `V`, `S`, `T` y `U` (`ADR-0098`–`ADR-0101`).
+- [etapa3a-x-aa-w-z-y-ac6.md](etapa3a-x-aa-w-z-y-ac6.md) — `X`, `AA`, `W`, `Z`, `Y` y `AC6` (`ADR-0102`–`ADR-0106`).
+- [etapa3b-conformidad-y-corpus.md](etapa3b-conformidad-y-corpus.md) — Test262 (`AC3`, `AC4`, `AC7`) y corpus de 50 bibliotecas (`AC5`; `ADR-0107`–`ADR-0108`).
+- [etapa4-ab-ad-ae.md](etapa4-ab-ad-ae.md) — evaluación T2 (`AB`), análisis GC (`AD`) y dictamen Fase 8 (`AE`; `ADR-0110`–`ADR-0112`).
+- [colecciones.md](colecciones.md) — `Map`/`Set` ordenados con índice diferido y `groupBy` (`ADR-0109`).
+- Piloto nativo T2 por destino: [q-linux-x64.md](q-linux-x64.md), [q-linux-arm64.md](q-linux-arm64.md), [q-windows-x64.md](q-windows-x64.md), [q-windows-arm64.md](q-windows-arm64.md) y [p-cost-linux-x64.md](p-cost-linux-x64.md).

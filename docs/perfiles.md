@@ -174,32 +174,47 @@ modernos. Core es el valor por defecto. Los denominadores difieren.
 
 ### Cobertura y memoria de arranque
 
+Barrido `tc39/test262 @ 3bdf15a6e251` (`ADR-0107`, [etapa3b-conformidad-y-corpus.md](../benchmarks/etapa3b-conformidad-y-corpus.md), revalidado sin pérdidas en `ADR-0113`):
+
 | Serie | Aprobadas y tasa | Fallidas | Omitidas | Crashes |
 |---|---:|---:|---:|---:|
-| Nano, 17 directorios (`ADR-0077`, `conformance/nano_passlist.txt`) | 13 247 (`81.7%`) | 2 977 | 15 038 | **0** |
-| Core, 17 directorios (referencia previa) | 20 177 (`66.8%`) | 10 034 | 1 051 | **0** |
-| Core, 31 directorios ampliados (`ADR-0077`, `conformance/regression_passlist.txt`) | 27 773 (`74.8%`) | 9 375 | 1 052 | **0** |
-| Full, 31 directorios ampliados (`ADR-0077`, `conformance/regression_passlist.txt`) | 27 773 (`74.8%`) | 9 375 | 1 052 | **0** |
+| Nano, 17 directorios (`ADR-0107`, `conformance/nano_passlist.txt`) | **13 706 (`84,47 %`)** | 2 519 | 15 037 | **0** |
+| Core, 31 directorios ampliados (`ADR-0107`, `conformance/regression_passlist.txt`) | **29 506 (`79,43 %`)** | 7 642 | 1 052 | **0** |
+| Full, 31 directorios ampliados (`ADR-0107`, `conformance/regression_passlist.txt`) | **29 506 (`79,43 %`)** | 7 642 | 1 052 | **0** |
+| `I6` `built-ins/AggregateError` (Core y Full, denominador separado) | 21 (`84,0 %`) | 4 | 0 | **0** |
+| `I6` `language/module-code` (Core y Full, denominador separado) | 116 (`34,7 %`) | 218 | 267 | **0** |
+
+El corpus independiente de bibliotecas JS puras (`AC5`, `ADR-0108`, `tests/libraries/manifest.json`) alcanza **`50/50`** en `TZ=UTC` (T0 y T1) y **`48/50`** en zona local (`dayjs` y `fecha` difieren por `Date` UTC-0 `#![no_std]`).
 
 ## Costes marginales con `minimal_host` (`release-size`, Linux x86-64)
 
 `crates/negu-engine/examples/minimal_host.rs` ofrece un mismo host mínimo
-compilable con cualquier combinación de features (`benchmarks/results/b4-profile-costs/sizes.json`):
+compilable con cualquier combinación de features (`e6958cc`, `ADR-0113`,
+`benchmarks/results/stage5-af/profile-sizes.json`):
 
 | Variante | Tamaño | Delta vs base |
 |---|---:|---:|
-| `nano` (`--no-default-features --features nano`) | 730 280 B | base Nano |
-| `nano-fixed-handles` (`--no-default-features --features fixed-handles`) | 730 280 B | +0 B |
-| `runtime-only` (`--no-default-features`) | 1 161 168 B | base Core sin compilador |
-| `core` (predeterminado) | 1 562 136 B | +400 968 B vs `runtime-only` |
-| `core-intl` (`--features intl`) | 1 587 496 B | +25 360 B vs `core` |
-| `full` (`--features full`) | 1 564 232 B | +2 096 B vs `core` |
-| `full-intl` (`--features full,intl`) | 1 589 624 B | +25 392 B vs `full` |
-| `core-aot-hooks` (`--features aot-hooks`) | 1 590 320 B | +28 184 B vs `core` |
-| Core y Full, 31 directorios | 23 048 (`62.0%`) | 14 100 | 1 052 | **0** |
+| `nano` (`--no-default-features --features nano`) | 782 952 B | base Nano |
+| `nano-fixed-handles` (`--no-default-features --features fixed-handles`) | 782 560 B | −392 B vs `nano` |
+| `runtime-only` (`--no-default-features`) | 1 261 328 B | base Core sin compilador |
+| `core` (predeterminado) | 1 705 248 B | +443 920 B vs `runtime-only` |
+| `core-intl` (`--features intl`) | 1 733 472 B | +28 224 B vs `core` |
+| `full` (`--features full`) | 1 707 712 B | +2 464 B vs `core` |
+| `full-intl` (`--features full,intl`) | 1 735 856 B | +28 144 B vs `full` |
+| `core-aot-hooks` (`--features aot-hooks`) | 1 746 888 B | +41 640 B vs `core` |
 
-Las tasas excluyen las omisiones. La tabla de [ADR-0058](adr/0058-conformidad-fase5-objetos-destructuring-promise-regexp-set.md)
-desglosa los directorios y documenta el procedimiento. El heap contabilizado
-al arrancar mide 26 696 B en Nano y 68 083 B en Core en Linux x86_64.
-El contexto con la feature `nano` mide 968 B. El presupuesto de 512 objetos,
-512 cadenas y 1024 shapes reserva 185 344 B para las tablas y el marcado.
+Las tasas de Test262 excluyen las omisiones. En `e6958cc` (`tests/profiles.rs`,
+Linux x86-64), el heap contabilizado al arrancar mide **`28 035 B`** en Nano y
+**`71 401 B`** en Core/Full (`VmContext` mide `1 520 B` en Core/Full; `check-nano-symbols.sh`
+sale con código `0` sobre el binario `--release` sin `strip`). En `multi_instance`,
+100 contextos Core vacíos ocupan `269,36 KiB/ctx` (`Private_Dirty`, `-42,0 %` frente a `R1`,
+`ADR-0106` y `ADR-0113`).
+
+Para la certificación comparativa completa por perfil (cargas base, cargas reservadas `AF1`,
+uso embebido, AOT y dictámenes de T2/GC/Fase 8), consultar
+[certificacion-perfiles-af.md](../benchmarks/certificacion-perfiles-af.md),
+[ADR-0104](adr/0104-recorte-tamano-nano-y-ruta-fija.md),
+[ADR-0110](adr/0110-evaluacion-performance-t2-cobertura-y-decision-por-destino.md),
+[ADR-0111](adr/0111-analisis-necesidad-gc-generacional.md),
+[ADR-0112](adr/0112-dictamen-fase-8-t3-osr-y-gc.md) y
+[ADR-0113](adr/0113-certificacion-comparativa-por-perfil-y-cierre-plan.md).

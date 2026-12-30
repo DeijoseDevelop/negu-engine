@@ -41,6 +41,13 @@ Negu Engine es un motor ECMAScript independiente y biblioteca embebible escrita 
 
 ## Estado actual
 
+**Cierre del plan maestro R–AF (`ADR-0097`–`ADR-0113`):** la [certificación comparativa por perfil (`AF1`–`AF4`)](benchmarks/certificacion-perfiles-af.md) y [`ADR-0113`](docs/adr/0113-certificacion-comparativa-por-perfil-y-cierre-plan.md) evalúan el binario congelado `e6958cc` en Linux x86-64 (AMD Ryzen 7 7730U, `rustc 1.97.1`):
+
+- **Mejoras acumuladas del núcleo compartido (`ADR-0097`–`ADR-0106`):** `negu-lab paired` AB/BA con remuestreo (`ADR-0097`), caché global por módulo y sondeo IC lineal (`ADR-0098`), despacho T0 sin derrames (`ADR-0099`), `CallFrame` compacto (`ADR-0100`), rutas rápidas aritméticas (`ADR-0101`), `TimSort` estable y cadenas (`ADR-0102`), IC de transición en desbordamiento y paridad Full (`ADR-0103`), separación Nano/`FixedNano` (`ADR-0104`), peephole en `codegen` (`ADR-0105`) y compactación de `Shape`/`AtomTable` (`ADR-0106`, `269,36 KiB/ctx` en 100 contextos Core vacíos, `-42,0 %` frente a `R1`). Frente a `R1` (10 cargas base, S1), Nano y Core confirman mejoras simultáneas en **`10/10`** cargas (`0,202×–0,919×` y `0,445×–0,940×`) y Full en `10/10` IC 95 % (`9/10` simultáneas), con `0` regresiones.
+- **Conformidad y bibliotecas reales (`ADR-0107`–`ADR-0108`):** `tc39/test262 @ 3bdf15a6e251` (`0` crashes, `0` pérdidas) alcanza **`13 706 / 16 225` (`84,47 %`)** en Nano y **`29 506 / 37 148` (`79,43 %`)** en Core y Full (más `I6`: `AggregateError` `21/4/0/0` y `language/module-code` `116/218/267/0`). El corpus independiente `AC5` ([`tests/libraries/manifest.json`](tests/libraries/manifest.json)) cubre **`50`** bibliotecas JS puras con **`50/50`** en `TZ=UTC` (T0 y T1) y **`48/50`** en zona local (`dayjs` y `fecha` por `Date` UTC-0 `#![no_std]`).
+- **T2 (`Performance`), GC y Fase 8 (`ADR-0110`–`ADR-0112`):** `Performance` sigue experimental y restringido (`has_jit = false` en Nano, Core y Full; `0,0 %` de cobertura host-invocable en `AC6` y las 10 cargas base; macOS aplazado; [`ADR-0110`](docs/adr/0110-evaluacion-performance-t2-cobertura-y-decision-por-destino.md)). La auditoría `gc-cohort-stats` opt-in ([`ADR-0111`](docs/adr/0111-analisis-necesidad-gc-generacional.md)) conserva *mark-and-sweep* en los 4 perfiles (`0,00 %–0,77 %` de tiempo de GC en cargas reales a `64 MiB`). [`ADR-0112`](docs/adr/0112-dictamen-fase-8-t3-osr-y-gc.md) mantiene abierta la Fase 7, aplaza T3, OSR y GC generacional, y rechaza GC concurrente y compactador actual.
+- **Certificación embebida y AOT (`AF3`):** en verde ABI C `1.2.0` + cliente heredado `1.0/1.1`, SDKs C11/C++17/Python 3 (`4/4`)/Go (`2/2`), paquete fuera del árbol (`53` símbolos `T`, `pkg-config` y CMake dinámico/estático), pruebas release de seguridad, `FixedNano` sin asignaciones globales, herramientas Full y pila de `1 MiB` (`audit_au3 17/17`, `embedder_safety 4/4`), y AOT LLVM vs. Cranelift (`8/8` cargas `100 %` nativas, `fallback=0`, paridad exacta de `stdout`).
+
 Core y Full incorporan [colecciones ordenadas con índice diferido](docs/adr/0109-colecciones-ordenadas.md), iteración viva en `Map` y `Set`, `Map.groupBy` y `Object.groupBy`. [Pruebas y mediciones por tipo de clave](benchmarks/colecciones.md). ADR-0109 propuesto.
 
 **Consolidación previa a Fase 7 en curso.** [Perfiles y comandos de verificación](docs/perfiles.md).
@@ -118,9 +125,9 @@ flowchart LR
 | [`platforms/`](platforms/README.md) | `pkg-config`, `CMake` (`Negu::negu`, `Negu::negu_static`) y empaquetado P0. | — |
 | [`benchmarks/`](benchmarks/README.md) | Laboratorio comparativo `negu-lab` con `rss-run` y motores de referencia fijados. | — |
 | [`conformance/`](conformance/README.md) | Corredor `negu-test262` (con `flags: [async]` y `flags: [module]`) sobre `tc39/test262`. | — |
-| [`docs/`](docs/README.md) | ADRs (`0001`–`0081`), guías técnicas y recursos visuales. | — |
+| [`docs/`](docs/README.md) | ADRs (`0001`–`0113`), guías técnicas, planes y recursos visuales. | — |
 | [`backends/negu-aot/`](backends/negu-aot/README.md) | Workspace aislado de compilación nativa AOT opcional (LLVM IR por defecto y Cranelift opt-in). | — |
-| [`backends/negu-jit/`](backends/negu-jit/README.md) | Workspace aislado experimental T2 Baseline JIT (`baseline-x64` sin deps externas; `cranelift-bench` opt-in). | — |
+| [`backends/negu-jit/`](backends/negu-jit/README.md) | Workspace aislado experimental T2 Baseline JIT (`baseline-x64` y `baseline-aarch64` sin deps externas; `cranelift-bench` opt-in). | — |
 
 ---
 
@@ -232,107 +239,104 @@ Instrucciones de compilación, pruebas y descubrimiento de `libnegu` en [`sdk/RE
 
 ## Resultados reproducibles
 
-> Entorno de referencia: `AMD Ryzen 7 7730U`, Linux `x86_64` (`7.0.0-56-generic`), `rustc 1.97.1`. Detalle completo, datos metodológicos y evolución frente a `ADR-0025` en [`ADR-0031`](docs/adr/0031-cierre-deudas-fases-1-5.md).
+> Entorno de certificación `AF` (`e6958cc`, [`ADR-0113`](docs/adr/0113-certificacion-comparativa-por-perfil-y-cierre-plan.md)): `AMD Ryzen 7 7730U`, Linux `x86_64` (`7.0.0-56-generic`), `rustc 1.97.1`, `clang 21.0.0`, `gcc 15.2.0`, `run-limited.sh`. Informe completo con intervalos, colas `p95`/`p99` y enlaces a muestras crudas en [certificacion-perfiles-af.md](benchmarks/certificacion-perfiles-af.md).
 
-### Conformidad `tc39/test262` (`3bdf15a6e251`)
+### Conformidad `tc39/test262` (`3bdf15a6e251`) y corpus de 50 bibliotecas
 
-Los directorios se ejecutan completos sin *cherry-picking*.
+Los directorios se ejecutan completos sin *cherry-picking* (tasas calculadas excluyendo omisiones):
 
 | Suite | Passed | Failed | Skipped | Crashed |
 | --- | ---: | ---: | ---: | ---: |
 | 17 dirs base — Fase 3 ([`ADR-0015`](docs/adr/0015-cierre-fase-3-test262-y-comparativa-4-motores.md)) | 3 874 | 14 442 | 12 946 | 0 |
-| 17 dirs base — `ADR-0025` ([`ADR-0025`](docs/adr/0025-cierre-fase-5-test262-y-comparativa-t1.md)) | 6 823 | 15 281 | 9 158 | 0 |
-| 17 dirs base — Fases 1–5 cerradas ([`ADR-0031`](docs/adr/0031-cierre-deudas-fases-1-5.md)) | **10 366** | 19 845 | 1 051 | **0** |
-| 30 dirs ampliados — `ADR-0025` | 7 480 | 20 025 | 10 081 | 0 |
-| 30 dirs ampliados — Fases 1–5 cerradas ([`ADR-0031`](docs/adr/0031-cierre-deudas-fases-1-5.md)) | **11 151** | 25 383 | 1 052 | **0** |
-| 17 dirs base tras corregir `String.prototype.split` | 10 390 | 19 821 | 1 051 | 0 |
-| 30 dirs ampliados tras la corrección | 11 175 | 25 359 | 1 052 | 0 |
-| 17 dirs base — `ADR-0043`–`ADR-0047` ([`ADR-0047`](docs/adr/0047-validacion-diferencial-qjs-ratchet-test262-y-conformidad.md)) | 12 770 (`42.3%`) | 17 441 | 1 051 | 0 |
-| 31 dirs ampliados (incl. `built-ins/Date` `361/614`) — [`ADR-0047`](docs/adr/0047-validacion-diferencial-qjs-ratchet-test262-y-conformidad.md) | 14 578 (`39.2%`) | 22 570 | 1 052 | 0 |
-| 17 dirs base — `ADR-0048`–`ADR-0051` ([`ADR-0051`](docs/adr/0051-blindaje-conformidad-ratchet-completo-y-medicion.md)) | 13 755 (`45.5%`) | 16 456 | 1 051 | 0 |
-| 31 dirs ampliados (incl. `built-ins/Date` `367/614`, `Proxy` `99/310`) — [`ADR-0051`](docs/adr/0051-blindaje-conformidad-ratchet-completo-y-medicion.md) | 15 615 (`42.0%`) | 21 533 | 1 052 | 0 |
-| 17 dirs base — `ADR-0053` ([`ADR-0053`](docs/adr/0053-alcance-var-desestructuracion-rest-y-registros.md)) | **14 551** (`48.2%`) | 15 660 | 1 051 | **0** |
-| 31 dirs ampliados (incl. `built-ins/Date` `367/614`, `Proxy` `99/310`) — [`ADR-0053`](docs/adr/0053-alcance-var-desestructuracion-rest-y-registros.md) | **16 409** (`44.2%`) | 20 739 | 1 052 | **0** |
-| Nano, 17 directorios | 11 884 (`73.3%`) | 4 336 | 15 042 | **0** |
-| Core, 17 directorios | 20 177 (`66.8%`) | 10 034 | 1 051 | **0** |
-| Core y Full, 31 directorios | 23 048 (`62.0%`) | 14 100 | 1 052 | **0** |
+| 17 dirs base — Fases 1–5 cerradas ([`ADR-0031`](docs/adr/0031-cierre-deudas-fases-1-5.md)) | 10 366 | 19 845 | 1 051 | 0 |
+| 30 dirs ampliados — Fases 1–5 cerradas ([`ADR-0031`](docs/adr/0031-cierre-deudas-fases-1-5.md)) | 11 151 | 25 383 | 1 052 | 0 |
+| Nano, 17 dirs — [`ADR-0058`](docs/adr/0058-conformidad-fase5-objetos-destructuring-promise-regexp-set.md) | 11 884 (`73,3 %`) | 4 336 | 15 042 | 0 |
+| Core y Full, 31 dirs — [`ADR-0058`](docs/adr/0058-conformidad-fase5-objetos-destructuring-promise-regexp-set.md) | 23 048 (`62,0 %`) | 14 100 | 1 052 | 0 |
+| Nano, 17 dirs — [`ADR-0077`](docs/adr/0077-conformidad-ecmascript-taxonomia-y-lotes-compartidos.md) | 13 247 (`81,7 %`) | 2 977 | 15 038 | 0 |
+| Core y Full, 31 dirs — [`ADR-0077`](docs/adr/0077-conformidad-ecmascript-taxonomia-y-lotes-compartidos.md) | 27 773 (`74,8 %`) | 9 375 | 1 052 | 0 |
+| Nano, 17 dirs — [`ADR-0091`](docs/adr/0091-limites-sintacticos-e-iteracion.md) | 13 358 (`82,33 %`) | 2 866 | 15 038 | 0 |
+| Core y Full, 31 dirs — [`ADR-0091`](docs/adr/0091-limites-sintacticos-e-iteracion.md) | 27 952 (`75,24 %`) | 9 196 | 1 052 | 0 |
+| **Nano, 17 dirs — [`ADR-0107`](docs/adr/0107-conformidad-test262-excepciones-clases-y-builtins.md) (`conformance/nano_passlist.txt`)** | **13 706 (`84,47 %`)** | **2 519** | **15 037** | **0** |
+| **Core y Full, 31 dirs — [`ADR-0107`](docs/adr/0107-conformidad-test262-excepciones-clases-y-builtins.md) (`conformance/regression_passlist.txt`)** | **29 506 (`79,43 %`)** | **7 642** | **1 052** | **0** |
 
-Las tres últimas filas corresponden a [`ADR-0058`](docs/adr/0058-conformidad-fase5-objetos-destructuring-promise-regexp-set.md). Las tasas excluyen las omisiones.
-Nano tiene un alcance diferente. El trabajo de CI `verify-differential-qjs` compara
-la salida de QuickJS-ng, Negu y AOT y comprueba la [lista de regresión](conformance/regression_passlist.txt).
-Se verificaron 23 048/23 048 casos. Tres falsos positivos anteriores de
-`copyWithin` siguen como fallos en la suite por falta de desconexión de buffers.
-Quedan brechas en TypedArray, RegExp, `super` en `eval` directo,
-zonas horarias locales en `Date` (solo UTC-0), `Intl` con CLDR completo y casos
-borde de `Proxy`/modo estricto.
+Cobertura adicional `I6` con denominadores separados (Core y Full): `built-ins/AggregateError` **`21/4/0/0`** y `language/module-code` **`116/218/267/0`**. En el corpus independiente `AC5` ([`ADR-0108`](docs/adr/0108-ampliacion-corpus-50-bibliotecas.md), `tests/libraries/manifest.json`), **`50/50`** bibliotecas JS puras coinciden con `quickjs-ng v0.19.0` en `TZ=UTC` (T0 y T1) y **`48/50`** en zona local (`dayjs` y `fecha` difieren únicamente por `Date` UTC-0 `#![no_std]`). Quedan brechas abiertas en `RegExp` (propiedades Unicode adicionales), `with`, errores tempranos/negativos, zonas horarias locales e `Intl` con CLDR completo ([etapa3b-conformidad-y-corpus.md](benchmarks/etapa3b-conformidad-y-corpus.md)).
 
 ```sh
-cargo run --release -p negu-test262 -- run --check-passlist conformance/regression_passlist.txt
-cargo run --release -p negu-test262 -- run --dirs-key dirs_split
-cargo run --release -p negu-test262 -- run
-cargo run --release -p negu-test262 -- run --expanded
+cargo run --release -p negu-test262 -- run --profile nano --check-passlist conformance/nano_passlist.txt
+cargo run --release -p negu-test262 -- run --profile core --expanded --check-passlist conformance/regression_passlist.txt
 ```
 
-### Comparativa interna T0 vs. T1 (`.nbc`, mismo binario, 9 corridas, 2 warmup)
+### Certificación comparativa por perfil (`AF1`–`AF4`, `e6958cc`)
 
-| Carga | T0 mediana | T1 mediana | Aceleración |
-| --- | ---: | ---: | ---: |
-| `object-shapes.js` | 371.101 ms | **193.268 ms** | **1.92×** |
-| `arithmetic-loop.js` | 5 256.065 ms | **2 927.950 ms** | **1.80×** |
-| `closures.js` | 356.323 ms | **202.506 ms** | **1.76×** |
-| `string-build.js` | 45.837 ms | **26.239 ms** | **1.75×** |
-| `array-ops.js` | 984.689 ms | **707.733 ms** | **1.39×** |
-| `fibonacci.js` | 156.822 ms | **125.713 ms** | **1.25×** |
+Dos sesiones independientes emparejadas `AB/BA` (`30` pares, `100` en `startup`, IC simultáneos Bonferroni `99,5 %`, `0` pares inválidos; detalle completo en [certificacion-perfiles-af.md](benchmarks/certificacion-perfiles-af.md)):
 
-### Comparativa AOT opcional vs. T1 `@nbc` (`ADR-0034` / `ADR-0035`)
+| Comparación | Modo | Confirmadas S1 ∧ S2 | RSS menor | Observación |
+| --- | --- | ---: | ---: | --- |
+| Nano vs. `R1` (10 base, S1) | bytecode | **10/10** | 10/10 | `0,202×–0,919×`, `0` regresiones |
+| Core vs. `R1` (10 base, S1) | bytecode | **10/10** | 10/10 | `0,445×–0,940×`, `0` regresiones |
+| Full vs. `R1` (10 base, S1) | bytecode | **9/10** (`10/10` IC 95 %) | 10/10 | `0,451×–0,906×`, `0` regresiones |
+| Nano vs. MicroQuickJS (10 base / 3 reservadas) | bytecode | **2/10** · **0/3** | 4/10 · 0/3 | Gana en `string-build` (`0,007×–0,008×`) y `array-ops` (`0,571×–0,627×`); `promises-burst` rechazado limpiamente |
+| Core vs. QuickJS-ng (10 base / 4 reservadas) | bytecode / fuente | **2/10** · **0/4** | 2/10 · 0/4 | Gana en `array-ops` (`0,819×–0,829×`) y `object-shapes` (`0,838×–0,874×`) |
+| Core vs. Boa (10 base) | fuente | **10/10** | 10/10 | `0,043×–0,478×` |
+| Full vs. Static Hermes (10 base / 4 reservadas) | bytecode / fuente | **3/10** · **4/4** | **10/10 · 4/4** | Base: `startup`, `array-ops`, `app-bundle`; reservadas: `0,516×–0,591×` |
+| Full vs. Core (herramientas apagadas, 10 base) | bytecode | `closures` `0,921×–0,938×` | — | Solo `richards` (`1,054×–1,069×`) supera el margen; `4/4` reservadas inconcluyentes |
 
-Medido con `benchmarks/experiments/aot-compare.sh` usando `rss-run` (`n=30` en `startup`, `n=10` en el resto; detalles completos en [`ADR-0034`](docs/adr/0034-decision-backend-aot-cranelift-vs-llvm.md)):
+### Comparativa AOT LLVM vs. Cranelift (`AF3`, `e6958cc`, `--opt 2`)
 
-| Carga | T1 `@nbc` | Cranelift `-O2` | LLVM `-O2` (def.) | LLVM `-O3` | Factor máx. |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `fibonacci` | 122.26 ms | 16.17 ms | 16.43 ms | **13.87 ms** | **8.81×** |
-| `arithmetic-loop` | 2 776.83 ms | 347.64 ms | 310.01 ms | **309.99 ms** | **8.96×** |
-| `string-build` | 29.78 ms | 10.91 ms | 10.84 ms | **10.11 ms** | **2.95×** |
-| `array-ops` | 721.51 ms | 547.78 ms | 548.48 ms | **534.90 ms** | **1.35×** |
-| `object-shapes` | 199.66 ms | 84.34 ms | **83.35 ms** | 84.33 ms | **2.40×** |
-| `closures` | 194.83 ms | 35.25 ms | 34.51 ms | **32.25 ms** | **6.04×** |
-| `app-bundle` | 2.82 ms | 3.88 ms | 2.93 ms | **2.69 ms** | **1.05×** |
+Medido sobre el mismo `.nbc` (`8/8` cargas `100 %` nativas, `fallback=0`, paridad exacta de `stdout`; tabla completa en [certificacion-perfiles-af.md](benchmarks/certificacion-perfiles-af.md#31-comparativa-aot-llvm-vs-cranelift---opt-2-misma-entrada-nbc-10-corridas-tras-1-calentamiento)):
 
-### Tamaños de artefactos (Linux `x86_64`)
+| Carga | LLVM build+link | Cranelift build+link | LLVM ejecutable | Cranelift ejecutable | LLVM mediana | Cranelift mediana |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `startup` | 364,37 ms | 250,38 ms | 8 492 000 B | 8 500 232 B | **1,955 ms** | 1,971 ms |
+| `fibonacci` | 382,81 ms | 201,93 ms | 8 496 136 B | 8 504 368 B | **17,877 ms** | 28,413 ms |
+| `arithmetic-loop` | 356,63 ms | 253,74 ms | 8 496 096 B | 8 504 328 B | **103,071 ms** | 172,998 ms |
+| `app-bundle` (641 fns) | 11 393,54 ms | **1 450,79 ms** | **9 870 712 B** | 13 282 720 B | **3,685 ms** | 6,218 ms |
+| `rules-short` | 433,17 ms | 221,40 ms | 8 508 424 B | 8 549 424 B | **2,299 ms** | 2,316 ms |
+| `service-steady` | 416,81 ms | 226,22 ms | 8 504 328 B | 8 553 520 B | 2,553 ms | **2,233 ms** |
+| `host-calls` | 306,37 ms | 201,54 ms | 8 496 096 B | 8 508 424 B | 1,899 ms | **1,798 ms** |
+| `promises-burst` | 326,63 ms | 212,66 ms | 8 496 168 B | 8 512 592 B | **2,228 ms** | 2,537 ms |
 
-| Artefacto | `release` (`panic=unwind`) | `release-size` (`panic=abort`) |
+### Tamaños de artefactos (Linux `x86_64`, `e6958cc`)
+
+| Artefacto | `release` (`panic=unwind`) | `release-size` (`strip`, `lto=fat`) |
 | --- | ---: | ---: |
-| `negu` (CLI, `intl=off`) | 2.01 MiB (`2 105 088 B`) | 1.09 MiB (`1 145 328 B`) |
-| `negu` (CLI, `intl=on`) | 2.05 MiB (`2 147 896 B`) | 1.12 MiB (`1 169 168 B`, `+23 840 B`) |
-| `libnegu.so` (`compiler=on`) | 1.90 MiB (`1 997 088 B`) | 1.21 MiB (`1 266 376 B`) |
-| `libnegu.so` (`compiler=off`) | 1.33 MiB (`1 391 648 B`) | 939.15 KiB (`961 688 B`) |
+| `negu` (CLI Core) | 3 336 504 B | 1 855 056 B |
+| `negu-full` (CLI Full) | 3 458 816 B | 1 909 584 B |
+| `nano` (ejemplo Nano) | 1 314 464 B | 782 936 B |
+| `libnegu.so` (`compiler=on`) | 3 144 384 B | 1 954 288 B |
+| `minimal_host` Nano / `runtime-only` | — | 782 952 B / 1 261 328 B |
+| `minimal_host` Core / Full | — | 1 705 248 B / 1 707 712 B |
+| `minimal_host` Core+`intl` / Core+`aot-hooks` | — | 1 733 472 B / 1 746 888 B |
 
 ### Laboratorio comparativo (`negu-lab`)
 
-[`benchmarks/`](benchmarks/README.md) compara Negu frente a QuickJS-ng `v0.19.0`, Static Hermes (`2d30846`, rama `static_h`) y MicroQuickJS (`7dbcb77`) en modo fuente y bytecode precompilado (80/80 series, validación cruzada idéntica 10/10 incluyendo `richards` y `deltablue` de Octane; en Negu destacan el menor pico RSS en `object-shapes` con `21.73`/`21.17 MiB` y `array-ops` con `17.68`/`17.12 MiB`, `4.94`/`5.90 MiB` en `richards`/`deltablue` fuente frente a `12.62`/`17.17 MiB` en Hermes y `51.14 MiB` de MicroQuickJS en `deltablue`, y compilación `1.98`/`2.71 ms` en `richards`/`deltablue`; ver [`ADR-0052`](docs/adr/0052-cargas-richards-y-deltablue-en-laboratorio.md)):
+[`benchmarks/`](benchmarks/README.md) compara Negu frente a QuickJS-ng `v0.19.0`, Static Hermes (`2d30846`, rama `static_h`), MicroQuickJS (`7dbcb77`), Boa (`v0.22`) y Moddable XS (`5ecb509`) en modo fuente y bytecode precompilado, con ensayos emparejados AB/BA (`negu-lab paired`, [`ADR-0097`](docs/adr/0097-ensayos-emparejados-negu-lab.md)):
 
 ```sh
 cargo build --release -p negu-lab -p negu-cli
 ./target/release/negu-lab setup     # clona y compila motores externos
-./target/release/negu-lab measure   # guarda reportes en benchmarks/results/
+./target/release/negu-lab paired --base quickjs-ng --cand bin:target/release/negu:t1 --mode bytecode --suite base
 ```
 
 ---
 
 ## Hoja de ruta
 
-Próximas prioridades para **Fase 7+**:
+El [plan de rendimiento y madurez · R–AF](docs/plan-maestro-negu-rendimiento-y-madurez.md) (continuación del [plan de perfiles y T2 · A–Q](docs/plan-maestro-negu-perfiles-t2.md)) quedó cerrado y certificado en [`ADR-0113`](docs/adr/0113-certificacion-comparativa-por-perfil-y-cierre-plan.md) y [certificacion-perfiles-af.md](benchmarks/certificacion-perfiles-af.md). La Fase 7 sigue abierta y la Fase 8 permanece aplazada ([`ADR-0112`](docs/adr/0112-dictamen-fase-8-t3-osr-y-gc.md)).
 
-- Diseñar y evaluar **T2 Baseline JIT**, **GC generacional** y **T3 Optimizing JIT** solo cuando la evidencia empírica justifique su coste frente al intérprete T1 y al backend AOT opcional.
-- Seguir elevando la conformidad ECMAScript en Test262 (ver [`ADR-0058`](docs/adr/0058-conformidad-fase5-objetos-destructuring-promise-regexp-set.md)) y evaluar un adaptador externo opcional para `Intl` con CLDR completo.
-- Reducir la brecha de velocidad de T1 frente a `quickjs-ng` (`~2.2×–14.1×` según carga en `20261226T142608Z`).
+Prioridades abiertas ordenadas por evidencia:
+
+1. **Rendimiento compartido (`richards`, `deltablue`, `closures`, `arithmetic-loop`, `fibonacci`) y arranque frío:** reducir el coste por llamada/iteración y la inicialización de contexto (`~1,2–2,0 ms`) para cerrar las brechas frente a `mquickjs`, `quickjs-ng` y Static Hermes.
+2. **Test262 hacia `95 %` en Core y Full:** atacar los grupos mayoritarios restantes (`Expected a TypeError`, `wrong_negative_error`, `Expected a Test262Error`, propiedades Unicode en `RegExp`, `with`).
+3. **Piloto T2 y plataformas (`AB5`):** implementar transición JS→T2 y retirada por función (reemplazando `retire_all()`), re-ejecutar `q-linux-arm64` y `q-windows-*` post-3B y validar **macOS** cuando haya ejecutores nativos.
+4. **Sondas comparativas v4.0 §22:** añadir medición aislada de pico de heap y memoria incremental por contexto en QuickJS-ng.
 
 ---
 
 ## Documentación y gobernanza
 
 - [`AGENTS.md`](AGENTS.md) — invariantes arquitectónicos, convenciones de código y disciplina obligatoria de ADRs.
-- [`docs/README.md`](docs/README.md) — índice completo de decisiones (`ADR-0001`–`ADR-0058`) y guías técnicas.
+- [`docs/README.md`](docs/README.md) — planes de trabajo, decisiones de arquitectura y guías técnicas.
 - `Negu Engine — Especificación Técnica de Arquitectura v4.0.pdf` — fuente de verdad normativa del proyecto.
 
 ---
