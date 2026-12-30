@@ -663,15 +663,22 @@ impl<const NANO: bool> Runner<'_, NANO> {
             if !NANO {
                 s.ctx.tier1.record_call(module_id, fn_idx);
             }
-            let saved_regs_len = s.regs.len();
+            let saved_regs_len = s.reg_top;
             let reg_base = saved_regs_len;
-            s.regs.resize(reg_base + frame_size, Value::UNDEFINED);
+            let new_top = reg_base + frame_size;
+            if new_top > s.regs.len() {
+                s.regs.resize(new_top, Value::UNDEFINED);
+            }
+            if frame_size > 0 {
+                s.regs[reg_base..new_top].fill(Value::UNDEFINED);
+            }
             if arity >= 1 && frame_size >= 1 {
                 s.regs[reg_base] = a;
             }
             if arity >= 2 && frame_size >= 2 {
                 s.regs[reg_base + 1] = b;
             }
+            s.reg_top = new_top;
             let effective_this = if (flags & (fn_flags::STRICT | fn_flags::ARROW)) == 0 {
                 Value::from_object(s.ctx.intrinsics.global_obj)
             } else {
@@ -696,7 +703,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
             if run_res.is_err() {
                 s.frames.truncate(stop_depth);
                 s.truncate_frame_extras(stop_depth);
-                s.regs.truncate(saved_regs_len);
+                s.reg_top = saved_regs_len;
             }
             run_res
         })?;

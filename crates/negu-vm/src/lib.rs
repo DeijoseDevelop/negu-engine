@@ -270,6 +270,7 @@ fn entry_runner<const NANO: bool>(
     Ok(Runner::<NANO> {
         ctx,
         budget: effective_budget,
+        reg_top: regs.len(),
         regs,
         frames,
         frame_extras: Vec::new(),
@@ -300,11 +301,13 @@ fn run_loaded<const NANO: bool>(
     runner.ctx.last_budget_left = remaining;
     let Runner {
         ctx,
-        regs,
+        mut regs,
+        reg_top,
         frames,
         last_thrown,
         ..
     } = runner;
+    regs.truncate(reg_top);
     if matches!(result, Err(VmError::UncaughtException { .. }))
         && let Some(m) = ctx.modern.as_mut()
     {
@@ -357,6 +360,7 @@ fn call_with_runner(
         ctx,
         budget: effective_budget,
         regs,
+        reg_top: 0,
         frames,
         frame_extras: Vec::new(),
         iter_stack: Vec::new(),
@@ -376,11 +380,13 @@ fn call_with_runner(
     runner.ctx.last_budget_left = remaining;
     let Runner {
         ctx,
-        regs,
+        mut regs,
+        reg_top,
         frames,
         last_thrown,
         ..
     } = runner;
+    regs.truncate(reg_top);
     if matches!(result, Err(VmError::UncaughtException { .. }))
         && let Some(m) = ctx.modern.as_mut()
     {
@@ -437,6 +443,7 @@ struct Runner<'a, const NANO: bool = false> {
     ctx: &'a mut VmContext,
     budget: usize,
     regs: Vec<Value>,
+    reg_top: usize,
     frames: Vec<CallFrame>,
     frame_extras: Vec<(usize, FrameExtra)>,
     iter_stack: Vec<IterState>,
@@ -474,6 +481,26 @@ impl Drop for HostCallGuard<'_> {
 
 macro_rules! vm_roots {
     ($s:expr) => {
+        VmRoots {
+            intrinsics: &$s.ctx.intrinsics,
+            extra: &$s.ctx.roots,
+            jobs: &$s.ctx.jobs,
+            modules: &$s.ctx.modules,
+            module_generations: &$s.ctx.module_generations,
+            modern: $s.ctx.modern.as_deref(),
+            #[cfg(feature = "aot-hooks")]
+            aot_roots: $s.ctx.aot_root_tracer.as_deref(),
+            regs: &$s.regs[..$s.reg_top],
+            frames: &$s.frames,
+            frame_extras: &$s.frame_extras,
+            acc: $s.acc,
+            temp: $s.temp,
+            last_thrown: $s.last_thrown,
+            active_joins: &$s.active_joins,
+            iter_stack: &$s.iter_stack,
+        }
+    };
+    ($s:expr, all_regs) => {
         VmRoots {
             intrinsics: &$s.ctx.intrinsics,
             extra: &$s.ctx.roots,
@@ -532,7 +559,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
         for &arg in args {
             self.ctx.roots.push(arg);
         }
-        for &reg in &self.regs {
+        for &reg in &self.regs[..self.reg_top] {
             self.ctx.roots.push(reg);
         }
         for frame in &self.frames {
@@ -849,7 +876,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             if (popped.flags & FRAME_HAS_EXTRA) != 0 {
                 self.pop_frame_extra(self.frames.len());
             }
-            self.regs.truncate(popped.reg_base);
+            self.reg_top = popped.reg_base;
         }
 
         let (name, message) = if let Some(oh) = exc_val.as_object() {
@@ -990,7 +1017,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
     ) -> Result<Value, VmError> {
         self.with_native_depth(|s| {
             let stop_depth = s.frames.len();
-            let saved_regs_len = s.regs.len();
+            let saved_regs_len = s.reg_top;
             let res = (|| {
                 s.push_call(callee, this_val, args, construct, stop_depth)?;
                 if s.frames.len() == stop_depth + 1 {
@@ -1005,7 +1032,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             if res.is_err() {
                 s.frames.truncate(stop_depth);
                 s.truncate_frame_extras(stop_depth);
-                s.regs.truncate(saved_regs_len);
+                s.reg_top = saved_regs_len;
             }
             res
         })
@@ -1154,20 +1181,27 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             if flags & (fn_flags::GENERATOR | fn_flags::ASYNC) == 0 {
                 let end = args_start
                     .checked_add(argc)
-                    .filter(|&n| n <= self.regs.len())
+                    .filter(|&n| n <= self.reg_top)
                     .ok_or(VmError::InvalidBytecode)?;
                 let captured_args = if (flags & fn_flags::USES_ARGS) != 0 {
                     Some(self.regs[args_start..end].to_vec())
                 } else {
                     None
                 };
-                let reg_base = self.regs.len();
+                let reg_base = self.reg_top;
+                let new_top = reg_base + frame_size;
+                if new_top > self.regs.len() {
+                    self.regs.resize(new_top, Value::UNDEFINED);
+                }
                 let copy_n = arity.min(frame_size).min(argc);
-                self.regs.resize(reg_base + frame_size, Value::UNDEFINED);
                 if copy_n > 0 {
                     self.regs
                         .copy_within(args_start..args_start + copy_n, reg_base);
                 }
+                if copy_n < frame_size {
+                    self.regs[reg_base + copy_n..new_top].fill(Value::UNDEFINED);
+                }
+                self.reg_top = new_top;
                 let effective_this = if (flags & (fn_flags::STRICT | fn_flags::ARROW)) == 0
                     && (this_val.is_null() || this_val.is_undefined())
                 {
@@ -1319,7 +1353,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 let end = args_start
                     .checked_add(argc)
                     .ok_or(VmError::InvalidBytecode)?;
-                if end > self.regs.len() {
+                if end > self.reg_top {
                     return Err(VmError::InvalidBytecode);
                 }
                 let (frame_size, arity, flags) = {
@@ -1376,12 +1410,20 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 } else {
                     None
                 };
-                let reg_base = self.regs.len();
+                let reg_base = self.reg_top;
+                let new_top = reg_base + frame_size;
+                if new_top > self.regs.len() {
+                    self.regs.resize(new_top, Value::UNDEFINED);
+                }
                 let copy_n = arity.min(frame_size).min(argc);
-                self.regs
-                    .extend_from_within(args_start..args_start + copy_n);
-                self.regs
-                    .extend(core::iter::repeat_n(Value::UNDEFINED, frame_size - copy_n));
+                if copy_n > 0 {
+                    self.regs
+                        .copy_within(args_start..args_start + copy_n, reg_base);
+                }
+                if copy_n < frame_size {
+                    self.regs[reg_base + copy_n..new_top].fill(Value::UNDEFINED);
+                }
+                self.reg_top = new_top;
                 let is_derived = is_construct && (flags & fn_flags::DERIVED_CTOR) != 0;
                 let (effective_this, construct_obj) = if is_derived {
                     (Value::HOLE, None)
@@ -1637,13 +1679,19 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 } else {
                     None
                 };
-                let reg_base = self.regs.len();
-                self.regs.resize(reg_base + frame_size, Value::UNDEFINED);
-                for i in 0..arity.min(frame_size) {
-                    if let Some(&arg) = args.get(i) {
-                        self.regs[reg_base + i] = arg;
-                    }
+                let reg_base = self.reg_top;
+                let new_top = reg_base + frame_size;
+                if new_top > self.regs.len() {
+                    self.regs.resize(new_top, Value::UNDEFINED);
                 }
+                let copy_n = arity.min(frame_size).min(args.len());
+                if copy_n > 0 {
+                    self.regs[reg_base..reg_base + copy_n].copy_from_slice(&args[..copy_n]);
+                }
+                if copy_n < frame_size {
+                    self.regs[reg_base + copy_n..new_top].fill(Value::UNDEFINED);
+                }
+                self.reg_top = new_top;
                 let is_derived = is_construct && (flags & fn_flags::DERIVED_CTOR) != 0;
                 let (effective_this, construct_obj) = if is_derived {
                     (Value::HOLE, None)
@@ -3813,7 +3861,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
         popped_idx: usize,
         stop_depth: usize,
     ) -> Result<bool, VmError> {
-        self.regs.truncate(popped.reg_base);
+        self.reg_top = popped.reg_base;
         let extra = if (popped.flags & FRAME_HAS_EXTRA) != 0 {
             self.pop_frame_extra(popped_idx)
         } else {
@@ -3918,7 +3966,11 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
     }
     #[inline(never)]
     fn run_until_depth(&mut self, stop_depth: usize) -> Result<Value, VmError> {
-        self.dispatch_until(stop_depth, |_, _, _, _, _| false)
+        if self.ctx.has_step_hooks() {
+            self.dispatch_until::<true>(stop_depth, |_, _, _, _, _| false)
+        } else {
+            self.dispatch_until::<false>(stop_depth, |_, _, _, _, _| false)
+        }
     }
 
     #[cold]
@@ -4326,7 +4378,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
         })
     }
 
-    fn dispatch_until(
+    fn dispatch_until<const HOOKS: bool>(
         &mut self,
         stop_depth: usize,
         mut pause: impl FnMut(u32, u32, usize, usize, bool) -> bool,
@@ -4337,16 +4389,34 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             (f.module_id, f.fn_idx, f.reg_base, f.pc)
         };
         let mut cur_mod = Arc::clone(&self.ctx.modules[mod_id as usize].module);
+        let mut cur_constants = cur_mod.constants();
         let mut code = {
             let fd = &cur_mod.functions()[fn_idx as usize];
             &cur_mod.code()[fd.code_offset as usize..(fd.code_offset + fd.code_len) as usize]
         };
         let tier1_on = !NANO && self.ctx.tier1.is_enabled();
-        let mut step_hooks = self.ctx.has_step_hooks();
+        let g_oh = self.ctx.intrinsics.global_obj;
+        let mut step_hooks = HOOKS && self.ctx.has_step_hooks();
         let mut budget = self.budget;
+        let mut acc = self.acc;
 
         macro_rules! sync_call {
             ($e:expr) => {{
+                self.acc = acc;
+                self.budget = budget;
+                match $e {
+                    Ok(v) => {
+                        budget = self.budget;
+                        acc = self.acc;
+                        v
+                    }
+                    Err(e) => return Err(e),
+                }
+            }};
+        }
+        macro_rules! sync_val {
+            ($e:expr) => {{
+                self.acc = acc;
                 self.budget = budget;
                 match $e {
                     Ok(v) => {
@@ -4357,11 +4427,100 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 }
             }};
         }
+        macro_rules! store_next {
+            () => {
+                if !HOOKS
+                    && (budget & 0xFF) != 0
+                    && let Some([op::STA, reg]) = code.get(pc..pc + 2)
+                {
+                    self.regs[reg_base + *reg as usize] = acc;
+                    pc += 2;
+                    budget -= 1;
+                }
+            };
+        }
+        macro_rules! try_hot_same_mod_call {
+            ($callee:expr, $this_val:expr, $args_start:expr, $argc:expr) => {{
+                let mut entered = false;
+                #[cfg(feature = "aot-hooks")]
+                let aot_on = self.ctx.aot_dispatcher.is_some();
+                #[cfg(not(feature = "aot-hooks"))]
+                let aot_on = false;
+                if !aot_on
+                    && let Some(oh) = $callee.as_object()
+                    && let Ok(obj) = self.ctx.heap.get_object(oh)
+                    && let ObjectKind::Function(fd_obj) = &obj.kind
+                    && let FunctionTarget::Bytecode {
+                        module_id: target_mod,
+                        fn_idx: target_fn,
+                    } = fd_obj.target
+                    && target_mod == mod_id
+                    && self.ctx.active_call_depth + self.frames.len() < self.ctx.max_call_depth
+                {
+                    let fd = &cur_mod.functions()[target_fn as usize];
+                    if (fd.flags & (fn_flags::GENERATOR | fn_flags::ASYNC | fn_flags::USES_ARGS))
+                        == 0
+                    {
+                        let frame_size = fd.frame_size as usize;
+                        let arity = fd.arity as usize;
+                        if let Some(end) = $args_start.checked_add($argc)
+                            && end <= self.reg_top
+                        {
+                            let new_base = self.reg_top;
+                            let new_top = new_base + frame_size;
+                            if new_top > self.regs.len() {
+                                self.regs.resize(new_top, Value::UNDEFINED);
+                            }
+                            let copy_n = arity.min(frame_size).min($argc);
+                            if copy_n > 0 {
+                                self.regs
+                                    .copy_within($args_start..$args_start + copy_n, new_base);
+                            }
+                            if copy_n < frame_size {
+                                self.regs[new_base + copy_n..new_top].fill(Value::UNDEFINED);
+                            }
+                            let effective_this =
+                                if (fd.flags & (fn_flags::STRICT | fn_flags::ARROW)) == 0
+                                    && ($this_val.is_null() || $this_val.is_undefined())
+                                {
+                                    Value::from_object(g_oh)
+                                } else {
+                                    $this_val
+                                };
+                            if !NANO && self.ctx.tier1.counters_enabled() {
+                                self.ctx.tier1.record_call(target_mod, target_fn);
+                            }
+                            self.reg_top = new_top;
+                            let new_top_idx = self.frames.len();
+                            self.frames.push(CallFrame {
+                                module_id: target_mod,
+                                fn_idx: target_fn,
+                                pc: 0,
+                                reg_base: new_base,
+                                frame_size: frame_size as u32,
+                                closure: Some(oh),
+                                this_val: effective_this,
+                                flags: 0,
+                            });
+                            top = new_top_idx;
+                            fn_idx = target_fn;
+                            reg_base = new_base;
+                            pc = 0;
+                            code = &cur_mod.code()
+                                [fd.code_offset as usize..(fd.code_offset + fd.code_len) as usize];
+                            entered = true;
+                        }
+                    }
+                }
+                entered
+            }};
+        }
         macro_rules! fetch_u8 {
             () => {
                 match read_u8_opt(code, &mut pc) {
                     Some(v) => v,
                     None => {
+                        self.acc = acc;
                         self.budget = budget;
                         return Err(invalid_bytecode_err());
                     }
@@ -4373,6 +4532,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 match read_u16_opt(code, &mut pc) {
                     Some(v) => v,
                     None => {
+                        self.acc = acc;
                         self.budget = budget;
                         return Err(invalid_bytecode_err());
                     }
@@ -4384,6 +4544,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 match read_u32_opt(code, &mut pc) {
                     Some(v) => v,
                     None => {
+                        self.acc = acc;
                         self.budget = budget;
                         return Err(invalid_bytecode_err());
                     }
@@ -4397,6 +4558,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 if mod_id != f.module_id {
                     mod_id = f.module_id;
                     cur_mod = Arc::clone(&self.ctx.modules[mod_id as usize].module);
+                    cur_constants = cur_mod.constants();
                 }
                 fn_idx = f.fn_idx;
                 reg_base = f.reg_base;
@@ -4404,24 +4566,37 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 let fd = &cur_mod.functions()[fn_idx as usize];
                 code = &cur_mod.code()
                     [fd.code_offset as usize..(fd.code_offset + fd.code_len) as usize];
-                step_hooks = self.ctx.has_step_hooks();
+                if HOOKS {
+                    step_hooks = self.ctx.has_step_hooks();
+                }
             }};
         }
 
         loop {
             'dispatch: loop {
-                let coop_pause = if (budget & 0xFF) == 0 {
-                    self.on_periodic_check(budget, top, mod_id, fn_idx, pc, &mut step_hooks)?
-                } else {
-                    false
-                };
-                if pause(mod_id, fn_idx, pc, self.frames.len(), coop_pause) {
+                if (budget & 0xFF) == 0 {
+                    self.acc = acc;
+                    let coop_pause =
+                        self.on_periodic_check(budget, top, mod_id, fn_idx, pc, &mut step_hooks)?;
+                    if HOOKS && pause(mod_id, fn_idx, pc, self.frames.len(), coop_pause) {
+                        self.frames[top].pc = pc;
+                        self.budget = budget;
+                        return Ok(acc);
+                    }
+                    if !HOOKS && step_hooks {
+                        self.frames[top].pc = pc;
+                        self.budget = budget;
+                        return self.dispatch_until::<true>(stop_depth, pause);
+                    }
+                } else if HOOKS && pause(mod_id, fn_idx, pc, self.frames.len(), false) {
                     self.frames[top].pc = pc;
+                    self.acc = acc;
                     self.budget = budget;
-                    return Ok(self.acc);
+                    return Ok(acc);
                 }
-                if step_hooks && sync_call!(self.run_step_hooks(mod_id, fn_idx, pc)) {
+                if HOOKS && step_hooks && sync_call!(self.run_step_hooks(mod_id, fn_idx, pc)) {
                     self.frames[top].pc = pc;
+                    self.acc = acc;
                     self.budget = budget;
                     return Err(VmError::Interrupted);
                 }
@@ -4438,17 +4613,18 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                             ColdOutcome::Continue => {}
                             ColdOutcome::Reload => break 'dispatch,
                             ColdOutcome::Return => {
+                                self.acc = acc;
                                 self.budget = budget;
-                                return Ok(self.acc);
+                                return Ok(acc);
                             }
                         }
                     }
-                    op::LD_UNDEF => self.acc = Value::UNDEFINED,
-                    op::LD_NULL => self.acc = Value::NULL,
-                    op::LD_TRUE => self.acc = Value::TRUE,
-                    op::LD_FALSE => self.acc = Value::FALSE,
-                    op::LD_UNINIT => self.acc = Value::UNINITIALIZED,
-                    op::LD_HOLE => self.acc = Value::HOLE,
+                    op::LD_UNDEF => acc = Value::UNDEFINED,
+                    op::LD_NULL => acc = Value::NULL,
+                    op::LD_TRUE => acc = Value::TRUE,
+                    op::LD_FALSE => acc = Value::FALSE,
+                    op::LD_UNINIT => acc = Value::UNINITIALIZED,
+                    op::LD_HOLE => acc = Value::HOLE,
                     op::LD_THIS => {
                         let tv = self.frames[top].this_val;
                         if tv.is_hole() {
@@ -4461,36 +4637,44 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                         ));
                             break 'dispatch;
                         } else {
-                            self.acc = tv;
+                            acc = tv;
+                            store_next!();
                         }
                     }
                     op::LD_NEW_TARGET => {
-                        self.acc = self
+                        acc = self
                             .frame_extra(top)
                             .map_or(Value::UNDEFINED, |e| e.new_target);
                     }
                     op::LD_ARGS => sync_call!(self.load_arguments(top)),
                     op::LDI8 => {
-                        self.acc = Value::from_int32(fetch_u8!() as i8 as i32);
+                        acc = Value::from_int32(fetch_u8!() as i8 as i32);
                     }
                     op::LDK => {
                         let k = fetch_u16!() as usize;
-                        let loaded = &self.ctx.modules[mod_id as usize];
-                        self.acc = match loaded.module.constants()[k] {
+                        acc = match cur_constants[k] {
                             Constant::Undefined => Value::UNDEFINED,
                             Constant::Null => Value::NULL,
                             Constant::Bool(b) => Value::from_bool(b),
                             Constant::Int32(n) => Value::from_int32(n),
                             Constant::Float64(bits) => Value::from_f64(f64::from_bits(bits)),
                             Constant::String(_) => {
-                                let Some(h) = loaded.string_consts[k] else {
+                                let Some(h) = self.ctx.modules[mod_id as usize].string_consts[k]
+                                else {
+                                    self.acc = acc;
                                     self.budget = budget;
                                     return Err(invalid_bytecode_err());
                                 };
                                 Value::from_string(h)
                             }
                             Constant::BigInt(_) => {
-                                let Some(h) = loaded.bigint_consts.get(k).copied().flatten() else {
+                                let Some(h) = self.ctx.modules[mod_id as usize]
+                                    .bigint_consts
+                                    .get(k)
+                                    .copied()
+                                    .flatten()
+                                else {
+                                    self.acc = acc;
                                     self.budget = budget;
                                     return Err(invalid_bytecode_err());
                                 };
@@ -4501,11 +4685,32 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     }
                     op::LDA => {
                         let r = reg_base + fetch_u8!() as usize;
-                        self.acc = self.regs[r];
+                        acc = self.regs[r];
+                        if !HOOKS
+                            && (budget & 0xFF) != 0
+                            && let Some(a) = acc.as_int32()
+                            && let Some([next_op, imm]) = code.get(pc..pc + 2)
+                        {
+                            if *next_op == op::SUB_I8
+                                && let Some(res) = a.checked_sub(*imm as i8 as i32)
+                            {
+                                acc = Value::from_int32(res);
+                                pc += 2;
+                                budget -= 1;
+                                store_next!();
+                            } else if *next_op == op::ADD_I8
+                                && let Some(res) = a.checked_add(*imm as i8 as i32)
+                            {
+                                acc = Value::from_int32(res);
+                                pc += 2;
+                                budget -= 1;
+                                store_next!();
+                            }
+                        }
                     }
                     op::STA => {
                         let r = reg_base + fetch_u8!() as usize;
-                        self.regs[r] = self.acc;
+                        self.regs[r] = acc;
                     }
                     op::MOV => {
                         let dst = reg_base + fetch_u8!() as usize;
@@ -4515,7 +4720,6 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     op::LOAD_GLOBAL => {
                         let a_idx = fetch_u16!() as usize;
                         let loaded = &self.ctx.modules[mod_id as usize];
-                        let g_oh = self.ctx.intrinsics.global_obj;
                         let epoch = self.ctx.heap.proto_epoch();
                         if let Ok(obj) = self.ctx.heap.get_object(g_oh)
                             && matches!(obj.kind, ObjectKind::Ordinary)
@@ -4524,12 +4728,56 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                             && let Some(&entry) = loaded.global_slots.get(a_idx)
                             && entry != context::GLOBAL_SLOT_UNRESOLVED
                         {
-                            self.acc = obj.get_slot((entry & context::GLOBAL_SLOT_MASK) as usize);
+                            acc = obj.get_slot((entry & context::GLOBAL_SLOT_MASK) as usize);
+                            if !HOOKS && (budget & 0xFF) != 0 {
+                                if let Some([op::STA, reg]) = code.get(pc..pc + 2) {
+                                    self.regs[reg_base + *reg as usize] = acc;
+                                    pc += 2;
+                                    budget -= 1;
+                                } else if let Some(mut a) = acc.as_int32() {
+                                    if let Some([op::INC, reg]) = code.get(pc..pc + 2)
+                                        && let Some(n) = a.checked_add(1)
+                                    {
+                                        self.regs[reg_base + *reg as usize] = acc;
+                                        acc = Value::from_int32(n);
+                                        pc += 2;
+                                        budget -= 1;
+                                        continue 'dispatch;
+                                    }
+                                    if let Some([op::MUL_I8, imm]) = code.get(pc..pc + 2)
+                                        && (*imm as i8) > 0
+                                        && let Some(p) = a.checked_mul(*imm as i8 as i32)
+                                    {
+                                        a = p;
+                                        acc = Value::from_int32(a);
+                                        pc += 2;
+                                        budget -= 1;
+                                    }
+                                    if (budget & 0xFF) != 0
+                                        && let Some([op::ADD_I8, imm]) = code.get(pc..pc + 2)
+                                        && let Some(s) = a.checked_add(*imm as i8 as i32)
+                                    {
+                                        a = s;
+                                        acc = Value::from_int32(a);
+                                        pc += 2;
+                                        budget -= 1;
+                                    }
+                                    if (budget & 0xFF) != 0
+                                        && let Some([op::REM_I8, imm]) = code.get(pc..pc + 2)
+                                        && a >= 0
+                                        && (*imm as i8) > 0
+                                    {
+                                        acc = Value::from_int32(a % (*imm as i8 as i32));
+                                        pc += 2;
+                                        budget -= 1;
+                                    }
+                                }
+                            }
                             continue 'dispatch;
                         }
                         let atom = loaded.atom_map[a_idx];
                         self.frames[top].pc = pc;
-                        self.acc = sync_call!(self.load_global_cached_or_slow(
+                        acc = sync_val!(self.load_global_cached_or_slow(
                             atom,
                             mod_id,
                             fn_idx,
@@ -4545,31 +4793,39 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     op::STORE_GLOBAL => {
                         let a_idx = fetch_u16!() as usize;
                         let loaded = &self.ctx.modules[mod_id as usize];
-                        let g = self.ctx.intrinsics.global_obj;
                         let epoch = self.ctx.heap.proto_epoch();
-                        if let Ok(obj) = self.ctx.heap.get_object(g)
-                            && matches!(obj.kind, ObjectKind::Ordinary)
-                            && !obj.is_proto()
-                            && obj.shape == loaded.global_cache_shape
-                            && epoch == loaded.global_cache_epoch
+                        if epoch == loaded.global_cache_epoch
                             && let Some(&entry) = loaded.global_slots.get(a_idx)
                             && entry != context::GLOBAL_SLOT_UNRESOLVED
                             && (entry & context::GLOBAL_SLOT_WRITABLE) != 0
                         {
                             let slot = (entry & context::GLOBAL_SLOT_MASK) as usize;
-                            self.ctx.heap.write_barrier(g, self.acc);
-                            if let Ok(o) = self.ctx.heap.get_object_mut(g) {
+                            let cache_shape = loaded.global_cache_shape;
+                            let wrote = if let Ok(o) = self.ctx.heap.get_object_mut(g_oh)
+                                && matches!(o.kind, ObjectKind::Ordinary)
+                                && !o.is_proto()
+                                && o.shape == cache_shape
+                            {
                                 if slot < negu_runtime::INLINE_SLOTS {
-                                    o.inline_slots[slot] = self.acc;
-                                    continue 'dispatch;
+                                    o.inline_slots[slot] = acc;
+                                    true
                                 } else if let Some(v) = o
                                     .overflow
                                     .as_mut()
                                     .and_then(|v| v.get_mut(slot - negu_runtime::INLINE_SLOTS))
                                 {
-                                    *v = self.acc;
-                                    continue 'dispatch;
+                                    *v = acc;
+                                    true
+                                } else {
+                                    false
                                 }
+                            } else {
+                                false
+                            };
+                            if wrote {
+                                #[cfg(feature = "gc-cohort-stats")]
+                                self.ctx.heap.write_barrier(g_oh, acc);
+                                continue 'dispatch;
                             }
                         }
                         if sync_call!(
@@ -4582,11 +4838,11 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     }
                     op::ADD_I8 => {
                         let imm = fetch_u8!() as i8 as i32;
-                        let lhs = self.acc;
+                        let lhs = acc;
                         if let Some(a) = lhs.as_int32()
                             && let Some(r) = a.checked_add(imm)
                         {
-                            self.acc = Value::from_int32(r);
+                            acc = Value::from_int32(r);
                         } else {
                             self.frames[top].pc = pc;
                             sync_call!(self.slow_add(lhs, Value::from_int32(imm), stop_depth));
@@ -4597,11 +4853,11 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     }
                     op::SUB_I8 => {
                         let imm = fetch_u8!() as i8 as i32;
-                        let lhs = self.acc;
+                        let lhs = acc;
                         if let Some(a) = lhs.as_int32()
                             && let Some(r) = a.checked_sub(imm)
                         {
-                            self.acc = Value::from_int32(r);
+                            acc = Value::from_int32(r);
                         } else {
                             self.frames[top].pc = pc;
                             sync_call!(self.slow_num_binop(
@@ -4617,12 +4873,12 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     }
                     op::MUL_I8 => {
                         let imm = fetch_u8!() as i8 as i32;
-                        let lhs = self.acc;
+                        let lhs = acc;
                         if let Some(a) = lhs.as_int32()
                             && (imm > 0 || !(a == 0 && imm < 0 || imm == 0 && a < 0))
                             && let Some(r) = a.checked_mul(imm)
                         {
-                            self.acc = Value::from_int32(r);
+                            acc = Value::from_int32(r);
                         } else {
                             self.frames[top].pc = pc;
                             sync_call!(self.slow_num_binop(
@@ -4638,12 +4894,12 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     }
                     op::REM_I8 => {
                         let imm = fetch_u8!() as i8 as i32;
-                        let lhs = self.acc;
+                        let lhs = acc;
                         if let Some(a) = lhs.as_int32()
                             && ((a >= 0 && imm > 0)
                                 || a.checked_rem(imm).is_some_and(|r| a >= 0 || r != 0))
                         {
-                            self.acc = Value::from_int32(a % imm);
+                            acc = Value::from_int32(a % imm);
                         } else {
                             self.frames[top].pc = pc;
                             sync_call!(self.slow_num_binop(
@@ -4661,19 +4917,18 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                         let r = reg_base + fetch_u8!() as usize;
                         let target = fetch_u32!() as usize;
                         let lhs = self.regs[r];
-                        let take = if let (Some(a), Some(b)) = (lhs.as_int32(), self.acc.as_int32())
-                        {
+                        let take = if let (Some(a), Some(b)) = (lhs.as_int32(), acc.as_int32()) {
                             let cond = a < b;
-                            self.acc = Value::from_bool(cond);
+                            acc = Value::from_bool(cond);
                             !cond
                         } else {
                             self.frames[top].pc = pc;
-                            sync_call!(self.slow_cmp(op::LT, lhs, self.acc, stop_depth));
+                            sync_call!(self.slow_cmp(op::LT, lhs, acc, stop_depth));
                             if self.frames.len() - 1 != top || self.frames[top].pc != pc {
                                 break 'dispatch;
                             }
-                            !fast_to_bool(self.acc)
-                                .unwrap_or_else(|| ops::to_boolean(&self.ctx.heap, self.acc))
+                            !fast_to_bool(acc)
+                                .unwrap_or_else(|| ops::to_boolean(&self.ctx.heap, acc))
                         };
                         if take {
                             if !NANO && target < pc {
@@ -4686,19 +4941,18 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                         let r = reg_base + fetch_u8!() as usize;
                         let target = fetch_u32!() as usize;
                         let lhs = self.regs[r];
-                        let take = if let (Some(a), Some(b)) = (lhs.as_int32(), self.acc.as_int32())
-                        {
+                        let take = if let (Some(a), Some(b)) = (lhs.as_int32(), acc.as_int32()) {
                             let cond = a <= b;
-                            self.acc = Value::from_bool(cond);
+                            acc = Value::from_bool(cond);
                             !cond
                         } else {
                             self.frames[top].pc = pc;
-                            sync_call!(self.slow_cmp(op::LE, lhs, self.acc, stop_depth));
+                            sync_call!(self.slow_cmp(op::LE, lhs, acc, stop_depth));
                             if self.frames.len() - 1 != top || self.frames[top].pc != pc {
                                 break 'dispatch;
                             }
-                            !fast_to_bool(self.acc)
-                                .unwrap_or_else(|| ops::to_boolean(&self.ctx.heap, self.acc))
+                            !fast_to_bool(acc)
+                                .unwrap_or_else(|| ops::to_boolean(&self.ctx.heap, acc))
                         };
                         if take {
                             if !NANO && target < pc {
@@ -4711,19 +4965,18 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                         let r = reg_base + fetch_u8!() as usize;
                         let target = fetch_u32!() as usize;
                         let lhs = self.regs[r];
-                        let take = if let (Some(a), Some(b)) = (lhs.as_int32(), self.acc.as_int32())
-                        {
+                        let take = if let (Some(a), Some(b)) = (lhs.as_int32(), acc.as_int32()) {
                             let cond = a > b;
-                            self.acc = Value::from_bool(cond);
+                            acc = Value::from_bool(cond);
                             !cond
                         } else {
                             self.frames[top].pc = pc;
-                            sync_call!(self.slow_cmp(op::GT, lhs, self.acc, stop_depth));
+                            sync_call!(self.slow_cmp(op::GT, lhs, acc, stop_depth));
                             if self.frames.len() - 1 != top || self.frames[top].pc != pc {
                                 break 'dispatch;
                             }
-                            !fast_to_bool(self.acc)
-                                .unwrap_or_else(|| ops::to_boolean(&self.ctx.heap, self.acc))
+                            !fast_to_bool(acc)
+                                .unwrap_or_else(|| ops::to_boolean(&self.ctx.heap, acc))
                         };
                         if take {
                             if !NANO && target < pc {
@@ -4736,19 +4989,18 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                         let r = reg_base + fetch_u8!() as usize;
                         let target = fetch_u32!() as usize;
                         let lhs = self.regs[r];
-                        let take = if let (Some(a), Some(b)) = (lhs.as_int32(), self.acc.as_int32())
-                        {
+                        let take = if let (Some(a), Some(b)) = (lhs.as_int32(), acc.as_int32()) {
                             let cond = a >= b;
-                            self.acc = Value::from_bool(cond);
+                            acc = Value::from_bool(cond);
                             !cond
                         } else {
                             self.frames[top].pc = pc;
-                            sync_call!(self.slow_cmp(op::GE, lhs, self.acc, stop_depth));
+                            sync_call!(self.slow_cmp(op::GE, lhs, acc, stop_depth));
                             if self.frames.len() - 1 != top || self.frames[top].pc != pc {
                                 break 'dispatch;
                             }
-                            !fast_to_bool(self.acc)
-                                .unwrap_or_else(|| ops::to_boolean(&self.ctx.heap, self.acc))
+                            !fast_to_bool(acc)
+                                .unwrap_or_else(|| ops::to_boolean(&self.ctx.heap, acc))
                         };
                         if take {
                             if !NANO && target < pc {
@@ -4760,13 +5012,13 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     op::ADD => {
                         let r = reg_base + fetch_u8!() as usize;
                         let lhs = self.regs[r];
-                        if let (Some(a), Some(b)) = (lhs.as_int32(), self.acc.as_int32())
+                        if let (Some(a), Some(b)) = (lhs.as_int32(), acc.as_int32())
                             && let Some(sum) = a.checked_add(b)
                         {
-                            self.acc = Value::from_int32(sum);
+                            acc = Value::from_int32(sum);
                         } else {
                             self.frames[top].pc = pc;
-                            sync_call!(self.slow_add(lhs, self.acc, stop_depth));
+                            sync_call!(self.slow_add(lhs, acc, stop_depth));
                             if self.frames.len() - 1 != top || self.frames[top].pc != pc {
                                 break 'dispatch;
                             }
@@ -4775,13 +5027,13 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     op::SUB => {
                         let r = reg_base + fetch_u8!() as usize;
                         let lhs = self.regs[r];
-                        if let (Some(a), Some(b)) = (lhs.as_int32(), self.acc.as_int32())
+                        if let (Some(a), Some(b)) = (lhs.as_int32(), acc.as_int32())
                             && let Some(diff) = a.checked_sub(b)
                         {
-                            self.acc = Value::from_int32(diff);
+                            acc = Value::from_int32(diff);
                         } else {
                             self.frames[top].pc = pc;
-                            sync_call!(self.slow_num_binop(op::SUB, lhs, self.acc, stop_depth));
+                            sync_call!(self.slow_num_binop(op::SUB, lhs, acc, stop_depth));
                             if self.frames.len() - 1 != top || self.frames[top].pc != pc {
                                 break 'dispatch;
                             }
@@ -4790,15 +5042,15 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     op::MUL => {
                         let r = reg_base + fetch_u8!() as usize;
                         let lhs = self.regs[r];
-                        if let (Some(a), Some(b)) = (lhs.as_int32(), self.acc.as_int32())
+                        if let (Some(a), Some(b)) = (lhs.as_int32(), acc.as_int32())
                             && !(a == 0 && b < 0)
                             && !(b == 0 && a < 0)
                             && let Some(prod) = a.checked_mul(b)
                         {
-                            self.acc = Value::from_int32(prod);
+                            acc = Value::from_int32(prod);
                         } else {
                             self.frames[top].pc = pc;
-                            sync_call!(self.slow_num_binop(op::MUL, lhs, self.acc, stop_depth));
+                            sync_call!(self.slow_num_binop(op::MUL, lhs, acc, stop_depth));
                             if self.frames.len() - 1 != top || self.frames[top].pc != pc {
                                 break 'dispatch;
                             }
@@ -4807,16 +5059,16 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     op::DIV => {
                         let r = reg_base + fetch_u8!() as usize;
                         let lhs = self.regs[r];
-                        if let (Some(a), Some(b)) = (lhs.as_int32(), self.acc.as_int32())
+                        if let (Some(a), Some(b)) = (lhs.as_int32(), acc.as_int32())
                             && b != 0
                             && !(a == i32::MIN && b == -1)
                             && !(a == 0 && b < 0)
                             && a % b == 0
                         {
-                            self.acc = Value::from_int32(a / b);
+                            acc = Value::from_int32(a / b);
                         } else {
                             self.frames[top].pc = pc;
-                            sync_call!(self.slow_num_binop(op::DIV, lhs, self.acc, stop_depth));
+                            sync_call!(self.slow_num_binop(op::DIV, lhs, acc, stop_depth));
                             if self.frames.len() - 1 != top || self.frames[top].pc != pc {
                                 break 'dispatch;
                             }
@@ -4825,15 +5077,15 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     op::REM => {
                         let r = reg_base + fetch_u8!() as usize;
                         let lhs = self.regs[r];
-                        if let (Some(a), Some(b)) = (lhs.as_int32(), self.acc.as_int32())
+                        if let (Some(a), Some(b)) = (lhs.as_int32(), acc.as_int32())
                             && b != 0
                             && !(a == i32::MIN && b == -1)
                             && !(a < 0 && a % b == 0)
                         {
-                            self.acc = Value::from_int32(a % b);
+                            acc = Value::from_int32(a % b);
                         } else {
                             self.frames[top].pc = pc;
-                            sync_call!(self.slow_num_binop(op::REM, lhs, self.acc, stop_depth));
+                            sync_call!(self.slow_num_binop(op::REM, lhs, acc, stop_depth));
                             if self.frames.len() - 1 != top || self.frames[top].pc != pc {
                                 break 'dispatch;
                             }
@@ -4842,8 +5094,8 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     op::BIT_AND | op::BIT_OR | op::BIT_XOR | op::SHL | op::SHR | op::USHR => {
                         let r = reg_base + fetch_u8!() as usize;
                         let lhs = self.regs[r];
-                        if let (Some(a), Some(b)) = (lhs.as_int32(), self.acc.as_int32()) {
-                            self.acc = match opcode {
+                        if let (Some(a), Some(b)) = (lhs.as_int32(), acc.as_int32()) {
+                            acc = match opcode {
                                 op::BIT_AND => Value::from_int32(a & b),
                                 op::BIT_OR => Value::from_int32(a | b),
                                 op::BIT_XOR => Value::from_int32(a ^ b),
@@ -4859,66 +5111,44 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                             };
                         } else {
                             self.frames[top].pc = pc;
-                            sync_call!(self.slow_bitop(opcode, lhs, self.acc, stop_depth));
+                            sync_call!(self.slow_bitop(opcode, lhs, acc, stop_depth));
                             if self.frames.len() - 1 != top || self.frames[top].pc != pc {
                                 break 'dispatch;
                             }
                         }
                     }
                     op::NEG => {
-                        if let Some(a) = self.acc.as_int32()
+                        if let Some(a) = acc.as_int32()
                             && a != 0
                             && a != i32::MIN
                         {
-                            self.acc = Value::from_int32(-a);
-                        } else if self.acc.is_object() {
-                            self.frames[top].pc = pc;
-                            let saved = (self.frames.len(), self.frames.last().map(|f| f.pc));
-                            let p = sync_call!(self.coerce_primitive(
-                                self.acc,
-                                stdlib1::PrimitiveHint::Number,
-                                stop_depth,
-                            ));
-                            if (self.frames.len(), self.frames.last().map(|f| f.pc)) != saved {
-                                break 'dispatch;
-                            } else if !NANO && let Some(bh) = p.as_bigint() {
-                                let neg = self.ctx.heap.get_bigint(bh)?.neg();
-                                self.acc = Value::from_bigint(
-                                    self.ctx.heap.alloc_bigint(neg, &vm_roots!(self))?,
-                                );
-                            } else {
-                                self.acc = Value::from_f64(-ops::to_number(&self.ctx.heap, p));
-                            }
-                        } else if !NANO && let Some(bh) = self.acc.as_bigint() {
-                            let neg = self.ctx.heap.get_bigint(bh)?.neg();
-                            self.acc = Value::from_bigint(
-                                self.ctx.heap.alloc_bigint(neg, &vm_roots!(self))?,
-                            );
-                        } else {
-                            self.acc = num_ops::neg(self.acc).unwrap_or_else(|| {
-                                Value::from_f64(-ops::to_number(&self.ctx.heap, self.acc))
-                            });
+                            acc = Value::from_int32(-a);
+                        } else if sync_call!(self.slow_neg(acc, top, pc, stop_depth)) {
+                            break 'dispatch;
                         }
                     }
                     op::LOAD_CELL => {
                         let r = reg_base + fetch_u8!() as usize;
                         let Some(cell) = self.regs[r].as_object() else {
+                            self.acc = acc;
                             self.budget = budget;
                             return Err(type_err());
                         };
-                        self.acc = self.ctx.heap.get_upvalue(cell)?;
+                        acc = self.ctx.heap.get_upvalue(cell)?;
                     }
                     op::STORE_CELL => {
                         let r = reg_base + fetch_u8!() as usize;
                         let Some(cell) = self.regs[r].as_object() else {
+                            self.acc = acc;
                             self.budget = budget;
                             return Err(type_err());
                         };
-                        self.ctx.heap.set_upvalue(cell, self.acc)?;
+                        self.ctx.heap.set_upvalue(cell, acc)?;
                     }
                     op::LOAD_UPVAL => {
                         let u = fetch_u8!() as usize;
                         let Some(cl) = self.frames[top].closure else {
+                            self.acc = acc;
                             self.budget = budget;
                             return Err(type_err());
                         };
@@ -4933,16 +5163,18 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                             ));
                             break 'dispatch;
                         } else {
-                            self.acc = val;
+                            acc = val;
+                            store_next!();
                         }
                     }
                     op::STORE_UPVAL => {
                         let u = fetch_u8!() as usize;
                         let Some(cl) = self.frames[top].closure else {
+                            self.acc = acc;
                             self.budget = budget;
                             return Err(type_err());
                         };
-                        if !self.ctx.heap.set_closure_upvalue(cl, u, self.acc)? {
+                        if !self.ctx.heap.set_closure_upvalue(cl, u, acc)? {
                             sync_call!(self.throw_hot_err(
                                 JsErrorKind::ReferenceError,
                                 "no se puede acceder a la variable antes de inicializarla",
@@ -4953,18 +5185,18 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                             break 'dispatch;
                         }
                     }
-                    op::POS if self.acc.is_number() => {}
+                    op::POS if acc.is_number() => {}
                     op::INC => {
                         let r = reg_base + fetch_u8!() as usize;
-                        if let Some(i) = self.acc.as_int32() {
-                            self.regs[r] = self.acc;
-                            self.acc = match i.checked_add(1) {
+                        if let Some(i) = acc.as_int32() {
+                            self.regs[r] = acc;
+                            acc = match i.checked_add(1) {
                                 Some(n) => Value::from_int32(n),
                                 None => Value::from_f64(i as f64 + 1.0),
                             };
-                        } else if let Some(f) = self.acc.as_number() {
-                            self.regs[r] = self.acc;
-                            self.acc = Value::from_f64(f + 1.0);
+                        } else if let Some(f) = acc.as_number() {
+                            self.regs[r] = acc;
+                            acc = Value::from_f64(f + 1.0);
                         } else {
                             self.frames[top].pc = pc;
                             let r_rel = r - reg_base;
@@ -4978,15 +5210,15 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     }
                     op::DEC => {
                         let r = reg_base + fetch_u8!() as usize;
-                        if let Some(i) = self.acc.as_int32() {
-                            self.regs[r] = self.acc;
-                            self.acc = match i.checked_sub(1) {
+                        if let Some(i) = acc.as_int32() {
+                            self.regs[r] = acc;
+                            acc = match i.checked_sub(1) {
                                 Some(n) => Value::from_int32(n),
                                 None => Value::from_f64(i as f64 - 1.0),
                             };
-                        } else if let Some(f) = self.acc.as_number() {
-                            self.regs[r] = self.acc;
-                            self.acc = Value::from_f64(f - 1.0);
+                        } else if let Some(f) = acc.as_number() {
+                            self.regs[r] = acc;
+                            acc = Value::from_f64(f - 1.0);
                         } else {
                             self.frames[top].pc = pc;
                             let r_rel = r - reg_base;
@@ -4999,19 +5231,19 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                         }
                     }
                     op::LOG_NOT => {
-                        self.acc = Value::from_bool(
-                            !fast_to_bool(self.acc)
-                                .unwrap_or_else(|| ops::to_boolean(&self.ctx.heap, self.acc)),
+                        acc = Value::from_bool(
+                            !fast_to_bool(acc)
+                                .unwrap_or_else(|| ops::to_boolean(&self.ctx.heap, acc)),
                         );
                     }
                     op::LT => {
                         let r = reg_base + fetch_u8!() as usize;
                         let lhs = self.regs[r];
-                        if let (Some(a), Some(b)) = (lhs.as_int32(), self.acc.as_int32()) {
-                            self.acc = Value::from_bool(a < b);
+                        if let (Some(a), Some(b)) = (lhs.as_int32(), acc.as_int32()) {
+                            acc = Value::from_bool(a < b);
                         } else {
                             self.frames[top].pc = pc;
-                            sync_call!(self.slow_cmp(op::LT, lhs, self.acc, stop_depth));
+                            sync_call!(self.slow_cmp(op::LT, lhs, acc, stop_depth));
                             if self.frames.len() - 1 != top || self.frames[top].pc != pc {
                                 break 'dispatch;
                             }
@@ -5020,11 +5252,11 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     op::LE => {
                         let r = reg_base + fetch_u8!() as usize;
                         let lhs = self.regs[r];
-                        if let (Some(a), Some(b)) = (lhs.as_int32(), self.acc.as_int32()) {
-                            self.acc = Value::from_bool(a <= b);
+                        if let (Some(a), Some(b)) = (lhs.as_int32(), acc.as_int32()) {
+                            acc = Value::from_bool(a <= b);
                         } else {
                             self.frames[top].pc = pc;
-                            sync_call!(self.slow_cmp(op::LE, lhs, self.acc, stop_depth));
+                            sync_call!(self.slow_cmp(op::LE, lhs, acc, stop_depth));
                             if self.frames.len() - 1 != top || self.frames[top].pc != pc {
                                 break 'dispatch;
                             }
@@ -5033,11 +5265,11 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     op::GT => {
                         let r = reg_base + fetch_u8!() as usize;
                         let lhs = self.regs[r];
-                        if let (Some(a), Some(b)) = (lhs.as_int32(), self.acc.as_int32()) {
-                            self.acc = Value::from_bool(a > b);
+                        if let (Some(a), Some(b)) = (lhs.as_int32(), acc.as_int32()) {
+                            acc = Value::from_bool(a > b);
                         } else {
                             self.frames[top].pc = pc;
-                            sync_call!(self.slow_cmp(op::GT, lhs, self.acc, stop_depth));
+                            sync_call!(self.slow_cmp(op::GT, lhs, acc, stop_depth));
                             if self.frames.len() - 1 != top || self.frames[top].pc != pc {
                                 break 'dispatch;
                             }
@@ -5046,11 +5278,11 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     op::GE => {
                         let r = reg_base + fetch_u8!() as usize;
                         let lhs = self.regs[r];
-                        if let (Some(a), Some(b)) = (lhs.as_int32(), self.acc.as_int32()) {
-                            self.acc = Value::from_bool(a >= b);
+                        if let (Some(a), Some(b)) = (lhs.as_int32(), acc.as_int32()) {
+                            acc = Value::from_bool(a >= b);
                         } else {
                             self.frames[top].pc = pc;
-                            sync_call!(self.slow_cmp(op::GE, lhs, self.acc, stop_depth));
+                            sync_call!(self.slow_cmp(op::GE, lhs, acc, stop_depth));
                             if self.frames.len() - 1 != top || self.frames[top].pc != pc {
                                 break 'dispatch;
                             }
@@ -5059,60 +5291,60 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     op::EQ => {
                         let r = reg_base + fetch_u8!() as usize;
                         let lhs = self.regs[r];
-                        if let (Some(a), Some(b)) = (lhs.as_int32(), self.acc.as_int32()) {
-                            self.acc = Value::from_bool(a == b);
-                        } else if lhs.is_object() != self.acc.is_object() {
+                        if let (Some(a), Some(b)) = (lhs.as_int32(), acc.as_int32()) {
+                            acc = Value::from_bool(a == b);
+                        } else if lhs.is_object() != acc.is_object() {
                             self.frames[top].pc = pc;
                             let saved = (self.frames.len(), self.frames.last().map(|f| f.pc));
-                            let eq = sync_call!(self.abstract_eq_eval(lhs, self.acc, stop_depth));
+                            let eq = sync_call!(self.abstract_eq_eval(lhs, acc, stop_depth));
                             if (self.frames.len(), self.frames.last().map(|f| f.pc)) != saved {
                                 break 'dispatch;
                             } else {
-                                self.acc = Value::from_bool(eq);
+                                acc = Value::from_bool(eq);
                             }
                         } else {
-                            let eq = ops::abstract_eq(&self.ctx.heap, lhs, self.acc)?;
-                            self.acc = Value::from_bool(eq);
+                            let eq = ops::abstract_eq(&self.ctx.heap, lhs, acc)?;
+                            acc = Value::from_bool(eq);
                         }
                     }
                     op::NE => {
                         let r = reg_base + fetch_u8!() as usize;
                         let lhs = self.regs[r];
-                        if let (Some(a), Some(b)) = (lhs.as_int32(), self.acc.as_int32()) {
-                            self.acc = Value::from_bool(a != b);
-                        } else if lhs.is_object() != self.acc.is_object() {
+                        if let (Some(a), Some(b)) = (lhs.as_int32(), acc.as_int32()) {
+                            acc = Value::from_bool(a != b);
+                        } else if lhs.is_object() != acc.is_object() {
                             self.frames[top].pc = pc;
                             let saved = (self.frames.len(), self.frames.last().map(|f| f.pc));
-                            let eq = sync_call!(self.abstract_eq_eval(lhs, self.acc, stop_depth));
+                            let eq = sync_call!(self.abstract_eq_eval(lhs, acc, stop_depth));
                             if (self.frames.len(), self.frames.last().map(|f| f.pc)) != saved {
                                 break 'dispatch;
                             } else {
-                                self.acc = Value::from_bool(!eq);
+                                acc = Value::from_bool(!eq);
                             }
                         } else {
-                            let eq = ops::abstract_eq(&self.ctx.heap, lhs, self.acc)?;
-                            self.acc = Value::from_bool(!eq);
+                            let eq = ops::abstract_eq(&self.ctx.heap, lhs, acc)?;
+                            acc = Value::from_bool(!eq);
                         }
                     }
                     op::STRICT_EQ => {
                         let r = reg_base + fetch_u8!() as usize;
                         let lhs = self.regs[r];
-                        let eq = if let (Some(a), Some(b)) = (lhs.as_int32(), self.acc.as_int32()) {
+                        let eq = if let (Some(a), Some(b)) = (lhs.as_int32(), acc.as_int32()) {
                             a == b
                         } else {
-                            ops::strict_eq(&self.ctx.heap, lhs, self.acc)?
+                            ops::strict_eq(&self.ctx.heap, lhs, acc)?
                         };
-                        self.acc = Value::from_bool(eq);
+                        acc = Value::from_bool(eq);
                     }
                     op::STRICT_NE => {
                         let r = reg_base + fetch_u8!() as usize;
                         let lhs = self.regs[r];
-                        let eq = if let (Some(a), Some(b)) = (lhs.as_int32(), self.acc.as_int32()) {
+                        let eq = if let (Some(a), Some(b)) = (lhs.as_int32(), acc.as_int32()) {
                             a == b
                         } else {
-                            ops::strict_eq(&self.ctx.heap, lhs, self.acc)?
+                            ops::strict_eq(&self.ctx.heap, lhs, acc)?
                         };
-                        self.acc = Value::from_bool(!eq);
+                        acc = Value::from_bool(!eq);
                     }
                     op::JMP => {
                         let target = fetch_u32!() as usize;
@@ -5123,8 +5355,8 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     }
                     op::JMP_FALSE => {
                         let target = fetch_u32!() as usize;
-                        if !fast_to_bool(self.acc)
-                            .unwrap_or_else(|| ops::to_boolean(&self.ctx.heap, self.acc))
+                        if !fast_to_bool(acc)
+                            .unwrap_or_else(|| ops::to_boolean(&self.ctx.heap, acc))
                         {
                             if !NANO && target < pc {
                                 self.ctx.tier1.record_back_edge();
@@ -5134,8 +5366,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     }
                     op::JMP_TRUE => {
                         let target = fetch_u32!() as usize;
-                        if fast_to_bool(self.acc)
-                            .unwrap_or_else(|| ops::to_boolean(&self.ctx.heap, self.acc))
+                        if fast_to_bool(acc).unwrap_or_else(|| ops::to_boolean(&self.ctx.heap, acc))
                         {
                             if !NANO && target < pc {
                                 self.ctx.tier1.record_back_edge();
@@ -5145,14 +5376,14 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     }
                     op::JMP_NULLISH => {
                         let target = fetch_u32!() as usize;
-                        if !self.acc.is_null() && !self.acc.is_undefined() {
+                        if !acc.is_null() && !acc.is_undefined() {
                             pc = target;
                         }
                     }
                     op::GET_PROP => {
                         let a_idx = fetch_u16!() as usize;
                         let atom = self.ctx.modules[mod_id as usize].atom_map[a_idx];
-                        if self.acc.is_null() || self.acc.is_undefined() {
+                        if acc.is_null() || acc.is_undefined() {
                             sync_call!(self.throw_hot_err(
                                 JsErrorKind::TypeError,
                                 "no se puede leer propiedad de null o undefined",
@@ -5163,51 +5394,63 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                             break 'dispatch;
                         } else {
                             let mut skip_ic = false;
-                            if tier1_on
-                                && atom != well_known::LENGTH
-                                && !self.ctx.atoms.is_private_atom(atom)
-                                && let Some(oh) = self.acc.as_object()
+                            if let Some(oh) = acc.as_object()
                                 && let Ok(obj) = self.ctx.heap.get_object(oh)
-                                && matches!(
-                                    obj.kind,
-                                    ObjectKind::Ordinary
-                                        | ObjectKind::Array(_)
-                                        | ObjectKind::Function(_)
-                                        | ObjectKind::Map(_)
-                                        | ObjectKind::Set(_)
-                                )
                             {
-                                skip_ic = true;
-                                if let Some(hit) = self.ctx.tier1.lookup_get(
-                                    mod_id,
-                                    fn_idx,
-                                    site_pc,
-                                    obj.shape,
-                                    self.ctx.heap.proto_epoch(),
-                                ) {
-                                    match hit {
-                                        tier1::GetIcHit::Own(slot) => {
-                                            self.acc = obj.get_slot(slot);
-                                            continue 'dispatch;
-                                        }
-                                        tier1::GetIcHit::Proto {
-                                            holder,
-                                            holder_shape,
-                                            slot,
-                                        } => {
-                                            if let Ok(hobj) = self.ctx.heap.get_object(holder)
-                                                && hobj.shape == holder_shape
-                                            {
-                                                self.acc = hobj.get_slot(slot);
+                                if atom == well_known::LENGTH
+                                    && let ObjectKind::Array(arr) = &obj.kind
+                                    && arr.len() <= i32::MAX as usize
+                                {
+                                    acc = Value::from_int32(arr.len() as i32);
+                                    store_next!();
+                                    continue 'dispatch;
+                                }
+                                if tier1_on
+                                    && atom != well_known::LENGTH
+                                    && !self.ctx.atoms.is_private_atom(atom)
+                                    && matches!(
+                                        obj.kind,
+                                        ObjectKind::Ordinary
+                                            | ObjectKind::Array(_)
+                                            | ObjectKind::Function(_)
+                                            | ObjectKind::Map(_)
+                                            | ObjectKind::Set(_)
+                                    )
+                                {
+                                    skip_ic = true;
+                                    if let Some(hit) = self.ctx.tier1.lookup_get(
+                                        mod_id,
+                                        fn_idx,
+                                        site_pc,
+                                        obj.shape,
+                                        self.ctx.heap.proto_epoch(),
+                                    ) {
+                                        match hit {
+                                            tier1::GetIcHit::Own(slot) => {
+                                                acc = obj.get_slot(slot);
+                                                store_next!();
                                                 continue 'dispatch;
+                                            }
+                                            tier1::GetIcHit::Proto {
+                                                holder,
+                                                holder_shape,
+                                                slot,
+                                            } => {
+                                                if let Ok(hobj) = self.ctx.heap.get_object(holder)
+                                                    && hobj.shape == holder_shape
+                                                {
+                                                    acc = hobj.get_slot(slot);
+                                                    store_next!();
+                                                    continue 'dispatch;
+                                                }
                                             }
                                         }
                                     }
                                 }
                             }
                             self.frames[top].pc = pc;
-                            self.acc = sync_call!(self.read_prop_cached_inner(
-                                self.acc, atom, mod_id, fn_idx, site_pc, stop_depth, skip_ic,
+                            acc = sync_val!(self.read_prop_cached_inner(
+                                acc, atom, mod_id, fn_idx, site_pc, stop_depth, skip_ic,
                             ));
                             if self.frames.len() - 1 != top || self.frames[top].pc != pc {
                                 break 'dispatch;
@@ -5220,13 +5463,15 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                         let atom = self.ctx.modules[mod_id as usize].atom_map[a_idx];
                         if let Some(obj) = self.regs[r_obj].as_object() {
                             let skip_ic = tier1_on && atom != well_known::LENGTH;
-                            if skip_ic && self.inline_store(obj, mod_id, fn_idx, site_pc, false)? {
-                                continue 'dispatch;
+                            if skip_ic {
+                                self.acc = acc;
+                                if self.inline_store(obj, mod_id, fn_idx, site_pc, false)? {
+                                    continue 'dispatch;
+                                }
                             }
                             self.frames[top].pc = pc;
                             sync_call!(self.write_prop_inner(
-                                obj, atom, self.acc, mod_id, fn_idx, site_pc, None, stop_depth,
-                                skip_ic,
+                                obj, atom, acc, mod_id, fn_idx, site_pc, None, stop_depth, skip_ic,
                             ));
                             if self.frames.len() - 1 != top || self.frames[top].pc != pc {
                                 break 'dispatch;
@@ -5248,7 +5493,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     op::GET_ELEM => {
                         let r_obj = reg_base + fetch_u8!() as usize;
                         let obj_val = self.regs[r_obj];
-                        let key = self.acc;
+                        let key = acc;
                         if let Some(oh) = obj_val.as_object()
                             && let Some(idx) = key.as_int32()
                             && idx >= 0
@@ -5257,7 +5502,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                             && let ObjectKind::Array(arr) = &self.ctx.heap.get_object(oh)?.kind
                             && arr.has(idx as usize)
                         {
-                            self.acc = arr.get(idx as usize);
+                            acc = arr.get(idx as usize);
                         } else {
                             self.frames[top].pc = pc;
                             sync_call!(self.slow_get_elem(obj_val, key, stop_depth));
@@ -5277,21 +5522,21 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                                 == self.ctx.intrinsics.array_base_shape
                         {
                             let i = i as usize;
-                            self.ctx.heap.write_barrier(h, self.acc);
+                            self.ctx.heap.write_barrier(h, acc);
                             if let ObjectKind::Array(arr) =
                                 &mut self.ctx.heap.get_object_mut(h)?.kind
                             {
                                 match arr.as_mut() {
                                     ArrayStorage::UnboxedI32(v)
-                                        if i < v.len() && self.acc.as_int32().is_some() =>
+                                        if i < v.len() && acc.as_int32().is_some() =>
                                     {
-                                        v[i] = self.acc.as_int32().unwrap_or_default();
+                                        v[i] = acc.as_int32().unwrap_or_default();
                                         continue 'dispatch;
                                     }
                                     ArrayStorage::Compact64(v)
                                         if i < v.len() && !v[i].is_hole() =>
                                     {
-                                        v[i] = self.acc;
+                                        v[i] = acc;
                                         continue 'dispatch;
                                     }
                                     _ => {}
@@ -5299,7 +5544,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                             }
                         }
                         self.frames[top].pc = pc;
-                        sync_call!(self.slow_set_elem(obj_val, key, self.acc, stop_depth));
+                        sync_call!(self.slow_set_elem(obj_val, key, acc, stop_depth));
                         if self.frames.len() - 1 != top || self.frames[top].pc != pc {
                             break 'dispatch;
                         }
@@ -5307,8 +5552,11 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     op::CALL => {
                         let base = reg_base + fetch_u8!() as usize;
                         let argc = fetch_u8!() as usize;
-                        let callee = self.acc;
+                        let callee = acc;
                         self.frames[top].pc = pc;
+                        if try_hot_same_mod_call!(callee, Value::UNDEFINED, base, argc) {
+                            continue 'dispatch;
+                        }
                         sync_call!(self.push_call_from_regs(
                             callee,
                             Value::UNDEFINED,
@@ -5338,6 +5586,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                         let r_recv = reg_base + fetch_u8!() as usize;
                         let argc = fetch_u8!() as usize;
                         let Some(base) = r_recv.checked_add(1) else {
+                            self.acc = acc;
                             self.budget = budget;
                             return Err(invalid_bytecode_err());
                         };
@@ -5346,41 +5595,129 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                         } else {
                             r_callee.checked_add(1)
                         }) else {
+                            self.acc = acc;
                             self.budget = budget;
                             return Err(invalid_bytecode_err());
                         };
                         let callee = self.regs[r_callee];
                         let recv = self.regs[r_recv];
-                        if !NANO
-                            && let Some(h) = callee.as_object()
+                        if let Some(h) = callee.as_object()
                             && let Ok(obj) = self.ctx.heap.get_object(h)
-                            && let ObjectKind::Function(fd) = &obj.kind
-                            && let FunctionTarget::Native(id) = fd.target
-                            && matches!(
-                                id,
-                                native::MAP_GET
-                                    | native::MAP_SET
-                                    | native::MAP_HAS
-                                    | native::MAP_DELETE
-                                    | native::SET_ADD
-                                    | native::SET_HAS
-                                    | native::SET_DELETE
-                            )
+                            && let ObjectKind::Function(fd_obj) = &obj.kind
                         {
-                            self.frames[top].pc = pc;
-                            self.budget = budget;
-                            self.check_interrupt()?;
-                            if let Some(result) = self.collection_call(id, recv, args_start, argc) {
-                                match result {
-                                    Ok(v) => {
-                                        self.acc = v;
+                            match fd_obj.target {
+                                FunctionTarget::Bytecode {
+                                    module_id: target_mod,
+                                    fn_idx: target_fn,
+                                } if target_mod == mod_id
+                                    && {
+                                        #[cfg(feature = "aot-hooks")]
+                                        {
+                                            self.ctx.aot_dispatcher.is_none()
+                                        }
+                                        #[cfg(not(feature = "aot-hooks"))]
+                                        {
+                                            true
+                                        }
+                                    }
+                                    && self.ctx.active_call_depth + self.frames.len()
+                                        < self.ctx.max_call_depth =>
+                                {
+                                    let fd = &cur_mod.functions()[target_fn as usize];
+                                    if (fd.flags
+                                        & (fn_flags::GENERATOR
+                                            | fn_flags::ASYNC
+                                            | fn_flags::USES_ARGS))
+                                        == 0
+                                        && let Some(end) = args_start.checked_add(argc)
+                                        && end <= self.reg_top
+                                    {
+                                        let frame_size = fd.frame_size as usize;
+                                        let arity = fd.arity as usize;
+                                        let new_base = self.reg_top;
+                                        let new_top = new_base + frame_size;
+                                        if new_top > self.regs.len() {
+                                            self.regs.resize(new_top, Value::UNDEFINED);
+                                        }
+                                        let copy_n = arity.min(frame_size).min(argc);
+                                        if copy_n > 0 {
+                                            self.regs.copy_within(
+                                                args_start..args_start + copy_n,
+                                                new_base,
+                                            );
+                                        }
+                                        if copy_n < frame_size {
+                                            self.regs[new_base + copy_n..new_top]
+                                                .fill(Value::UNDEFINED);
+                                        }
+                                        let effective_this = if (fd.flags
+                                            & (fn_flags::STRICT | fn_flags::ARROW))
+                                            == 0
+                                            && (recv.is_null() || recv.is_undefined())
+                                        {
+                                            Value::from_object(g_oh)
+                                        } else {
+                                            recv
+                                        };
+                                        if !NANO && self.ctx.tier1.counters_enabled() {
+                                            self.ctx.tier1.record_call(target_mod, target_fn);
+                                        }
+                                        self.frames[top].pc = pc;
+                                        self.reg_top = new_top;
+                                        let new_top_idx = self.frames.len();
+                                        self.frames.push(CallFrame {
+                                            module_id: target_mod,
+                                            fn_idx: target_fn,
+                                            pc: 0,
+                                            reg_base: new_base,
+                                            frame_size: frame_size as u32,
+                                            closure: Some(h),
+                                            this_val: effective_this,
+                                            flags: 0,
+                                        });
+                                        top = new_top_idx;
+                                        fn_idx = target_fn;
+                                        reg_base = new_base;
+                                        pc = 0;
+                                        code = &cur_mod.code()[fd.code_offset as usize
+                                            ..(fd.code_offset + fd.code_len) as usize];
                                         continue 'dispatch;
                                     }
-                                    Err(e) => {
-                                        self.handle_callback_err(Err(e), stop_depth)?;
-                                        break 'dispatch;
+                                }
+                                FunctionTarget::Native(id)
+                                    if !NANO
+                                        && matches!(
+                                            id,
+                                            native::MAP_GET
+                                                | native::MAP_SET
+                                                | native::MAP_HAS
+                                                | native::MAP_DELETE
+                                                | native::SET_ADD
+                                                | native::SET_HAS
+                                                | native::SET_DELETE
+                                        ) =>
+                                {
+                                    self.frames[top].pc = pc;
+                                    self.acc = acc;
+                                    self.budget = budget;
+                                    self.check_interrupt()?;
+                                    if let Some(result) =
+                                        self.collection_call(id, recv, args_start, argc)
+                                    {
+                                        match result {
+                                            Ok(v) => {
+                                                acc = v;
+                                                continue 'dispatch;
+                                            }
+                                            Err(e) => {
+                                                self.handle_callback_err(Err(e), stop_depth)?;
+                                                acc = self.acc;
+                                                break 'dispatch;
+                                            }
+                                        }
                                     }
                                 }
+                                _ => {}
                             }
                         }
                         self.frames[top].pc = pc;
@@ -5406,7 +5743,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     op::CONSTRUCT => {
                         let base = reg_base + fetch_u8!() as usize;
                         let argc = fetch_u8!() as usize;
-                        let callee = self.acc;
+                        let callee = acc;
                         self.frames[top].pc = pc;
                         sync_call!(self.push_call_from_regs(
                             callee,
@@ -5420,14 +5757,16 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     }
                     op::RET => {
                         let Some(popped) = self.frames.pop() else {
+                            self.acc = acc;
                             self.budget = budget;
                             return Err(invalid_bytecode_err());
                         };
                         if popped.flags == 0 {
-                            self.regs.truncate(popped.reg_base);
+                            self.reg_top = popped.reg_base;
                             if self.frames.len() == stop_depth {
+                                self.acc = acc;
                                 self.budget = budget;
-                                return Ok(self.acc);
+                                return Ok(acc);
                             }
                             let caller_idx = self.frames.len() - 1;
                             let caller = &self.frames[caller_idx];
@@ -5447,8 +5786,9 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                         }
                         let popped_idx = self.frames.len();
                         if sync_call!(self.finish_ret_slow(popped, popped_idx, stop_depth)) {
+                            self.acc = acc;
                             self.budget = budget;
-                            return Ok(self.acc);
+                            return Ok(acc);
                         }
                         break 'dispatch;
                     }
@@ -5467,14 +5807,49 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                         ColdOutcome::Continue => {}
                         ColdOutcome::Reload => break 'dispatch,
                         ColdOutcome::Return => {
+                            self.acc = acc;
                             self.budget = budget;
-                            return Ok(self.acc);
+                            return Ok(acc);
                         }
                     },
                 }
             }
             reload_frame!();
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn slow_neg(
+        &mut self,
+        val: Value,
+        top: usize,
+        pc: usize,
+        stop_depth: usize,
+    ) -> Result<bool, VmError> {
+        if val.is_object() {
+            self.frames[top].pc = pc;
+            let saved = (self.frames.len(), self.frames.last().map(|f| f.pc));
+            let p = self.coerce_primitive(val, stdlib1::PrimitiveHint::Number, stop_depth)?;
+            if (self.frames.len(), self.frames.last().map(|f| f.pc)) != saved {
+                return Ok(true);
+            }
+            if !NANO && let Some(bh) = p.as_bigint() {
+                let neg = self.ctx.heap.get_bigint(bh)?.neg();
+                self.acc = val;
+                self.acc = Value::from_bigint(self.ctx.heap.alloc_bigint(neg, &vm_roots!(self))?);
+            } else {
+                self.acc = Value::from_f64(-ops::to_number(&self.ctx.heap, p));
+            }
+        } else if !NANO && let Some(bh) = val.as_bigint() {
+            let neg = self.ctx.heap.get_bigint(bh)?.neg();
+            self.acc = val;
+            self.acc = Value::from_bigint(self.ctx.heap.alloc_bigint(neg, &vm_roots!(self))?);
+        } else {
+            self.acc = num_ops::neg(val)
+                .unwrap_or_else(|| Value::from_f64(-ops::to_number(&self.ctx.heap, val)));
+        }
+        Ok(false)
     }
 
     fn abstract_eq_eval(

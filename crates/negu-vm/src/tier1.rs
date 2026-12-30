@@ -295,7 +295,7 @@ impl Tier1State {
 
     #[inline]
     pub fn record_back_edge(&mut self) {
-        if self.enabled {
+        if self.enabled && self.counters.is_some() {
             self.loop_hits = self.loop_hits.wrapping_add(1);
         }
     }
@@ -350,13 +350,13 @@ impl Tier1State {
     }
 
     pub fn register_module(&mut self, fn_count: usize) {
-        if self.enabled {
+        if self.enabled && self.counters.is_some() {
             self.fn_calls.push(vec![0u32; fn_count]);
         }
     }
 
     pub fn register_or_reuse_module(&mut self, mod_id: u32, fn_count: usize) {
-        if !self.enabled {
+        if !self.enabled || self.counters.is_none() {
             return;
         }
         let idx = mod_id as usize;
@@ -391,12 +391,24 @@ impl Tier1State {
 
     #[inline]
     pub fn record_call(&mut self, mod_id: u32, fn_idx: u32) {
-        if self.enabled
-            && let Some(fns) = self.fn_calls.get_mut(mod_id as usize)
-            && let Some(cnt) = fns.get_mut(fn_idx as usize)
-        {
-            *cnt = cnt.saturating_add(1);
+        if self.enabled && self.counters.is_some() {
+            self.record_call_slow(mod_id, fn_idx);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_call_slow(&mut self, mod_id: u32, fn_idx: u32) {
+        let m = mod_id as usize;
+        let f = fn_idx as usize;
+        if m >= self.fn_calls.len() {
+            self.fn_calls.resize_with(m + 1, Vec::new);
+        }
+        let fns = &mut self.fn_calls[m];
+        if f >= fns.len() {
+            fns.resize(f + 1, 0);
+        }
+        fns[f] = fns[f].saturating_add(1);
     }
 
     #[inline]

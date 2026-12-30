@@ -32,7 +32,7 @@ macro_rules! roots {
             modern: $s.ctx.modern.as_deref(),
             #[cfg(feature = "aot-hooks")]
             aot_roots: $s.ctx.aot_root_tracer.as_deref(),
-            regs: &$s.regs,
+            regs: &$s.regs[..$s.reg_top],
             frames: &$s.frames,
             frame_extras: &$s.frame_extras,
             acc: $s.acc,
@@ -47,7 +47,7 @@ macro_rules! roots {
 macro_rules! snap {
     ($s:expr) => {
         RunnerSnapshot {
-            regs: &$s.regs,
+            regs: &$s.regs[..$s.reg_top],
             frames: &$s.frames,
             frame_extras: &$s.frame_extras,
             acc: $s.acc,
@@ -893,6 +893,8 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 }
                 _ => return Err(VmError::TypeError),
             };
+        let saved_reg_top = self.reg_top;
+        self.regs.truncate(saved_reg_top);
         let saved_regs = core::mem::take(&mut self.regs);
         let saved_iters = core::mem::take(&mut self.iter_stack);
         let saved_acc = self.acc;
@@ -928,6 +930,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
         let stop_depth = self.frames.len();
         let frame_size = gen_regs.len();
         self.regs = gen_regs;
+        self.reg_top = frame_size;
         self.iter_stack = restore_iters(&gen_saved_iters);
         self.acc = if was_yield { sent } else { Value::UNDEFINED };
         let frame_idx = self.frames.len();
@@ -971,6 +974,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
         self.frames.truncate(stop_depth);
         self.truncate_frame_extras(stop_depth);
         self.regs = saved_regs;
+        self.reg_top = saved_reg_top;
         self.iter_stack = saved_iters;
         self.acc = saved_acc;
         self.ctx.roots.close_scope(caller_scope);
@@ -997,7 +1001,9 @@ impl<const NANO: bool> Runner<'_, NANO> {
         };
         let popped_args = extra.and_then(|e| e.args);
         self.truncate_frame_extras(self.frames.len());
+        self.regs.truncate(self.reg_top);
         let regs_slice = self.regs.split_off(popped.reg_base);
+        self.reg_top = popped.reg_base;
         let iter_snaps = snapshot_iters(&self.iter_stack);
         self.iter_stack.clear();
         if let ObjectKind::Generator(gd) = &mut self.ctx.heap.get_object_mut(gen_h)?.kind {
@@ -1331,7 +1337,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
                 *eu = val;
                 if let Some(frame) = self.frames.last() {
                     let start = frame.reg_base;
-                    let end = (start + frame.frame_size as usize).min(self.regs.len());
+                    let end = (start + frame.frame_size as usize).min(self.reg_top);
                     for r in &mut self.regs[start..end] {
                         if r.as_object() == Some(new_oh) {
                             *r = existing_val;
@@ -1582,6 +1588,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
                     ctx: self.ctx,
                     budget: self.budget,
                     regs: Vec::new(),
+                    reg_top: 0,
                     frames: Vec::new(),
                     frame_extras: Vec::new(),
                     iter_stack: Vec::new(),
@@ -1613,6 +1620,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
                     ctx: self.ctx,
                     budget: self.budget,
                     regs: Vec::new(),
+                    reg_top: 0,
                     frames: Vec::new(),
                     frame_extras: Vec::new(),
                     iter_stack: Vec::new(),

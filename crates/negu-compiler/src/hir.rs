@@ -16,6 +16,9 @@ pub struct FnAnalysis {
     /// Variables declaradas en este frame que deben promoverse a `UpvalueCell`
     /// porque una función anidada las referencia.
     pub captured: BTreeSet<String>,
+    /// Subconjunto de `captured` demostrado inmutable y seguro para capturar
+    /// por valor (sin `UpvalueCell`), evitando una indirección y asignación.
+    pub captured_by_value: BTreeSet<String>,
     /// `true` si la función (o una arrow anidada) referencia `arguments`.
     pub uses_args: bool,
     /// `true` si una arrow anidada referencia el `this` léxico de este frame.
@@ -33,7 +36,7 @@ pub struct ScopeAnalysis {
 
 pub fn analyze_script(script: &Script) -> ScopeAnalysis {
     let mut analyzer = Analyzer::new();
-    analyzer.push_fn(false, false);
+    analyzer.push_fn(false, false, false);
     analyzer.collect_hoisted(&script.body);
     analyzer.push_lex();
     analyzer.predeclare_lex(&script.body);
@@ -231,6 +234,16 @@ struct FnFrame {
     lex_scopes: Vec<BTreeSet<String>>,
     static_var_base: Option<usize>,
     captured: BTreeSet<String>,
+    simple_params: BTreeSet<String>,
+    immutable_consts: BTreeSet<String>,
+    all_lex_decls: BTreeSet<String>,
+    non_unique: BTreeSet<String>,
+    mutated: BTreeSet<String>,
+    captured_by_hoisted: BTreeSet<String>,
+    in_const_init: Vec<String>,
+    loop_depth: usize,
+    has_eval: bool,
+    is_hoisted_fn: bool,
     is_nested: bool,
     is_arrow: bool,
     uses_args: bool,
@@ -257,12 +270,22 @@ impl Analyzer {
         }
     }
 
-    fn push_fn(&mut self, is_nested: bool, is_arrow: bool) {
+    fn push_fn(&mut self, is_nested: bool, is_arrow: bool, is_hoisted_fn: bool) {
         self.stack.push(FnFrame {
             locals: BTreeSet::new(),
             lex_scopes: Vec::new(),
             static_var_base: None,
             captured: BTreeSet::new(),
+            simple_params: BTreeSet::new(),
+            immutable_consts: BTreeSet::new(),
+            all_lex_decls: BTreeSet::new(),
+            non_unique: BTreeSet::new(),
+            mutated: BTreeSet::new(),
+            captured_by_hoisted: BTreeSet::new(),
+            in_const_init: Vec::new(),
+            loop_depth: 0,
+            has_eval: false,
+            is_hoisted_fn,
             is_nested,
             is_arrow,
             uses_args: false,
@@ -274,13 +297,63 @@ impl Analyzer {
     fn pop_fn(&mut self) -> FnAnalysis {
         self.stack
             .pop()
-            .map(|f| FnAnalysis {
-                captured: f.captured,
-                uses_args: f.uses_args,
-                captures_this: f.captures_this,
-                captures_new_target: f.captures_new_target,
+            .map(|f| {
+                let mut captured_by_value = BTreeSet::new();
+                if !f.has_eval && f.is_nested {
+                    for name in &f.captured {
+                        if f.mutated.contains(name) || f.non_unique.contains(name) {
+                            continue;
+                        }
+                        let ok_param = !f.uses_args && f.simple_params.contains(name);
+                        let ok_const = !f.captured_by_hoisted.contains(name)
+                            && f.immutable_consts.contains(name);
+                        if ok_param || ok_const {
+                            captured_by_value.insert(name.clone());
+                        }
+                    }
+                }
+                FnAnalysis {
+                    captured: f.captured,
+                    captured_by_value,
+                    uses_args: f.uses_args,
+                    captures_this: f.captures_this,
+                    captures_new_target: f.captures_new_target,
+                }
             })
             .unwrap_or_default()
+    }
+
+    fn mark_mutated(&mut self, name: &str) {
+        for i in (0..self.stack.len()).rev() {
+            if self.stack[i].has_local(name) {
+                self.stack[i].mutated.insert(name.to_string());
+                return;
+            }
+        }
+    }
+
+    fn mark_mutated_expr(&mut self, expr: &Expr) {
+        let mut stack = vec![expr];
+        while let Some(cur) = stack.pop() {
+            match &cur.kind {
+                ExprKind::Ident(n) => self.mark_mutated(n),
+                ExprKind::Assign { left, .. } => stack.push(left),
+                ExprKind::Array(elems) => {
+                    for el in elems {
+                        match el {
+                            ArrayElem::Hole => {}
+                            ArrayElem::Expr(e) | ArrayElem::Spread(e) => stack.push(e),
+                        }
+                    }
+                }
+                ExprKind::Object(props) => {
+                    for p in props {
+                        stack.push(&p.value);
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     fn push_lex(&mut self) {
@@ -354,6 +427,11 @@ impl Analyzer {
             return;
         }
         let top = self.stack.len() - 1;
+        if name == "eval" {
+            for frame in &mut self.stack {
+                frame.has_eval = true;
+            }
+        }
         if name == "arguments" {
             for i in (0..=top).rev() {
                 if self.stack[i].has_local("arguments") {
@@ -382,6 +460,12 @@ impl Analyzer {
                 if self.stack[i].is_nested || i == 0 {
                     self.stack[i].captured.insert(name.to_string());
                 }
+                if self.stack[i + 1..=top].iter().any(|f| f.is_hoisted_fn) {
+                    self.stack[i].captured_by_hoisted.insert(name.to_string());
+                }
+                if self.stack[i].in_const_init.iter().any(|c| c == name) {
+                    self.stack[i].mutated.insert(name.to_string());
+                }
                 return;
             }
         }
@@ -390,6 +474,9 @@ impl Analyzer {
     fn collect_hoisted(&mut self, stmts: &[Stmt]) {
         let (vars, _) = collect_hoisted_vars(stmts);
         for v in vars {
+            if let Some(f) = self.stack.last_mut() {
+                f.non_unique.insert(v.clone());
+            }
             self.declare(&v);
         }
     }
@@ -409,26 +496,68 @@ impl Analyzer {
                 for d in decls {
                     let mut names = BTreeSet::new();
                     collect_pattern_names(&d.pattern, &mut names);
+                    let simple_const_name = if *kind == VarKind::Const && d.init.is_some() {
+                        match &d.pattern.kind {
+                            PatternKind::Ident(n) => Some(n.clone()),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
                     for n in names {
                         if matches!(kind, VarKind::Let | VarKind::Const) {
+                            if let Some(f) = self.stack.last_mut() {
+                                let fresh = f.all_lex_decls.insert(n.clone());
+                                if !fresh || *kind == VarKind::Let {
+                                    f.non_unique.insert(n.clone());
+                                    f.immutable_consts.remove(&n);
+                                    f.simple_params.remove(&n);
+                                } else if f.loop_depth == 0
+                                    && simple_const_name.as_deref() == Some(n.as_str())
+                                {
+                                    f.immutable_consts.insert(n.clone());
+                                }
+                            }
                             self.declare_lex(&n);
                         } else {
+                            if let Some(f) = self.stack.last_mut() {
+                                f.non_unique.insert(n.clone());
+                                f.simple_params.remove(&n);
+                                f.immutable_consts.remove(&n);
+                            }
                             self.declare(&n);
                         }
                     }
                     if let Some(init) = &d.init {
+                        if let Some(ref cn) = simple_const_name
+                            && let Some(f) = self.stack.last_mut()
+                        {
+                            f.in_const_init.push(cn.clone());
+                        }
                         self.visit_expr(init);
+                        if simple_const_name.is_some()
+                            && let Some(f) = self.stack.last_mut()
+                        {
+                            f.in_const_init.pop();
+                        }
                     }
                 }
             }
             StmtKind::FunctionDecl(f) => {
                 if let Some(n) = &f.name {
+                    if let Some(frame) = self.stack.last_mut() {
+                        frame.non_unique.insert(n.clone());
+                    }
                     self.declare(n);
                 }
-                self.visit_function(f, false);
+                self.visit_function_with_fields(f, &[], false, false, true);
             }
             StmtKind::ClassDecl(c) => {
                 if let Some(n) = &c.name {
+                    if let Some(frame) = self.stack.last_mut() {
+                        frame.non_unique.insert(n.clone());
+                        frame.immutable_consts.remove(n);
+                    }
                     self.declare_lex(n);
                 }
                 self.visit_class(c);
@@ -449,7 +578,13 @@ impl Analyzer {
             }
             StmtKind::While { cond, body } | StmtKind::DoWhile { body, cond } => {
                 self.visit_expr(cond);
+                if let Some(f) = self.stack.last_mut() {
+                    f.loop_depth += 1;
+                }
                 self.visit_stmt(body);
+                if let Some(f) = self.stack.last_mut() {
+                    f.loop_depth -= 1;
+                }
             }
             StmtKind::For {
                 init,
@@ -458,6 +593,9 @@ impl Analyzer {
                 body,
             } => {
                 self.push_lex();
+                if let Some(f) = self.stack.last_mut() {
+                    f.loop_depth += 1;
+                }
                 if let Some(init) = init {
                     match init {
                         ForInit::Var { kind, decls } => {
@@ -466,8 +604,16 @@ impl Analyzer {
                                 collect_pattern_names(&d.pattern, &mut names);
                                 for n in names {
                                     if matches!(kind, VarKind::Let | VarKind::Const) {
+                                        if let Some(f) = self.stack.last_mut() {
+                                            f.non_unique.insert(n.clone());
+                                            f.immutable_consts.remove(&n);
+                                        }
                                         self.declare_lex(&n);
                                     } else {
+                                        if let Some(f) = self.stack.last_mut() {
+                                            f.non_unique.insert(n.clone());
+                                            f.simple_params.remove(&n);
+                                        }
                                         self.declare(&n);
                                     }
                                 }
@@ -486,6 +632,9 @@ impl Analyzer {
                     self.visit_expr(u);
                 }
                 self.visit_stmt(body);
+                if let Some(f) = self.stack.last_mut() {
+                    f.loop_depth -= 1;
+                }
                 self.pop_lex();
             }
             StmtKind::ForIn { left, right, body }
@@ -494,21 +643,38 @@ impl Analyzer {
             } => {
                 self.visit_expr(right);
                 self.push_lex();
+                if let Some(f) = self.stack.last_mut() {
+                    f.loop_depth += 1;
+                }
                 match left {
                     ForEachLeft::Var { kind, pattern } => {
                         let mut names = BTreeSet::new();
                         collect_pattern_names(pattern, &mut names);
                         for n in names {
                             if matches!(kind, VarKind::Let | VarKind::Const) {
+                                if let Some(f) = self.stack.last_mut() {
+                                    f.non_unique.insert(n.clone());
+                                    f.immutable_consts.remove(&n);
+                                }
                                 self.declare_lex(&n);
                             } else {
+                                if let Some(f) = self.stack.last_mut() {
+                                    f.non_unique.insert(n.clone());
+                                    f.simple_params.remove(&n);
+                                }
                                 self.declare(&n);
                             }
                         }
                     }
-                    ForEachLeft::Expr(e) => self.visit_expr(e),
+                    ForEachLeft::Expr(e) => {
+                        self.mark_mutated_expr(e);
+                        self.visit_expr(e);
+                    }
                 }
                 self.visit_stmt(body);
+                if let Some(f) = self.stack.last_mut() {
+                    f.loop_depth -= 1;
+                }
                 self.pop_lex();
             }
             StmtKind::Switch {
@@ -547,6 +713,10 @@ impl Analyzer {
                         let mut names = BTreeSet::new();
                         collect_pattern_names(p, &mut names);
                         for n in names {
+                            if let Some(f) = self.stack.last_mut() {
+                                f.non_unique.insert(n.clone());
+                                f.immutable_consts.remove(&n);
+                            }
                             self.declare_lex(&n);
                         }
                     }
@@ -582,14 +752,16 @@ impl Analyzer {
                     }
                 }
                 ExportKind::DefaultExpr(e) => self.visit_expr(e),
-                ExportKind::DefaultFn(f) => self.visit_function(f, false),
+                ExportKind::DefaultFn(f) => {
+                    self.visit_function_with_fields(f, &[], false, false, true);
+                }
                 ExportKind::AllFrom(_) => {}
             },
         }
     }
 
     fn visit_function(&mut self, f: &Function, bind_self_name: bool) {
-        self.visit_function_with_fields(f, &[], false, bind_self_name);
+        self.visit_function_with_fields(f, &[], false, bind_self_name, false);
     }
 
     fn visit_function_with_fields(
@@ -598,15 +770,36 @@ impl Analyzer {
         instance_fields: &[&ClassField],
         has_super: bool,
         bind_self_name: bool,
+        is_hoisted_fn: bool,
     ) {
-        self.push_fn(true, f.is_arrow);
+        self.push_fn(true, f.is_arrow, is_hoisted_fn);
         if bind_self_name && let Some(n) = &f.name {
+            if let Some(frame) = self.stack.last_mut() {
+                frame.non_unique.insert(n.clone());
+            }
             self.declare(n);
         }
         for p in &f.params {
             let mut names = BTreeSet::new();
             collect_pattern_names(&p.pattern, &mut names);
+            let simple_param_name = if !p.is_rest && p.default.is_none() {
+                match &p.pattern.kind {
+                    PatternKind::Ident(n) => Some(n.clone()),
+                    _ => None,
+                }
+            } else {
+                None
+            };
             for n in names {
+                if let Some(frame) = self.stack.last_mut() {
+                    let fresh = frame.all_lex_decls.insert(n.clone());
+                    if !fresh {
+                        frame.non_unique.insert(n.clone());
+                        frame.simple_params.remove(&n);
+                    } else if simple_param_name.as_deref() == Some(n.as_str()) {
+                        frame.simple_params.insert(n.clone());
+                    }
+                }
                 self.declare(&n);
             }
             if let Some(d) = &p.default {
@@ -661,11 +854,12 @@ impl Analyzer {
                 &instance_fields,
                 c.super_class.is_some(),
                 false,
+                false,
             );
         } else if !instance_fields.is_empty() || c.super_class.is_some() {
             // Analiza el constructor sintético bajo `(c.span.start, c.span.end)`
             // para que `this` en campos de clase capture correctamente en arrows.
-            self.push_fn(true, false);
+            self.push_fn(true, false, false);
             if c.super_class.is_some() {
                 self.reference("\0super");
                 self.reference_this();
@@ -806,10 +1000,17 @@ impl Analyzer {
                     }
                     stack.push(callee);
                 }
-                ExprKind::Unary { arg, .. } | ExprKind::Update { arg, .. } => stack.push(arg),
-                ExprKind::Binary { left, right, .. }
-                | ExprKind::Logical { left, right, .. }
-                | ExprKind::Assign { left, right, .. } => {
+                ExprKind::Unary { arg, .. } => stack.push(arg),
+                ExprKind::Update { arg, .. } => {
+                    self.mark_mutated_expr(arg);
+                    stack.push(arg);
+                }
+                ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } => {
+                    stack.push(right);
+                    stack.push(left);
+                }
+                ExprKind::Assign { left, right, .. } => {
+                    self.mark_mutated_expr(left);
                     stack.push(right);
                     stack.push(left);
                 }

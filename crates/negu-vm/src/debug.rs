@@ -111,6 +111,7 @@ pub enum DebugStopReason {
     CooperativeRequest,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum RunOutcome<'a> {
     Completed(Value),
     Paused(PausedSession<'a>),
@@ -164,7 +165,7 @@ fn run_debug_session<'a>(
 ) -> Result<RunOutcome<'a>, VmError> {
     let mut stop_reason: Option<DebugStopReason> = None;
     let mut skipped = false;
-    let res = runner.dispatch_until(0, |m, f, pc, depth, coop| {
+    let res = runner.dispatch_until::<true>(0, |m, f, pc, depth, coop| {
         if skip_first && !skipped {
             skipped = true;
             return false;
@@ -197,6 +198,7 @@ fn run_debug_session<'a>(
         Ok(val) => {
             if let Some(reason) = stop_reason {
                 let last_thrown = runner.last_thrown;
+                runner.regs.truncate(runner.reg_top);
                 Ok(RunOutcome::Paused(PausedSession {
                     ctx: runner.ctx,
                     budget: runner.budget,
@@ -324,7 +326,7 @@ impl<'a> PausedSession<'a> {
     }
 
     pub fn collect_garbage(&mut self) -> usize {
-        self.ctx.heap.collect(&vm_roots!(self))
+        self.ctx.heap.collect(&vm_roots!(self, all_regs))
     }
 
     pub fn add_breakpoint(&mut self, mod_id: u32, fn_idx: u32, pc: usize) -> Result<(), VmError> {
@@ -342,10 +344,12 @@ impl<'a> PausedSession<'a> {
             self.abort();
             return Err(VmError::Interrupted);
         }
+        let reg_top = self.regs.len();
         let runner = Runner::<false> {
             ctx: self.ctx,
             budget: self.budget,
             regs: self.regs,
+            reg_top,
             frames: self.frames,
             frame_extras: self.frame_extras,
             iter_stack: self.iter_stack,

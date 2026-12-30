@@ -85,10 +85,10 @@ impl DeoptState<'_> {
         self.temp
     }
     pub fn trace_roots(&self, tracer: &mut Tracer<'_>) {
-        vm_roots!(self).trace(tracer);
+        vm_roots!(self, all_regs).trace(tracer);
     }
     pub fn collect(&mut self) -> usize {
-        self.ctx.heap.collect(&vm_roots!(self))
+        self.ctx.heap.collect(&vm_roots!(self, all_regs))
     }
 }
 
@@ -114,7 +114,7 @@ pub fn capture_deopt_at(
     }
     let mut runner = super::entry_runner::<false>(ctx, id, budget)?;
     let mut captured = false;
-    runner.dispatch_until(0, |m, f, pc, _, _| {
+    runner.dispatch_until::<true>(0, |m, f, pc, _, _| {
         captured = m == id && f == point.function && pc == point.pc as usize;
         captured
     })?;
@@ -122,6 +122,7 @@ pub fn capture_deopt_at(
         return Err(VmError::InvalidBytecode);
     }
     let last_thrown = runner.last_thrown;
+    runner.regs.truncate(runner.reg_top);
     Ok(DeoptState {
         ctx: runner.ctx,
         budget: runner.budget,
@@ -137,12 +138,14 @@ pub fn capture_deopt_at(
 }
 
 pub fn execute_from_deopt(state: DeoptState<'_>) -> Result<(Value, usize), VmError> {
+    let reg_top = state.regs.len();
     let mut runner = Runner::<false> {
         ctx: state.ctx,
         budget: state.budget,
         frames: state.frames,
         frame_extras: state.frame_extras,
         regs: state.regs,
+        reg_top,
         iter_stack: state.iter_stack,
         acc: state.acc,
         temp: state.temp,

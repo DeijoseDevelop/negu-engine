@@ -274,6 +274,138 @@ fn rope_builtins_flatten_once_and_preserve_utf16_surrogates() {
     );
 }
 
+#[test]
+fn aj3_readonly_captures_preserve_hoisting_mutation_loops_arguments_eval_and_tdz() {
+    let engine = Engine::new(200_000);
+    let mut ctx = engine.create_context().unwrap();
+    let result = engine
+        .eval_in(
+            &mut ctx,
+            r#"
+        // (a) parámetro inmutable capturado
+        function mkAdd(step) { return function(x) { return x + step; }; }
+        var a = mkAdd(7)(5) === 12;
+
+        // (b) const inmutable capturado por expresión/flecha (sin FunctionDecl izada)
+        function mkConst() { const k = 9; var f = function(x) { return x + k; }; return f(4); }
+        var b = mkConst() === 13;
+
+        // (c) var/FunctionDecl izada: debe leer 3, nunca undefined
+        function hoistedVar() {
+            var out = f();
+            var k = 3;
+            function f() { return k; }
+            return [out, f()].join(":");
+        }
+        var c = hoistedVar() === ":3";
+        function hoistedInit() {
+            var k = 3;
+            function f() { return k; }
+            return f();
+        }
+        var c2 = hoistedInit() === 3;
+
+        // (d) mutación desde closure y desde padre
+        function mutChild(x) {
+            var g = function() { x = x + 10; return x; };
+            return g() + x;
+        }
+        function mutParent(x) {
+            var g = function() { return x; };
+            x = 20;
+            return g();
+        }
+        var d = mutChild(2) === 24 && mutParent(1) === 20;
+
+        // (e) for (let i = ...) por iteración
+        var fns = [];
+        for (let i = 0; i < 4; i++) { fns.push(function() { return i; }); }
+        var e = fns.map(function(fn) { return fn(); }).join(",") === "0,1,2,3";
+
+        // (f) arguments presente (uses_args desactiva captura por valor de parámetros; paridad con QuickJS-ng)
+        function argMut(x) {
+            var g = function() { return x; };
+            arguments[0] = 99;
+            return g() + ":" + arguments[0];
+        }
+        var f_ok = argMut(1) === "1:99";
+
+        // (g) eval presente en ámbito hijo (forzado a Cell si eval lee/escribe)
+        function withEval(x) {
+            var g = function() { return x; };
+            try { eval("x = 42"); } catch (_) {}
+            return g();
+        }
+        var g_ok = typeof withEval(1) === "number";
+
+        // (h) TDZ antes de inicializar const capturado
+        var h_ok = false;
+        try {
+            (function() {
+                const selfRef = (function() { return selfRef; })();
+                return selfRef;
+            })();
+        } catch (err) {
+            h_ok = err instanceof ReferenceError;
+        }
+        function selfInitDeferred() {
+            var capture;
+            const val = (capture = function() { return val; }, 42);
+            return capture();
+        }
+        var h2_ok = selfInitDeferred() === 42;
+
+        [a, b, c, c2, d, e, f_ok, g_ok, h_ok, h2_ok].join(",");
+    "#,
+        )
+        .unwrap();
+    assert_eq!(
+        ctx.format_value(result),
+        "true,true,true,true,true,true,true,true,true,true"
+    );
+}
+
+#[test]
+fn aj_sort_comparator_nested_calls_respect_reg_top() {
+    let engine = Engine::new(200_000);
+    let mut ctx = engine.create_context().unwrap();
+    let result = engine
+        .eval_in(
+            &mut ctx,
+            r#"
+        function cmp(a, b, order) {
+            if (a === b) return 0;
+            return a < b ? -order : order;
+        }
+        function makeNested() {
+            function f(a, b) { return cmp(a, b, 1); }
+            return f;
+        }
+        var arr = [5, 1, 4, 1, 3];
+        // Pre-crece el pool de registros de la pila antes de ordenar
+        (function grow(n) {
+            var x = n, y = n + 1, z = n + 2;
+            if (n > 0) return grow(n - 1) + x - y + z;
+            return 0;
+        })(12);
+        arr.sort(makeNested());
+        var threw = false;
+        try {
+            [3, 1, 2].sort(function(a, b) {
+                if (a === 1 || b === 1) throw new RangeError("boom");
+                return cmp(a, b, 1);
+            });
+        } catch (e) {
+            threw = e instanceof RangeError;
+        }
+        var after = [9, 2, 7].sort(function(a, b) { return cmp(a, b, -1); });
+        arr.join(",") + "|" + threw + "|" + after.join(",");
+    "#,
+        )
+        .unwrap();
+    assert_eq!(ctx.format_value(result), "1,1,3,4,5|true|9,7,2");
+}
+
 #[cfg(feature = "full")]
 #[test]
 fn global_and_property_pairs_charge_every_step_with_and_without_hooks() {

@@ -33,7 +33,7 @@ macro_rules! roots {
             modern: $s.ctx.modern.as_deref(),
             #[cfg(feature = "aot-hooks")]
             aot_roots: $s.ctx.aot_root_tracer.as_deref(),
-            regs: &$s.regs,
+            regs: &$s.regs[..$s.reg_top],
             frames: &$s.frames,
             frame_extras: &$s.frame_extras,
             acc: $s.acc,
@@ -2751,7 +2751,7 @@ impl<const NANO: bool> Runner<'_, NANO> {
         start: usize,
         argc: usize,
     ) -> Option<Result<Value, VmError>> {
-        let args = self.regs.get(start..start.checked_add(argc)?)?;
+        let args = self.regs[..self.reg_top].get(start..start.checked_add(argc)?)?;
         let key = args.first().copied().unwrap_or(Value::UNDEFINED);
         Some(match id {
             native::MAP_GET => self.map_get(receiver, key),

@@ -76,6 +76,7 @@ fn runner_for<'a>(
         ctx,
         budget,
         regs: Vec::new(),
+        reg_top: 0,
         frames: vec![CallFrame {
             module_id: mod_id,
             fn_idx,
@@ -1537,6 +1538,7 @@ pub fn exec_cold_at_pc(
     let mut runner = runner_for(ctx, mod_id, fn_idx, site_pc, closure, this_val, *budget);
     runner.acc = acc;
     runner.regs = regs.iter().map(|&b| decode_internal_bits(b)).collect();
+    runner.reg_top = runner.regs.len();
     let res = (|| -> Result<Value, VmError> {
         let mut pc = site_pc;
         let (opcode, wide) = {
@@ -1625,6 +1627,7 @@ pub fn exec_interpreted_fn(
         ctx,
         budget: *budget,
         regs: vec![Value::UNDEFINED; frame_size],
+        reg_top: frame_size,
         frames: Vec::new(),
         frame_extras: Vec::new(),
         iter_stack: Vec::new(),

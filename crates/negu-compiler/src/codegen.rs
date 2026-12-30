@@ -87,6 +87,7 @@ struct FnBuilder {
     is_arrow: bool,
     var_scope_base: usize,
     captured: BTreeSet<String>,
+    captured_by_value: BTreeSet<String>,
     local_debug_names: Option<Vec<negu_bytecode::LocalVarSpan>>,
     scopes: Vec<Scope>,
     upvalues: Vec<UpvalueDesc>,
@@ -127,6 +128,7 @@ impl FnBuilder {
             is_arrow: (flags & fn_flags::ARROW) != 0,
             var_scope_base: 0,
             captured,
+            captured_by_value: BTreeSet::new(),
             local_debug_names: None,
             scopes: vec![Scope {
                 start_pc: 0,
@@ -1287,7 +1289,8 @@ impl Compiler {
         }
         let r = self.fns[fn_idx].alloc_reg()?;
         let captured = self.fns[fn_idx].captured.contains(name);
-        let binding = if captured {
+        let by_value = fn_idx > 0 && self.fns[fn_idx].captured_by_value.contains(name);
+        let binding = if captured && !by_value {
             if matches!(kind, VarKind::Let | VarKind::Const) {
                 self.fns[fn_idx].emit_op(op::LD_UNINIT);
             } else {
@@ -1537,6 +1540,8 @@ impl Compiler {
             flags & fn_flags::STRICT != 0,
             fn_analysis.captured,
         ));
+        let child_idx_pre = self.fns.len() - 1;
+        self.fns[child_idx_pre].captured_by_value = fn_analysis.captured_by_value;
         let mut expected_len = 0u16;
         for p in &func.params {
             if p.is_rest || p.default.is_some() {
@@ -1628,7 +1633,8 @@ impl Compiler {
                         self.fns[child_idx].free_to(tmp_undef);
                     }
                     let is_cap = self.fns[child_idx].captured.contains(name);
-                    if is_cap {
+                    let by_val = self.fns[child_idx].captured_by_value.contains(name);
+                    if is_cap && !by_val {
                         let cell_reg = self.fns[child_idx].alloc_reg()?;
                         self.fns[child_idx].emit_reg_op(op::LDA, param_reg);
                         self.fns[child_idx].emit_reg_op(op::MAKE_CELL, cell_reg);

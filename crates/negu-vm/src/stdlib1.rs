@@ -25,7 +25,7 @@ macro_rules! roots {
             modern: $s.ctx.modern.as_deref(),
             #[cfg(feature = "aot-hooks")]
             aot_roots: $s.ctx.aot_root_tracer.as_deref(),
-            regs: &$s.regs,
+            regs: &$s.regs[..$s.reg_top],
             frames: &$s.frames,
             frame_extras: &$s.frame_extras,
             acc: $s.acc,
