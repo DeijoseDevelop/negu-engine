@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1020" height="236" viewBox="0 0 1020 236" role="img" aria-labelledby="title desc">
+  <title id="title">Distribución de los 917 bytes de rules.nbc sin información de depuración</title>
+  <desc id="desc">Cabecera y directorio de 134 bytes, átomos de 197, constantes de 44, funciones de 84, código de 454 y excepciones de 4. Cada unidad horizontal de la barra equivale a un byte.</desc>
+  <rect width="1020" height="236" fill="#0b1726" rx="16"/>
+  <g transform="translate(51 97)">
+    <path fill="#708eae" d="M0 0h134v42H0z"/>
+    <path fill="#acd5f5" d="M134 0h197v42H134z"/>
+    <path fill="#7395be" d="M331 0h44v42H331z"/>
+    <path fill="#d0e5ff" d="M375 0h84v42H375z"/>
+    <path fill="#ffae6d" d="M459 0h454v42H459z"/>
+    <path fill="#e57c51" d="M913 0h4v42h-4z"/>
+    <path stroke="#0b1726" stroke-width="2" d="M134 0v42M331 0v42M375 0v42M459 0v42M913 0v42"/>
+    <path stroke="#8caec7" stroke-width="1.5" fill="none" d="M67-3V-19M232 45V61M353-3V-19M417 45V61M686-3V-19M915 45V61"/>
+  </g>
+  <g font-family="DejaVu Sans, sans-serif" font-size="19" fill="#f2f7ff">
+    <text x="50" y="42">Cabecera y directorio</text>
+    <text x="404" y="42" text-anchor="middle">Constantes</text>
+    <text x="737" y="42" text-anchor="middle" font-weight="bold">Código</text>
+    <text x="283" y="185" text-anchor="middle">Átomos</text>
+    <text x="468" y="185" text-anchor="middle">Funciones</text>
+    <text x="970" y="185" text-anchor="end">Excepciones</text>
+    <g font-family="DejaVu Sans Mono, monospace" font-size="18" fill="#afd3f2">
+      <text x="50" y="68">134 B</text>
+      <text x="404" y="68" text-anchor="middle">44 B</text>
+      <text x="737" y="68" text-anchor="middle" fill="#ffae6d">454 B</text>
+      <text x="283" y="211" text-anchor="middle">197 B</text>
+      <text x="468" y="211" text-anchor="middle">84 B</text>
+      <text x="970" y="211" text-anchor="end">4 B</text>
+    </g>
+  </g>
+</svg>

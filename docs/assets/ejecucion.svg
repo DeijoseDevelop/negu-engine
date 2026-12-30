@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1080" height="306" viewBox="0 0 1080 306" role="img" aria-labelledby="title desc">
+  <title id="title">Del código fuente a la máquina virtual</title>
+  <desc id="desc">El compilador genera bytecode a partir de JavaScript. El archivo generado y el bytecode externo entran por el mismo verificador antes de la ejecución en T0 o T1.</desc>
+  <defs>
+    <pattern id="dots" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="1" fill="#283d52"/>
+    </pattern>
+    <linearGradient id="copper" x2=".8" y2="1">
+      <stop stop-color="#ffd09a"/><stop offset="1" stop-color="#ec7941"/>
+    </linearGradient>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path fill="#ffac6b" d="M0 0 8 4 0 8Z"/>
+    </marker>
+    <g id="file" fill="#12283c" stroke="#aed9f9" stroke-width="2.5" stroke-linejoin="round">
+      <path d="M-17-30H7L23-14V24Q23 30 17 30H-17Q-23 30-23 24V-24Q-23-30-17-30Z"/>
+      <path d="M7-30V-14H23" fill="none"/>
+    </g>
+    <g id="chip">
+      <path d="M-36-5V4Q-36 8-31 11L-5 24Q0 27 5 24L31 11Q36 8 36 4V-5" fill="#19344d" stroke="#8bb7d9" stroke-width="2"/>
+      <path d="M-31-11-5-24Q0-27 5-24L31-11Q41-6 31 0L5 13Q0 16-5 13L-31 0Q-41-6-31-11Z" fill="#2d5474" stroke="#8bb7d9" stroke-width="2"/>
+    </g>
+  </defs>
+  <rect width="1080" height="306" rx="16" fill="#0b1726"/>
+  <rect width="1080" height="306" rx="16" fill="url(#dots)"/>
+  <g fill="none" stroke="#ffac6b" stroke-width="2.5">
+    <path d="M158 68H263" marker-end="url(#arrow)"/>
+    <path d="M386 68H489Q505 68 505 84V213Q505 229 489 229H158"/>
+    <path d="M505 144H587" marker-end="url(#arrow)"/>
+    <path d="M719 144H862" marker-end="url(#arrow)"/>
+    <circle cx="505" cy="144" r="6" fill="#ffac6b"/>
+  </g>
+  <use xlink:href="#file" x="100" y="68"/>
+  <use xlink:href="#file" x="100" y="229"/>
+  <g transform="translate(324 68)" stroke="#aed9f9" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round" fill="none">
+    <path d="M0-18V-4M-26 14V-4H26V14M0-4V14"/>
+    <circle cy="-24" r="7"/><circle cx="-26" cy="21" r="7"/><circle cy="21" r="7"/><circle cx="26" cy="21" r="7"/>
+  </g>
+  <g transform="translate(652 144)" stroke="#aed9f9" stroke-width="3" stroke-linejoin="round">
+    <path d="M0-36Q15-25 30-24V-6Q30 21 0 36Q-30 21-30-6V-24Q-15-25 0-36Z" fill="#142f46"/>
+    <path d="M-13-1-4 8 14-10" fill="none" stroke="#ffae70" stroke-width="4" stroke-linecap="round"/>
+  </g>
+  <g transform="translate(930 144)">
+    <use xlink:href="#chip" y="14"/>
+    <use xlink:href="#chip"/>
+    <path d="M-36-19V-10Q-36-6-31-3L-5 10Q0 13 5 10L31-3Q36-6 36-10V-19" fill="#b4542e" stroke="#ffba80" stroke-width="2"/>
+    <path d="M-31-25-5-38Q0-41 5-38L31-25Q41-20 31-14L5-1Q0 2-5-1L-31-14Q-41-20-31-25Z" fill="url(#copper)" stroke="#ffdbad" stroke-width="2"/>
+    <path transform="matrix(.25 .13 -.25 .13 0 -30)" d="M6 78V0H24L55 43V0H73V78H55L24 35V78Z" fill="#172536"/>
+  </g>
+  <g text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="18" fill="#ffc083">
+    <text x="100" y="81" font-weight="bold">JS</text>
+    <text x="100" y="241" font-weight="bold" font-size="16">NBC</text>
+    <text x="441" y="53">.nbc</text>
+  </g>
+  <g text-anchor="middle" font-family="DejaVu Sans, sans-serif" font-size="23" font-weight="bold" fill="#f3f8ff">
+    <text x="100" y="134">JavaScript</text>
+    <text x="324" y="134">Compilador</text>
+    <text x="100" y="285">Archivo .nbc</text>
+    <text x="652" y="217">Verificador</text>
+    <text x="930" y="217">Máquina virtual</text>
+    <g font-size="18" font-weight="normal" fill="#b5cbe0">
+      <text x="652" y="247">Formato e instrucciones</text>
+      <text x="930" y="247">T0 · T1 adaptativo</text>
+    </g>
+  </g>
+</svg>

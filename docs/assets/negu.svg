@@ -1,0 +1,109 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1200 350" width="1200" height="350" role="img" aria-labelledby="name tagline">
+  <title id="name">Negu Engine</title>
+  <desc id="tagline">Efficiency by architecture</desc>
+  <defs>
+    <radialGradient id="sky" cx=".78" cy=".4" r=".72">
+      <stop stop-color="#1b354e"/><stop offset=".52" stop-color="#0d1c2e"/><stop offset="1" stop-color="#09121e"/>
+    </radialGradient>
+    <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="1.15" fill="#87b0cc" opacity=".25"/>
+    </pattern>
+    <linearGradient id="fade">
+      <stop offset=".57" stop-color="#09121e"/><stop offset=".70" stop-color="#09121e" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="copper" x2=".82" y2="1">
+      <stop stop-color="#ffe4bc"/><stop offset=".43" stop-color="#ffb169"/>
+      <stop offset=".8" stop-color="#ec7941"/><stop offset="1" stop-color="#b54527"/>
+    </linearGradient>
+    <linearGradient id="edge">
+      <stop stop-color="#ac452a"/><stop offset=".04" stop-color="#ee854b"/>
+      <stop offset=".46" stop-color="#f29755"/><stop offset=".5" stop-color="#ffbc7a"/>
+      <stop offset=".54" stop-color="#ae4a28"/><stop offset=".96" stop-color="#91341d"/><stop offset="1" stop-color="#e8803e"/>
+    </linearGradient>
+    <linearGradient id="alloy" x1="0" y1="1" x2=".8" y2=".2">
+      <stop stop-color="#7aaccd"/><stop offset=".33" stop-color="#3c6488"/><stop offset=".8" stop-color="#132a45"/><stop offset="1" stop-color="#5b86aa"/>
+    </linearGradient>
+    <linearGradient id="rim">
+      <stop stop-color="#375976"/><stop offset=".05" stop-color="#1b334e"/>
+      <stop offset=".45" stop-color="#305174"/><stop offset=".5" stop-color="#547994"/>
+      <stop offset=".55" stop-color="#10233b"/><stop offset=".96" stop-color="#142739"/><stop offset="1" stop-color="#487297"/>
+    </linearGradient>
+    <path id="hex" d="M-14-73Q0-81 14-73L124-17Q138-10 138 0T124 17L14 73Q0 81-14 73L-124 17Q-138 10-138 0T-124-17Z"/>
+    <path id="side" d="M-138 0V19Q-138 29-124 36L-14 92Q0 100 14 92L124 36Q138 29 138 19V0Z"/>
+    <path id="seam" d="M-138 0Q-138 10-124 17L-14 73Q0 81 14 73L124 17Q138 10 138 0" fill="none"/>
+    <g id="deck">
+      <use xlink:href="#side" fill="url(#rim)" stroke="#6089a6"/>
+      <use xlink:href="#seam" stroke="#091a2b" y="14"/>
+      <use xlink:href="#hex" fill="url(#alloy)" stroke="#8bb7d8" stroke-width="1.5"/>
+      <use xlink:href="#hex" fill="#11283d" stroke="#9cc5e7" transform="scale(.86)"/>
+      <use xlink:href="#hex" fill="#081423" stroke="#497294" transform="scale(.77)"/>
+      <use xlink:href="#seam" transform="translate(0 -9) scale(.89)" stroke="#ffad66" stroke-width="3"/>
+      <path stroke="#96dafb" stroke-width="3" stroke-linecap="round" d="m-106 37 4 2m4 2 4 2m4 2 4 2"/>
+      <path stroke="#ffb465" stroke-width="3" stroke-linecap="round" d="m65 58 35-18"/>
+    </g>
+    <g id="cross" stroke="#99bbd4" stroke-width="1.4" opacity=".55"><path d="M-5 0H5M0-5V5"/></g>
+    <g id="pad" fill="#0a1928" stroke="#6494b5" stroke-width="1.6"><circle r="4"/></g>
+    <g id="via" fill="#ffa25d"><circle r="10" opacity=".12"/><circle r="4"/><circle fill="#ffe6b4" r="2"/></g>
+    <clipPath id="frame"><rect width="1200" height="350" rx="18"/></clipPath>
+    <path id="n" d="M0 0H14V10Q21-2 37-2C55-2 64 10 64 30V70H49V31C49 18 44 12 33 12S15 20 15 33V70H0Z"/>
+    <path id="eye" d="M15 30H56Q53 11 36 11T15 30ZM71 41H15Q18 59 37 59Q50 59 58 49L68 57Q58 72 36 72C15 72 0 57 0 35S15-2 36-2C58-2 72 15 71 41Z"/>
+  </defs>
+  <g clip-path="url(#frame)">
+    <rect width="1200" height="350" fill="url(#sky)"/>
+    <rect width="1200" height="350" fill="url(#grid)"/>
+    <g fill="none" stroke="#355776" stroke-width="1.4" stroke-linejoin="round">
+      <path d="M945-15 698 111H560M872-9 688 85H458M805-10 666 61H583M994-10 712 134H483M1036-4 721 157H653"/>
+      <path d="M1300 3 1136 87H917M1266-7 1118 69H850M1226-10 1106 51H932M1190-20 1086 33H932"/>
+      <path d="M1240 82 1129 139H989M1262 104 1154 159H972M1240 139 1160 180H935"/>
+      <path d="M1250 326 1014 206H900M1288 324 1020 188H897M1243 277 1097 203H960M1218 241 1126 194H947"/>
+      <path d="M1081 384 807 244H525M1043 390 795 263H475M978 379 788 282H603M851 350 765 306H555"/>
+      <path d="M835 241 599 361M857 250 636 363M880 260 671 367M897 269 698 371M927 277 751 367M956 286 799 366M1004 262 793 370"/>
+      <path d="m740 0 411 210h120M662 0 992 169M704 0 960 131M1200 341 935 206 710 321H472"/>
+    </g>
+    <g fill="none" stroke="#ec9454" stroke-width="1.8">
+      <path d="M681 112H698L858 30M773 273H713L639 311H487M1262 104 1154 159H1091M1028 213 1151 276H1220M985 272 879 326V370"/>
+    </g>
+    <use xlink:href="#pad" x="666" y="61"/><use xlink:href="#pad" x="712" y="134"/>
+    <use xlink:href="#pad" x="765" y="306"/><use xlink:href="#pad" x="788" y="282"/>
+    <use xlink:href="#pad" x="1151" y="210"/><use xlink:href="#pad" x="1106" y="51"/>
+    <use xlink:href="#pad" x="1160" y="180"/><use xlink:href="#pad" x="1129" y="139"/>
+    <use xlink:href="#via" x="858" y="30"/><use xlink:href="#via" x="773" y="273"/>
+    <use xlink:href="#via" x="1091" y="159"/><use xlink:href="#via" x="1151" y="276"/>
+    <use xlink:href="#via" x="879" y="326"/>
+    <rect width="1200" height="350" fill="url(#fade)"/>
+    <use xlink:href="#cross" x="732" y="60"/><use xlink:href="#cross" x="1116" y="300"/>
+    <use xlink:href="#cross" x="60" y="60"/><use xlink:href="#cross" x="60" y="300"/>
+    <g transform="translate(925 112)">
+      <use xlink:href="#hex" transform="translate(0 128) scale(1.08)" fill="#040c18" opacity=".8"/>
+      <use xlink:href="#hex" transform="translate(0 116) scale(1.3)" fill="none" stroke="#739cba" stroke-dasharray="5 6"/>
+      <use xlink:href="#deck" y="100"/>
+      <use xlink:href="#deck" y="50"/>
+      <use xlink:href="#side" fill="url(#edge)" stroke="#ffa061"/>
+      <use xlink:href="#seam" stroke="#6b2517" y="12"/>
+      <use xlink:href="#hex" fill="url(#copper)" stroke="#ffe3b7" stroke-width="2"/>
+      <use xlink:href="#hex" transform="scale(.9)" fill="none" stroke="#84391d" stroke-width="1.6"/>
+      <use xlink:href="#hex" transform="translate(0 2) scale(.9)" fill="none" stroke="#ffe5ad"/>
+      <g transform="matrix(1 .51 -1 .51 0 -39)">
+        <path d="M6 78V0H24L55 43V0H73V78H55L24 35V78Z" fill="#ffdda7" transform="translate(2 2)"/>
+        <path d="M6 78V0H24L55 43V0H73V78H55L24 35V78Z" fill="#172536" stroke="#772c0c" stroke-width="1.4"/>
+      </g>
+    </g>
+    <!-- Logotipo -->
+    <g transform="translate(82 105) scale(.78)" fill="#f5f9ff" fill-rule="evenodd">
+      <path d="M0 96V0H22L62 57V0H84V96H62L22 39V96Z"/>
+      <path transform="translate(93 26)" d="M21 27H53Q50 14 37 14T21 27ZM73 41H21Q24 55 39 55Q51 55 58 47L70 59Q58 72 38 72C15 72 0 57 0 35S15-3 37-3C61-3 75 14 73 41Z"/>
+      <path transform="translate(172 26)" d="M54 0H75V63C75 87 59 100 35 100Q13 100 1 89L11 74Q21 82 35 82Q54 82 54 64V60Q46 69 32 69C14 69 0 54 0 33S14-3 32-3Q46-3 54 7ZM21 33C21 57 55 57 55 33S21 9 21 33Z"/>
+      <path transform="translate(258 26)" d="M0 0H21V39Q21 53 34 53Q49 53 49 36V0H70V70H50V62Q42 72 27 72Q0 72 0 42Z"/>
+      <g fill="#d4e4f5">
+        <path transform="translate(372)" d="M0 0H66V14H16V40H62V54H16V82H68V96H0Z"/>
+        <use xlink:href="#n" x="451" y="26"/>
+        <path transform="translate(525 26)" d="M57 0H72V63C72 88 57 100 34 100Q15 100 2 89L10 78Q21 87 34 87Q57 87 57 64V59Q49 70 33 70C14 70 0 55 0 34S14-2 33-2Q49-2 57 10ZM15 34C15 64 58 64 58 34S15 4 15 34Z"/>
+        <path d="M611 26H626V96H611Z"/><circle cx="618.5" cy="6" r="9"/>
+        <use xlink:href="#n" x="641" y="26"/>
+        <use xlink:href="#eye" x="715" y="26"/>
+      </g>
+    </g>
+    <path d="M83 245H121" stroke="#ffaa67" stroke-width="3"/>
+    <text x="141" y="252" font-family="DejaVu Sans Mono, monospace" font-size="20" letter-spacing="3.2" fill="#ffb779">EFFICIENCY BY ARCHITECTURE</text>
+  </g>
+</svg>
