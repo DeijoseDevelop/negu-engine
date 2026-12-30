@@ -118,7 +118,7 @@ struct CompiledEntry {
 pub struct JitEngine {
     config: JitConfig,
     stats: JitStats,
-    entries: Vec<CompiledEntry>,
+    entries: Vec<Option<CompiledEntry>>,
     blocked: Option<JitError>,
 }
 
@@ -143,6 +143,7 @@ impl JitEngine {
     fn entry(&self, id: CompiledFnId) -> Option<&CompiledEntry> {
         self.entries
             .get(id.slot)
+            .and_then(Option::as_ref)
             .filter(|entry| entry.serial == id.serial)
     }
 
@@ -187,9 +188,12 @@ impl JitEngine {
         frame_size: usize,
         compile_ns: u64,
     ) -> Result<CompiledFnId, JitError> {
-        let meta_bytes = buf
-            .metadata_bytes()
-            .saturating_add(size_of::<CompiledEntry>());
+        let vacant = self.entries.iter().position(Option::is_none);
+        let meta_bytes = buf.metadata_bytes().saturating_add(if vacant.is_some() {
+            0
+        } else {
+            size_of::<Option<CompiledEntry>>()
+        });
         let next_meta = self
             .stats
             .metadata_bytes_used
@@ -217,9 +221,11 @@ impl JitEngine {
 
         let serial = next_serial()?;
         let exec = ExecutableCode::publish(&buf.code)?;
-        self.entries
-            .try_reserve_exact(1)
-            .map_err(|_| JitError::MemoryAllocFailed)?;
+        if vacant.is_none() {
+            self.entries
+                .try_reserve_exact(1)
+                .map_err(|_| JitError::MemoryAllocFailed)?;
+        }
         let mapped_len = exec.mapped_len();
         self.stats.compiled_fns += 1;
         self.stats.code_bytes_used += mapped_len;
@@ -227,10 +233,10 @@ impl JitEngine {
         self.stats.compile_time_ns = self.stats.compile_time_ns.saturating_add(compile_ns);
 
         let id = CompiledFnId {
-            slot: self.entries.len(),
+            slot: vacant.unwrap_or(self.entries.len()),
             serial,
         };
-        self.entries.push(CompiledEntry {
+        let entry = Some(CompiledEntry {
             serial,
             exec,
             frame_size,
@@ -238,6 +244,11 @@ impl JitEngine {
             safepoints: buf.safepoints,
             backend: buf.backend,
         });
+        if let Some(index) = vacant {
+            self.entries[index] = entry;
+        } else {
+            self.entries.push(entry);
+        }
         Ok(id)
     }
 
@@ -406,6 +417,7 @@ impl JitEngine {
         let entry = self
             .entries
             .get(id.slot)
+            .and_then(Option::as_ref)
             .filter(|e| e.serial == id.serial)
             .ok_or(JitError::InvalidFunctionId)?;
         if regs.len() < entry.frame_size {
@@ -442,6 +454,30 @@ impl JitEngine {
                 "código de salida T2 inesperado: {other}"
             ))),
         }
+    }
+
+    /// Retira solo esta generación después de volver del código nativo.
+    /// Mientras queden entradas vivas, los huecos siguen consumiendo presupuesto.
+    pub fn retire(&mut self, id: CompiledFnId) -> Result<(), JitError> {
+        let entry = self.entry(id).ok_or(JitError::InvalidFunctionId)?;
+        let mapped = entry.exec.mapped_len();
+        let payload = entry.pc_map.capacity() * size_of::<PcMapEntry>()
+            + entry.safepoints.capacity() * size_of::<SafepointDesc>();
+        if self.stats.compiled_fns == 1 {
+            self.retire_all();
+        } else {
+            self.entries[id.slot] = None;
+            self.stats.compiled_fns -= 1;
+            self.stats.code_bytes_used -= mapped;
+            self.stats.metadata_bytes_used -= payload;
+            if matches!(
+                self.blocked,
+                Some(JitError::CodeBudgetExceeded | JitError::MetadataBudgetExceeded)
+            ) {
+                self.blocked = None;
+            }
+        }
+        Ok(())
     }
 
     /// Retira y libera todas las páginas ejecutables y metadatos retenidos.

@@ -254,7 +254,7 @@ pub fn call_with_leaf(
 }
 
 #[cfg(feature = "jit-hooks")]
-fn dispatch_leaf(
+pub(crate) fn dispatch_leaf(
     ctx: &VmContext,
     frames: &mut Vec<DeoptFrameState>,
     regs_all: &mut Vec<Value>,
@@ -347,4 +347,15 @@ fn dispatch_leaf(
     *acc = Value::from_raw_bits_internal(leaf.acc);
     *budget = leaf.budget as usize;
     Ok(())
+}
+
+/// Adaptador de confianza del piloto. Solo para CALL y CALL_METHOD en el mismo módulo.
+#[cfg(feature = "jit-hooks")]
+pub type LeafHook = dyn Fn(&mut LeafState<'_>) -> LeafExit;
+
+#[cfg(feature = "jit-hooks")]
+impl VmContext {
+    pub fn set_leaf_hook(&mut self, hook: Option<alloc::boxed::Box<LeafHook>>) {
+        self.leaf_hook = hook;
+    }
 }

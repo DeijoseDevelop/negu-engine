@@ -430,3 +430,120 @@ fn allocations_and_calls_keep_the_interpreted_frame() {
         });
     }
 }
+
+#[test]
+fn js_calls_preserve_quota_across_retirement_and_overflow() {
+    use std::{cell::RefCell, rc::Rc, sync::Arc};
+    let src = "function inc(x){return x+1;} function twice(x){return x*2;}
+        let o={twice:twice}; let sum=0; try {sum=inc(2147483647)+twice(7)+inc(4)+o.twice(8);}
+        finally {sum++;} sum;";
+    let engine = Engine::builder()
+        .instruction_budget(10000)
+        .execution_tier(ExecutionTier::T1)
+        .build();
+    let module = engine
+        .load_nbc(&engine.compile_to_nbc(src).unwrap())
+        .unwrap();
+    let t0 = Engine::builder()
+        .instruction_budget(10000)
+        .execution_tier(ExecutionTier::T0)
+        .build();
+    let mut reference = t0.create_context().unwrap();
+    let expected = t0.run_module(&mut reference, module.clone()).unwrap();
+    assert_eq!(expected.as_number(), Some(2147483684.0));
+    let mut ctx = engine.create_context().unwrap();
+    let jit = Rc::new(RefCell::new(JitEngine::new(JitConfig {
+        enabled: true,
+        ..Default::default()
+    })));
+    let inc = jit.borrow_mut().compile_function(&module, 1).unwrap();
+    let twice = jit.borrow_mut().compile_function(&module, 2).unwrap();
+    let image = Arc::clone(&module);
+    let backend = jit.clone();
+    ctx.set_leaf_hook(Some(Box::new(move |leaf| {
+        assert!(std::ptr::eq(leaf.module, image.as_ref()));
+        let id = if leaf.function == 1 { inc } else { twice };
+        let mut jit = backend.borrow_mut();
+        match jit.execute(
+            id,
+            leaf.regs,
+            &mut leaf.acc,
+            &mut leaf.budget,
+            Some(leaf.interrupt),
+        ) {
+            Ok(JitOutcome::Return(_)) => LeafExit::Return,
+            Ok(JitOutcome::Deopt { pc }) => {
+                assert_eq!(id, inc);
+                jit.retire(inc).unwrap();
+                LeafExit::Resume(pc)
+            }
+            Err(negu_jit::JitError::InvalidFunctionId) if id == inc => LeafExit::Fallback,
+            other => panic!("{other:?}"),
+        }
+    })));
+    let actual = engine.run_module(&mut ctx, module).unwrap();
+    ctx.set_leaf_hook(None);
+    assert_eq!(actual.raw_bits(), expected.raw_bits());
+    assert_eq!(ctx.last_budget_left, reference.last_budget_left);
+    assert_eq!(jit.borrow().stats().native_entries, 3);
+    assert_eq!(jit.borrow().stats().deopt_exits, 1);
+    assert_eq!(jit.borrow().stats().compiled_fns, 1);
+}
+
+#[test]
+fn method_guard_resumes_before_throw_and_respects_debug_hooks() {
+    use std::{cell::RefCell, rc::Rc};
+    let engine = Engine::builder()
+        .instruction_budget(10000)
+        .execution_tier(ExecutionTier::T1)
+        .build();
+    let src = "function inc(x){return x+1;} var o={inc:inc}, n=0;
+               try {o.inc({valueOf:function(){n++;throw 40;}});}
+               catch(e){n+=e;} finally{n++;} n;";
+    let image = engine
+        .load_nbc(&engine.compile_to_nbc(src).unwrap())
+        .unwrap();
+    let mut reference = engine.create_context().unwrap();
+    assert_eq!(
+        engine
+            .run_module(&mut reference, image.clone())
+            .unwrap()
+            .as_number(),
+        Some(42.0)
+    );
+    for debug in [false, true] {
+        let mut ctx = engine.create_context().unwrap();
+        if debug {
+            ctx.set_debug_hook(|_| std::ops::ControlFlow::Continue(()));
+        }
+        let jit = Rc::new(RefCell::new(JitEngine::new(JitConfig {
+            enabled: true,
+            ..Default::default()
+        })));
+        let inc = jit.borrow_mut().compile_function(&image, 1).unwrap();
+        let backend = jit.clone();
+        ctx.set_leaf_hook(Some(Box::new(move |leaf| {
+            if leaf.function != 1 {
+                return LeafExit::Fallback;
+            }
+            match backend
+                .borrow_mut()
+                .execute(
+                    inc,
+                    leaf.regs,
+                    &mut leaf.acc,
+                    &mut leaf.budget,
+                    Some(leaf.interrupt),
+                )
+                .unwrap()
+            {
+                JitOutcome::Deopt { pc } => LeafExit::Resume(pc),
+                other => panic!("{other:?}"),
+            }
+        })));
+        let actual = engine.run_module(&mut ctx, image.clone()).unwrap();
+        assert_eq!(actual.as_number(), Some(42.0));
+        assert_eq!(ctx.last_budget_left, reference.last_budget_left);
+        assert_eq!(jit.borrow().stats().deopt_exits, u64::from(!debug));
+    }
+}

@@ -82,6 +82,14 @@ scripts/limit-load.sh cargo run --manifest-path backends/negu-jit/Cargo.toml --r
 
 Base `2f25cf13b9d6f5934df21c7d8d38e4d7256a5b89` con cambios locales del 2026-12-28. Linux Mint 27, kernel 7.0.0-56-generic, proceso x86-64, AMD Ryzen 7 7730U, rustc 1.97.1. Perfil de pruebas sin optimización, un trabajador, cuota del 75 % de un núcleo, límite alto de 2 GiB, máximo 3 GiB y sin swap.
 
+El [piloto AO](../../benchmarks/al-ao.md#ao-performance) incorpora
+`retire(id)`, que invalida una generación y conserva las demás. Al volver
+del código nativo, un fallo de guarda puede reanudar el PC pendiente aunque
+se haya liberado su página. El ejemplo `ab2_coverage` instala mediante
+`set_leaf_hook` un adaptador para las rutas rápidas de llamadas síncronas
+del mismo módulo. Los contadores de cuota y los tiempos instrumentados
+de ejecución se publican por separado.
+
 El piloto usa `JitConfig::enabled` explícito. `compile_or_fallback` permite interpretar la misma imagen al rechazar la entrada. `require_native_entry` distingue la ausencia de ejecución nativa desde la creación del motor. `retire_all` invalida identificadores y restablece la admisión. Los contadores históricos permanecen disponibles.
 
 - [Publicación](crates/negu-jit/src/wx_mem.rs). Observación de RW y RX en Linux, errores parciales inyectados, comprobación de desaparición del mapeo y denegación simulada con tres ejecuciones interpretadas y un intento de compilación.

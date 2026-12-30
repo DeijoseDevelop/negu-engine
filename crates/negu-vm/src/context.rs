@@ -399,6 +399,8 @@ pub struct VmContext {
     pub(crate) rng: Option<Rc<dyn Fn() -> f64>>,
     #[cfg(feature = "aot-hooks")]
     pub aot_root_tracer: Option<Rc<dyn AotRootTracer>>,
+    #[cfg(feature = "jit-hooks")]
+    pub(crate) leaf_hook: Option<Box<crate::deopt::LeafHook>>,
     #[cfg(feature = "aot-hooks")]
     pub aot_dispatcher: Option<Rc<dyn AotDispatcher>>,
     pub base_proto_epoch: u64,
@@ -755,6 +757,8 @@ impl VmContext {
             rng: None,
             #[cfg(feature = "aot-hooks")]
             aot_root_tracer: None,
+            #[cfg(feature = "jit-hooks")]
+            leaf_hook: None,
             #[cfg(feature = "aot-hooks")]
             aot_dispatcher: None,
             base_proto_epoch,

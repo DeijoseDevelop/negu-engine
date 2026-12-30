@@ -4581,6 +4581,37 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             }};
         }
 
+        macro_rules! try_leaf {
+            () => {{
+                #[cfg(feature = "jit-hooks")]
+                if !NANO
+                    && !HOOKS
+                    && !self.ctx.has_step_hooks()
+                    && !self.ctx.has_observer()
+                    && self.frames[top - 1].flags & FRAME_SUPER_PENDING == 0
+                    && let Some(hook) = self.ctx.leaf_hook.as_deref()
+                {
+                    // El pool puede conservar registros de un marco anterior mayor.
+                    self.regs.truncate(self.reg_top);
+                    self.acc = acc;
+                    self.budget = budget;
+                    let result = deopt::dispatch_leaf(
+                        self.ctx,
+                        &mut self.frames,
+                        &mut self.regs,
+                        &mut self.acc,
+                        &mut self.budget,
+                        hook,
+                    );
+                    self.reg_top = self.regs.len();
+                    result?;
+                    acc = self.acc;
+                    budget = self.budget;
+                    reload_frame!();
+                }
+            }};
+        }
+
         loop {
             'dispatch: loop {
                 if (budget & 0xFF) == 0 {
@@ -5611,6 +5642,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                         let callee = acc;
                         self.frames[top].pc = pc;
                         if try_hot_same_mod_call!(callee, Value::UNDEFINED, base, argc) {
+                            try_leaf!();
                             continue 'dispatch;
                         }
                         sync_call!(self.push_call_from_regs(
@@ -5737,6 +5769,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                                         pc = 0;
                                         code = &cur_mod.code()[fd.code_offset as usize
                                             ..(fd.code_offset + fd.code_len) as usize];
+                                        try_leaf!();
                                         continue 'dispatch;
                                     }
                                 }

@@ -555,6 +555,65 @@ fn retired_and_foreign_ids_never_alias_live_code() {
 }
 
 #[test]
+fn retiring_one_generation_preserves_its_neighbours_and_reuses_budget() {
+    let module = compile_verified(PILOT_JS);
+    let idx = find_fn_idx(&module, "add1");
+    let cfg = JitConfig {
+        enabled: true,
+        max_compiled_functions: 2,
+        ..Default::default()
+    };
+    let mut jit = JitEngine::new(cfg);
+    let mut old = jit.compile_function(&module, idx).unwrap();
+    let keep = jit.compile_function(&module, idx).unwrap();
+    let code = jit.stats().code_bytes_used;
+    let meta = jit.stats().metadata_bytes_used;
+    let foreign = JitEngine::new(cfg).compile_function(&module, idx).unwrap();
+    assert_eq!(jit.retire(foreign), Err(JitError::InvalidFunctionId));
+    for _ in 0..32 {
+        jit.retire(old).unwrap();
+        assert_eq!(jit.stats().compiled_fns, 1);
+        assert_eq!(jit.stats().code_bytes_used, code / 2);
+        assert!(jit.stats().metadata_bytes_used < meta);
+        assert!(jit.pc_map(keep).is_some());
+        let new = jit.compile_function(&module, idx).unwrap();
+        assert_eq!(jit.retire(old), Err(JitError::InvalidFunctionId));
+        assert!(matches!(
+            jit.execute(old, &mut [0; 64], &mut 0, &mut 50, None),
+            Err(JitError::InvalidFunctionId)
+        ));
+        assert_eq!(jit.stats().metadata_bytes_used, meta);
+        assert_eq!(jit.stats().code_bytes_used, code);
+        old = new;
+    }
+    jit.retire(old).unwrap();
+    jit.retire(keep).unwrap();
+    assert_eq!(jit.stats().metadata_bytes_used, 0);
+    assert_eq!(jit.stats().code_bytes_used, 0);
+
+    for (max_code_bytes, max_metadata_bytes, reason) in [
+        (code, cfg.max_metadata_bytes, JitError::CodeBudgetExceeded),
+        (cfg.max_code_bytes, meta, JitError::MetadataBudgetExceeded),
+    ] {
+        let mut limited = JitEngine::new(JitConfig {
+            max_compiled_functions: 3,
+            max_code_bytes,
+            max_metadata_bytes,
+            ..cfg
+        });
+        let first = limited.compile_function(&module, idx).unwrap();
+        let second = limited.compile_function(&module, idx).unwrap();
+        assert_eq!(limited.compile_function(&module, idx), Err(reason));
+        limited.retire(first).unwrap();
+        let third = limited.compile_function(&module, idx).unwrap();
+        assert!(limited.pc_map(second).is_some());
+        assert!(limited.pc_map(third).is_some());
+        assert_eq!(limited.stats().code_bytes_used, code);
+        assert_eq!(limited.stats().metadata_bytes_used, meta);
+    }
+}
+
+#[test]
 fn publication_pressure_and_maps() {
     let module = compile_verified(PILOT_JS);
     let idx = find_fn_idx(&module, "sumLoop");

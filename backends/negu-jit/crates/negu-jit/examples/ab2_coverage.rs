@@ -1,9 +1,11 @@
 //! AB2/AB5: Cobertura útil en cargas AC6/base/promoción (excluye las 4 cargas
 //! reservadas de AF1) y ensayo multifunción bajo presupuestos ADR-0080.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -117,6 +119,8 @@ struct MultiSite {
     slots: BTreeMap<u32, FnSlot>,
     threshold: u64,
     retired_bytes: usize,
+    retire_ns: u64,
+    execute_ns: u64,
     peak_code_bytes: usize,
     peak_meta_bytes: usize,
 }
@@ -129,12 +133,14 @@ impl MultiSite {
             slots: BTreeMap::new(),
             threshold,
             retired_bytes: 0,
+            retire_ns: 0,
+            execute_ns: 0,
             peak_code_bytes: 0,
             peak_meta_bytes: 0,
         }
     }
 
-    fn enter(&mut self, leaf: &mut LeafState<'_>) -> LeafExit {
+    fn enter<const TIMED: bool>(&mut self, leaf: &mut LeafState<'_>) -> LeafExit {
         if !std::ptr::eq(leaf.module, self.image.as_ref()) {
             return LeafExit::Fallback;
         }
@@ -158,6 +164,7 @@ impl MultiSite {
         let SlotStatus::Ready(id) = slot.status else {
             return LeafExit::Fallback;
         };
+        let start = TIMED.then(Instant::now);
         let outcome = match self.jit.execute(
             id,
             leaf.regs,
@@ -171,6 +178,9 @@ impl MultiSite {
                 return LeafExit::Fallback;
             }
         };
+        if let Some(start) = start {
+            self.execute_ns += start.elapsed().as_nanos() as u64;
+        }
         slot.first_native.get_or_insert(slot.completed + 1);
         match outcome {
             JitOutcome::Return(_) => LeafExit::Return,
@@ -179,13 +189,13 @@ impl MultiSite {
                 slot.deopts += 1;
                 if slot.deopts >= GUARD_LIMIT {
                     let st = self.jit.stats();
-                    self.retired_bytes += st.code_bytes_used + st.metadata_bytes_used;
-                    self.jit.retire_all();
-                    for other in self.slots.values_mut() {
-                        if matches!(other.status, SlotStatus::Ready(_)) {
-                            other.status = SlotStatus::Unstable;
-                        }
-                    }
+                    let before = st.code_bytes_used + st.metadata_bytes_used;
+                    let start = Instant::now();
+                    self.jit.retire(id).expect("generación activa");
+                    self.retire_ns += start.elapsed().as_nanos() as u64;
+                    let st = self.jit.stats();
+                    self.retired_bytes += before - (st.code_bytes_used + st.metadata_bytes_used);
+                    slot.status = SlotStatus::Unstable;
                 }
                 LeafExit::Resume(pc)
             }
@@ -253,7 +263,7 @@ fn run_coverage_audit() {
     let limits = JitConfig::default().limits();
     println!("=== AB2: Elegibilidad MIR y cuota por carga (sin las 4 reservadas AF1) ===");
     println!(
-        "group,workload,total_fns,eligible_fns,eligible_pct,total_budget,eligible_host_entry_budget,eligible_exec_pct,reasons"
+        "group,workload,total_fns,eligible_fns,eligible_pct,total_budget,eligible_host_entry_budget,eligible_exec_pct,js_entries,js_deopts,js_native_budget,js_total_budget,compile_ns,publish_total_ns,retire_ns,retired_bytes,peak_code,peak_meta,execute_ns,invoke_ns,reasons"
     );
     for &(group, name) in WORKLOADS {
         let src = fs::read_to_string(root.join(format!("{name}.js"))).expect("read workload");
@@ -264,17 +274,62 @@ fn run_coverage_audit() {
         let nbc = engine.compile_to_nbc(&src).expect("compile");
         let module = engine.load_nbc(&nbc).expect("verify");
         let report = analyze_module_eligibility(&module, limits);
-        let mut ctx = engine.create_context().expect("ctx");
-        ctx.register_native(
-            "print",
-            1,
-            Engine::make_host_callback(|_, _, _| Ok(Value::UNDEFINED)),
-        )
-        .expect("register print");
-        let prog = engine
-            .install_module(&mut ctx, module.clone())
-            .expect("install");
-        let _ = engine.invoke(&mut ctx, prog).expect("invoke");
+        let run = |forced: bool| {
+            let mut ctx = engine.create_context().expect("ctx");
+            let output = Rc::new(RefCell::new(Vec::new()));
+            let lines = output.clone();
+            ctx.register_native(
+                "print",
+                1,
+                Engine::make_host_callback(move |ctx, _, args| {
+                    lines.borrow_mut().push(
+                        args.iter()
+                            .map(|v| ctx.format_value(*v))
+                            .collect::<Vec<_>>(),
+                    );
+                    Ok(Value::UNDEFINED)
+                }),
+            )
+            .expect("print");
+            let site = Rc::new(RefCell::new((
+                MultiSite::new(
+                    module.clone(),
+                    JitConfig {
+                        enabled: forced,
+                        ..Default::default()
+                    },
+                    0,
+                ),
+                0u64,
+            )));
+            if forced {
+                let probe = site.clone();
+                ctx.set_leaf_hook(Some(Box::new(move |leaf| {
+                    let before = leaf.budget;
+                    let mut state = probe.borrow_mut();
+                    let exit = state.0.enter::<true>(leaf);
+                    state.1 += before - leaf.budget;
+                    exit
+                })));
+            }
+            let prog = engine
+                .install_module(&mut ctx, module.clone())
+                .expect("install");
+            let start = Instant::now();
+            engine.invoke(&mut ctx, prog).expect("invoke");
+            let invoke_ns = start.elapsed().as_nanos();
+            ctx.set_leaf_hook(None);
+            (ctx, output, site, invoke_ns)
+        };
+        let (mut ctx, expected, _, _) = run(false);
+        let (native, actual, probe, invoke_ns) = run(true);
+        assert_eq!(expected, actual, "salida de {name}");
+        assert_eq!(
+            ctx.last_budget_left, native.last_budget_left,
+            "cuota de {name}"
+        );
+        let probe = probe.borrow();
+        let stats = probe.0.jit.stats();
         let total_budget = BUDGET.saturating_sub(ctx.last_budget_left);
 
         // Para cargas de promoción de una sola función host-invocable, medimos la cuota
@@ -345,10 +400,20 @@ fn run_coverage_audit() {
             (exec_eligible as f64) * 100.0 / (exec_total as f64)
         };
         println!(
-            "{group},{name},{},{},{:.1},{exec_total},{exec_eligible},{exec_pct:.1},{}",
+            "{group},{name},{},{},{:.1},{exec_total},{exec_eligible},{exec_pct:.1},{},{},{},{total_budget},{},{},{},{},{},{},{},{invoke_ns},{}",
             report.total_fns,
             report.eligible_fns,
             report.eligible_percent(),
+            stats.native_entries,
+            stats.deopt_exits,
+            probe.1,
+            stats.compile_time_ns,
+            probe.0.slots.values().map(|s| s.publish_ns).sum::<u64>(),
+            probe.0.retire_ns,
+            probe.0.retired_bytes,
+            probe.0.peak_code_bytes,
+            probe.0.peak_meta_bytes,
+            probe.0.execute_ns,
             format_reasons(&report.by_reason)
         );
     }
@@ -409,7 +474,7 @@ fn run_multi_trial(src: &str, second_fn: &str, mode: &str) -> TrialRun {
                 |leaf| {
                     sum_idx = Some(leaf.function);
                     if active {
-                        site.enter(leaf)
+                        site.enter::<false>(leaf)
                     } else {
                         LeafExit::Fallback
                     }
@@ -440,7 +505,7 @@ fn run_multi_trial(src: &str, second_fn: &str, mode: &str) -> TrialRun {
                 |leaf| {
                     mix_idx = Some(leaf.function);
                     if active {
-                        site.enter(leaf)
+                        site.enter::<false>(leaf)
                     } else {
                         LeafExit::Fallback
                     }
@@ -526,6 +591,7 @@ fn run_multi_fn_case(label: &str, src: &str, second_fn: &str) {
     );
     for mode in modes {
         let mut v = walls[mode].clone();
+        eprintln!("{label},{mode},wall_ns,{v:?}");
         let med_us = median(&mut v) / 1000.0;
         let (sav, lo, hi) = if mode == "t1" {
             (0.0, 0.0, 0.0)
@@ -557,5 +623,5 @@ fn run_multi_fn_case(label: &str, src: &str, second_fn: &str) {
 fn main() {
     run_coverage_audit();
     run_multi_fn_case("stable-i32", MULTI_FN_STABLE_JS, "xorMix");
-    run_multi_fn_case("overflow-retire-all", MULTI_FN_OVERFLOW_JS, "mixHash");
+    run_multi_fn_case("overflow-retire-one", MULTI_FN_OVERFLOW_JS, "mixHash");
 }
