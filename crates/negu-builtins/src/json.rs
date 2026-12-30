@@ -20,6 +20,7 @@ struct Parser<'a> {
     depth: usize,
     budget: &'a mut usize,
     pinned: Vec<Value>,
+    str_buf: String,
 }
 
 impl<'a> Parser<'a> {
@@ -58,12 +59,12 @@ impl<'a> Parser<'a> {
             Some(b't') => self.expect_bytes(b"true").map(|()| Value::TRUE),
             Some(b'f') => self.expect_bytes(b"false").map(|()| Value::FALSE),
             Some(b'"') => {
-                let s = self.parse_string()?;
+                self.parse_string_into()?;
                 let r = CombinedRoots {
                     outer: roots,
                     local: &self.pinned,
                 };
-                Ok(Value::from_string(heap.alloc_str(&s, &r)?))
+                Ok(Value::from_string(heap.alloc_str(&self.str_buf, &r)?))
             }
             Some(b'[') => self.parse_array(heap, atoms, intrinsics, roots),
             Some(b'{') => self.parse_object(heap, atoms, intrinsics, roots),
@@ -87,13 +88,13 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_string(&mut self) -> Result<String, BuiltinError> {
+    fn parse_string_into(&mut self) -> Result<(), BuiltinError> {
         self.pos += 1; // '"'
-        let mut out = String::new();
+        self.str_buf.clear();
         while let Some(&b) = self.bytes.get(self.pos) {
             self.pos += 1;
             match b {
-                b'"' => return Ok(out),
+                b'"' => return Ok(()),
                 b'\\' => {
                     let esc = *self.bytes.get(self.pos).ok_or(BuiltinError::Throw(
                         JsErrorKind::SyntaxError,
@@ -101,14 +102,14 @@ impl<'a> Parser<'a> {
                     ))?;
                     self.pos += 1;
                     match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\x08'),
-                        b'f' => out.push('\x0c'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
+                        b'"' => self.str_buf.push('"'),
+                        b'\\' => self.str_buf.push('\\'),
+                        b'/' => self.str_buf.push('/'),
+                        b'b' => self.str_buf.push('\x08'),
+                        b'f' => self.str_buf.push('\x0c'),
+                        b'n' => self.str_buf.push('\n'),
+                        b'r' => self.str_buf.push('\r'),
+                        b't' => self.str_buf.push('\t'),
                         b'u' => {
                             let hex = self.bytes.get(self.pos..self.pos + 4).ok_or(
                                 BuiltinError::Throw(
@@ -123,7 +124,8 @@ impl<'a> Parser<'a> {
                             let code = u32::from_str_radix(text, 16).map_err(|_| {
                                 BuiltinError::Throw(JsErrorKind::SyntaxError, "hex inválido")
                             })?;
-                            out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
+                            self.str_buf
+                                .push(char::from_u32(code).unwrap_or('\u{FFFD}'));
                         }
                         _ => {
                             return Err(BuiltinError::Throw(
@@ -152,7 +154,7 @@ impl<'a> Parser<'a> {
                         core::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| {
                             BuiltinError::Throw(JsErrorKind::SyntaxError, "UTF-8 inválido en JSON")
                         })?;
-                    out.push_str(slice);
+                    self.str_buf.push_str(slice);
                 }
             }
         }
@@ -325,7 +327,8 @@ impl<'a> Parser<'a> {
                         "se esperaba clave JSON entre comillas",
                     ));
                 }
-                let key = self.parse_string()?;
+                self.parse_string_into()?;
+                let atom = atoms.intern_str(&self.str_buf);
                 self.skip_ws();
                 if self.peek() != Some(b':') {
                     return Err(BuiltinError::Throw(
@@ -335,7 +338,6 @@ impl<'a> Parser<'a> {
                 }
                 self.pos += 1;
                 let val = self.parse_value(heap, atoms, intrinsics, roots)?;
-                let atom = atoms.intern_str(&key);
                 let val_mark = self.pinned.len();
                 self.pinned.push(val);
                 let set_res = heap.set_property(
@@ -385,6 +387,7 @@ pub fn parse(
         depth: 0,
         budget,
         pinned: Vec::new(),
+        str_buf: String::new(),
     };
     let val = parser.parse_value(heap, atoms, intrinsics, roots)?;
     parser.skip_ws();

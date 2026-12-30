@@ -243,6 +243,37 @@ fn bootstrap_keeps_final_shapes_without_sharing_mutable_prototypes() {
     );
 }
 
+#[test]
+fn rope_builtins_flatten_once_and_preserve_utf16_surrogates() {
+    let engine = Engine::new(500_000);
+    let mut ctx = engine.create_context().unwrap();
+    let result = engine
+        .eval_in(
+            &mut ctx,
+            r#"
+        var base = "  ";
+        for (var i = 0; i < 40; i++) base += "ab";
+        base += "\uD800xy  ";
+        var s1 = base.slice(2, 6);
+        var s2 = base.slice(82, 85);
+        var idx = base.indexOf("\uD800x");
+        var tr = base.trim();
+        var rp = base.slice(2, 4).repeat(3);
+        var ok1 = s1 === "abab";
+        var ok2 = s2.length === 3 && s2.charCodeAt(0) === 0xD800 && s2.charCodeAt(1) === 120;
+        var ok3 = idx === 82;
+        var ok4 = tr.length === 83 && tr.charCodeAt(80) === 0xD800;
+        var ok5 = rp === "ababab";
+        [ok1, ok2, ok3, ok4, ok5, "plain".trim() === "plain", "x".repeat(1) === "x"].join(",");
+    "#,
+        )
+        .unwrap();
+    assert_eq!(
+        ctx.format_value(result),
+        "true,true,true,true,true,true,true"
+    );
+}
+
 #[cfg(feature = "full")]
 #[test]
 fn global_and_property_pairs_charge_every_step_with_and_without_hooks() {

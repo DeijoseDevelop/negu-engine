@@ -2422,7 +2422,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 } else {
                     (ops::to_number(&self.ctx.heap, arg1) as i64).max(0) as usize
                 };
-                let idx = negu_builtins::string::index_of(&self.ctx.heap, sh, needle, from)
+                let idx = negu_builtins::string::index_of(&mut self.ctx.heap, sh, needle, from)
                     .map_err(|_| VmError::TypeError)?;
                 Ok(Value::from_int32(idx as i32))
             }

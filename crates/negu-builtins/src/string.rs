@@ -23,16 +23,18 @@ pub fn slice(
     end: usize,
     roots: &dyn TraceRoots,
 ) -> Result<StringHandle, BuiltinError> {
-    let sub = heap.get_string(s)?.slice_utf16(start, end);
+    let sub = heap.flatten_string(s)?.slice_utf16(start, end);
     Ok(heap.alloc_string(sub, roots)?)
 }
 
 pub fn index_of(
-    heap: &Heap,
+    heap: &mut Heap,
     haystack: StringHandle,
     needle: StringHandle,
     from: usize,
 ) -> Result<i32, BuiltinError> {
+    heap.flatten_string(haystack)?;
+    heap.flatten_string(needle)?;
     let h = heap.get_string(haystack)?;
     let n = heap.get_string(needle)?;
     Ok(h.index_of(&n, from).map(|i| i as i32).unwrap_or(-1))
@@ -49,14 +51,18 @@ pub fn repeat(
         return Err(BuiltinError::BudgetExceeded);
     }
     *budget -= count;
-    let src = heap.get_string(s)?.into_owned();
+    let heap_limit = heap.config().heap_limit_bytes;
+    let src = heap.flatten_string(s)?;
     let unit_bytes = src.byte_len();
     let total_bytes = unit_bytes.checked_mul(count).ok_or(BuiltinError::Throw(
         JsErrorKind::RangeError,
         "string demasiado grande",
     ))?;
-    if total_bytes > heap.config().heap_limit_bytes {
+    if total_bytes > heap_limit {
         return Err(BuiltinError::Gc(GcError::OutOfMemory));
+    }
+    if count == 1 {
+        return Ok(s);
     }
     let out = match src {
         JsString::Latin1(bytes) => {
@@ -64,7 +70,7 @@ pub fn repeat(
             buf.try_reserve(total_bytes)
                 .map_err(|_| GcError::OutOfMemory)?;
             for _ in 0..count {
-                buf.extend_from_slice(&bytes);
+                buf.extend_from_slice(bytes);
             }
             JsString::Latin1(buf)
         }
@@ -74,7 +80,7 @@ pub fn repeat(
             buf.try_reserve(total_units)
                 .map_err(|_| GcError::OutOfMemory)?;
             for _ in 0..count {
-                buf.extend_from_slice(&units);
+                buf.extend_from_slice(units);
             }
             JsString::Utf16(buf)
         }
@@ -82,14 +88,60 @@ pub fn repeat(
     Ok(heap.alloc_string(out, roots)?)
 }
 
+#[inline]
+fn is_js_whitespace(u: u16) -> bool {
+    matches!(
+        u,
+        0x0009..=0x000D
+            | 0x0020
+            | 0x00A0
+            | 0x1680
+            | 0x2000..=0x200A
+            | 0x2028
+            | 0x2029
+            | 0x202F
+            | 0x205F
+            | 0x3000
+            | 0xFEFF
+    )
+}
+
 pub fn trim(
     heap: &mut Heap,
     s: StringHandle,
     roots: &dyn TraceRoots,
 ) -> Result<StringHandle, BuiltinError> {
-    let text = heap.get_string(s)?.to_utf8_lossy();
-    let trimmed = text.trim().trim_matches('\u{feff}');
-    Ok(heap.alloc_str(trimmed, roots)?)
+    let out = match heap.flatten_string(s)? {
+        JsString::Latin1(bytes) => {
+            let mut start = 0usize;
+            let mut end = bytes.len();
+            while start < end && is_js_whitespace(u16::from(bytes[start])) {
+                start += 1;
+            }
+            while end > start && is_js_whitespace(u16::from(bytes[end - 1])) {
+                end -= 1;
+            }
+            if start == 0 && end == bytes.len() {
+                return Ok(s);
+            }
+            JsString::Latin1(bytes[start..end].to_vec())
+        }
+        JsString::Utf16(units) => {
+            let mut start = 0usize;
+            let mut end = units.len();
+            while start < end && is_js_whitespace(units[start]) {
+                start += 1;
+            }
+            while end > start && is_js_whitespace(units[end - 1]) {
+                end -= 1;
+            }
+            if start == 0 && end == units.len() {
+                return Ok(s);
+            }
+            JsString::Utf16(units[start..end].to_vec())
+        }
+    };
+    Ok(heap.alloc_string(out, roots)?)
 }
 
 /// Codificación porcentual `encodeURI` / `encodeURIComponent` (`#![no_std]`).
