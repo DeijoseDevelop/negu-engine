@@ -22,6 +22,9 @@ use crate::state::{
     VERSION_CSTR, ffi_guard, map_error, status_to_vm_error,
 };
 
+// La llamada síncrona puede prestar los argumentos. Los jobs conservan su Vec.
+const INLINE_ARGS: usize = 4;
+
 pub type NeguNativeFn = Option<
     extern "C" fn(
         ctx: *mut ContextHandle,
@@ -569,12 +572,19 @@ pub extern "C" fn negu_call(
             Ok(s) => s,
             Err(status) => return status,
         };
-        let mut arg_vals = Vec::with_capacity(raw_args.len());
-        for &a in raw_args {
+        let mut inline = [Value::UNDEFINED; INLINE_ARGS];
+        let mut overflow;
+        let arg_vals = if raw_args.len() <= INLINE_ARGS {
+            &mut inline[..raw_args.len()]
+        } else {
+            overflow = vec![Value::UNDEFINED; raw_args.len()];
+            &mut overflow[..]
+        };
+        for (slot, &a) in arg_vals.iter_mut().zip(raw_args) {
             let Some(v) = a.to_value() else {
                 return NeguStatus::InvalidArg;
             };
-            arg_vals.push(v);
+            *slot = v;
         }
         // SAFETY: `ctx` no es nulo y solo se obtiene `&ContextHandle`.
         let handle = unsafe { &*ctx };
@@ -585,7 +595,7 @@ pub extern "C" fn negu_call(
         match with_vm(handle, |vm| {
             handle
                 .engine
-                .call_function(vm, callee_v, this_v, &arg_vals)
+                .call_function(vm, callee_v, this_v, arg_vals)
                 .map_err(|err| map_error(handle, err))
         }) {
             Ok(val) => {
@@ -642,8 +652,21 @@ pub extern "C" fn negu_register_native(
                     slot: &ctx_handle.active_vm,
                     ptr: prev,
                 };
-                let c_args: Vec<NeguValue> =
-                    args.iter().copied().map(NeguValue::from_value).collect();
+                let mut inline = [NeguValue::UNDEFINED; INLINE_ARGS];
+                let overflow;
+                let c_args = if args.len() <= INLINE_ARGS {
+                    for (slot, &arg) in inline.iter_mut().zip(args) {
+                        *slot = NeguValue::from_value(arg);
+                    }
+                    &inline[..args.len()]
+                } else {
+                    overflow = args
+                        .iter()
+                        .copied()
+                        .map(NeguValue::from_value)
+                        .collect::<Vec<_>>();
+                    &overflow[..]
+                };
                 let mut out_val = NeguValue::UNDEFINED;
                 let status = cb_fn(
                     ctx_ptr,

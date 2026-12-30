@@ -21,7 +21,7 @@ use negu_runtime::{ObjectHandle, ShapeId};
 pub const DEFAULT_IC_BUDGET_BYTES: usize = 256 * 1024;
 const POLY_CAP: usize = 4;
 const PROTO_INLINE_CAP: usize = 2;
-const INITIAL_IC_SLOTS: usize = 64;
+const INITIAL_IC_SLOTS: usize = 16;
 const PROBE_LEN: usize = 4;
 
 /// Nivel de ejecución seleccionado para un `VmContext`.
@@ -1116,6 +1116,8 @@ mod tests {
         let mut coex = Tier1State::new(ExecutionTier::T1, budget);
         coex.record_get_own(0, 0, 0, ShapeId(1), 7, 0);
         let init_cap = coex.slots.len();
+        assert_eq!(init_cap, 16);
+        assert_eq!(coex.stats().occupied_slots, 1);
         let target_bucket = Tier1State::site_key(0, 0, 0).0 & (init_cap - 1);
         let mut seen = Vec::new();
         for pc in 1..20_000usize {

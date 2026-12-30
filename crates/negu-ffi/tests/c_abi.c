@@ -76,6 +76,16 @@ static void thread_join(TestThread t) {
 }
 #endif
 
+static NeguStatus last_arg(NeguContext *ctx, NeguValue self, const NeguValue *args,
+                           size_t argc, void *user_data, NeguValue *out) {
+    (void)ctx;
+    (void)self;
+    size_t *calls = user_data;
+    ++*calls;
+    *out = argc ? args[argc - 1] : negu_value_undefined();
+    return NEGU_OK;
+}
+
 static NeguStatus eval_cstr(NeguContext *ctx, const char *src, NeguValue *out) {
     return negu_eval(ctx, src, strlen(src), out);
 }
@@ -319,6 +329,23 @@ int main(void) {
     CHECK(wj.free_status == (int)NEGU_ERR_WRONG_THREAD);
 
     /* 5. Callback nativo C + reentrada JS->C->JS + GC + NEGU_ERR_REENTRANT_FREE + finalizador. */
+    size_t arg_calls = 0;
+    NeguValue last;
+    CHECK(negu_register_native(ctx, "last", 0, last_arg, &arg_calls, NULL) == NEGU_OK);
+    CHECK(negu_global_get(ctx, "last", &last) == NEGU_OK);
+    NeguValue args[5];
+    for (size_t n = 0; n <= 5; ++n) {
+        if (n) args[n - 1] = negu_value_int32((int32_t)n);
+        CHECK(negu_call(ctx, last, negu_value_undefined(), args, n, &val) == NEGU_OK);
+        CHECK(val.bits == (n ? args[n - 1] : negu_value_undefined()).bits);
+        if (n) {
+            NeguValue saved = args[n - 1];
+            args[n - 1].bits = UINT64_MAX;
+            CHECK(negu_call(ctx, last, negu_value_undefined(), args, n, &val) == NEGU_ERR_INVALID_ARG);
+            args[n - 1] = saved;
+        }
+        CHECK(arg_calls == n + 1);
+    }
     BounceState bstate = {0, 0, NEGU_OK};
     CHECK(negu_register_native(ctx, "bounce", 2, bounce_native, &bstate, bounce_finalizer) == NEGU_OK);
     const char *bounce_src =
