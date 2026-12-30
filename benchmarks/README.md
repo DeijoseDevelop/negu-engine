@@ -140,10 +140,11 @@ scripts/limit-load.sh target/release/negu-lab paired \
   --seed 0x4e45475541460101 --out-name core-qjs-bc
 ```
 
-El subcomando admite `--suite base|extended|promotion`, `--workload <nombre>` repetible y genera `environment.json`, `paired_raw.json`, `paired_summary.json` y `paired_report.md` en `benchmarks/results/`.
+El subcomando admite `--suite base|extended|promotion`, `--workload <nombre>` repetible y genera `environment.json`, `paired_raw.json`, `paired_summary.json` y `paired_report.md` en `benchmarks/results/`. Con [ADR-0114](../docs/adr/0114-ampliacion-laboratorio-y-suites-ag.md) se añaden IC simultáneos Bonferroni también en RSS/heap/throughput/primera respuesta, detección `masked_by_launcher`, `analyze-pairs`, `verify-af`, las sondas AG3 (`phase_bench --calibrate|--noop|--single-shot`, `qjs-phase-bench`, `qjs-multi-instance`), la suite persistente AG4 (`workloads/persistent/`), las 4 aplicaciones selladas AG5 (`heldout/`) y los adaptadores AG6 (Moddable XS `.xsb`, JerryScript `v3.0.0` `.snap`, JSC y V8 vía Node).
 
-## Informes de resultados (R–AF, piloto Q y colecciones)
+## Informes de resultados (AG–AQ, R–AF, piloto Q y colecciones)
 
+- [ag-linea-base.md](ag-linea-base.md) — línea base `AG1`–`AG7` sobre `eeb4165` (`ADR-0114`: reproducción `verify-af`, 56 corridas emparejadas S1/S2 incl. AG6 y `minimal_host`, calibración `≤ 0,25 %`, arranque frío explicado `96,75 %–100,45 %`, multi-instancia `1/10/100`, AG4 persistente, registro sellado AG5 y atribución AG7 con top 3 fuentes de ahorro por perfil).
 - [certificacion-perfiles-af.md](certificacion-perfiles-af.md) — certificación final `AF1`–`AF4` sobre `e6958cc` (cargas reservadas, dos sesiones S1/S2, modo fuente, `phase_bench`, `multi_instance`, ABI/SDKs/paquete, AOT LLVM vs. Cranelift y dictamen por perfil; [ADR-0113](../docs/adr/0113-certificacion-comparativa-por-perfil-y-cierre-plan.md)).
 - [r-diagnostico.md](r-diagnostico.md) — línea base `R1`–`R6`, atribuciones de tiempo y priorización empírica.
 - [etapa2-nucleo-v-s-t-u.md](etapa2-nucleo-v-s-t-u.md) — optimizaciones compartidas `V`, `S`, `T` y `U` (`ADR-0098`–`ADR-0101`).

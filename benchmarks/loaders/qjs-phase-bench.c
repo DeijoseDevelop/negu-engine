@@ -101,14 +101,20 @@ static int run_calibration(void) {
 
 int main(int argc, char **argv) {
     unsigned long long t_main = qjs_now_ns();
+    if (argc == 2 && strcmp(argv[1], "--noop") == 0) {
+        return 0;
+    }
     const char *file = NULL;
     const char *mode = "bytecode";
     int runs = 5;
     int calibrate = 0;
+    int single_shot = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--calibrate") == 0) {
             calibrate = 1;
+        } else if (strcmp(argv[i], "--single-shot") == 0) {
+            single_shot = 1;
         } else if (strcmp(argv[i], "--file") == 0 && i + 1 < argc) {
             file = argv[++i];
         } else if (strcmp(argv[i], "--mode") == 0 && i + 1 < argc) {
@@ -124,10 +130,113 @@ int main(int argc, char **argv) {
         return run_calibration();
     }
     if (!file || runs < 1) {
-        fprintf(stderr, "uso: qjs-phase-bench --file <ruta> --mode bytecode|source [--runs N] | --calibrate\n");
+        fprintf(stderr, "uso: qjs-phase-bench --file <ruta> --mode bytecode|source [--runs N] [--single-shot] | --calibrate | --noop\n");
         return 2;
     }
     int is_bc = (strcmp(mode, "bytecode") == 0);
+
+    if (single_shot) {
+        unsigned long long t0 = qjs_now_ns();
+        size_t input_len = 0;
+        uint8_t *buf = qjs_read_file(file, &input_len);
+        unsigned long long read_file_ns = qjs_now_ns() - t0;
+        if (!buf) {
+            fprintf(stderr, "error leyendo %s\n", file);
+            return 2;
+        }
+
+        QjsMemTracker tr;
+        qjs_mem_reset(&tr);
+
+        unsigned long long tc = qjs_now_ns();
+        JSRuntime *rt = JS_NewRuntime2(&QJS_PROBE_MF, &tr);
+        if (!rt) {
+            free(buf);
+            return 1;
+        }
+        js_std_init_handlers(rt);
+        JSContext *ctx = JS_NewContext(rt);
+        if (!ctx) {
+            js_std_free_handlers(rt);
+            JS_FreeRuntime(rt);
+            free(buf);
+            return 1;
+        }
+        unsigned long long create_ns = qjs_now_ns() - tc;
+
+        unsigned long long trg = qjs_now_ns();
+        qjs_register_pure_globals(ctx);
+        unsigned long long reg_ns = qjs_now_ns() - trg;
+
+        unsigned long long tl = qjs_now_ns();
+        JSValue compiled = is_bc
+            ? JS_ReadObject(ctx, buf, input_len, JS_READ_OBJ_BYTECODE)
+            : JS_Eval(ctx, (const char *)buf, input_len, file, JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+        unsigned long long load_ns = qjs_now_ns() - tl;
+        if (JS_IsException(compiled)) {
+            js_std_dump_error(ctx);
+            JS_FreeContext(ctx);
+            js_std_free_handlers(rt);
+            JS_FreeRuntime(rt);
+            free(buf);
+            return 1;
+        }
+
+        unsigned long long trun = qjs_now_ns();
+        if (JS_VALUE_GET_TAG(compiled) == JS_TAG_MODULE) {
+            if (JS_ResolveModule(ctx, compiled) < 0 || js_module_set_import_meta(ctx, compiled, 0, 1) < 0) {
+                js_std_dump_error(ctx);
+                JS_FreeValue(ctx, compiled);
+                JS_FreeContext(ctx);
+                js_std_free_handlers(rt);
+                JS_FreeRuntime(rt);
+                free(buf);
+                return 1;
+            }
+        }
+        JSValue res = JS_EvalFunction(ctx, compiled);
+        if (JS_IsException(res)) {
+            js_std_dump_error(ctx);
+            JS_FreeContext(ctx);
+            js_std_free_handlers(rt);
+            JS_FreeRuntime(rt);
+            free(buf);
+            return 1;
+        }
+        JS_FreeValue(ctx, res);
+        unsigned long long run_ns = qjs_now_ns() - trun;
+
+        unsigned long long tp = qjs_now_ns();
+        int dj = qjs_drain_jobs(rt);
+        unsigned long long poll_ns = qjs_now_ns() - tp;
+        if (dj < 0) {
+            js_std_dump_error(ctx);
+            JS_FreeContext(ctx);
+            js_std_free_handlers(rt);
+            JS_FreeRuntime(rt);
+            free(buf);
+            return 1;
+        }
+
+        unsigned long long td = qjs_now_ns();
+        js_std_free_handlers(rt);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+        free(buf);
+        unsigned long long destroy_ns = qjs_now_ns() - td;
+
+        unsigned long long phases_sum_ns =
+            read_file_ns + create_ns + reg_ns + load_ns + run_ns + poll_ns + destroy_ns;
+        unsigned long long main_total_ns = qjs_now_ns() - t_main;
+
+        printf("{\"engine\":\"quickjs-ng\",\"mode\":\"%s\",\"input_bytes\":%zu,"
+               "\"read_file_ns\":%llu,\"context_create_ns\":%llu,\"register_host_ns\":%llu,"
+               "\"load_or_compile_ns\":%llu,\"run_ns\":%llu,\"poll_jobs_ns\":%llu,"
+               "\"destroy_ns\":%llu,\"phases_sum_ns\":%llu,\"main_total_ns\":%llu}\n",
+               mode, input_len, read_file_ns, create_ns, reg_ns,
+               load_ns, run_ns, poll_ns, destroy_ns, phases_sum_ns, main_total_ns);
+        return 0;
+    }
 
     unsigned long long t0 = qjs_now_ns();
     size_t input_len = 0;

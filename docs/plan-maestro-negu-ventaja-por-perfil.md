@@ -1,7 +1,8 @@
 # Plan maestro de Negu Engine · Rendimiento, memoria y arranque por perfil
 
-**Estado propuesto · AG–AQ · Sin etapas ejecutadas.** Continuación del
-[plan R–AF](plan-maestro-negu-rendimiento-y-madurez.md). La meta es que una misma
+**En ejecución · AG completada · AH siguiente.** Continuación del
+[plan R–AF](plan-maestro-negu-rendimiento-y-madurez.md). Línea base publicada en
+[benchmarks/ag-linea-base.md](../benchmarks/ag-linea-base.md) ([ADR-0114](adr/0114-ampliacion-laboratorio-y-suites-ag.md)). La meta es que una misma
 versión de cada perfil complete el mismo trabajo que cada rival en menos tiempo,
 con menos memoria y con una primera respuesta más rápida. Cada dictamen llevará
 el nombre del rival, la suite, el formato, la plataforma y la configuración.
@@ -214,41 +215,41 @@ independiente. Una brecha abierta impide certificar esa pareja.
 
 ### AG. Laboratorio y línea base
 
-- [ ] **AG1.** Congelar una compilación limpia y repetir las series de AF con
+- [x] **AG1.** Congelar una compilación limpia y repetir las series de AF con
   [`paired`](../benchmarks/lab/src/paired.rs). Incluir las seis extendidas
   compatibles y dos sesiones también desde fuente. Conservar el límite de
   64 MiB de MicroQuickJS, `qjs-bcrun`, `hermesc -O` y la procedencia de Hermes.
   Medir aparte hosts mínimos simétricos. Registrar el hash del cargador real,
   del compilador de bytecode y de la imagen, además del ejecutable principal.
-- [ ] **AG2.** Ampliar el laboratorio con IC simultáneos de RSS, heap, memoria
+- [x] **AG2.** Ampliar el laboratorio con IC simultáneos de RSS, heap, memoria
   incremental, primera respuesta y trabajo/s. Actualmente `paired` publica
   `rss_ci95` y corrige el tiempo. Probar datos idénticos, mejora conocida,
   regresión, par incompleto, denominador cero y memoria enmascarada por el
   lanzador. Reproducir las medianas de los informes AF a partir de los pares.
-- [ ] **AG3.** Extender [phase_bench](../crates/negu-engine/examples/phase_bench.rs)
+- [x] **AG3.** Extender [phase_bench](../crates/negu-engine/examples/phase_bench.rs)
   y [multi_instance](../crates/negu-engine/examples/multi_instance.rs) con
   adaptadores externos. Empezar por QuickJS-ng. Contabilizar bytes solicitados
   y liberados y validar el máximo con una traza conocida. Marcar pendientes los
   motores que mezclen heap, compilador y memoria nativa sin poder separarlos.
-- [ ] **AG4.** Fijar cuatro programas persistentes de desarrollo que procesen
+- [x] **AG4.** Fijar cuatro programas persistentes de desarrollo que procesen
   lotes de reglas, JSON, eventos de un plugin con estado y llamadas reales
   host↔JS. Definir entrada, trabajo por lote, comprobación final y reinicio de
   estado. Añadir promesas y reactividad en Core/Full como controles. El actual
   `host-calls` mide llamadas a `print`. Evitar E/S en la sonda de la ABI.
   Adaptar `deltablue` en un ensayo separado si se reutiliza el contexto.
-- [ ] **AG5.** Sellar cuatro aplicaciones distintas antes de optimizar.
+- [x] **AG5.** Sellar cuatro aplicaciones distintas antes de optimizar.
   Guardar hashes, oráculos, versiones, configuraciones y denominadores en el
   manifiesto. Seleccionar trabajo real con entradas ajenas al desarrollo,
   compatible con el subconjunto de Nano. Cubrir transformación de datos,
   lógica con objetos, texto y una integración con el host. Validar compatibilidad
   sin difundir tiempos a quienes optimizan.
   Abrirlas solo en AQ. Las cuatro reservadas de AF pasan a ser controles públicos.
-- [ ] **AG6.** Fijar revisiones, licencias, opciones y formatos de XS,
+- [x] **AG6.** Fijar revisiones, licencias, opciones y formatos de XS,
   JerryScript, V8, JavaScriptCore y SpiderMonkey. Validar adaptadores con
   programas completos. Si un motor carece de formato intercambiable, comparar
   hosts con imágenes equivalentes producidas por cada cadena, o dejar pendiente
   esa pareja. Conservar series sin JIT separadas cuando estén disponibles.
-- [ ] **AG7.** Atribuir coste con [vm_work_profile](../crates/negu-engine/examples/vm_work_profile.rs),
+- [x] **AG7.** Atribuir coste con [vm_work_profile](../crates/negu-engine/examples/vm_work_profile.rs),
   `Tier1Stats`, perfiles de asignación y código máquina. Separar globales y
   locales, llamadas directas y capturadas, métodos propios y heredados, formas
   estables y cambiantes, y lectura frente a materialización de cadenas.

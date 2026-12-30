@@ -235,15 +235,122 @@ fn run_calibration(profile: &str, tier: ExecutionTier) -> Result<(), String> {
     Ok(())
 }
 
+fn run_single_shot(
+    profile: &str,
+    tier_str: &str,
+    tier: ExecutionTier,
+    nbc_path: PathBuf,
+    t_main: Instant,
+) -> Result<(), String> {
+    let t_read = Instant::now();
+    let nbc_bytes = fs::read(&nbc_path).map_err(|e| format!("{nbc_path:?}: {e}"))?;
+    let read_file_ns = t_read.elapsed().as_nanos();
+    let input_bytes = nbc_bytes.len();
+
+    let engine = Engine::builder()
+        .instruction_budget(200_000_000)
+        .execution_tier(tier)
+        .build();
+
+    let t_ver = Instant::now();
+    let verified = engine.load_nbc(&nbc_bytes).map_err(|e| format!("{e:?}"))?;
+    let verify_ns = t_ver.elapsed().as_nanos();
+    drop(nbc_bytes);
+
+    let (context_create_ns, register_host_ns, run_ns, poll_jobs_ns, destroy_ns) =
+        if profile == "nano" {
+            let t_ctx = Instant::now();
+            let mut nano =
+                Nano::new(200_000_000, HeapConfig::default()).map_err(|e| format!("{e:?}"))?;
+            let ctx_ns = t_ctx.elapsed().as_nanos();
+
+            let t_reg = Instant::now();
+            nano.register_native(
+                "print",
+                1,
+                Engine::make_host_callback(|_, _, _| Ok(Value::UNDEFINED)),
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            let reg_ns = t_reg.elapsed().as_nanos();
+
+            let t_run = Instant::now();
+            let _ = nano
+                .run_module(Arc::clone(&verified))
+                .map_err(|e| format!("{e:?}"))?;
+            let run_ns = t_run.elapsed().as_nanos();
+
+            let t_drop = Instant::now();
+            drop(nano);
+            drop(verified);
+            let drop_ns = t_drop.elapsed().as_nanos();
+            (ctx_ns, reg_ns, run_ns, 0u128, drop_ns)
+        } else {
+            let t_ctx = Instant::now();
+            let mut ctx = engine.create_context().map_err(|e| format!("{e:?}"))?;
+            let ctx_ns = t_ctx.elapsed().as_nanos();
+
+            let t_reg = Instant::now();
+            Engine::register_native(
+                &mut ctx,
+                "print",
+                1,
+                Engine::make_host_callback(|_, _, _| Ok(Value::UNDEFINED)),
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            let reg_ns = t_reg.elapsed().as_nanos();
+
+            let t_run = Instant::now();
+            let _ = engine
+                .run_module(&mut ctx, Arc::clone(&verified))
+                .map_err(|e| format!("{e:?}"))?;
+            let run_ns = t_run.elapsed().as_nanos();
+
+            let t_poll = Instant::now();
+            let _ = engine
+                .poll_jobs(&mut ctx, 65_536)
+                .map_err(|e| format!("{e:?}"))?;
+            let poll_ns = t_poll.elapsed().as_nanos();
+
+            let t_drop = Instant::now();
+            drop(ctx);
+            drop(verified);
+            let drop_ns = t_drop.elapsed().as_nanos();
+            (ctx_ns, reg_ns, run_ns, poll_ns, drop_ns)
+        };
+
+    let phases_sum_ns = read_file_ns
+        + verify_ns
+        + context_create_ns
+        + register_host_ns
+        + run_ns
+        + poll_jobs_ns
+        + destroy_ns;
+    let main_total_ns = t_main.elapsed().as_nanos();
+    println!(
+        "{{\"engine\":\"negu\",\"profile\":\"{profile}\",\"tier\":\"{tier_str}\",\
+         \"input_bytes\":{input_bytes},\"read_file_ns\":{read_file_ns},\
+         \"verify_ns\":{verify_ns},\"context_create_ns\":{context_create_ns},\
+         \"register_host_ns\":{register_host_ns},\"run_ns\":{run_ns},\
+         \"poll_jobs_ns\":{poll_jobs_ns},\"destroy_ns\":{destroy_ns},\
+         \"phases_sum_ns\":{phases_sum_ns},\"main_total_ns\":{main_total_ns}}}"
+    );
+    Ok(())
+}
+
 fn main() -> Result<(), String> {
     let t_main = Instant::now();
+    if env::args_os().nth(1).is_some_and(|a| a == "--noop") {
+        return Ok(());
+    }
     let args: Vec<String> = env::args().skip(1).collect();
     let mut workload = String::from("startup");
     let mut file_override: Option<PathBuf> = None;
+    let mut nbc_override: Option<PathBuf> = None;
     let mut tier_str = String::from("t1");
     let mut profile = String::from("core");
     let mut runs: usize = 5;
     let mut calibrate = false;
+    let mut single_shot = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -253,6 +360,10 @@ fn main() -> Result<(), String> {
             }
             "--file" => {
                 file_override = Some(PathBuf::from(args.get(i + 1).ok_or("falta --file")?));
+                i += 2;
+            }
+            "--nbc" => {
+                nbc_override = Some(PathBuf::from(args.get(i + 1).ok_or("falta --nbc")?));
                 i += 2;
             }
             "--tier" => {
@@ -275,6 +386,10 @@ fn main() -> Result<(), String> {
                 calibrate = true;
                 i += 1;
             }
+            "--single-shot" => {
+                single_shot = true;
+                i += 1;
+            }
             other => return Err(format!("opción desconocida: {other}")),
         }
     }
@@ -285,6 +400,10 @@ fn main() -> Result<(), String> {
     };
     if calibrate {
         return run_calibration(&profile, tier);
+    }
+    if single_shot {
+        let nbc_path = nbc_override.ok_or("--single-shot requiere --nbc")?;
+        return run_single_shot(&profile, &tier_str, tier, nbc_path, t_main);
     }
 
     let path = file_override
