@@ -13,8 +13,8 @@ La [especificación v4.0](../../Negu%20Engine%20%E2%80%94%20Especificaci%C3%B3n%
 | Superficie | Evidencia en el repositorio | Trabajo pendiente |
 | --- | --- | --- |
 | Núcleo | [Fachada Rust](../../crates/negu-engine/src/lib.rs), `no_std` + `alloc`, compilador separable, T0/T1 y verificador | Ejecutar en cada combinación de arquitectura y SO. Validar pila, asignador, alineación, atómicos y presión de memoria. |
-| Integración nativa | [ABI C 1.2.0](../../crates/negu-ffi/include/negu.h), clientes 1.0/1.1, `staticlib` y `cdylib`, SDK C11/C++17 | Adaptadores Kotlin/JNI y Swift, servicios del host, pruebas de hilo, errores y consumo fuera del árbol. |
-| Distribución | [Paquetes P0](../../platforms/README.md), [CI](../../.github/workflows/ci.yml), [matriz de publicación](../../.github/workflows/release.yml) | Verificar cada paquete nativamente en la revisión candidata. Añadir AAR y XCFramework. Una entrada de CI solo demuestra que hay una receta. |
+| Integración nativa | [ABI C 1.2.0](../../crates/negu-ffi/include/negu.h), clientes 1.0/1.1, `staticlib` y `cdylib`, SDK C11/C++17 y [SDK Kotlin/JNI experimental](../../sdk/android/README.md) | Validar el adaptador Swift, los servicios opcionales del host y la ejecución en dispositivos físicos. |
+| Distribución | [Paquetes P0](../../platforms/README.md), [AAR con Prefab](../../sdk/android/README.md#prefab-y-cmake), [CI](../../.github/workflows/ci.yml), [matriz de publicación](../../.github/workflows/release.yml) | Verificar cada paquete nativamente en la revisión candidata. Añadir XCFramework. Una entrada de CI solo demuestra que hay una receta. |
 | Portabilidad futura | Comprobación `wasm32-unknown-unknown` y [medición de FixedNano en escritorio](../../benchmarks/al-ao.md) | Ejecutar módulos reales WASM/WASI y medir placas físicas por modelo. El tamaño mínimo de un buffer de escritorio excluye, entre otros costes, la pila. |
 
 **Configuración inicial.** Core T1, T0 como referencia, sin JIT ni AOT. Ofrecer dos variantes separadas de Core, con compilador para desarrollo y sin compilador para aplicaciones que solo cargan imágenes. `--no-default-features` sobre `negu-ffi` quita el compilador y conserva Core. No selecciona Nano. Las opciones `intl`, depuración y la ruta fija se presupuestan y verifican por separado.
@@ -79,15 +79,23 @@ La [configuración C](../../crates/negu-ffi/src/state.rs) elige `execution_tier`
 
 ## 5. PM2 · Android
 
-**Dependencias.** PM0 para el prototipo y las capacidades de PM1 necesarias para la aplicación. Proponer API 24 como mínimo inicial por coincidencia con el host de Elur, sujeto a validación con la cadena de herramientas elegida.
+**Estado en `ae61262`.** El [consumidor externo con R8](../../platforms/tests/android-app/README.md) utiliza el contrato Core de PM0 y PM1. [ADR-0125](../adr/0125-prefab-android.md) cubre Prefab y los clientes nativos. [ADR-0126](../adr/0126-sesiones-android.md) cubre el ciclo de vida de las sesiones. La [campaña x86-64](../../platforms/portable.md) registra 42 pruebas de instrumentación y seis ensayos de la aplicación minificada. API 24 es el mínimo configurado para coincidir con Elur y sigue pendiente de validación.
 
 - [x] **PM2.1 · Construcción.** Crear `platforms/android/`. Fijar NDK y AGP compatibles con 16 KiB, inicialmente NDK r28 o posterior y AGP 8.5.1 o posterior. Usar el Clang del NDK y el mismo nivel API para CMake y Rust. Mapear `aarch64-linux-android` a `arm64-v8a` y `x86_64-linux-android` a `x86_64`. Compilar `negu-ffi` por target y variante, sin compilar la CLI para el teléfono.
-El [consumidor externo con R8](../../platforms/portable.md#aplicación-externa-minificada) pasó en los dos emuladores y ambas variantes. ADR-0125 verifica el empaquetado con Prefab, dos clientes nativos y otra biblioteca Rust. El ADR-0126 incorpora sesiones persistentes. Ambas variantes pasaron en emuladores x86-64 Android 15 con páginas de 4 y 16 KiB y Android 16 con páginas de 4 KiB. Quedan la prueba de dos ventanas visibles, ARM64 físico, API 24, APK divididos y la medición en hardware. [Registro de sesiones y límites de la prueba](../../platforms/portable.md).
-
 - [x] **PM2.2 · Distribución.** Empaquetar una única copia de `libnegu.so` por ABI y cabeceras vía Prefab. Enlazar el puente JNI contra esa copia. Verificar símbolos exportados y dependencias con `llvm-readelf`, reglas de consumidor R8, símbolos de depuración separados y carga en una app Gradle limpia. Probar coexistencia con otras bibliotecas Rust del host.
 - [x] **PM2.3 · SDK.** Crear `sdk/android/` con sesiones de cierre explícito, registro seguro de identificadores con generación, callbacks y cancelación. Usar un `HandlerThread` o el hilo JS estable del consumidor. Guardar `JavaVM`, obtener `JNIEnv` en el hilo correcto, equilibrar referencias locales y globales, traducir excepciones pendientes y convertir UTF-16 a UTF-8 con longitud explícita. Probar CheckJNI.
-- [ ] **PM2.4 · Aplicación.** Cargar `.nbc` desde assets, incluidos assets comprimidos. Ensayar arranque frío, rotación, dos ventanas, pausa, reanudación, presión de memoria, muerte del proceso, reapertura y cierre durante una promesa. Persistir datos de aplicación. Descartar identificadores de sesiones muertas.
-- [ ] **PM2.5 · Validación final.** Inspeccionar segmentos ELF de **todas** las bibliotecas y alineación de APK generados desde AAB. Ejecutar `zipalign -v -c -P 16 4 app.apk` y verificar `adb shell getconf PAGE_SIZE`. Probar en entornos de 4096 y 16384 bytes, API mínima y actual, debug y release minificada. Comparar el coste por ABI instalada, además del AAR total.
+- [ ] **PM2.4 · Aplicación.** [Actividad de referencia](../../platforms/tests/android-app/src/main/java/dev/negu/consumer/MainActivity.kt) y [ensayo de ciclo de vida](../../platforms/android/lifecycle.sh).
+  - [x] Cargar `control.nbc` y `number.nbc` desde assets comprimidos con Deflate en los dos APK universales.
+  - [x] Arrancar en frío, girar en ambos sentidos, pasar a segundo plano y reanudar. Cerrar con una promesa pendiente y descartar respuestas de sesiones anteriores.
+  - [x] Solicitar GC al recibir presión de memoria simulada. Tras terminar el proceso en segundo plano con ADB, verificar el cambio de PID y recuperar el dato 42 en una sesión nueva.
+  - [ ] Mantener dos ventanas visibles a la vez y comprobar que cerrar una sesión no interrumpe la otra.
+- [ ] **PM2.5 · Validación final.** [Verificación del paquete](../../platforms/android/check_consumer.py) y [comprobación de la matriz](../../platforms/android/check_matrix.py).
+  - [x] Inspeccionar los segmentos ELF de todas las bibliotecas ARM64 y x86-64 en ambos AAB y sus APK universales. Verificar cada APK con `zipalign -v -c -P 16 4 app.apk`.
+  - [x] Verificar `adb shell getconf PAGE_SIZE` e instalar ambas variantes en emuladores Android 15 (4 y 16 KiB) y Android 16 (4 KiB). Pasaron la instrumentación debug con CheckJNI y la aplicación release minificada.
+  - [x] Comprobar los contadores de sesiones y referencias globales JNI tras 100 aperturas y cierres. Registrar tamaños de AAR, APK y bibliotecas por ABI.
+  - [ ] Ejecutar ambas variantes en ARM64 físico y cubrir el mínimo API 24. Registrar por separado cada dispositivo, nivel de API y tamaño de página.
+  - [ ] Instalar APK divididos generados desde AAB y medir el coste incremental por ABI frente a la aplicación vacía.
+  - [ ] Analizar memoria retenida y fugas más allá de los contadores del puente durante los 100 ciclos en hardware.
 
 **Salida.** Informe de instrumentación en ARM64 real y emulador, instalación desde AAB, sin errores JNI ni fugas tras 100 aperturas y cierres. Un fallo exclusivo de release o de 16 KiB bloquea esa publicación.
 
