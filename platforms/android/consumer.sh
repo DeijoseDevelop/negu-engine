@@ -5,7 +5,18 @@ out="$PWD/target/portable/android"
 root="$PWD"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-cp -R platforms/tests/android-app/. "$work/"
+export CMAKE_BUILD_PARALLEL_LEVEL=1
+cp -R platforms/tests/android-app/{build.gradle,settings.gradle,src} "$work/"
+bin="$ANDROID_HOME/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin"
+for abi in arm64-v8a x86_64; do
+    triple=x86_64-linux-android
+    if [[ $abi == arm64-v8a ]]; then triple=aarch64-linux-android; fi
+    libs="$work/src/main/jniLibs/$abi"
+    mkdir -p "$libs"
+    rustc --edition 2024 --crate-type=cdylib --target "$triple" -C linker="$bin/${triple}24-clang" \
+        -C link-arg=-Wl,-z,max-page-size=16384,-soname,libnegu_peer.so -C opt-level=s \
+        platforms/tests/android-app/peer.rs -o "$libs/libnegu_peer.so"
+done
 cp sdk/android/gradle.properties "$work/"
 mkdir -p "$work/libs" "$work/src/main/assets"
 (cd target/portable/fixtures && sha256sum -c ../../../platforms/tests/portable/SHA256SUMS)

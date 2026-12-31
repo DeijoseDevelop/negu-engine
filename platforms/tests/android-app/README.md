@@ -1,10 +1,10 @@
 # Aplicación Kotlin externa para Core
 
-La [actividad](src/main/java/dev/negu/consumer/MainActivity.kt) carga dos imágenes desde los assets y llama al SDK en un hilo de trabajo. Cada variante enlaza un único AAR local. La aplicación ejecuta el control 100 veces, comprueba que el SDK rechace una imagen truncada y muestra el valor 42 tras abrir otro contexto. La función `Negu.check` pertenece al ensayo experimental del puente. Para ejecutar una imagen numérica propia se usa `Negu.runNumber`.
+La [actividad](src/main/java/dev/negu/consumer/MainActivity.kt) carga dos imágenes desde los assets y llama al SDK en un hilo de trabajo. Cada variante enlaza un único AAR local. La [integración Prefab](../../../sdk/android/README.md#prefab-y-cmake) usa C11 y C++17 desde un segundo puente JNI, además de cargar una biblioteca Rust de prueba que se invoca antes y después de Negu. La aplicación ejecuta el control 100 veces, comprueba que el SDK rechace una imagen truncada y muestra el valor 42 tras abrir otro contexto. La función `Negu.check` pertenece al ensayo experimental del puente. Para ejecutar una imagen numérica propia se usa `Negu.runNumber`.
 
 ## Construcción aislada
 
-Preparar [los dos AAR](../../portable.md#android-primero) y sus imágenes antes de comenzar. Desde la raíz, con Gradle 8.13 en `GRADLE` o en PATH, JDK 17, Build Tools 36.0.0, Python 3.9+, unzip y una clave de depuración local para bundletool, ejecutar en serie bajo los límites del proyecto.
+Preparar [los dos AAR](../../portable.md#android-primero) y sus imágenes antes de comenzar. Desde la raíz, con Gradle 8.13 en `GRADLE` o en PATH, JDK 17, CMake del SDK 3.22.1, NDK 28.2.13676358, los dos targets Android de Rust, Build Tools 36.0.0, Python 3.9+, unzip y una clave de depuración local para bundletool, ejecutar en serie bajo los límites del proyecto.
 
 ```sh
 scripts/limit-load.sh platforms/android/consumer.sh
@@ -16,4 +16,4 @@ El primer comando copia este proyecto, las opciones de Gradle, los AAR y los dos
 
 Las salidas se conservan en `target/portable/android/<variante>/consumer/`. Se puede repetir la inspección con `python3 platforms/android/check_consumer.py` sin recompilar. El mapa de R8 sirve para interpretar errores de la aplicación minificada. Para cada emulador se guarda la respuesta de la actividad en `result-<página>.txt`.
 
-La actividad no contiene un SDK para sesiones persistentes. Las pruebas de ciclo de vida, la distribución por APK divididos, Prefab y la ejecución en ARM64 físico siguen fuera de este ensayo.
+La actividad no contiene un SDK para sesiones persistentes. Las pruebas de ciclo de vida, la distribución por APK divididos y la ejecución en ARM64 físico siguen fuera de este ensayo.

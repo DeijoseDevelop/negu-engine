@@ -1,6 +1,7 @@
 """Inspecciona el producto de Gradle después del strip de símbolos."""
 from io import BytesIO
 from pathlib import Path
+import json
 import re
 import subprocess
 import sys
@@ -16,6 +17,13 @@ expected = sorted(f"jni/{abi}/{name}.so" for abi in abis for name in ("libnegu",
 with ZipFile(aar) as archive, TemporaryDirectory() as tmp:
     if sorted(n for n in archive.namelist() if n.endswith(".so")) != expected:
         sys.exit("Bibliotecas faltantes, adicionales o duplicadas")
+    metadata = json.loads(archive.read("prefab/prefab.json"))
+    if metadata["name"] != "negu" or metadata["schema_version"] != 2:
+        sys.exit("Metadatos Prefab incorrectos")
+    for header in (Path("crates/negu-ffi/include/negu.h"), Path("sdk/cpp/include/negu.hpp")):
+        if archive.read("prefab/modules/negu/include/" + header.name) != header.read_bytes():
+            sys.exit(f"Cabecera incorrecta: {header}")
+    archive.getinfo("prefab/modules/negu/include/negu-link.cmake")
     with ZipFile(BytesIO(archive.read("classes.jar"))) as classes:
         classes.getinfo("dev/negu/Negu.class")
     if b"dev.negu.Negu" not in archive.read("proguard.txt"):

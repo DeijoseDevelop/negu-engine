@@ -18,6 +18,8 @@ Conservar y copiar el directorio `fixtures/` entre ejecutores junto con sus hash
 
 ## Android primero
 
+La [guía del SDK](../sdk/android/README.md) explica cómo consumir las cabeceras Prefab y cómo conservar los símbolos de depuración de cada paquete. Desde ADR-0125, la app externa añade un cliente C11, un cliente C++17 y una biblioteca Rust independiente del host. Los hashes de los apartados ADR-0123 y ADR-0124 se conservan como referencias históricas. Para cada construcción consultar su propio `SHA256SUMS`.
+
 Linux x86-64 con Android SDK 36 en `ANDROID_HOME`, NDK 28.2.13676358, JDK 17, Gradle 8.13 en PATH o ruta en `GRADLE`, Python 3 y targets Rust `aarch64-linux-android` y `x86_64-linux-android`. El Gradle de la biblioteca usa AGP 8.13.2 y Kotlin 2.2.21. Se necesita acceso a sus dependencias o caché completa.
 
 ```sh
@@ -35,7 +37,7 @@ val result = context.assets.open("number.nbc").use {
 check(result == 42.0)
 ```
 
-La construcción inspecciona también los cuatro ELF del AAR después del procesamiento de Gradle. Comprueba arquitectura, segmentos LOAD para 16 KiB, símbolos públicos de la cabecera, entradas JNI, dependencia de libnegu, clase Kotlin y regla de consumidor. En el candidato Linux se generaron ambos AAR y sus APK de instrumentación con Java y Kotlin en JVM 17.
+La construcción inspecciona también los cuatro ELF del AAR después del procesamiento de Gradle. Comprueba arquitectura, segmentos LOAD para 16 KiB, símbolos públicos de la cabecera, entradas JNI, dependencia de libnegu, clase Kotlin y regla de consumidor. En el candidato histórico de ADR-0123 se generaron ambos AAR y sus APK de instrumentación con Java y Kotlin en JVM 17.
 
 | Core | SHA-256 del AAR release |
 | --- | --- |
@@ -81,7 +83,7 @@ La [receta de la aplicación](tests/android-app/README.md) toma los AAR anterior
 
 Con el motor y los AAR verificados en ADR-0123, la aplicación independiente pasó las cuatro combinaciones de Android 15 x86-64 de la tabla anterior. Cada APK completó 100 controles por tamaño de página y devolvió 42 después de rechazar una imagen truncada. Se cotejaron los hashes de los APK instalados en ambos emuladores. CheckJNI estaba activado. Para esta ejecución se autorizó presión de memoria a 5 GiB y máximo 6 GiB por grupo temporal, con los demás límites sin cambios. La receta conserva los límites del proyecto por defecto. Los registros locales son `consumer-device-<página>.txt` y `<variante>/consumer/result-<página>.txt` bajo `target/portable/android/`.
 
-Quedan ARM64 físico, Prefab para C/C++, coexistencia con otras bibliotecas Rust, APK divididos, API mínima, comprobación de fugas, sesiones persistentes, cancelación y ciclo de vida de una aplicación.
+Quedan ARM64 físico, APK divididos, API mínima, comprobación de fugas, sesiones persistentes, cancelación y ciclo de vida de una aplicación.
 
 ## Apple
 

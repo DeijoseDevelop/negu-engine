@@ -10,6 +10,13 @@ android {
     defaultConfig {
         applicationId 'dev.negu.consumer'
         minSdk 24
+        ndk { abiFilters 'arm64-v8a', 'x86_64' }
+        externalNativeBuild {
+            cmake {
+                arguments '-DANDROID_STL=c++_static'
+                targets 'negu_consumer'
+            }
+        }
         targetSdk 36
         versionCode 1
         versionName "1.0"
@@ -20,10 +27,26 @@ android {
     }
     flavorDimensions += 'engine'
     productFlavors {
-        runtime { dimension 'engine' }
-        compiler { dimension 'engine' }
+        // AGP comparte el modelo CMake si los argumentos de dos sabores coinciden.
+        runtime {
+            dimension 'engine'
+            externalNativeBuild.cmake.arguments '-DNEGU_VARIANT=runtime'
+        }
+        compiler {
+            dimension 'engine'
+            externalNativeBuild.cmake.arguments '-DNEGU_VARIANT=compiler'
+        }
     }
-    buildFeatures { buildConfig true }
+    buildFeatures {
+        buildConfig true
+        prefab true
+    }
+    externalNativeBuild {
+        cmake {
+            path file('src/main/cpp/CMakeLists.txt')
+            version '3.22.1'
+        }
+    }
     buildTypes {
         release {
             minifyEnabled true

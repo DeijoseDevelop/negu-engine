@@ -26,13 +26,15 @@ for abi in arm64-v8a x86_64; do
     mkdir -p "$dir"
     cargo tree --locked -p negu-ffi "${features[@]}" -e normal,build,features --target "$triple" > "$out/$abi.features"
     if grep -Eq 'jit-hooks|negu-jit|negu-aot|aot-hooks' "$out/$abi.features"; then exit 1; fi
-    env "CARGO_TARGET_${key//-/_}_LINKER=$cc" RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-soname,libnegu.so" \
+    env "CARGO_TARGET_${key//-/_}_LINKER=$cc" RUSTFLAGS="-C debuginfo=1 -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-soname,libnegu.so" \
         cargo build --locked -p negu-ffi --release --target "$triple" --target-dir "$out/rust" "${features[@]}"
     cp "$out/rust/$triple/release/libnegu.so" "$dir/"
-    "$cc" -std=c11 -Wall -Wextra -Werror -shared -fPIC -O2 -Icrates/negu-ffi/include \
+    "$cc" -std=c11 -Wall -Wextra -Werror -shared -fPIC -O2 -gline-tables-only -Icrates/negu-ffi/include \
         platforms/android/bridge.c platforms/tests/portable/control.c -L"$dir" -lnegu \
         -Wl,--no-undefined,-z,max-page-size=16384,-soname,libnegu_jni.so -o "$dir/libnegu_jni.so"
+    mkdir -p "$out/symbols/$abi"
     for so in "$dir"/*.so; do
+        "$bin/llvm-objcopy" --only-keep-debug "$so" "$out/symbols/$abi/$(basename "$so").dbg"
         report="$out/$abi-$(basename "$so").elf"
         "$bin/llvm-readelf" -h -l -d -W "$so" > "$report"
         grep -E "Machine:.*$machine" "$report"
@@ -40,6 +42,6 @@ for abi in arm64-v8a x86_64; do
     done
     grep -F '[libnegu.so]' "$out/$abi-libnegu_jni.so.elf"
 done
-"${GRADLE:-gradle}" -p sdk/android --no-daemon --max-workers=1 -Pengine="$variant" assembleRelease assembleDebugAndroidTest
+"${GRADLE:-gradle}" -p sdk/android --build-cache --no-daemon --max-workers=1 -Pengine="$variant" assembleRelease assembleDebugAndroidTest
 python3 platforms/android/verify_aar.py "$out/gradle/outputs/aar/negu-release.aar" "$bin"
-sha256sum "$out"/gradle/outputs/aar/*release.aar "$out"/jni/*/*.so target/portable/fixtures/control.nbc > "$out/SHA256SUMS"
+sha256sum "$out"/gradle/outputs/aar/*release.aar "$out"/jni/*/*.so "$out"/symbols/*/*.dbg target/portable/fixtures/control.nbc > "$out/SHA256SUMS"

@@ -15,6 +15,8 @@ class MainActivity : Activity() {
         Thread {
             val control = assets.open("control.nbc").use { it.readBytes() }
             val number = assets.open("number.nbc").use { it.readBytes() }
+            check(NativeConsumers.peer() == 42)
+            check(NativeConsumers.run(number, variant == "compiler"))
             repeat(100) {
                 check(Negu.check(control, variant == "compiler") == 0)
             }
@@ -25,6 +27,7 @@ class MainActivity : Activity() {
                 true
             }
             check(rejected && Negu.runNumber(number) == 42.0)
+            check(NativeConsumers.peer() == 42)
             val result = "OK $variant 100/100 42"
             Log.i("NeguPortable", result)
             runOnUiThread { output.text = result }

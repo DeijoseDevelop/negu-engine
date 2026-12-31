@@ -33,3 +33,12 @@ kotlin {
         jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
     }
 }
+
+tasks.withType(Zip).configureEach {
+    if (name.endsWith('Aar')) {
+        from('prefab') { into 'prefab' }
+        from(['../../crates/negu-ffi/include/negu.h', '../../sdk/cpp/include/negu.hpp']) {
+            into 'prefab/modules/negu/include'
+        }
+    }
+}
