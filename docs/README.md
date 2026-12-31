@@ -17,6 +17,8 @@ proyecto. Las reglas operativas de desarrollo están en `AGENTS.md` (raíz).
 
 ## Decisiones de arquitectura
 
+[ADR-0124 · Consumidor Android externo](adr/0124-consumidor-android-externo.md) — aceptado. [Aplicación Kotlin](../platforms/tests/android-app/README.md).
+
 [ADR-0123 · Control portable de Core](adr/0123-control-portable-core.md) — aceptado. [Contrato C y resultados](../platforms/tests/portable/README.md).
 
 Toda decisión se registra como ADR en `docs/adr/` usando

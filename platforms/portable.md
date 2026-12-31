@@ -68,7 +68,20 @@ En Linux x86-64 con KVM y Android Emulator 37.1.11, los APK debug de la bibliote
 
 Los dos destinos recibieron los mismos APK. SHA-256 de runtime `1f37a2069972c54d8f7f3bc80e25b9dcb4204c60e14758b0e629855c46cc7bdb` y de compiler `7528d3ab49e1748aaee0b1a995debfcba5262a2dfbb50a9bbffb684adafd6909`. Evidencia local en `target/portable/android/device-*.txt` y `{runtime,compiler}/instrumentation-*.txt`. Se amplió la memoria solo para estos ensayos por autorización del usuario, con presión a 5 GiB y máximo de 6 GiB. Se mantuvieron cero swap, 75 % de un núcleo y nice 15. El script no eleva límites por sí solo.
 
-Faltan ARM64 físico, consumo externo del AAR, APK generados desde AAB, R8, Prefab, API mínima, comprobación de fugas, sesiones persistentes, cancelación y ciclo de vida de una aplicación. La instrumentación ejecutó el control común y el adaptador numérico, no toda la batería POSIX.
+La instrumentación cubre el control compartido y el adaptador numérico. La batería POSIX se ejecuta en Linux.
+
+### Aplicación externa minificada
+
+La [receta de la aplicación](tests/android-app/README.md) toma los AAR anteriores sin recompilar el motor. Se construyeron ambos AAB release con R8 y se generaron APK universales mediante bundletool 1.18.1 con AAPT2 de Build Tools 36.0.0. Ambos APK pasaron `apksigner verify` y `zipalign -c -P 16 4`. Las cuatro bibliotecas y los dos assets de cada paquete coincidieron byte a byte con sus originales. Los hashes corresponden a esta ejecución con firma de depuración local en los APK.
+
+| Variante | SHA-256 del AAB | SHA-256 del APK universal |
+| --- | --- | --- |
+| runtime | `e8cc6773bb208d6d6b4b5546a8e0912580475760620a5e525bb663b08e941462` | `f3fac658a51fc1a7c0f8fca96d403951ff61907ac2af6356076f40536d328f41` |
+| compiler | `1617592bbe3c5806d7315377ee887d980760688c90ebb763149ec8dfcf59b46a` | `ca83ef3cf4db40b8870ed57e5df402d787946caebb3c95309e75d6b60e6f499a` |
+
+Con el motor y los AAR verificados en ADR-0123, la aplicación independiente pasó las cuatro combinaciones de Android 15 x86-64 de la tabla anterior. Cada APK completó 100 controles por tamaño de página y devolvió 42 después de rechazar una imagen truncada. Se cotejaron los hashes de los APK instalados en ambos emuladores. CheckJNI estaba activado. Para esta ejecución se autorizó presión de memoria a 5 GiB y máximo 6 GiB por grupo temporal, con los demás límites sin cambios. La receta conserva los límites del proyecto por defecto. Los registros locales son `consumer-device-<página>.txt` y `<variante>/consumer/result-<página>.txt` bajo `target/portable/android/`.
+
+Quedan ARM64 físico, Prefab para C/C++, coexistencia con otras bibliotecas Rust, APK divididos, API mínima, comprobación de fugas, sesiones persistentes, cancelación y ciclo de vida de una aplicación.
 
 ## Apple
 

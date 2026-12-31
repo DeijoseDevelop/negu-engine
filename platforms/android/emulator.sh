@@ -7,6 +7,12 @@ case "${1:-}" in
     16384) tag=google_apis_playstore_ps16k ;;
     *) echo "Uso: $0 4096|16384" >&2; exit 2 ;;
 esac
+mode=${2:-instrumentation}
+case "$mode" in
+    instrumentation) prefix="" ;;
+    consumer) prefix="consumer-" ;;
+    *) echo "Modo no válido" >&2; exit 2 ;;
+esac
 sdk=${ANDROID_HOME:?}
 adb="$sdk/platform-tools/adb"
 export PATH="$sdk/platform-tools:$PATH"
@@ -30,7 +36,7 @@ echo no | "$sdk/cmdline-tools/latest/bin/avdmanager" create avd --name negu \
     -k "system-images;android-35;$tag;x86_64"
 "$sdk/emulator/emulator" -avd negu -port "$port" -no-window -no-audio -no-boot-anim \
     -no-snapshot -cores 1 -memory 2560 -gpu swiftshader_indirect -show-kernel -accel on \
-    > "$out/emulator-$1.log" 2>&1 &
+    > "$out/${prefix}emulator-$1.log" 2>&1 &
 pid=$!
 device() { timeout 120 "$adb" -s "$serial" "$@"; }
 for ((i=0; i<150; i++)); do
@@ -49,11 +55,28 @@ device shell setprop debug.checkjni 1
     device shell getprop ro.product.cpu.abi
     device shell getconf PAGE_SIZE
     device shell getprop debug.checkjni
-} | tee "$out/device-$1.txt"
+} | tee "$out/${prefix}device-$1.txt"
 for variant in runtime compiler; do
+    if [[ $mode == consumer ]]; then
+        dir="$out/$variant/consumer"
+        apk="$dir/app.apk"
+        "$sdk/build-tools/36.0.0/zipalign" -c -P 16 4 "$apk"
+        sha256sum "$apk" >> "$out/${prefix}device-$1.txt"
+        device install -r "$apk"
+        device logcat -c
+        device shell am start -W -S -n dev.negu.consumer/.MainActivity
+        result="$dir/result-$1.txt"
+        for ((attempt=0; attempt<30; attempt++)); do
+            device logcat -d -v raw -s NeguPortable:I AndroidRuntime:E > "$result"
+            if grep -Fxq "OK $variant 100/100 42" "$result"; then break; fi
+            sleep 2
+        done
+        grep -Fx "OK $variant 100/100 42" "$result"
+        continue
+    fi
     apk="$out/$variant/gradle/outputs/apk/androidTest/debug/negu-debug-androidTest.apk"
     "$sdk/build-tools/36.0.0/zipalign" -c -P 16 4 "$apk"
-    sha256sum "$apk" >> "$out/device-$1.txt"
+    sha256sum "$apk" >> "$out/${prefix}device-$1.txt"
     device install -r -t "$apk"
     result="$out/$variant/instrumentation-$1.txt"
     device shell am instrument -w dev.negu.test/androidx.test.runner.AndroidJUnitRunner | tee "$result"
