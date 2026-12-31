@@ -495,4 +495,14 @@ fn frozen_nbc_v10_v11_v12_fixtures_round_trip_and_reject_future_versions() {
         decode_and_verify(&bad_sec).unwrap_err(),
         VerifyError::UnknownSection(99)
     );
+
+    if let Some(dir) = std::env::var_os("NEGU_EXPORT_FIXTURES") {
+        let dir = std::path::Path::new(&dir);
+        for minor in 0..=2 {
+            std::fs::write(dir.join(format!("v1{minor}.nbc")), build_frozen(minor)).unwrap();
+        }
+        std::fs::write(dir.join("v13.nbc"), v13).unwrap();
+        std::fs::write(dir.join("v20.nbc"), v20).unwrap();
+        std::fs::write(dir.join("corrupt.nbc"), bad_sec).unwrap();
+    }
 }

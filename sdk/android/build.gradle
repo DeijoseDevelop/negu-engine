@@ -1,0 +1,35 @@
+plugins {
+    id 'com.android.library' version '8.13.2'
+    id 'org.jetbrains.kotlin.android' version '2.2.21'
+}
+def engineMode = providers.gradleProperty('engine').getOrElse('runtime')
+if (!(engineMode in ['runtime', 'compiler'])) throw new GradleException('Variante no válida')
+def output = file("../../target/portable/android/${engineMode}")
+layout.buildDirectory.set(new File(output, 'gradle'))
+android {
+    namespace 'dev.negu'
+    compileSdk 36
+    ndkVersion "28.2.13676358"
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    defaultConfig {
+        minSdk 24
+        consumerProguardFiles 'consumer-rules.pro'
+        testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
+        buildConfigField 'boolean', 'HAS_COMPILER', (engineMode == 'compiler').toString()
+    }
+    buildFeatures { buildConfig true }
+    sourceSets.main.jniLibs.srcDirs = [new File(output, 'jni')]
+    sourceSets.androidTest.assets.srcDirs = [file('../../target/portable/fixtures')]
+}
+dependencies {
+    androidTestImplementation 'androidx.test:runner:1.6.1'
+    androidTestImplementation 'junit:junit:4.13.2'
+}
+kotlin {
+    compilerOptions {
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+    }
+}

@@ -121,6 +121,23 @@ La [ABI C 1.2.0](crates/negu-ffi/include/negu.h) de `libnegu` conserva la compat
 | Python 3.9+ | [`ctypes`](sdk/python/negu) | [lifecycle.py](sdk/python/examples/lifecycle.py) |
 | Go 1.22+ | [`cgo`](sdk/go/negu.go) | [main.go](sdk/go/examples/lifecycle/main.go) |
 
+### Core portable y ABI 1.2
+
+El [ADR-0123](docs/adr/0123-control-portable-core.md) introduce pruebas compartidas y adaptadores de host. La cabecera, los 53 símbolos exportados en Linux y el formato de los valores siguen en ABI 1.2.0. Ambos paquetes usan Core T1 sin JIT. Elige uno por aplicación.
+
+| Variante | Construcción de libnegu desde la raíz | Qué acepta |
+| --- | --- | --- |
+| `runtime` | `cargo build --release -p negu-ffi --no-default-features --target-dir target/portable/desktop/runtime` | Imágenes verificadas. La fuente devuelve `NEGU_ERR_COMPILER_DISABLED`. Los intentos de compilación dinámica con `eval` o `Function` producen una excepción JS. |
+| `compiler` | `cargo build --release -p negu-ffi --target-dir target/portable/desktop/compiler` | Las mismas imágenes, fuente y generación dinámica de código. |
+
+En Linux con systemd, antepón `scripts/limit-load.sh` a cada comando y ejecútalos en serie. Usa `release` para capturar pánicos en la frontera C. El perfil `release-size` aborta ante un pánico.
+
+1. Al cargar una biblioteca dinámicamente, consulta `negu_abi_version` antes de resolver los símbolos 1.2. La [sonda C](platforms/tests/portable/probe.c) muestra cómo rechazar una biblioteca anterior. Inicializa `struct_size` con el tamaño del tipo y consulta `negu_compiled_capabilities` y `negu_context_capabilities` para conocer el paquete y el contexto efectivos.
+2. En el hilo propietario, carga con `negu_module_load_nbc`, instala con `negu_module_install` e invoca con `negu_program_invoke`. El host decide cuándo drenar las promesas con `negu_poll_jobs`. Enraíza valores antes de reentrar y libera los mensajes de `negu_context_last_error_info` con `negu_free_buffer`.
+3. Para cancelar desde otro hilo usa `NeguInterruptHandle`. Espera el retorno, retira el programa y libera el contexto en su hilo de origen. Descarta los identificadores de la sesión cerrada. El [consumidor C11](platforms/tests/portable/contract.c) prueba este ciclo con ambas variantes.
+
+El [SDK experimental de Android](platforms/portable.md#android-primero) ofrece `Negu.runNumber` para una imagen síncrona por contexto. El [paquete Swift](sdk/swift/) es una plantilla pendiente de validación en Apple. Consulta el [registro de compatibilidad](platforms/tests/portable/README.md) para ver qué servicios del host siguen fuera de la ABI.
+
 La [guía de distribución](platforms/README.md) cubre Linux, Windows y macOS, el empaquetado de la biblioteca estática y dinámica y su integración con CMake y `pkg-config`.
 
 ## Perfiles
@@ -197,6 +214,8 @@ El [laboratorio comparativo](benchmarks/README.md) mide por separado la ejecuci�
 La cuarta carga reservada usa `Promise` y queda fuera de Nano. La [campaña completa](benchmarks/certificacion-perfiles-af.md) incluye tiempos, memoria, dispersión y protocolo de reproducción para la revisión `e6958cc` en Linux x86-64, AMD Ryzen 7 7730U y Rust 1.97.1.
 
 ## Desarrollo
+
+El [control portable experimental de Core](platforms/portable.md) prepara pruebas para Android, Apple y escritorio. El [consumidor C11 externo](platforms/tests/portable/README.md) pasó en Linux x86-64 con y sin compilador, con enlace dinámico y estático. Android 15 x86-64 pasó la instrumentación en emulador con páginas de 4 y 16 KiB en ambas variantes. ARM64 físico pendiente.
 
 El [plan maestro AG–AQ](docs/plan-maestro-negu-ventaja-por-perfil.md) propone metas de rendimiento, memoria y arranque frente a cada competidor. La [primera campaña](docs/plan-maestro-negu-ventaja-por-perfil.md#primera-campaña) separa el arranque de proceso de la primera respuesta del motor y del trabajo sostenido.
 

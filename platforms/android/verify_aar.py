@@ -1,0 +1,41 @@
+"""Inspecciona el producto de Gradle después del strip de símbolos."""
+from io import BytesIO
+from pathlib import Path
+import re
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from zipfile import ZipFile
+
+aar, tools = map(Path, sys.argv[1:])
+abis = {"arm64-v8a": "AArch64", "x86_64": "X86-64"}
+exports = set(re.findall(r"^NEGU_API .*?\b(negu_\w+)\(", Path(
+    "crates/negu-ffi/include/negu.h").read_text(), re.MULTILINE))
+expected = sorted(f"jni/{abi}/{name}.so" for abi in abis for name in ("libnegu", "libnegu_jni"))
+
+with ZipFile(aar) as archive, TemporaryDirectory() as tmp:
+    if sorted(n for n in archive.namelist() if n.endswith(".so")) != expected:
+        sys.exit("Bibliotecas faltantes, adicionales o duplicadas")
+    with ZipFile(BytesIO(archive.read("classes.jar"))) as classes:
+        classes.getinfo("dev/negu/Negu.class")
+    if b"dev.negu.Negu" not in archive.read("proguard.txt"):
+        sys.exit("Falta la regla de consumidor JNI")
+    for entry in expected:
+        _, abi, name = entry.split("/")
+        lib = Path(tmp) / name
+        lib.write_bytes(archive.read(entry))
+        info = subprocess.check_output([tools / "llvm-readelf", "-W", "-h", "-l", "-d", lib], text=True)
+        if not re.search(r"Machine:.*" + abis[abi], info):
+            sys.exit(f"Arquitectura incorrecta en {entry}")
+        report = Path(tmp) / "segments.txt"
+        report.write_text(info)
+        subprocess.run([sys.executable, Path(__file__).with_name("check_alignment.py"), report], check=True)
+        symbols = subprocess.check_output([tools / "llvm-nm", "-D", "--defined-only", lib], text=True)
+        names = {row.split()[-1] for row in symbols.splitlines() if row.strip()}
+        if name == "libnegu.so":
+            if not exports or {n for n in names if n.startswith("negu_")} != exports:
+                sys.exit(f"ABI distinta de negu.h en {entry}")
+        elif not ({"Java_dev_negu_Negu_check", "Java_dev_negu_Negu_runNumber"} <= names
+                  and re.search(r"NEEDED.*\[libnegu\.so\]", info)):
+            sys.exit(f"Puente JNI incompleto en {entry}")
+        print(entry, "OK")

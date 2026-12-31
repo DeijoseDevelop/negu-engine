@@ -26,6 +26,8 @@ este archivo.
 
 ## 2. Estado actual (actualizar al cambiar)
 
+**Portabilidad en curso** (ADR-0123 aceptado). [Control compartido de Core](platforms/portable.md), puente Kotlin/JNI, plantilla SwiftPM y consumidor CMake experimentales. [PM0 y PM1](platforms/tests/portable/README.md) verificados en Linux x86-64 con ABI 1.2 y ambas variantes Core. Android 15 x86-64 pasó la instrumentación en emulador con páginas de 4 y 16 KiB en ambas variantes. ARM64 físico pendiente.
+
 **AL–AO en curso** (ADR-0119 a ADR-0122 propuestos). La [primera campaña](benchmarks/al-ao.md)
 registra mínimos de escritorio de FixedNano entre 32 y 391 KiB, host Nano
 release-size de 841 304 B, reserva inicial de IC de 16 entradas y argumentos
