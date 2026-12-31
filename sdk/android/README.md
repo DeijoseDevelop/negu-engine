@@ -26,3 +26,39 @@ La [prueba C11](../../platforms/tests/android-app/src/main/cpp/consumer.c) insta
 Conserva junto a cada versión del AAR su `SHA256SUMS`, los informes ELF, `toolchain.txt` y los archivos `symbols/<abi>/*.dbg` de su directorio de salida. Estos últimos se separan antes del strip de Gradle. Para resolver una dirección relativa del módulo usa `llvm-addr2line -Cf -e symbols/arm64-v8a/libnegu.so.dbg <pc>` con la variante y arquitectura exactas. Los errores ofuscados de la app requieren su propio `mapping.txt`.
 
 [ADR-0125](../../docs/adr/0125-prefab-android.md) · [Proyecto de prueba y reproducción](../../platforms/tests/android-app/README.md)
+
+## Sesiones persistentes
+
+[NeguSession](src/main/java/dev/negu/NeguSession.kt) conserva un programa instalado en un contexto Core. Cada instancia tiene su propio `HandlerThread`. El constructor copia la imagen y encola la verificación y el registro de callbacks. Si la apertura falla, la primera operación devuelve el fallo y se solicita el cierre. El presupuesto de instrucciones predeterminado es 10 000 000 por invocación. La cola de trabajos se drena bajo control explícito del host.
+
+Para probar con `control.nbc` del corpus, desde un hilo de trabajo ajeno al de la sesión y al de la UI:
+
+```kotlin
+val bytes = context.assets.open("control.nbc").use { it.readBytes() }
+val session = NeguSession(bytes, mapOf("hostValue" to NeguCallback { 21 }))
+try {
+    check(session.invoke().get() == 21.0)
+    check(session.readGlobal("settled").get() == "0")
+    check(session.pendingJobs().get() > 0)
+    session.pollJobs(16).get()
+    check(session.readGlobal("settled").get() == "21")
+    check(session.invoke().get() == 42.0)
+} finally {
+    session.closeAsync().get()
+}
+```
+
+| Operación | Comportamiento |
+| --- | --- |
+| `invoke()` | Vuelve a ejecutar el programa e informa un resultado numérico. Una respuesta de otro tipo produce el estado 13. |
+| `readGlobal(name)` | Lee una variable global como texto formateado por Negu. Sirve para inspección, no serializa objetos. |
+| `pendingJobs()`, `pollJobs(limit)` | Consultan trabajos pendientes o ejecutan como máximo el límite positivo solicitado. |
+| `collect()` | Solicita GC en el hilo propietario y devuelve los bytes recuperados. |
+| `cancel()` | Solicita interrupción cooperativa de la operación activa. Devuelve false en reposo o durante el cierre. Una señal aceptada no garantiza que alcance una operación a punto de terminar. |
+| `close()`, `closeAsync()` | Inician el mismo cierre idempotente. El primero retorna sin esperar. El futuro del segundo confirma que se liberaron los recursos nativos. |
+
+Los futuros se completan en el hilo de la sesión o, para entradas rechazadas, en el llamador. Para actualizar una vista usa el ejecutor principal y comprueba que la ventana siga siendo la propietaria. Evita esperar futuros dentro de un callback o una continuación síncrona de la misma sesión. Cancelar el futuro de una operación pendiente permite omitirla. Para interrumpir JS que ya corre usa `session.cancel()`. Un callback Kotlin en ejecución debe retornar por sí mismo.
+
+Los nombres de callbacks y globales están limitados a identificadores ASCII. Los callbacks reciben una lista de argumentos formateados como texto y devuelven un número, una cadena o `null` para `undefined`. El puente transporta texto en UTF-8 con longitud explícita, incluido NUL. No traspasa objetos mutables entre contextos. El callback se conserva hasta destruir el contexto. Las excepciones Kotlin se entregan al futuro tras salir de la VM. Los errores nativos se consultan mediante `NeguException.status` según [negu.h](../../crates/negu-ffi/include/negu.h), por ejemplo 4 para verificación, 7 para presupuesto y 9 para interrupción. Un estado 15 exige abrir otra sesión.
+
+La [actividad de ejemplo](../../platforms/tests/android-app/src/main/java/dev/negu/consumer/MainActivity.kt) solicita GC cuando recibe presión de memoria y cierra al dejar de ser visible. Descarta las respuestas de la generación anterior. Al abrir otra ventana crea un contexto independiente. Solo persiste el resultado de aplicación, nunca una dirección, identificador de sesión ni valor JS. Consulta el [ADR-0126](../../docs/adr/0126-sesiones-android.md) y las [pruebas de instrumentación](src/androidTest/java/dev/negu/SessionTest.kt).

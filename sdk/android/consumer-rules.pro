@@ -1,1 +1,4 @@
 -keep class dev.negu.Negu { *; }
+-keep class dev.negu.SessionApi { *; }
+-keep class dev.negu.Binding { java.lang.Object dispatch(byte[][]); }
+-keep class dev.negu.NeguException { <init>(int); }

@@ -136,7 +136,7 @@ En Linux con systemd, antepón `scripts/limit-load.sh` a cada comando y ejecúta
 2. En el hilo propietario, carga con `negu_module_load_nbc`, instala con `negu_module_install` e invoca con `negu_program_invoke`. El host decide cuándo drenar las promesas con `negu_poll_jobs`. Enraíza valores antes de reentrar y libera los mensajes de `negu_context_last_error_info` con `negu_free_buffer`.
 3. Para cancelar desde otro hilo usa `NeguInterruptHandle`. Espera el retorno, retira el programa y libera el contexto en su hilo de origen. Descarta los identificadores de la sesión cerrada. El [consumidor C11](platforms/tests/portable/contract.c) prueba este ciclo con ambas variantes.
 
-El [SDK experimental de Android](sdk/android/README.md) ofrece `Negu.runNumber` para una imagen síncrona por contexto. El [módulo Prefab](sdk/android/README.md#prefab-y-cmake) comparte una sola biblioteca por arquitectura entre JNI, C11 y C++17. La [aplicación Kotlin independiente](platforms/tests/android-app/README.md) muestra cómo consumir un único AAR local y probar el APK minificado desde un AAB. El [paquete Swift](sdk/swift/) es una plantilla pendiente de validación en Apple. Consulta el [registro de compatibilidad](platforms/tests/portable/README.md) para ver qué servicios del host siguen fuera de la ABI.
+El [SDK experimental de Android](sdk/android/README.md) ofrece `Negu.runNumber` para una imagen síncrona por contexto. Para conservar estado y ejecutar callbacks, [NeguSession](sdk/android/README.md#sesiones-persistentes) instala una imagen, controla la cola de promesas y permite cancelar y cerrar desde la UI. El [módulo Prefab](sdk/android/README.md#prefab-y-cmake) comparte una sola biblioteca por arquitectura entre JNI, C11 y C++17. La [aplicación Kotlin independiente](platforms/tests/android-app/README.md) muestra cómo consumir un único AAR local y probar el APK minificado desde un AAB. El [paquete Swift](sdk/swift/) es una plantilla pendiente de validación en Apple. Consulta el [registro de compatibilidad](platforms/tests/portable/README.md) para ver qué servicios del host siguen fuera de la ABI.
 
 La [guía de distribución](platforms/README.md) cubre Linux, Windows y macOS, el empaquetado de la biblioteca estática y dinámica y su integración con CMake y `pkg-config`.
 
@@ -215,7 +215,7 @@ La cuarta carga reservada usa `Promise` y queda fuera de Nano. La [campaña comp
 
 ## Desarrollo
 
-El [control portable experimental de Core](platforms/portable.md) prepara pruebas para Android, Apple y escritorio. El [consumidor C11 externo](platforms/tests/portable/README.md) pasó en Linux x86-64 con y sin compilador, con enlace dinámico y estático. Android 15 x86-64 pasó la instrumentación en emulador con páginas de 4 y 16 KiB en ambas variantes. ARM64 físico pendiente.
+El [control portable experimental de Core](platforms/portable.md) prepara pruebas para Android, Apple y escritorio. El [consumidor C11 externo](platforms/tests/portable/README.md) pasó en Linux x86-64 con y sin compilador, con enlace dinámico y estático. Ambas variantes pasaron instrumentación y ciclo de vida en Android 15 x86-64 con páginas de 4 y 16 KiB y en Android 16 x86-64 con páginas de 4 KiB. ARM64 físico pendiente.
 
 El [plan maestro AG–AQ](docs/plan-maestro-negu-ventaja-por-perfil.md) propone metas de rendimiento, memoria y arranque frente a cada competidor. La [primera campaña](docs/plan-maestro-negu-ventaja-por-perfil.md#primera-campaña) separa el arranque de proceso de la primera respuesta del motor y del trabajo sostenido.
 

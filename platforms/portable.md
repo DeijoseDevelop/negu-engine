@@ -83,7 +83,48 @@ La [receta de la aplicación](tests/android-app/README.md) toma los AAR anterior
 
 Con el motor y los AAR verificados en ADR-0123, la aplicación independiente pasó las cuatro combinaciones de Android 15 x86-64 de la tabla anterior. Cada APK completó 100 controles por tamaño de página y devolvió 42 después de rechazar una imagen truncada. Se cotejaron los hashes de los APK instalados en ambos emuladores. CheckJNI estaba activado. Para esta ejecución se autorizó presión de memoria a 5 GiB y máximo 6 GiB por grupo temporal, con los demás límites sin cambios. La receta conserva los límites del proyecto por defecto. Los registros locales son `consumer-device-<página>.txt` y `<variante>/consumer/result-<página>.txt` bajo `target/portable/android/`.
 
-Quedan ARM64 físico, APK divididos, API mínima, comprobación de fugas, sesiones persistentes, cancelación y ciclo de vida de una aplicación.
+### Prefab, sesiones y ciclo de vida · ADR-0125 y ADR-0126
+
+Sobre la base `df54338`, con los cambios de sesiones de ADR-0126, el SDK publica cabeceras C11 y C++17, referencias de generación y callbacks Kotlin. Se mantienen Core T1, ABI C 1.2.0, Rust release con información de líneas, Clang del NDK 28.2.13676358, CMake 3.22.1, AGP 8.13.2 y acceso desde API 24 en la configuración. El motor y los datos de depuración se separan antes de empaquetar. El consumidor externo carga una segunda biblioteca Rust del host y comparte el módulo verificado entre clientes C y C++.
+
+Después de preparar las imágenes y los AAR, ejecutar una sola carga cada vez. El modo `all` reutiliza el arranque del AVD para instrumentación y consumidor. Android 16 requiere la imagen `android-36;google_apis;x86_64` y el puerto 5588. El equipo de pruebas usó la ampliación temporal autorizada a 5 GiB de presión y 6 GiB de máximo solo en emulación, con el resto de límites sin cambios. Los scripts conservan los límites predeterminados.
+
+```sh
+scripts/limit-load.sh platforms/android/consumer.sh
+scripts/limit-load.sh platforms/android/emulator.sh 16384 all
+scripts/limit-load.sh platforms/android/emulator.sh 4096 all
+scripts/limit-load.sh platforms/android/emulator.sh 4096 all 36
+python3 platforms/android/inventory.py
+python3 platforms/android/check_matrix.py
+```
+
+El [inventario](android/inventory.py) escribe `target/portable/android/native-files.csv` con los tamaños y hashes de cada biblioteca del APK. Tabla en bytes de los archivos de esta campaña. Los APK son universales, minificados con R8 y firmados para pruebas. Estas cifras excluyen cualquier estimación de RAM o coste incremental en disco de una instalación real.
+
+| Core | AAR | APK | libnegu ARM64 | JNI ARM64 | libnegu x86-64 | JNI x86-64 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| runtime | 1 663 810 | 4 732 816 | 1 551 184 | 18 544 | 1 876 208 | 16 288 |
+| compiler | 2 216 024 | 6 092 688 | 2 146 448 | 18 544 | 2 628 128 | 16 288 |
+
+| Core | SHA-256 del AAR | SHA-256 del APK |
+| --- | --- | --- |
+| runtime | `a680e4fe0bfb6b9e5901672f13e2f1230a2b3d4ceda3d2638b3037cbcbfa802c` | `93bb8e2c49e3421e62e396e4d37db411765bb4d8e610f498843ec4218194526d` |
+| compiler | `d54aa11962fde4d26d83953bc192c54ce726b4b564efafb75638552355a2d3cb` | `0f047d8974b61369d5c77d236984bde532a6d78b582aab2966fec8d0de775b73` |
+
+Resultados del 31 de diciembre de 2026 con CheckJNI habilitado y APK x86-64 en AVD temporales. La tabla cuenta pruebas de instrumentación debug. Además, cada combinación superó el ensayo completo de la app release minificada.
+
+| Android | Imagen API | Página | runtime | compiler |
+| --- | --- | --- | --- | --- |
+| 15 | 35 · AE3A.240806.041 | 16 KiB | 7/7 | 7/7 |
+| 15 | 35 · AE3A.240806.043 | 4 KiB | 7/7 | 7/7 |
+| 16 | 36 · BE2A.250530.026.F3 | 4 KiB | 7/7 | 7/7 |
+
+Cada combinación ejecuta siete pruebas de instrumentación, incluidas 100 sesiones con promesas pendientes y contadores de identificadores y referencias globales JNI antes y después. La aplicación externa ejecuta clientes C y C++, llama a la biblioteca Rust del host, abre una sesión Kotlin, comprueba la presión de memoria mediante una solicitud de GC, gira en ambos sentidos, pasa al fondo, reanuda y verifica que un proceso nuevo restaure el dato 42. El ensayo envía una notificación de presión de memoria y solicita la muerte de un proceso en segundo plano mediante ADB. No reproduce un OOM real.
+
+El lanzador del sistema falló en ensayos previos de 4 KiB. El primer registro en Android 15 apunta a SystemUiProxy y otro de Android 16 a UiThreadHelper. Se usa Ajustes para pasar la app a segundo plano en esas imágenes y el lanzador en la de 16 KiB. La rotación se completa antes de cada pausa. Los fallos Java se atribuyen por nombre de proceso. Los errores JNI y las señales nativas en el registro de instrumentación bloquean la validación.
+
+`python3 platforms/android/check_matrix.py 16384 4096` valida Android 15 sin arrancar los AVD. El verificador compara los hashes instalados con los APK actuales y confirma los registros de instrumentación, las señales de cierre y el cambio de PID. Archiva `all-device-*.txt`, `<variante>/instrumentation-*.txt`, `<variante>/crash-*.txt`, `<variante>/consumer/{result,lifecycle}-*.txt` y `native-files.csv` desde `target/portable/android/` junto a los artefactos antes de reconstruir.
+
+Pendientes ARM64 físico, API mínima 24, dos ventanas simultáneamente visibles, APK divididos, coste incremental sobre una aplicación vacía y análisis completo de fugas. Los contadores del puente solo verifican las referencias y las sesiones registradas.
 
 ## Apple
 

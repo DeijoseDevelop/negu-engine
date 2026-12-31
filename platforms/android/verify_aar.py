@@ -25,7 +25,8 @@ with ZipFile(aar) as archive, TemporaryDirectory() as tmp:
             sys.exit(f"Cabecera incorrecta: {header}")
     archive.getinfo("prefab/modules/negu/include/negu-link.cmake")
     with ZipFile(BytesIO(archive.read("classes.jar"))) as classes:
-        classes.getinfo("dev/negu/Negu.class")
+        for name in ("Negu", "NeguSession", "SessionApi", "NeguException", "Binding"):
+            classes.getinfo(f"dev/negu/{name}.class")
     if b"dev.negu.Negu" not in archive.read("proguard.txt"):
         sys.exit("Falta la regla de consumidor JNI")
     for entry in expected:
@@ -46,4 +47,8 @@ with ZipFile(aar) as archive, TemporaryDirectory() as tmp:
         elif not ({"Java_dev_negu_Negu_check", "Java_dev_negu_Negu_runNumber"} <= names
                   and re.search(r"NEEDED.*\[libnegu\.so\]", info)):
             sys.exit(f"Puente JNI incompleto en {entry}")
+        if name == "libnegu_jni.so":
+            required = {"open", "bind", "invoke", "read", "jobs", "collect", "signal", "drop", "liveHandles"}
+            if not {"Java_dev_negu_SessionApi_" + method for method in required} <= names:
+                sys.exit(f"Sesiones JNI incompletas en {entry}")
         print(entry, "OK")

@@ -16,4 +16,4 @@ El primer comando copia este proyecto, las opciones de Gradle, los AAR y los dos
 
 Las salidas se conservan en `target/portable/android/<variante>/consumer/`. Se puede repetir la inspección con `python3 platforms/android/check_consumer.py` sin recompilar. El mapa de R8 sirve para interpretar errores de la aplicación minificada. Para cada emulador se guarda la respuesta de la actividad en `result-<página>.txt`.
 
-La actividad no contiene un SDK para sesiones persistentes. Las pruebas de ciclo de vida, la distribución por APK divididos y la ejecución en ARM64 físico siguen fuera de este ensayo.
+La actividad abre una [sesión por ventana](../../../sdk/android/README.md#sesiones-persistentes), drena trabajos bajo control del host y cierra con una promesa pendiente. Al recibir presión de memoria solicita GC. Para rotación, pausa y recreación tras muerte del proceso, consulta [el guion de ciclo de vida](../../android/lifecycle.sh). Guarda 42 en preferencias para comprobar la restauración de datos. Los identificadores del motor nunca se persisten. La distribución por APK divididos y la ejecución en ARM64 físico siguen fuera de este ensayo.

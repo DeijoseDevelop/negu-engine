@@ -10,7 +10,7 @@ Desde la raíz, con el historial que contiene `29c668e82c7d847160fcac9f54176937d
 scripts/limit-load.sh platforms/tests/portable/linux.sh
 ```
 
-El script genera las imágenes una vez, compara [los 13 hashes](SHA256SUMS), construye la biblioteca histórica en un árbol temporal y ejecuta los dos consumidores C11 externos por variante. Se usa Cargo release con desenrollado, un trabajador, 75 % de un núcleo, nice 15, 2 GiB de presión, máximo 3 GiB y cero swap. Los inventarios, árboles de features y símbolos quedan en `target/portable/desktop/{runtime,compiler}/`. Las dependencias dinámicas comunes son libc, libgcc_s y ld-linux-x86-64. Con compilador se añade libm. SDK y NDK móviles quedan fuera de esta prueba.
+El script genera las imágenes una vez, compara [los hashes](SHA256SUMS) de las 13 imágenes originales y la imagen adicional de sesiones Android, construye la biblioteca histórica en un árbol temporal y ejecuta los dos consumidores C11 externos por variante. Se usa Cargo release con desenrollado, un trabajador, 75 % de un núcleo, nice 15, 2 GiB de presión, máximo 3 GiB y cero swap. Los inventarios, árboles de features y símbolos quedan en `target/portable/desktop/{runtime,compiler}/`. Las dependencias dinámicas comunes son libc, libgcc_s y ld-linux-x86-64. Con compilador se añade libm. SDK y NDK móviles quedan fuera de esta prueba.
 
 | Paquete | SHA-256 de libnegu.so | SHA-256 de libnegu.a |
 | --- | --- | --- |
@@ -28,6 +28,7 @@ Cada destino debe consumir los mismos archivos de `target/portable/fixtures/`, v
 | v13, v20, corrupt | Error de verificación por versión futura o sección desconocida con checksum recalculado. |
 | exception | Excepción con categoría, estado y mensaje no vacío. Liberar el buffer. |
 | eval, function | 42 con compilador y excepción JS sin él. Para fuente directa mediante negu_eval se exige 42 o NEGU_ERR_COMPILER_DISABLED. |
+| session (Android) | Registrar echo y value en Kotlin. Comprobar propagación de excepción, ida y vuelta de NUL y emoji y resultado 42. |
 | interrupt | Rechazar acceso y destrucción en otro hilo. Desde started rechazar destrucción reentrante e iniciar la interrupción por handle. Exigir NEGU_ERR_INTERRUPTED, unir el hilo, retirar, cerrar en el propietario y contar un finalizador. Señal tardía sobre el handle retenido e identificador obsoleto en la sesión siguiente. |
 
 Pasaron 4/4 pruebas CTest por variante (dinámica y estática, 100 cierres por enlace), 3/3 pruebas FFI release sin compilador y 4/4 con él, incluidos pánicos simulados. Coincidieron los 53 símbolos con la cabecera. Pasaron el arnés C y el cliente 1.0/1.1 con la variante compiler. La sonda dinámica rechazó la biblioteca real 1.1 antes de resolver operaciones 1.2 y aceptó las dos bibliotecas actuales.

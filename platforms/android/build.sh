@@ -30,7 +30,7 @@ for abi in arm64-v8a x86_64; do
         cargo build --locked -p negu-ffi --release --target "$triple" --target-dir "$out/rust" "${features[@]}"
     cp "$out/rust/$triple/release/libnegu.so" "$dir/"
     "$cc" -std=c11 -Wall -Wextra -Werror -shared -fPIC -O2 -gline-tables-only -Icrates/negu-ffi/include \
-        platforms/android/bridge.c platforms/tests/portable/control.c -L"$dir" -lnegu \
+        platforms/android/bridge.c platforms/android/session.c platforms/tests/portable/control.c -L"$dir" -lnegu \
         -Wl,--no-undefined,-z,max-page-size=16384,-soname,libnegu_jni.so -o "$dir/libnegu_jni.so"
     mkdir -p "$out/symbols/$abi"
     for so in "$dir"/*.so; do
