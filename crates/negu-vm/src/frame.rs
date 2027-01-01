@@ -71,6 +71,7 @@ pub struct ContextRoots<'a> {
     pub modules: &'a [LoadedModule],
     pub module_generations: &'a [u32],
     pub modern: Option<&'a crate::context::ModernContextState>,
+    pub persistent_refs: &'a [Option<Value>],
     #[cfg(feature = "aot-hooks")]
     pub aot_roots: Option<&'a dyn AotRootTracer>,
 }
@@ -117,6 +118,9 @@ impl<'a> TraceRoots for ContextRoots<'a> {
         }
         trace_modules(self.modules, self.module_generations, tracer);
         trace_modern(self.modern, tracer);
+        for value in self.persistent_refs.iter().flatten() {
+            tracer.mark_value(*value);
+        }
         #[cfg(feature = "aot-hooks")]
         if let Some(aot) = self.aot_roots {
             aot.trace_roots(tracer);
@@ -132,6 +136,7 @@ pub struct VmRoots<'a> {
     pub modules: &'a [LoadedModule],
     pub module_generations: &'a [u32],
     pub modern: Option<&'a crate::context::ModernContextState>,
+    pub persistent_refs: &'a [Option<Value>],
     #[cfg(feature = "aot-hooks")]
     pub aot_roots: Option<&'a dyn AotRootTracer>,
     pub regs: &'a [Value],
@@ -157,6 +162,9 @@ impl<'a> TraceRoots for VmRoots<'a> {
         }
         trace_modules(self.modules, self.module_generations, tracer);
         trace_modern(self.modern, tracer);
+        for value in self.persistent_refs.iter().flatten() {
+            tracer.mark_value(*value);
+        }
         #[cfg(feature = "aot-hooks")]
         if let Some(aot) = self.aot_roots {
             aot.trace_roots(tracer);

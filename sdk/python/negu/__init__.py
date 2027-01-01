@@ -1,4 +1,4 @@
-"""SDK oficial Python 3 para Negu Engine sobre la ABI C `libnegu` v1.2.0 (`ctypes`).
+"""SDK oficial Python 3 para Negu Engine sobre la ABI C `libnegu` v1.3.0 (`ctypes`).
 
 Sin dependencias externas: usa exclusivamente la biblioteca estándar de Python.
 """

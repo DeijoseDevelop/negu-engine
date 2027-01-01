@@ -10,7 +10,7 @@ from negu import Engine, ExecutionTier, NeguError, Status, ValueKind  # noqa: E4
 class TestNeguPythonSdk(unittest.TestCase):
     def test_eval_bigint_and_nbc_roundtrip(self) -> None:
         with Engine(instruction_budget=500_000, execution_tier=ExecutionTier.T1) as eng:
-            self.assertEqual(eng.abi_version(), (1 << 24) | (2 << 16))
+            self.assertEqual(eng.abi_version(), (1 << 24) | (3 << 16))
             self.assertTrue(eng.supports_abi_1_2())
             self.assertTrue(eng.has_compiler())
             cc = eng.compiled_capabilities()

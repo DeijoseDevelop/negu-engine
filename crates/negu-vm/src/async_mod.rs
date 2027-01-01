@@ -30,6 +30,7 @@ macro_rules! roots {
             modules: &$s.ctx.modules,
             module_generations: &$s.ctx.module_generations,
             modern: $s.ctx.modern.as_deref(),
+            persistent_refs: &$s.ctx.persistent_refs,
             #[cfg(feature = "aot-hooks")]
             aot_roots: $s.ctx.aot_root_tracer.as_deref(),
             regs: &$s.regs[..$s.reg_top],
@@ -83,6 +84,7 @@ struct CombinedRoots<'a> {
     modules: &'a [crate::context::LoadedModule],
     module_generations: &'a [u32],
     modern: Option<&'a crate::context::ModernContextState>,
+    persistent_refs: &'a [Option<Value>],
     #[cfg(feature = "aot-hooks")]
     aot_roots: Option<&'a dyn crate::aot::AotRootTracer>,
     runner: Option<RunnerSnapshot<'a>>,
@@ -98,6 +100,7 @@ impl negu_gc::TraceRoots for CombinedRoots<'_> {
                 modules: self.modules,
                 module_generations: self.module_generations,
                 modern: self.modern,
+                persistent_refs: self.persistent_refs,
                 #[cfg(feature = "aot-hooks")]
                 aot_roots: self.aot_roots,
                 regs: r.regs,
@@ -118,6 +121,7 @@ impl negu_gc::TraceRoots for CombinedRoots<'_> {
                 modules: self.modules,
                 module_generations: self.module_generations,
                 modern: self.modern,
+                persistent_refs: self.persistent_refs,
                 #[cfg(feature = "aot-hooks")]
                 aot_roots: self.aot_roots,
             }
@@ -140,6 +144,7 @@ fn aggregate_rejection(
                 modules: &ctx.modules,
                 module_generations: &ctx.module_generations,
                 modern: ctx.modern.as_deref(),
+                persistent_refs: &ctx.persistent_refs,
                 #[cfg(feature = "aot-hooks")]
                 aot_roots: ctx.aot_root_tracer.as_deref(),
                 runner: runner.copied(),
@@ -198,6 +203,7 @@ fn push_internal_fn(
             modules: &ctx.modules,
             module_generations: &ctx.module_generations,
             modern: ctx.modern.as_deref(),
+            persistent_refs: &ctx.persistent_refs,
             #[cfg(feature = "aot-hooks")]
             aot_roots: ctx.aot_root_tracer.as_deref(),
             runner: runner.copied(),
@@ -233,6 +239,7 @@ fn make_iter_result(
                 modules: &ctx.modules,
                 module_generations: &ctx.module_generations,
                 modern: ctx.modern.as_deref(),
+                persistent_refs: &ctx.persistent_refs,
                 #[cfg(feature = "aot-hooks")]
                 aot_roots: ctx.aot_root_tracer.as_deref(),
                 runner: runner.copied(),
@@ -250,6 +257,7 @@ fn make_iter_result(
             modules: &ctx.modules,
             module_generations: &ctx.module_generations,
             modern: ctx.modern.as_deref(),
+            persistent_refs: &ctx.persistent_refs,
             #[cfg(feature = "aot-hooks")]
             aot_roots: ctx.aot_root_tracer.as_deref(),
             runner: runner.copied(),
@@ -390,6 +398,7 @@ fn attach_then_in_ctx(
                 modules: &ctx.modules,
                 module_generations: &ctx.module_generations,
                 modern: ctx.modern.as_deref(),
+                persistent_refs: &ctx.persistent_refs,
                 #[cfg(feature = "aot-hooks")]
                 aot_roots: ctx.aot_root_tracer.as_deref(),
                 runner: runner.copied(),
@@ -426,11 +435,10 @@ fn attach_then_in_ctx(
 pub(crate) fn is_callable(ctx: &VmContext, v: Value) -> bool {
     v.as_object()
         .and_then(|o| ctx.heap.get_object(o).ok())
-        .is_some_and(|o| {
-            matches!(
-                o.kind,
-                ObjectKind::Function(_) | ObjectKind::BoundFunction(_)
-            )
+        .is_some_and(|o| match &o.kind {
+            ObjectKind::Function(_) | ObjectKind::BoundFunction(_) => true,
+            ObjectKind::HostObject(h) => h.callable,
+            _ => false,
         })
 }
 
@@ -450,6 +458,7 @@ fn make_resolve_reject(
                 modules: &ctx.modules,
                 module_generations: &ctx.module_generations,
                 modern: ctx.modern.as_deref(),
+                persistent_refs: &ctx.persistent_refs,
                 #[cfg(feature = "aot-hooks")]
                 aot_roots: ctx.aot_root_tracer.as_deref(),
                 runner: runner.copied(),

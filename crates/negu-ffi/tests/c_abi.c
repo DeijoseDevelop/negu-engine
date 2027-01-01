@@ -207,7 +207,7 @@ static void interrupt_worker(void *raw) {
 int main(void) {
     /* 1. Versión, introspección, configuración por defecto y validación de nulos. */
     CHECK(negu_abi_version() == NEGU_ABI_VERSION);
-    CHECK(negu_abi_version() == ((1u << 24) | (2u << 16) | 0u));
+    CHECK(negu_abi_version() == ((1u << 24) | (3u << 16) | 0u));
     CHECK(negu_version_string() != NULL && strlen(negu_version_string()) > 0);
     CHECK(negu_has_compiler() == true);
     bool has_intl = negu_has_intl();

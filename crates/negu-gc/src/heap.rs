@@ -131,6 +131,7 @@ pub enum GcError {
     OutOfMemory,
     InvalidHandle,
     HandleTableExhausted,
+    InvalidPrototype,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -640,6 +641,16 @@ pub struct AccessorData {
     pub setter: Option<Value>,
 }
 
+/// Identidad opaca de un objeto o función respaldado por el host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostObjectData {
+    pub type_id: u64,
+    pub token: u64,
+    pub data: usize,
+    pub callable: bool,
+    pub constructable: bool,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct TypedArrayData {
     pub buffer: ObjectHandle,
@@ -710,6 +721,8 @@ pub enum ObjectKind {
     SharedArrayBuffer(Arc<Vec<AtomicU8>>),
     TypedArray(Box<TypedArrayData>),
     DataView(Box<DataViewData>),
+    /// Objeto o función respaldado por datos opacos del host (`ADR-0127`).
+    HostObject(Box<HostObjectData>),
     /// Objeto `Proxy` con traps en `handler` (`ADR-0022`).
     Proxy {
         target: ObjectHandle,
@@ -781,6 +794,7 @@ fn object_extra_bytes(kind: &ObjectKind) -> usize {
         ObjectKind::Accessor(_) => core::mem::size_of::<AccessorData>(),
         ObjectKind::TypedArray(_) => core::mem::size_of::<TypedArrayData>(),
         ObjectKind::DataView(_) => core::mem::size_of::<DataViewData>(),
+        ObjectKind::HostObject(_) => core::mem::size_of::<HostObjectData>(),
         ObjectKind::RegExp(_) => core::mem::size_of::<RegExpData>(),
         ObjectKind::Array(arr) => core::mem::size_of::<ArrayStorage>() + arr.byte_len(),
         ObjectKind::Function(f) => {
@@ -950,6 +964,7 @@ fn classify_object_kind(kind: &ObjectKind) -> AllocCategory {
         | ObjectKind::Accessor(_)
         | ObjectKind::WeakRef(_)
         | ObjectKind::FinalizationRegistry(_)
+        | ObjectKind::HostObject(_)
         | ObjectKind::Proxy { .. } => AllocCategory::Other,
     }
 }
@@ -988,6 +1003,7 @@ pub struct Heap {
     bytes_reclaimed: u64,
     proto_epoch: u64,
     pending_finalizers: Vec<(Value, Value)>,
+    pending_host_releases: Vec<u64>,
     last_cycle: Option<GcCycleStats>,
     #[cfg(feature = "gc-timing")]
     gc_start_hook: Option<fn()>,
@@ -1025,7 +1041,8 @@ impl TraceRoots for AllocRoots<'_> {
         match self.kind {
             ObjectKind::Ordinary
             | ObjectKind::ArrayBuffer(_)
-            | ObjectKind::SharedArrayBuffer(_) => {}
+            | ObjectKind::SharedArrayBuffer(_)
+            | ObjectKind::HostObject(_) => {}
             ObjectKind::WeakRef(target) => {
                 if let Some(t) = *target {
                     tracer.mark_object(t);
@@ -1182,6 +1199,7 @@ impl Heap {
             bytes_reclaimed: 0,
             proto_epoch: 1,
             pending_finalizers: Vec::new(),
+            pending_host_releases: Vec::new(),
             last_cycle: None,
             #[cfg(feature = "gc-timing")]
             gc_start_hook: None,
@@ -1457,6 +1475,10 @@ impl Heap {
 
     pub fn take_pending_finalizers(&mut self) -> Vec<(Value, Value)> {
         core::mem::take(&mut self.pending_finalizers)
+    }
+
+    pub fn take_pending_host_releases(&mut self) -> Vec<u64> {
+        core::mem::take(&mut self.pending_host_releases)
     }
 
     pub fn restore_pending_finalizers(&mut self, mut rest: Vec<(Value, Value)>) {
@@ -1833,6 +1855,30 @@ impl Heap {
                 buffer,
                 byte_offset,
                 byte_length,
+            })),
+            roots,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn alloc_host_object(
+        &mut self,
+        prototype: Option<ObjectHandle>,
+        type_id: u64,
+        token: u64,
+        data: usize,
+        callable: bool,
+        constructable: bool,
+        roots: &dyn TraceRoots,
+    ) -> Result<ObjectHandle, GcError> {
+        self.alloc_object(
+            prototype,
+            ObjectKind::HostObject(Box::new(HostObjectData {
+                type_id,
+                token,
+                data,
+                callable,
+                constructable,
             })),
             roots,
         )
@@ -2990,6 +3036,18 @@ impl Heap {
         handle: ObjectHandle,
         proto: Option<ObjectHandle>,
     ) -> Result<(), GcError> {
+        if let Some(p) = proto {
+            let mut cur = Some(p);
+            let mut guard = 0usize;
+            while let Some(h) = cur {
+                if h == handle || guard > 256 {
+                    return Err(GcError::InvalidPrototype);
+                }
+                guard += 1;
+                let obj = self.get_object(h)?;
+                cur = self.shapes.get(obj.shape).and_then(|shape| shape.prototype);
+            }
+        }
         let shape_id = self.get_object(handle)?.shape;
         let new_shape = self
             .shapes
@@ -3024,7 +3082,10 @@ impl Heap {
         }
         let (delta, len) = match self.objects.get_mut(handle.0 as usize)? {
             HandleSlot::Occupied(obj)
-                if obj.shape == array_base_shape && !obj.is_proto() && obj.is_extensible() =>
+                if obj.shape == array_base_shape
+                    && !obj.is_proto()
+                    && obj.is_extensible()
+                    && !obj.is_array_len_readonly() =>
             {
                 let ObjectKind::Array(arr) = &mut obj.kind else {
                     return None;
@@ -3393,6 +3454,7 @@ impl Heap {
                         ObjectKind::Ordinary
                         | ObjectKind::ArrayBuffer(_)
                         | ObjectKind::SharedArrayBuffer(_)
+                        | ObjectKind::HostObject(_)
                         | ObjectKind::WeakRef(_) => {}
                         ObjectKind::FinalizationRegistry(fr) => {
                             tracer.mark_value(fr.callback);
@@ -3579,6 +3641,7 @@ impl Heap {
         let mut live_bytes = 0usize;
         let mut live_objs = 0usize;
         let mut last_live_obj: Option<usize> = None;
+        let mut released_host: Vec<u64> = Vec::new();
         #[cfg(feature = "gc-cohort-stats")]
         let mut cohort_sample = CohortCycleSample::default();
         for (idx, slot) in self.objects.iter_mut().enumerate() {
@@ -3661,14 +3724,20 @@ impl Heap {
                         .saturating_add(OBJECT_HEADER_BYTES)
                         .saturating_add(ov_bytes)
                         .saturating_add(extra);
-                } else if quarantine {
-                    *slot = HandleSlot::Free(FREE_END);
                 } else {
-                    *slot = HandleSlot::Free(self.free_obj_head);
-                    self.free_obj_head = idx as u32;
+                    if let ObjectKind::HostObject(h) = &obj.kind {
+                        released_host.push(h.token);
+                    }
+                    if quarantine {
+                        *slot = HandleSlot::Free(FREE_END);
+                    } else {
+                        *slot = HandleSlot::Free(self.free_obj_head);
+                        self.free_obj_head = idx as u32;
+                    }
                 }
             }
         }
+        self.pending_host_releases.extend(released_host);
         if can_trim {
             let new_obj_len = last_live_obj.map_or(0, |i| i + 1);
             if new_obj_len < self.objects.len() {

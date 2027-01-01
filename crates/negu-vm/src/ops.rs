@@ -198,6 +198,7 @@ fn to_string_lossy_inner(
                 out
             }
             ObjectKind::Function(_) | ObjectKind::BoundFunction(_) => String::from("[Function]"),
+            ObjectKind::HostObject(h) if h.callable => String::from("[Function]"),
             ObjectKind::PrimitiveWrapper(prim) => {
                 if visited.contains(&oh) {
                     return String::new();
@@ -286,6 +287,7 @@ pub fn typeof_str(heap: &Heap, v: Value) -> &'static str {
     } else if let Some(oh) = v.as_object() {
         match heap.get_object(oh).map(|o| &o.kind) {
             Ok(ObjectKind::Function(_) | ObjectKind::BoundFunction(_)) => "function",
+            Ok(ObjectKind::HostObject(h)) if h.callable => "function",
             _ => "object",
         }
     } else {

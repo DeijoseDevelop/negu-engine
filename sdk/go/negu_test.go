@@ -10,11 +10,11 @@ func TestEvalBytecodeCallbacksPromisesAndGC(t *testing.T) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	if AbiVersion() != ((1 << 24) | (2 << 16)) {
+	if AbiVersion() != ((1 << 24) | (3 << 16)) {
 		t.Fatalf("ABI inesperada: 0x%x", AbiVersion())
 	}
 	if !SupportsAbi12() {
-		t.Fatalf("se esperaba ABI 1.2.0")
+		t.Fatalf("se esperaba ABI 1.3.0")
 	}
 	cc, err := GetCompiledCapabilities()
 	if err != nil || !cc.HasT1 || cc.HasJit {

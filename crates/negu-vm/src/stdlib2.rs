@@ -31,6 +31,7 @@ macro_rules! roots {
             modules: &$s.ctx.modules,
             module_generations: &$s.ctx.module_generations,
             modern: $s.ctx.modern.as_deref(),
+            persistent_refs: &$s.ctx.persistent_refs,
             #[cfg(feature = "aot-hooks")]
             aot_roots: $s.ctx.aot_root_tracer.as_deref(),
             regs: &$s.regs[..$s.reg_top],
@@ -122,11 +123,15 @@ fn write_ta_elem(bytes: &mut [u8], kind: TypedArrayKind, byte_offset: usize, n: 
 impl<const NANO: bool> Runner<'_, NANO> {
     pub(crate) fn key_to_atom(&mut self, key: Value) -> AtomId {
         if let Some(sym) = key.as_symbol() {
-            self.ctx.atoms.intern_symbol(sym)
-        } else {
-            let s = ops::to_string_lossy(&self.ctx.heap, key);
-            self.ctx.atoms.intern_str(&s)
+            return self.ctx.atoms.intern_symbol(sym);
         }
+        if let Some(sh) = key.as_string()
+            && let Ok(s) = self.ctx.heap.get_string(sh)
+        {
+            return self.ctx.atoms.intern_js(s.clone().into_owned());
+        }
+        let s = ops::to_string_lossy(&self.ctx.heap, key);
+        self.ctx.atoms.intern_str(&s)
     }
 
     pub(crate) fn key_to_value(&mut self, atom: AtomId) -> Result<Value, VmError> {

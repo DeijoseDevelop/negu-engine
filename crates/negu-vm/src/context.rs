@@ -32,6 +32,7 @@ use negu_runtime::{
 #[cfg(feature = "aot-hooks")]
 use crate::aot::{AotDispatcher, AotRootTracer};
 use crate::frame::ContextRoots;
+use crate::host::{HostObjectEntry, HostObjectOps};
 use crate::tier1::{DEFAULT_IC_BUDGET_BYTES, ExecutionTier, Tier1State, Tier1Stats};
 
 /// Límite por defecto de trabajos encolados por contexto.
@@ -220,7 +221,7 @@ impl From<GcError> for VmError {
     fn from(err: GcError) -> Self {
         match err {
             GcError::OutOfMemory | GcError::HandleTableExhausted => Self::OutOfMemory,
-            GcError::InvalidHandle => Self::TypeError,
+            GcError::InvalidHandle | GcError::InvalidPrototype => Self::TypeError,
         }
     }
 }
@@ -379,6 +380,10 @@ pub struct VmContext {
     pub(crate) reg_pool: Vec<Value>,
     pub(crate) frame_pool: Vec<crate::frame::CallFrame>,
     pub host_fns: Vec<HostCallback>,
+    pub host_objects: BTreeMap<u64, HostObjectEntry>,
+    pub persistent_refs: Vec<Option<Value>>,
+    persistent_ref_generations: Vec<u32>,
+    free_persistent_refs: Vec<u32>,
     pub tier1: Tier1State,
     pub interrupt: InterruptHandle,
     pub(crate) tool_control: ToolControlHandle,
@@ -737,6 +742,10 @@ impl VmContext {
             reg_pool: Vec::new(),
             frame_pool: Vec::new(),
             host_fns: Vec::new(),
+            host_objects: BTreeMap::new(),
+            persistent_refs: Vec::new(),
+            persistent_ref_generations: Vec::new(),
+            free_persistent_refs: Vec::new(),
             tier1: Tier1State::new(tier, ic_budget_bytes),
             interrupt: InterruptHandle::new(),
             tool_control: ToolControlHandle::new(),
@@ -998,8 +1007,10 @@ impl VmContext {
         let Some(oh) = callee.as_object() else {
             return Err(VmError::TypeError);
         };
-        if !matches!(self.heap.get_object(oh)?.kind, ObjectKind::Function(_)) {
-            return Err(VmError::TypeError);
+        match &self.heap.get_object(oh)?.kind {
+            ObjectKind::Function(_) => {}
+            ObjectKind::HostObject(h) if h.callable => {}
+            _ => return Err(VmError::TypeError),
         }
         self.validate_value(this_val)?;
         for &arg in &args {
@@ -1031,6 +1042,7 @@ impl VmContext {
             modules: &self.modules,
             module_generations: &self.module_generations,
             modern: self.modern.as_deref(),
+            persistent_refs: &self.persistent_refs,
             #[cfg(feature = "aot-hooks")]
             aot_roots: self.aot_root_tracer.as_deref(),
         };
@@ -1073,6 +1085,7 @@ impl VmContext {
                 modules: &self.modules,
                 module_generations: &self.module_generations,
                 modern: self.modern.as_deref(),
+                persistent_refs: &self.persistent_refs,
                 #[cfg(feature = "aot-hooks")]
                 aot_roots: self.aot_root_tracer.as_deref(),
             };
@@ -1097,6 +1110,7 @@ impl VmContext {
             modules: &self.modules,
             module_generations: &self.module_generations,
             modern: self.modern.as_deref(),
+            persistent_refs: &self.persistent_refs,
             #[cfg(feature = "aot-hooks")]
             aot_roots: self.aot_root_tracer.as_deref(),
         };
@@ -1263,6 +1277,7 @@ impl VmContext {
                 modules: &self.modules,
                 module_generations: &self.module_generations,
                 modern: self.modern.as_deref(),
+                persistent_refs: &self.persistent_refs,
                 #[cfg(feature = "aot-hooks")]
                 aot_roots: self.aot_root_tracer.as_deref(),
             };
@@ -1363,6 +1378,7 @@ impl VmContext {
                 modules: &self.modules,
                 module_generations: &self.module_generations,
                 modern: self.modern.as_deref(),
+                persistent_refs: &self.persistent_refs,
                 #[cfg(feature = "aot-hooks")]
                 aot_roots: self.aot_root_tracer.as_deref(),
             };
@@ -1385,6 +1401,7 @@ impl VmContext {
                 modules: &self.modules,
                 module_generations: &self.module_generations,
                 modern: self.modern.as_deref(),
+                persistent_refs: &self.persistent_refs,
                 #[cfg(feature = "aot-hooks")]
                 aot_roots: self.aot_root_tracer.as_deref(),
             };
@@ -1399,6 +1416,95 @@ impl VmContext {
         self.roots.close_scope(scope);
         res?;
         Ok(())
+    }
+
+    /// Registra las operaciones y el finalizador único de un objeto/función del host.
+    pub fn host_object_register(
+        &mut self,
+        token: u64,
+        ops: HostObjectOps,
+        finalizer: Option<Box<dyn FnOnce()>>,
+    ) {
+        self.host_objects.insert(
+            token,
+            HostObjectEntry {
+                ops: Rc::new(ops),
+                finalizer,
+            },
+        );
+    }
+
+    pub fn host_object_ops(&self, token: u64) -> Option<Rc<HostObjectOps>> {
+        self.host_objects.get(&token).map(|e| Rc::clone(&e.ops))
+    }
+
+    /// Extrae los finalizadores de los objetos ya recolectados por el GC.
+    /// Debe llamarse fuera de un ciclo de GC y en el hilo propietario.
+    pub fn drain_host_object_releases(&mut self) -> Vec<Box<dyn FnOnce()>> {
+        let tokens = self.heap.take_pending_host_releases();
+        let mut out = Vec::new();
+        for token in tokens {
+            if let Some(entry) = self.host_objects.remove(&token)
+                && let Some(finalizer) = entry.finalizer
+            {
+                out.push(finalizer);
+            }
+        }
+        out
+    }
+
+    pub fn take_all_host_object_finalizers(&mut self) -> Vec<Box<dyn FnOnce()>> {
+        let mut out = Vec::new();
+        for (_, entry) in core::mem::take(&mut self.host_objects) {
+            if let Some(finalizer) = entry.finalizer {
+                out.push(finalizer);
+            }
+        }
+        out
+    }
+
+    pub fn persistent_ref_new(&mut self, value: Value) -> (u32, u32) {
+        if let Some(slot) = self.free_persistent_refs.pop() {
+            let generation = self.persistent_ref_generations[slot as usize]
+                .wrapping_add(1)
+                .max(1);
+            self.persistent_ref_generations[slot as usize] = generation;
+            self.persistent_refs[slot as usize] = Some(value);
+            return (slot, generation);
+        }
+        let slot = self.persistent_refs.len() as u32;
+        self.persistent_refs.push(Some(value));
+        self.persistent_ref_generations.push(1);
+        (slot, 1)
+    }
+
+    pub fn persistent_ref_get(&self, slot: u32, generation: u32) -> Option<Value> {
+        let slot = slot as usize;
+        if self.persistent_ref_generations.get(slot).copied() != Some(generation) {
+            return None;
+        }
+        self.persistent_refs.get(slot).copied().flatten()
+    }
+
+    pub fn persistent_ref_free(&mut self, slot: u32, generation: u32) -> bool {
+        let slot = slot as usize;
+        if self.persistent_ref_generations.get(slot).copied() != Some(generation) {
+            return false;
+        }
+        if self.persistent_refs.get(slot).is_none_or(Option::is_none) {
+            return false;
+        }
+        self.persistent_refs[slot] = None;
+        self.persistent_ref_generations[slot] =
+            self.persistent_ref_generations[slot].wrapping_add(1).max(1);
+        self.free_persistent_refs.push(slot as u32);
+        true
+    }
+
+    pub fn clear_persistent_refs(&mut self) {
+        self.persistent_refs.clear();
+        self.persistent_ref_generations.clear();
+        self.free_persistent_refs.clear();
     }
 
     /// Formatea un valor JS usando el estándar `ToString` para diagnósticos.

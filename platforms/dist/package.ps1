@@ -38,7 +38,9 @@ try {
   Copy-Item (Join-Path $RepoRoot "crates\negu-ffi\include\negu.h") (Join-Path $PkgRoot "include\negu.h")
   Copy-Item (Join-Path $RepoRoot "sdk\cpp\include\negu.hpp") (Join-Path $PkgRoot "include\negu.hpp")
   Copy-Item (Join-Path $RepoRoot "sdk\c\examples\lifecycle.c") (Join-Path $PkgRoot "share\negu\examples\lifecycle.c")
+  Copy-Item (Join-Path $RepoRoot "sdk\c\examples\interop.c") (Join-Path $PkgRoot "share\negu\examples\interop.c")
   Copy-Item (Join-Path $RepoRoot "sdk\cpp\examples\lifecycle.cpp") (Join-Path $PkgRoot "share\negu\examples\lifecycle.cpp")
+  Copy-Item (Join-Path $RepoRoot "sdk\cpp\examples\interop.cpp") (Join-Path $PkgRoot "share\negu\examples\interop.cpp")
   Copy-Item (Join-Path $RepoRoot "platforms\cmake\NeguConfig.cmake") (Join-Path $PkgRoot "lib\cmake\Negu\NeguConfig.cmake")
   Copy-Item (Join-Path $RepoRoot "README.md") (Join-Path $PkgRoot "README.md")
 

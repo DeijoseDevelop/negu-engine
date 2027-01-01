@@ -62,6 +62,8 @@ cp "$REPO_ROOT/crates/negu-ffi/include/negu.h" "$PKG_ROOT/include/negu.h"
 cp "$REPO_ROOT/sdk/cpp/include/negu.hpp" "$PKG_ROOT/include/negu.hpp"
 cp "$REPO_ROOT/sdk/c/examples/lifecycle.c" "$PKG_ROOT/share/negu/examples/lifecycle.c"
 cp "$REPO_ROOT/sdk/cpp/examples/lifecycle.cpp" "$PKG_ROOT/share/negu/examples/lifecycle.cpp"
+cp "$REPO_ROOT/sdk/c/examples/interop.c" "$PKG_ROOT/share/negu/examples/interop.c"
+cp "$REPO_ROOT/sdk/cpp/examples/interop.cpp" "$PKG_ROOT/share/negu/examples/interop.cpp"
 cp "$REPO_ROOT/platforms/cmake/NeguConfig.cmake" "$PKG_ROOT/lib/cmake/Negu/NeguConfig.cmake"
 cp "$REPO_ROOT/README.md" "$PKG_ROOT/README.md"
 

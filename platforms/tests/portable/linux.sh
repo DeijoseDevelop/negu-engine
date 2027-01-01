@@ -8,8 +8,10 @@ root="$PWD/target/portable"
 header=crates/negu-ffi/include/negu.h
 "$base/prepare.sh"
 "$base/old.sh"
+"$base/old12.sh"
 cc -std=c11 -Wall -Wextra -Werror -I"$(dirname "$header")" "$base/probe.c" -ldl -o "$root/probe"
 "$root/probe" "$root/legacy/release/libnegu.so" legacy
+"$root/probe" "$root/legacy12/release/libnegu.so" legacy12
 cargo test --locked -p negu-engine --features nano --test installed_program d3_dynamic_nano_install_invoke_10000_and_modern_rejection -- --exact
 for variant in runtime compiler; do
     args=()
@@ -25,7 +27,7 @@ for variant in runtime compiler; do
         if grep -q negu-compiler "$out/features.txt"; then exit 1; fi
     else
         grep -q negu-compiler "$out/features.txt"
-        for name in c_abi legacy_abi_client; do
+        for name in c_abi legacy_abi_client legacy_abi_1_2_client; do
             cc -std=c11 -pthread -I"$(dirname "$header")" "crates/negu-ffi/tests/$name.c" "$lib" -lm -o "$out/$name"
             "$out/$name"
         done

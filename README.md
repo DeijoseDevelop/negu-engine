@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/DeijoseDevelop/negu-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/DeijoseDevelop/negu-engine/actions/workflows/ci.yml)
 [![Rust 2024](https://img.shields.io/badge/Rust-2024-b75a30?logo=rust&logoColor=white)](Cargo.toml)
-[![ABI C 1.2.0](https://img.shields.io/badge/ABI_C-1.2.0-335e82)](crates/negu-ffi/include/negu.h)
+[![ABI C 1.3.0](https://img.shields.io/badge/ABI_C-1.3.0-335e82)](crates/negu-ffi/include/negu.h)
 [![Licencia MIT](https://img.shields.io/badge/licencia-MIT-335e82)](LICENSE)
 
 **[Inicio rápido](#inicio-rápido) · [Integración](#integración) · [Perfiles](#perfiles) · [Arquitectura](#arquitectura) · [Laboratorio](#laboratorio) · [Documentación](docs/README.md)**
@@ -112,18 +112,19 @@ PYTHONPATH=sdk/python NEGU_LIB_PATH="$PWD/target/release/libnegu.so" python3 sen
 
 ### ABI C y SDK
 
-La [ABI C 1.2.0](crates/negu-ffi/include/negu.h) de `libnegu` conserva la compatibilidad con clientes 1.0 y 1.1. Los ejemplos muestran cómo instalar un programa, invocarlo varias veces, interrumpir la ejecución y liberar los recursos.
+La [ABI C 1.3.0](crates/negu-ffi/include/negu.h) de `libnegu` conserva la compatibilidad con clientes 1.0, 1.1 y 1.2. Añade objetos, propiedades, arrays, funciones, referencias persistentes con generación, `ArrayBuffer`/`TypedArray` y objetos del host; el [informe de interoperabilidad](docs/planes/informe-interoperabilidad-1.3.md) y [ADR-0127](docs/adr/0127-interoperabilidad-nativa-abi-1-3.md) documentan la matriz por lenguaje y la migración. Los ejemplos muestran cómo instalar un programa, invocarlo varias veces, interrumpir la ejecución y liberar los recursos.
 
 | Lenguaje | Interfaz | Ejemplo completo |
 | --- | --- | --- |
-| C11 | [`negu.h`](crates/negu-ffi/include/negu.h) | [lifecycle.c](sdk/c/examples/lifecycle.c) |
-| C++17 | [`negu.hpp`](sdk/cpp/include/negu.hpp) con RAII | [lifecycle.cpp](sdk/cpp/examples/lifecycle.cpp) |
+| C11 | [`negu.h`](crates/negu-ffi/include/negu.h) | [lifecycle.c](sdk/c/examples/lifecycle.c), [interop.c](sdk/c/examples/interop.c) |
+| C++17 | [`negu.hpp`](sdk/cpp/include/negu.hpp) con RAII | [lifecycle.cpp](sdk/cpp/examples/lifecycle.cpp), [interop.cpp](sdk/cpp/examples/interop.cpp) |
+| Kotlin/Android | [`NeguSession`](sdk/android/README.md) | [ruta tipada](sdk/android/README.md#ruta-tipada-abi-13) |
 | Python 3.9+ | [`ctypes`](sdk/python/negu) | [lifecycle.py](sdk/python/examples/lifecycle.py) |
 | Go 1.22+ | [`cgo`](sdk/go/negu.go) | [main.go](sdk/go/examples/lifecycle/main.go) |
 
-### Core portable y ABI 1.2
+### Core portable y ABI 1.3
 
-El [ADR-0123](docs/adr/0123-control-portable-core.md) introduce pruebas compartidas y adaptadores de host. La cabecera, los 53 símbolos exportados en Linux y el formato de los valores siguen en ABI 1.2.0. Ambos paquetes usan Core T1 sin JIT. Elige uno por aplicación.
+El [ADR-0123](docs/adr/0123-control-portable-core.md) introduce pruebas compartidas y adaptadores de host; [ADR-0127](docs/adr/0127-interoperabilidad-nativa-abi-1-3.md) amplía la ABI a 1.3.0 con 87 símbolos exportados en Linux. Ambos paquetes usan Core T1 sin JIT. Elige uno por aplicación.
 
 | Variante | Construcción de libnegu desde la raíz | Qué acepta |
 | --- | --- | --- |
@@ -132,9 +133,11 @@ El [ADR-0123](docs/adr/0123-control-portable-core.md) introduce pruebas comparti
 
 En Linux con systemd, antepón `scripts/limit-load.sh` a cada comando y ejecútalos en serie. Usa `release` para capturar pánicos en la frontera C. El perfil `release-size` aborta ante un pánico.
 
-1. Al cargar una biblioteca dinámicamente, consulta `negu_abi_version` antes de resolver los símbolos 1.2. La [sonda C](platforms/tests/portable/probe.c) muestra cómo rechazar una biblioteca anterior. Inicializa `struct_size` con el tamaño del tipo y consulta `negu_compiled_capabilities` y `negu_context_capabilities` para conocer el paquete y el contexto efectivos.
+1. Al cargar una biblioteca dinámicamente, consulta `negu_abi_version` antes de resolver los símbolos 1.3. La [sonda C](platforms/tests/portable/probe.c) muestra cómo rechazar bibliotecas 1.1/1.2 sin resolver símbolos ausentes. Inicializa `struct_size` con el tamaño del tipo y consulta `negu_compiled_capabilities` y `negu_context_capabilities` para conocer el paquete y el contexto efectivos.
 2. En el hilo propietario, carga con `negu_module_load_nbc`, instala con `negu_module_install` e invoca con `negu_program_invoke`. El host decide cuándo drenar las promesas con `negu_poll_jobs`. Enraíza valores antes de reentrar y libera los mensajes de `negu_context_last_error_info` con `negu_free_buffer`.
 3. Para cancelar desde otro hilo usa `NeguInterruptHandle`. Espera el retorno, retira el programa y libera el contexto en su hilo de origen. Descarta los identificadores de la sesión cerrada. El [consumidor C11](platforms/tests/portable/contract.c) prueba este ciclo con ambas variantes.
+
+En C, protege los valores que deban sobrevivir a una asignación o reentrada con un ámbito de raíces o `negu_ref_new`. En C++ usa `negu::RootScope` o `negu::Persistent`. El identificador opaco de un contexto permanece estable al mover el wrapper C++. Todos los objetos del contexto caducan al cerrarlo. Para un proxy, la lectura ejecuta únicamente `get`. Solicita `has` aparte si necesitas comprobar la presencia de la propiedad.
 
 El [SDK experimental de Android](sdk/android/README.md) ofrece `Negu.runNumber` para una imagen síncrona por contexto. Para conservar estado y ejecutar callbacks, [NeguSession](sdk/android/README.md#sesiones-persistentes) instala una imagen, controla la cola de promesas y permite cancelar y cerrar desde la UI. El [módulo Prefab](sdk/android/README.md#prefab-y-cmake) comparte una sola biblioteca por arquitectura entre JNI, C11 y C++17. La [aplicación Kotlin independiente](platforms/tests/android-app/README.md) muestra cómo consumir un único AAR local y probar el APK minificado desde un AAB. El [paquete Swift](sdk/swift/) es una plantilla pendiente de validación en Apple. Consulta el [registro de compatibilidad](platforms/tests/portable/README.md) para ver qué servicios del host siguen fuera de la ABI.
 

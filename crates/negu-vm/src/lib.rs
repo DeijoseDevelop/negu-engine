@@ -11,9 +11,11 @@ extern crate alloc;
 pub mod aot;
 mod async_mod;
 pub mod context;
+pub mod embed;
 #[cfg(feature = "fixed-handles")]
 pub mod fixed;
 pub mod frame;
+pub mod host;
 pub mod ops;
 #[cfg(feature = "debug")]
 mod source_map;
@@ -488,6 +490,7 @@ macro_rules! vm_roots {
             modules: &$s.ctx.modules,
             module_generations: &$s.ctx.module_generations,
             modern: $s.ctx.modern.as_deref(),
+            persistent_refs: &$s.ctx.persistent_refs,
             #[cfg(feature = "aot-hooks")]
             aot_roots: $s.ctx.aot_root_tracer.as_deref(),
             regs: &$s.regs[..$s.reg_top],
@@ -508,6 +511,7 @@ macro_rules! vm_roots {
             modules: &$s.ctx.modules,
             module_generations: &$s.ctx.module_generations,
             modern: $s.ctx.modern.as_deref(),
+            persistent_refs: &$s.ctx.persistent_refs,
             #[cfg(feature = "aot-hooks")]
             aot_roots: $s.ctx.aot_root_tracer.as_deref(),
             regs: &$s.regs,
@@ -1326,6 +1330,27 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             }
             return Ok(());
         }
+        if matches!(
+            self.ctx.heap.get_object(oh)?.kind,
+            ObjectKind::HostObject(_)
+        ) {
+            let end = args_start
+                .checked_add(argc)
+                .ok_or(VmError::InvalidBytecode)?;
+            let args = self
+                .regs
+                .get(args_start..end)
+                .ok_or(VmError::InvalidBytecode)?
+                .to_vec();
+            return self.push_call_with_new_target(
+                callee,
+                this_val,
+                &args,
+                is_construct,
+                new_target,
+                stop_depth,
+            );
+        }
         let target = match &self.ctx.heap.get_object(oh)?.kind {
             ObjectKind::Function(fd) => fd.target,
             _ => {
@@ -1610,6 +1635,82 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 self.acc = v;
             }
             return Ok(());
+        }
+        let host_meta = match &self.ctx.heap.get_object(oh)?.kind {
+            ObjectKind::HostObject(h) => Some((h.token, h.callable, h.constructable)),
+            _ => None,
+        };
+        if let Some((token, callable, constructable)) = host_meta {
+            if !callable {
+                self.throw_new_error(
+                    JsErrorKind::TypeError,
+                    "el objeto no es una función",
+                    stop_depth,
+                )?;
+                return Ok(());
+            }
+            if is_construct && !constructable {
+                self.throw_new_error(
+                    JsErrorKind::TypeError,
+                    "el objeto no es un constructor",
+                    stop_depth,
+                )?;
+                return Ok(());
+            }
+            let Some(ops) = self.ctx.host_object_ops(token) else {
+                self.throw_new_error(
+                    JsErrorKind::TypeError,
+                    "función del host no disponible",
+                    stop_depth,
+                )?;
+                return Ok(());
+            };
+            let Some(call_op) = ops.call.as_ref() else {
+                self.throw_new_error(
+                    JsErrorKind::TypeError,
+                    "función del host sin operación de llamada",
+                    stop_depth,
+                )?;
+                return Ok(());
+            };
+            let (effective_this, construct_obj) = if is_construct {
+                let default_proto = self
+                    .ctx
+                    .heap
+                    .get_property(oh, well_known::PROTOTYPE)?
+                    .as_object()
+                    .unwrap_or(self.ctx.intrinsics.object_proto);
+                let proto = self.get_proto_from_new_target(new_target, default_proto)?;
+                let inst = self
+                    .ctx
+                    .heap
+                    .alloc_ordinary(Some(proto), &vm_roots!(self))?;
+                (Value::from_object(inst), Some(inst))
+            } else {
+                (this_val, None)
+            };
+            let scope = self.ctx.roots.open_scope();
+            self.ctx.roots.push(Value::from_object(oh));
+            self.ctx.roots.push(effective_this);
+            self.ctx.roots.push(new_target);
+            for &a in args {
+                self.ctx.roots.push(a);
+            }
+            let res = call_op(self.ctx, effective_this, args, is_construct, new_target);
+            self.ctx.roots.close_scope(scope);
+            match res {
+                Ok(v) => {
+                    self.acc = match construct_obj {
+                        Some(inst) if !v.is_object() => Value::from_object(inst),
+                        _ => v,
+                    };
+                    return Ok(());
+                }
+                Err(e) => {
+                    let _ = self.handle_callback_err(Err(e), stop_depth)?;
+                    return Ok(());
+                }
+            }
         }
         let target = match &self.ctx.heap.get_object(oh)?.kind {
             ObjectKind::Function(fd) => fd.target,
@@ -2260,6 +2361,11 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 };
                 let obj = self.require_object_this(target)?;
                 let atom = self.descriptor_key(key_v, _stop_depth)?;
+                if self.host_object_meta(obj).is_some()
+                    && let Some(has) = self.host_object_has_key(obj, atom, true, _stop_depth)?
+                {
+                    return Ok(Value::from_bool(has));
+                }
                 let index = parse_canonical_index(&self.ctx.atoms, atom);
                 let present = match &self.ctx.heap.get_object(obj)?.kind {
                     ObjectKind::Array(a) => {
@@ -2365,8 +2471,9 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 if self.is_proxy(arr) {
                     return self.proxy_push(arr, args, _stop_depth);
                 }
-                if !self.ctx.heap.is_extensible(arr)?
-                    && (!args.is_empty() || self.ctx.heap.is_frozen(arr)?)
+                if !self.ctx.heap.array_len_writable(arr)?
+                    || (!self.ctx.heap.is_extensible(arr)?
+                        && (!args.is_empty() || self.ctx.heap.is_frozen(arr)?))
                 {
                     return Err(VmError::TypeError);
                 }
@@ -2759,6 +2866,20 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                         }
                     }
                     ObjectKind::BoundFunction(_) => String::from("function () { [native code] }"),
+                    ObjectKind::HostObject(h) if h.callable => {
+                        let name = self
+                            .ctx
+                            .heap
+                            .get_property(oh, well_known::NAME)
+                            .ok()
+                            .and_then(|v| v.as_string())
+                            .and_then(|sh| {
+                                self.ctx.heap.get_string(sh).ok().map(|s| s.into_owned())
+                            })
+                            .map(|s| s.to_utf8_lossy())
+                            .unwrap_or_default();
+                        alloc::format!("function {name}() {{ [native code] }}")
+                    }
                     _ => {
                         self.throw_new_error(
                             JsErrorKind::TypeError,
@@ -3373,6 +3494,18 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             }
             return Ok(());
         }
+        if self.host_object_meta(obj).is_some()
+            && let Some(accepted) = self.host_object_set_key(obj, atom, val, stop_depth)?
+        {
+            if !accepted && is_strict {
+                self.throw_new_error(
+                    JsErrorKind::TypeError,
+                    "Cannot assign to read only property or non-extensible object",
+                    stop_depth,
+                )?;
+            }
+            return Ok(());
+        }
         if atom == well_known::LENGTH
             && matches!(self.ctx.heap.get_object(obj)?.kind, ObjectKind::Array(_))
         {
@@ -3587,6 +3720,27 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
         atom: AtomId,
         stop_depth: usize,
     ) -> Result<Value, VmError> {
+        self.read_prop_value_inner(obj_val, atom, stop_depth, true)
+    }
+
+    #[inline(never)]
+    fn read_prop_value_no_host(
+        &mut self,
+        obj_val: Value,
+        atom: AtomId,
+        stop_depth: usize,
+    ) -> Result<Value, VmError> {
+        self.read_prop_value_inner(obj_val, atom, stop_depth, false)
+    }
+
+    #[inline(never)]
+    fn read_prop_value_inner(
+        &mut self,
+        obj_val: Value,
+        atom: AtomId,
+        stop_depth: usize,
+        allow_host: bool,
+    ) -> Result<Value, VmError> {
         if let Some(sh) = obj_val.as_string() {
             if atom == well_known::LENGTH {
                 let len = self.ctx.heap.string_len(sh)?;
@@ -3636,6 +3790,12 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
         };
         if self.is_proxy(oh) {
             return self.proxy_get(oh, atom, obj_val, stop_depth);
+        }
+        if allow_host
+            && self.host_object_meta(oh).is_some()
+            && let Some(v) = self.host_object_get_key(oh, atom, stop_depth)?
+        {
+            return Ok(v);
         }
         if let Some(brand) = self.private_brand_atom(atom) {
             let has_own = self.ctx.heap.has_own_property(oh, atom)?;
@@ -6250,6 +6410,13 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 return Ok(None);
             }
             h
+        } else if self.host_object_meta(obj).is_some()
+            && let Some(h) = self.host_object_has_key(obj, atom, false, stop_depth)?
+        {
+            if self.did_unwind(top, saved_pc) {
+                return Ok(None);
+            }
+            h
         } else if let Some(brand) = self.private_brand_atom(atom) {
             self.ctx.heap.has_own_property(obj, atom)?
                 || (self.ctx.heap.has_own_property(obj, brand)?
@@ -6326,8 +6493,12 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                 let Ok(obj) = self.ctx.heap.get_object(cur) else {
                     break;
                 };
-                match obj.kind {
+                match &obj.kind {
                     ObjectKind::Function(_) | ObjectKind::BoundFunction(_) => {
+                        callable = true;
+                        break;
+                    }
+                    ObjectKind::HostObject(h) if h.callable => {
                         callable = true;
                         break;
                     }
@@ -6336,7 +6507,7 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                         revoked: false,
                         ..
                     } => {
-                        cur = target;
+                        cur = *target;
                     }
                     _ => break,
                 }
@@ -6542,6 +6713,18 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
             }
         } else {
             let atom = self.key_to_atom(key);
+            if self.host_object_meta(obj).is_some()
+                && let Some(accepted) = self.host_object_set_key(obj, atom, val, stop_depth)?
+            {
+                if !accepted && is_strict {
+                    self.throw_new_error(
+                        JsErrorKind::TypeError,
+                        "Cannot assign to read only property or non-extensible object",
+                        stop_depth,
+                    )?;
+                }
+                return Ok(());
+            }
             if atom == well_known::LENGTH
                 && matches!(self.ctx.heap.get_object(obj)?.kind, ObjectKind::Array(_))
             {
@@ -7042,6 +7225,8 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                                 return Ok(ColdOutcome::Reload);
                             }
                         }
+                    } else if let Some(d) = self.host_object_delete_key(obj, atom, s.stop_depth)? {
+                        d
                     } else {
                         self.ctx.heap.delete_property(obj, atom)?
                     };
@@ -7101,7 +7286,12 @@ impl<'a, const NANO: bool> Runner<'a, NANO> {
                     }
                 } else {
                     let atom = self.key_to_atom(key);
-                    let mut deleted = self.ctx.heap.delete_property(obj, atom)?;
+                    let mut deleted =
+                        if let Some(d) = self.host_object_delete_key(obj, atom, s.stop_depth)? {
+                            d
+                        } else {
+                            self.ctx.heap.delete_property(obj, atom)?
+                        };
                     if deleted
                         && let Some(i) = parse_canonical_index(&self.ctx.atoms, atom)
                         && let ObjectKind::Array(arr) = &self.ctx.heap.get_object(obj)?.kind

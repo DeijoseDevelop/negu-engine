@@ -23,6 +23,7 @@ macro_rules! roots {
             modules: &$s.ctx.modules,
             module_generations: &$s.ctx.module_generations,
             modern: $s.ctx.modern.as_deref(),
+            persistent_refs: &$s.ctx.persistent_refs,
             #[cfg(feature = "aot-hooks")]
             aot_roots: $s.ctx.aot_root_tracer.as_deref(),
             regs: &$s.regs[..$s.reg_top],
@@ -1050,6 +1051,21 @@ impl<const NANO: bool> Runner<'_, NANO> {
         } else {
             self.ctx.heap.own_property_names(obj, &self.ctx.atoms)?
         };
+        if matches!(
+            self.ctx.heap.get_object(obj)?.kind,
+            ObjectKind::HostObject(_)
+        ) {
+            let flags = if enumerable {
+                0
+            } else {
+                crate::embed::KEYS_INCLUDE_NON_ENUMERABLE | crate::embed::KEYS_INCLUDE_SYMBOLS
+            };
+            for atom in self.host_object_keys_extra(obj, flags, 0)? {
+                if !keys.contains(&atom) {
+                    keys.push(atom);
+                }
+            }
+        }
         let mut indices = Vec::new();
         let length = match &self.ctx.heap.get_object(obj)?.kind {
             ObjectKind::Array(a) => {

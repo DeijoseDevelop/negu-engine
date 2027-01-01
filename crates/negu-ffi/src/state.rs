@@ -8,9 +8,12 @@
 //! `JS -> C -> JS`.
 
 use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
-use std::sync::Arc;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, ThreadId};
 
 use negu_engine::{
@@ -20,7 +23,7 @@ use negu_engine::{
 };
 
 pub const ABI_VERSION_MAJOR: u32 = 1;
-pub const ABI_VERSION_MINOR: u32 = 2;
+pub const ABI_VERSION_MINOR: u32 = 3;
 pub const ABI_VERSION_PATCH: u32 = 0;
 
 pub const ERROR_KIND_NONE: u32 = 0;
@@ -33,6 +36,12 @@ pub const ERROR_KIND_NON_RESUMABLE: u32 = 6;
 pub const ERROR_KIND_INVALID_PROGRAM: u32 = 7;
 pub const ERROR_KIND_INVALID_ARG: u32 = 8;
 pub const ERROR_KIND_TYPE: u32 = 9;
+pub const ERROR_KIND_NOT_FOUND: u32 = 10;
+pub const ERROR_KIND_OUT_OF_BOUNDS: u32 = 11;
+pub const ERROR_KIND_REFERENCE: u32 = 12;
+pub const ERROR_KIND_NOT_CONSTRUCTABLE: u32 = 13;
+pub const ERROR_KIND_WRITE_REJECTED: u32 = 14;
+pub const ERROR_KIND_NOT_CALLABLE: u32 = 15;
 pub const ERROR_KIND_PANIC: u32 = 255;
 pub const ABI_VERSION: u32 =
     (ABI_VERSION_MAJOR << 24) | (ABI_VERSION_MINOR << 16) | ABI_VERSION_PATCH;
@@ -122,6 +131,14 @@ pub enum NeguStatus {
     ReentrantFree = 14,
     NonResumable = 15,
     InvalidProgram = 16,
+    NotFound = 17,
+    OutOfBounds = 18,
+    ContextMismatch = 19,
+    StaleReference = 20,
+    ContextDestroyed = 21,
+    NotConstructable = 22,
+    WriteRejected = 23,
+    NotCallable = 24,
     Panic = 255,
 }
 
@@ -449,23 +466,75 @@ pub struct InterruptHandleWrapper {
 /// Estado por contexto con afinidad estricta de hilo y reentrada segura.
 pub struct ContextHandle {
     owner_thread: ThreadId,
+    pub context_id: u64,
     pub engine: Arc<Engine>,
     last_error: RefCell<LastErrorRecord>,
     finalizers: RefCell<Vec<Box<dyn FnOnce()>>>,
     pub vm: Cell<Option<Box<VmContext>>>,
     pub active_vm: Cell<*mut VmContext>,
+    pub active_ops: Cell<u32>,
+    pub next_host_token: Cell<u64>,
+}
+
+// El token se transporta como puntero opaco por compatibilidad C. Nunca se
+// desreferencia ni se recicla, incluso si el asignador repite una dirección.
+static NEXT_TOKEN: AtomicUsize = AtomicUsize::new(1);
+static LIVE: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
+thread_local! {
+    static OWNED: RefCell<BTreeMap<usize, Rc<ContextHandle>>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+pub(crate) fn register_context(handle: ContextHandle) -> Result<usize, NeguStatus> {
+    let token = NEXT_TOKEN
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .map_err(|_| NeguStatus::Oom)?;
+    LIVE.lock().map_err(|_| NeguStatus::Panic)?.insert(token);
+    OWNED.with_borrow_mut(|map| map.insert(token, Rc::new(handle)));
+    Ok(token)
+}
+
+pub(crate) fn unregister_context(token: usize) {
+    if let Ok(mut set) = LIVE.lock() {
+        set.remove(&token);
+    }
+    // Los finalizadores pueden reentrar. Soltar el préstamo antes del último Rc.
+    drop(OWNED.with_borrow_mut(|map| map.remove(&token)));
+}
+
+pub(crate) fn lookup_context(token: usize) -> Result<Rc<ContextHandle>, NeguStatus> {
+    if token == 0 {
+        return Err(NeguStatus::InvalidArg);
+    }
+    if let Ok(Some(handle)) = OWNED.try_with(|map| map.borrow().get(&token).cloned()) {
+        return Ok(handle);
+    }
+    // El índice compartido solo distingue hilo incorrecto de token retirado.
+    if LIVE.lock().map_err(|_| NeguStatus::Panic)?.contains(&token) {
+        Err(NeguStatus::WrongThread)
+    } else {
+        Err(NeguStatus::ContextDestroyed)
+    }
 }
 
 impl ContextHandle {
     pub fn new(engine: Arc<Engine>, vm: VmContext) -> Self {
         Self {
             owner_thread: thread::current().id(),
+            context_id: vm.context_id(),
             engine,
             last_error: RefCell::new(LastErrorRecord::default()),
             finalizers: RefCell::new(Vec::new()),
             vm: Cell::new(Some(Box::new(vm))),
             active_vm: Cell::new(ptr::null_mut()),
+            active_ops: Cell::new(0),
+            next_host_token: Cell::new(1),
         }
+    }
+
+    pub fn allocate_host_token(&self) -> u64 {
+        let token = self.next_host_token.get();
+        self.next_host_token.set(token.wrapping_add(1).max(1));
+        token
     }
 
     #[inline]
@@ -525,7 +594,7 @@ impl ContextHandle {
     /// Comprueba si es seguro destruir este contexto desde el hilo actual.
     pub fn validate_free(&self) -> Result<(), NeguStatus> {
         self.check_thread()?;
-        if !self.active_vm.get().is_null() {
+        if !self.active_vm.get().is_null() || self.active_ops.get() != 0 {
             return Err(NeguStatus::ReentrantFree);
         }
         let vm = self.vm.take();
@@ -543,7 +612,14 @@ impl Drop for ContextHandle {
         // Primero destruimos `VmContext` (soltando todos los `HostCallback`s
         // que guardan el puntero al contexto) y luego corremos los finalizers
         // registrados en orden inverso, aislando posibles pánicos.
-        let _ = self.vm.take();
+        let mut host_finalizers = Vec::new();
+        if let Some(mut vm) = self.vm.take() {
+            host_finalizers = vm.take_all_host_object_finalizers();
+            drop(vm);
+        }
+        for fin in host_finalizers {
+            let _ = catch_unwind(AssertUnwindSafe(fin));
+        }
         let list = core::mem::take(self.finalizers.get_mut());
         for fin in list.into_iter().rev() {
             let _ = catch_unwind(AssertUnwindSafe(fin));
@@ -633,4 +709,125 @@ pub fn status_to_vm_error(status: NeguStatus) -> negu_engine::VmError {
 #[inline]
 pub fn ffi_guard<T, F: FnOnce() -> T>(fallback: T, f: F) -> T {
     catch_unwind(AssertUnwindSafe(f)).unwrap_or(fallback)
+}
+
+/// Referencia persistente con identidad de contexto y generación (`ABI 1.3.0`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NeguRef {
+    pub context_id: u64,
+    pub slot: u32,
+    pub generation: u32,
+}
+
+/// Identificador reutilizable de clave internada (`ABI 1.3.0`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NeguPropertyId {
+    pub context_id: u64,
+    pub atom: u32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NeguTypedArrayKind {
+    Int8 = 0,
+    Uint8 = 1,
+    Uint8Clamped = 2,
+    Int16 = 3,
+    Uint16 = 4,
+    Int32 = 5,
+    Uint32 = 6,
+    Float32 = 7,
+    Float64 = 8,
+    BigInt64 = 9,
+    BigUint64 = 10,
+}
+
+impl NeguTypedArrayKind {
+    pub fn from_engine(kind: negu_engine::TypedArrayKind) -> Self {
+        use negu_engine::TypedArrayKind as K;
+        match kind {
+            K::Int8 => Self::Int8,
+            K::Uint8 => Self::Uint8,
+            K::Uint8Clamped => Self::Uint8Clamped,
+            K::Int16 => Self::Int16,
+            K::Uint16 => Self::Uint16,
+            K::Int32 => Self::Int32,
+            K::Uint32 => Self::Uint32,
+            K::Float32 => Self::Float32,
+            K::Float64 => Self::Float64,
+            K::BigInt64 => Self::BigInt64,
+            K::BigUint64 => Self::BigUint64,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct NeguTypedArrayInfo {
+    pub struct_size: u32,
+    pub kind: u32,
+    pub byte_offset: usize,
+    pub byte_length: usize,
+    pub length: usize,
+    pub element_size: usize,
+    pub buffer: NeguValue,
+    pub detached: bool,
+    pub reserved: [u8; 7],
+}
+
+pub type NeguHostGetFn = Option<
+    extern "C" fn(
+        ctx: *mut ContextHandle,
+        data: *mut core::ffi::c_void,
+        key: NeguValue,
+        out_value: *mut NeguValue,
+    ) -> NeguStatus,
+>;
+pub type NeguHostSetFn = Option<
+    extern "C" fn(
+        ctx: *mut ContextHandle,
+        data: *mut core::ffi::c_void,
+        key: NeguValue,
+        value: NeguValue,
+    ) -> NeguStatus,
+>;
+pub type NeguHostHasFn = Option<
+    extern "C" fn(
+        ctx: *mut ContextHandle,
+        data: *mut core::ffi::c_void,
+        key: NeguValue,
+    ) -> NeguStatus,
+>;
+pub type NeguHostDeleteFn = Option<
+    extern "C" fn(
+        ctx: *mut ContextHandle,
+        data: *mut core::ffi::c_void,
+        key: NeguValue,
+    ) -> NeguStatus,
+>;
+pub type NeguHostKeysFn = Option<
+    extern "C" fn(
+        ctx: *mut ContextHandle,
+        data: *mut core::ffi::c_void,
+        flags: u32,
+        out_keys: *mut NeguValue,
+    ) -> NeguStatus,
+>;
+
+pub type NeguHostFinalizerFn = Option<extern "C" fn(data: *mut core::ffi::c_void)>;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NeguHostObjectOps {
+    pub struct_size: u32,
+    pub reserved: u32,
+    pub get: NeguHostGetFn,
+    pub set: NeguHostSetFn,
+    pub has: NeguHostHasFn,
+    pub delete: NeguHostDeleteFn,
+    pub keys: NeguHostKeysFn,
+    pub finalizer: NeguHostFinalizerFn,
 }

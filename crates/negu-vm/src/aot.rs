@@ -57,6 +57,7 @@ macro_rules! ctx_roots {
             modules: &$ctx.modules,
             module_generations: &$ctx.module_generations,
             modern: $ctx.modern.as_deref(),
+            persistent_refs: &$ctx.persistent_refs,
             aot_roots: $ctx.aot_root_tracer.as_deref(),
         }
     };

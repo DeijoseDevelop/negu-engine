@@ -18,11 +18,11 @@ pub use negu_bytecode::{
 };
 pub use negu_gc::{
     AllocCategory, AllocCategoryStats, AllocationSummary, GcCycleStats, HeapConfig,
-    HeapDiagnostics, HeapStats,
+    HeapDiagnostics, HeapStats, TypedArrayKind,
 };
 #[cfg(feature = "gc-cohort-stats")]
 pub use negu_gc::{CohortCategoryStats, CohortCycleSample, CohortStats};
-pub use negu_runtime::Value;
+pub use negu_runtime::{AtomId, Value};
 #[cfg(feature = "debug")]
 pub use negu_vm::debug::{
     DebugFrame, DebugLocalInfo, DebugStepMode, DebugStopReason, LocalBinding, LocalVarSpan,
@@ -30,6 +30,10 @@ pub use negu_vm::debug::{
 };
 #[cfg(feature = "debug")]
 pub use negu_vm::deopt;
+pub use negu_vm::embed;
+pub use negu_vm::host::{
+    HostCallFn, HostDeleteFn, HostGetFn, HostHasFn, HostKeysFn, HostObjectOps, HostSetFn,
+};
 pub use negu_vm::{
     DEFAULT_IC_BUDGET_BYTES, ExecutionTier, HostCallback, InstalledProgram, InterruptHandle, Job,
     MemoryProfile, ModuleEvalRecord, Observer, ResolvedAllocSite, ResolvedLocation, Tier1Stats,

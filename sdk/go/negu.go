@@ -1,5 +1,5 @@
 // Package negu proporciona enlaces oficiales en Go (cgo) sobre la ABI C estable
-// `libnegu` (`negu.h` v1.2.0).
+// `libnegu` (`negu.h` v1.3.0, operaciones hasta 1.2).
 //
 // Afinidad de hilo: cada Context queda vinculado al hilo del SO que lo creó.
 // Las goroutines que creen y operen un Context deben invocar runtime.LockOSThread()

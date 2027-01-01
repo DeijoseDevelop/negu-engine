@@ -477,6 +477,7 @@ fn stringify_value(
                 }
                 out.push(']');
             }
+            ObjectKind::HostObject(h) if h.callable => out.push_str("null"),
             ObjectKind::Ordinary
             | ObjectKind::Error(_)
             | ObjectKind::Map(_)
@@ -489,6 +490,7 @@ fn stringify_value(
             | ObjectKind::SharedArrayBuffer(_)
             | ObjectKind::TypedArray(_)
             | ObjectKind::DataView(_)
+            | ObjectKind::HostObject(_)
             | ObjectKind::RegExp(_)
             | ObjectKind::Promise(_)
             | ObjectKind::Generator(_) => {
@@ -505,10 +507,11 @@ fn stringify_value(
                     }
                     if let Some(poh) = prop_val.as_object()
                         && let Ok(po) = heap.get_object(poh)
-                        && matches!(
-                            po.kind,
-                            ObjectKind::Function(_) | ObjectKind::BoundFunction(_)
-                        )
+                        && match &po.kind {
+                            ObjectKind::Function(_) | ObjectKind::BoundFunction(_) => true,
+                            ObjectKind::HostObject(h) => h.callable,
+                            _ => false,
+                        }
                     {
                         continue;
                     }
