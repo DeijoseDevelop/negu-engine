@@ -218,7 +218,7 @@ La cuarta carga reservada usa `Promise` y queda fuera de Nano. La [campaña comp
 
 ## Desarrollo
 
-El [control portable experimental de Core](platforms/portable.md) prepara pruebas para Android, Apple y escritorio. El [consumidor C11 externo](platforms/tests/portable/README.md) pasó en Linux x86-64 con y sin compilador, con enlace dinámico y estático. Ambas variantes pasaron instrumentación y ciclo de vida en Android 15 x86-64 con páginas de 4 y 16 KiB y en Android 16 x86-64 con páginas de 4 KiB. ARM64 físico pendiente.
+El [control portable experimental de Core](platforms/portable.md) prepara pruebas para Android, Apple y escritorio. El [consumidor C11 externo](platforms/tests/portable/README.md) pasó en Linux x86-64 con y sin compilador, con enlace dinámico y estático. Ambas variantes pasaron instrumentación y ciclo de vida en Android 15 x86-64 con páginas de 4 y 16 KiB y en Android 16 x86-64 con páginas de 4 KiB. En [Android 16 ARM64 físico](platforms/android/pm2.md) pasaron 17/17 pruebas por variante, multiventana y APK divididos. La certificación sigue abierta.
 
 El [plan maestro AG–AQ](docs/plan-maestro-negu-ventaja-por-perfil.md) propone metas de rendimiento, memoria y arranque frente a cada competidor. La [primera campaña](docs/plan-maestro-negu-ventaja-por-perfil.md#primera-campaña) separa el arranque de proceso de la primera respuesta del motor y del trabajo sostenido.
 

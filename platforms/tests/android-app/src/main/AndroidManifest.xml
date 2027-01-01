@@ -1,5 +1,6 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <application android:label="Negu · Control">
+        <activity android:name=".WindowProbe" android:exported="true" android:resizeableActivity="true" android:documentLaunchMode="always" />
         <activity android:name=".MainActivity" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

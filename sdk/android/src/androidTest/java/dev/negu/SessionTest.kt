@@ -330,4 +330,96 @@ class SessionTest {
         }
         assertEquals(before, SessionApi.liveHandles())
     }
+
+    @Test fun independentQueuesDuringShutdown() {
+        val before = SessionApi.liveHandles()
+        for (cancelFirst in listOf(false, true)) {
+            val entered = CountDownLatch(1)
+            val resume = CountDownLatch(1)
+            val blocked = NeguSession(image("interrupt"), mapOf("started" to NeguCallback {
+                entered.countDown()
+                check(resume.await(10, TimeUnit.SECONDS))
+                null
+            }), 500_000_000)
+            val other = NeguSession(image("control"), mapOf("hostValue" to NeguCallback { 21 }))
+            try {
+                val running = blocked.invoke()
+                assertTrue(entered.await(10, TimeUnit.SECONDS))
+                val queued = blocked.collect()
+                val first = other.invoke()
+                val gc = other.collect()
+                assertEquals(21.0, first.await(), 0.0)
+                gc.await()
+                if (cancelFirst) assertTrue(blocked.cancel())
+                val closed = blocked.closeAsync()
+                resume.countDown()
+                status(NeguException.INTERRUPTED, running)
+                assertTrue(failure(queued) is IllegalStateException)
+                closed.await()
+                assertTrue(other.pollJobs(16).await() > 0)
+                assertEquals("21", other.readGlobal("settled").await())
+                assertEquals(42.0, other.invoke().await(), 0.0)
+            } finally {
+                resume.countDown()
+                blocked.closeAsync().await()
+                other.closeAsync().await()
+            }
+            assertEquals(before, SessionApi.liveHandles())
+        }
+    }
+
+    @Test fun exhaustedBudgetIsLocal() {
+        val limited = NeguSession(image("interrupt"), mapOf("started" to NeguCallback { null }), 10000)
+        val other = NeguSession(image("number"))
+        try {
+            status(NeguException.BUDGET_EXCEEDED, limited.invoke())
+            assertEquals(42.0, other.invoke().await(), 0.0)
+        } finally {
+            limited.closeAsync().await()
+            other.closeAsync().await()
+        }
+    }
+
+    @Test fun shutdownUnderLoad() {
+        val before = SessionApi.liveHandles()
+        repeat(100) {
+            closeWhileCallbackActive()
+            assertEquals(before, SessionApi.liveHandles())
+        }
+    }
+
+    @Test fun persistentReferencesAcrossCycles() {
+        val before = SessionApi.liveHandles()
+        val bytes = image("control")
+        val survivor = NeguSession(image("number"))
+        try {
+            repeat(100) { cycle ->
+                val owner = CompletableFuture<Thread>()
+                val session = NeguSession(bytes, mapOf("hostValue" to NeguCallback {
+                    owner.complete(Thread.currentThread())
+                    21
+                }))
+                try {
+                    val host = session.hostObject(mapOf(
+                        "cycle" to NeguHostProperty({ NeguNumber(cycle.toDouble()) })
+                    )).await()
+                    val buffer = session.arrayBufferNew(65536).await()
+                    buffer.write(0, byteArrayOf(cycle.toByte())).await()
+                    assertEquals(21.0, session.invoke().await(), 0.0)
+                    session.collect().await()
+                    assertEquals(NeguNumber(cycle.toDouble()), host.get("cycle").await())
+                    assertArrayEquals(byteArrayOf(cycle.toByte()), buffer.read(0, 1).await())
+                    assertTrue(session.pendingJobs().await() > 0)
+                    // El cierre debe retirar también las referencias que el host conserva.
+                } finally { session.closeAsync().await() }
+                // closeAsync libera el contexto antes de que termine el HandlerThread.
+                val worker = owner.await()
+                worker.join(5000)
+                assertFalse("Hilo retenido en ciclo $cycle", worker.isAlive)
+                assertEquals(42.0, survivor.invoke().await(), 0.0)
+                assertEquals(before + 1, SessionApi.liveHandles())
+            }
+        } finally { survivor.closeAsync().await() }
+        assertEquals(before, SessionApi.liveHandles())
+    }
 }

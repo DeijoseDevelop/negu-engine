@@ -59,13 +59,100 @@ exercise_activity() {
         if ! device shell pidof "$package" >/dev/null; then break; fi
         sleep 1
     done
+    if device shell pidof "$package" >/dev/null; then
+        echo "am kill no retiró el proceso. Se usa am force-stop." | tee -a "$record"
+        device shell am force-stop "$package"
+        if device shell pidof "$package" >/dev/null; then return 1; fi
+    fi
     device logcat -c
     device shell am start -W -n "$component" >/dev/null
     wait_log "READY portrait previous=42" "$log"
     local current
     current=$(device shell pidof "$package")
+    echo "PID $old -> $current" | tee -a "$record"
     [[ -n $old && -n $current && $current != "$old" ]]
-    echo "PID $old -> $current" >> "$record"
     cat "$log" >> "$record"
     echo "Ciclo de vida correcto"
+}
+
+start_windows() {
+    local victim=$1 slot
+    for slot in 1 2; do
+        device shell am start -W --windowingMode 5 -f 0x18080000 \
+            -n dev.negu.consumer/.WindowProbe -d "negu://probe/$slot" \
+            --ei slot "$slot" --ei close "$victim"
+    done
+}
+
+# Exclusivo de un AVD temporal. Las dos tareas deben coincidir en el proceso.
+exercise_windows() {
+    local victim record
+    for victim in 1 2; do
+        record="$dir/windows-$label-$victim.txt"
+        device shell am force-stop dev.negu.consumer
+        device logcat -c
+        start_windows "$victim"
+        wait_log "SURVIVED $((3-victim)) CLOSED $victim" "$record"
+        grep -Eq '^VISIBLE [0-9]+ [0-9]+$' "$record"
+        device logcat -b crash -d >> "$record"
+        if grep -Eq 'JNI DETECTED ERROR|Fatal signal|FATAL EXCEPTION' "$record"; then return 1; fi
+    done
+}
+
+verify_installed_splits() {
+    local paths path hash
+    paths=$(device shell pm path "$package" | tr -d '\r')
+    printf '%s\n' "$paths" >> "$record"
+    [[ $(grep -c '^package:' <<< "$paths") == 2 ]]
+    while IFS= read -r path; do
+        [[ $path == package:/data/app/*/*.apk ]]
+        hash=$(device exec-out cat "${path#package:}" | sha256sum | cut -d' ' -f1)
+        printf '%s\n' "$hash"
+    done <<< "$paths" | sort > "$record.installed"
+    sha256sum "${parts[@]}" | cut -d' ' -f1 | sort | diff -u "$record.installed" -
+}
+
+install_parts() {
+    if [[ $api != 24 ]]; then
+        device install-multiple "$@" "${parts[@]}"
+        return
+    fi
+    # En API 24 ADB no devuelve el resultado de install-multiple.
+    local session part name
+    session=$(device shell pm install-create "$@")
+    [[ $session =~ ^Success.*\[([0-9]+)\] ]] || { echo "$session" >&2; return 1; }
+    session=${BASH_REMATCH[1]}
+    for part in "${parts[@]}"; do
+        name=${part##*/}
+        device push "$part" "/data/local/tmp/$name"
+        device shell pm install-write "$session" "$name" "/data/local/tmp/$name" | tee -a "$record" | grep '^Success'
+    done
+    device shell pm install-commit "$session" | tee -a "$record" | grep '^Success'
+}
+
+exercise_splits() {
+    local record="$dir/splits-$label.txt" package=dev.negu.consumer
+    local parts=("$out/splits/$variant/x86_64/$api/"*.apk)
+    [[ ${#parts[@]} == 2 ]]
+    sha256sum "$dir/app.aab" "${parts[@]}" > "$record"
+    device shell am force-stop "$package"
+    install_parts -r
+    verify_installed_splits
+    device logcat -c
+    device shell am start -W -n "$package/.MainActivity"
+    wait_log "OK $variant 100/100 42" "$record.log"
+    grep -Eq '^READY .* previous=42$' "$record.log"
+    cat "$record.log" >> "$record"
+    device shell dumpsys meminfo "$package" >> "$record"
+    device shell am force-stop "$package"
+    device uninstall "$package"
+    install_parts
+    verify_installed_splits
+    device shell pm clear "$package"
+    device logcat -c
+    device shell am start -W -n "$package/.MainActivity"
+    wait_log "OK $variant 100/100 42" "$record.log"
+    grep -Eq '^READY .* previous=0$' "$record.log"
+    cat "$record.log" >> "$record"
+    device shell am force-stop "$package"
 }

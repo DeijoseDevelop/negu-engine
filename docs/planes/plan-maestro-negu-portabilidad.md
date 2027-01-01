@@ -2,7 +2,7 @@
 
 **Propuesta de ejecución · 31 de diciembre de 2026 · Base inicial de Negu `b6929a3acd65590fd5a28c6acd9cafbf8aab70ca`**
 
-[Índice](../README.md)
+[Índice](../README.md) · [2. Integración con Elur Universal](plan-maestro-negu-elur-universal.md) · [3. Conformidad ECMAScript](plan-maestro-negu-ecmascript.md)
 
 **Estado · [Interoperabilidad nativa](#interoperabilidad-nativa).** El candidato 1.3 amplía el control de 1.2 verificado en `2553085`. PM1.4–PM1.10 cubren el contrato, los SDK y las pruebas del candidato. La certificación de dispositivos sigue en PM2.4 y PM2.5. [Informe y reproducción](informe-interoperabilidad-1.3.md).
 
@@ -146,24 +146,37 @@ El mismo programa `.nbc` entrega al host un objeto con propiedades anidadas, un 
 - [x] **PM2.1 · Construcción.** Crear `platforms/android/`. Fijar NDK y AGP compatibles con 16 KiB, inicialmente NDK r28 o posterior y AGP 8.5.1 o posterior. Usar el Clang del NDK y el mismo nivel API para CMake y Rust. Mapear `aarch64-linux-android` a `arm64-v8a` y `x86_64-linux-android` a `x86_64`. Compilar `negu-ffi` por target y variante, sin compilar la CLI para el teléfono.
 - [x] **PM2.2 · Distribución.** Empaquetar una única copia de `libnegu.so` por ABI y cabeceras vía Prefab. Enlazar el puente JNI contra esa copia. Verificar símbolos exportados y dependencias con `llvm-readelf`, reglas de consumidor R8, símbolos de depuración separados y carga en una app Gradle limpia. Probar coexistencia con otras bibliotecas Rust del host.
 - [x] **PM2.3 · SDK.** Crear `sdk/android/` con sesiones de cierre explícito, registro seguro de identificadores con generación, callbacks y cancelación. Usar un `HandlerThread` o el hilo JS estable del consumidor. Guardar `JavaVM`, obtener `JNIEnv` en el hilo correcto, equilibrar referencias locales y globales, traducir excepciones pendientes y convertir UTF-16 a UTF-8 con longitud explícita. Probar CheckJNI.
-- [ ] **PM2.4 · Aplicación.** [Actividad de referencia](../../platforms/tests/android-app/src/main/java/dev/negu/consumer/MainActivity.kt) y [ensayo de ciclo de vida](../../platforms/android/lifecycle.sh).
+- [x] **PM2.4 · Aplicación.** [Actividad de referencia](../../platforms/tests/android-app/src/main/java/dev/negu/consumer/MainActivity.kt) y [ensayo de ciclo de vida](../../platforms/android/lifecycle.sh).
   - [x] Cargar `control.nbc` y `number.nbc` desde assets comprimidos con Deflate en los dos APK universales.
   - [x] Arrancar en frío, girar en ambos sentidos, pasar a segundo plano y reanudar. Cerrar con una promesa pendiente y descartar respuestas de sesiones anteriores.
   - [x] Solicitar GC al recibir presión de memoria simulada. Tras terminar el proceso en segundo plano con ADB, verificar el cambio de PID y recuperar el dato 42 en una sesión nueva.
-  - [ ] Mantener dos ventanas visibles a la vez y comprobar que cerrar una sesión no interrumpe la otra.
+  - [x] Mantener dos ventanas visibles a la vez y comprobar que cerrar una sesión no interrumpe la otra.
 - [ ] **PM2.5 · Validación final.** [Verificación del paquete](../../platforms/android/check_consumer.py) y [comprobación de la matriz](../../platforms/android/check_matrix.py).
   - [x] Inspeccionar los segmentos ELF de todas las bibliotecas ARM64 y x86-64 en ambos AAB y sus APK universales. Verificar cada APK con `zipalign -v -c -P 16 4 app.apk`.
   - [x] Verificar `adb shell getconf PAGE_SIZE` e instalar ambas variantes en emuladores Android 15 (4 y 16 KiB) y Android 16 (4 KiB). Pasaron la instrumentación debug con CheckJNI y la aplicación release minificada.
   - [x] Comprobar los contadores de sesiones y referencias globales JNI tras 100 aperturas y cierres. Registrar tamaños de AAR, APK y bibliotecas por ABI.
-  - [ ] Ejecutar ambas variantes en ARM64 físico y cubrir el mínimo API 24. Registrar por separado cada dispositivo, nivel de API y tamaño de página.
+  - [x] Ejecutar ambas variantes en ARM64 físico (API 36, 4 KiB).
+  - [x] Cubrir el mínimo API 24 (Android 7.0 x86-64, 4 KiB). Registrar por separado cada dispositivo, nivel de API y tamaño de página.
   - [ ] Instalar APK divididos generados desde AAB y medir el coste incremental por ABI frente a la aplicación vacía.
   - [ ] Analizar memoria retenida y fugas más allá de los contadores del puente durante los 100 ciclos en hardware.
 
 #### Revalidación de Android con la candidata 1.3
 
+**Avance del 1 de enero de 2027.** [Resultados y reproducción PM2](../../platforms/android/pm2.md).
+Dos variantes con 17/17 pruebas en JVM Linux y 12 selecciones de APK verificadas.
+En AVD x86-64 con CheckJNI pasaron 136/136 en API 24, 35 y 36, incluidos
+16 KiB en API 35 con 1792 MiB. El intento con 1536 MiB en esa imagen
+terminó por LOW_MEMORY. En API 35 y 36 pasaron 6/6 ciclos y 12/12 cierres
+multiventana.
+En ARM64 físico (Android 16, 4 KiB) pasaron 17/17 pruebas por variante,
+los cuatro cierres multiventana y la transición del universal al conjunto
+dividido con conservación del dato. Se midieron bloques de APK frente al
+control vacío. Siguen pendientes el coste total de instalación, la descarga,
+los perfiles de retención y PM6.
+
 Estas tareas amplían PM2.4 y PM2.5. La [matriz 1.3](../../platforms/portable.md) separa la evidencia por APK de los registros históricos de 1.2. Cada resultado nuevo debe identificar el AAR, el APK y las imágenes efectivamente instaladas.
 
-| Orden | Ensayo pendiente | Condición de aceptación |
+| Orden | Ensayo | Condición de aceptación |
 | --- | --- | --- |
 | 1. Multiventana y concurrencia | Dos actividades visibles, clientes Kotlin, C11 y C++17 simultáneos, llamadas encoladas, GC, cancelación y cierre en órdenes distintos. | Un contexto sigue respondiendo al retirar el otro. Cada operación termina con resultado o error y ningún callback llega a una ventana nueva por error. |
 | 2. Distribución | APK universales y divididos, API 24, matriz de API 35 y 36, debug y release minificada. Instalar y actualizar ambas variantes por separado. | Una copia del motor por ABI, procedencia verificada, alineación correcta y prueba tipada completa. Medir descarga e instalación frente a la aplicación vacía. |

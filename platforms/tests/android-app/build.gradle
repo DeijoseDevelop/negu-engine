@@ -79,3 +79,11 @@ dependencies {
             "--output=build/${variant}.apks"
     }
 }
+
+tasks.register('bundletoolClasspath') {
+    doLast {
+        def output = project.file('build/bundletool.cp')
+        output.parentFile.mkdirs()
+        output.text = project.buildscript.configurations.classpath.asPath
+    }
+}

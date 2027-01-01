@@ -25,7 +25,7 @@ for variant in runtime compiler; do
     cp "$out/$variant/gradle/outputs/aar/negu-release.aar" "$work/libs/$variant.aar"
 done
 cd "$work"
-"${GRADLE:-gradle}" --build-cache --no-daemon --max-workers=1 apkFromRuntime apkFromCompiler
+"${GRADLE:-gradle}" --build-cache --no-daemon --max-workers=1 apkFromRuntime apkFromCompiler bundletoolClasspath
 for variant in runtime compiler; do
     dir="$out/$variant/consumer"
     mkdir -p "$dir"
@@ -37,3 +37,4 @@ for variant in runtime compiler; do
     sha256sum "$out/$variant/gradle/outputs/aar/negu-release.aar" "$dir/app.aab" "$dir/app.apk" > "$dir/SHA256SUMS"
 done
 python3 "$root/platforms/android/check_consumer.py"
+BUNDLETOOL_CP="$(cat build/bundletool.cp)" python3 "$root/platforms/android/splits.py"

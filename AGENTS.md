@@ -26,15 +26,20 @@ este archivo.
 
 ## 2. Estado actual (actualizar al cambiar)
 
-**Portabilidad en curso** (ADR-0123 a ADR-0128 aceptados). La
+**Portabilidad en curso** (ADR-0123 a ADR-0128 aceptados).
+[ADR-0129 propuesto](docs/adr/0129-validacion-android-lite.md) añade
+[controles PM2](platforms/android/pm2.md) de concurrencia y estabilidad en
+Linux (17 pruebas por variante), 12 selecciones de APK divididos y ensayos
+en AVD temporal. En Android 16 ARM64 físico (4 KiB) pasaron 34/34 pruebas,
+4/4 cierres multiventana y ambas instalaciones divididas por variante. La
 [ABI C 1.3.0](docs/planes/informe-interoperabilidad-1.3.md) exporta 87
 funciones en Linux x86-64. [PM0 y PM1](platforms/tests/portable/README.md)
 cubren los clientes 1.0–1.2, C11 y C++17 en ambas variantes de Core.
 El [SDK Kotlin/JNI](sdk/android/README.md) y la [app externa con Prefab y R8](platforms/tests/android-app/README.md)
 siguen experimentales. La [matriz x86-64](platforms/portable.md) de Android
-15 (4 y 16 KiB) y 16 (4 KiB) pasó 72/72 pruebas con CheckJNI y 6/6 ensayos
-de ciclo de vida. Pendientes multiventana, paquetes divididos, API 24,
-ARM64 físico y análisis de memoria retenida. SwiftPM sigue experimental.
+7.0 (4 KiB), 15 (4 y 16 KiB) y 16 (4 KiB) pasó 136/136 pruebas con CheckJNI.
+Android 15 y 16 suman 6/6 ensayos de ciclo de vida y 12/12 cierres multiventana.
+Pendiente el análisis completo de memoria retenida. SwiftPM sigue experimental.
 
 **AL–AO en curso** (ADR-0119 a ADR-0122 propuestos). La [primera campaña](benchmarks/al-ao.md)
 registra mínimos de escritorio de FixedNano entre 32 y 391 KiB, host Nano

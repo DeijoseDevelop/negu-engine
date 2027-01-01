@@ -195,7 +195,7 @@ El lanzador del sistema falló en ensayos previos de 4 KiB. El primer registro e
 
 `python3 platforms/android/check_matrix.py 16384 4096` valida Android 15 sin arrancar los AVD. El verificador compara los hashes instalados con los APK actuales y confirma los registros de instrumentación, las señales de cierre y el cambio de PID. Archiva `all-device-*.txt`, `<variante>/instrumentation-*.txt`, `<variante>/crash-*.txt`, `<variante>/consumer/{result,lifecycle}-*.txt` y `native-files.csv` desde `target/portable/android/` junto a los artefactos antes de reconstruir.
 
-Pendientes ARM64 físico, API mínima 24, dos ventanas simultáneamente visibles, APK divididos, coste incremental sobre una aplicación vacía y análisis completo de fugas. Los contadores del puente solo verifican las referencias y las sesiones registradas.
+La [campaña PM2 posterior](android/pm2.md) cubre ARM64 físico, dos ventanas y APK divididos con un control vacío. El análisis completo de fugas sigue pendiente. Los contadores del puente solo verifican las referencias y las sesiones registradas.
 
 ## Apple
 

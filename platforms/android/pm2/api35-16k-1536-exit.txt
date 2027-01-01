@@ -1,0 +1,8 @@
+ACTIVITY MANAGER PROCESS EXIT INFO (dumpsys activity exit-info)
+Last Timestamp of Persistence Into Persistent Storage: 1969-12-31 19:00:00.000
+  package: dev.negu.test
+    Historical Process Exit for uid=10205
+        ApplicationExitInfo #0:
+          timestamp=2027-01-01 16:09:10.612 pid=2643 realUid=10205 packageUid=10205 definingUid=10205 user=0
+          process=dev.negu.test reason=3 (LOW_MEMORY) subreason=0 (UNKNOWN) status=9
+          importance=400 pss=0.00 rss=0.00 description=null state=empty trace=null

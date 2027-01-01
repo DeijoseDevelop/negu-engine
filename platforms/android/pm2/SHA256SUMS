@@ -1,0 +1,14 @@
+ee824ae5880c39ea9bb98ed03dfb8820727bc57c82acdfe840303a1f1aae630f  target/portable/android/splits/report.json
+a2fdfeaf0778fa7d3bd47d43b233fba734ebd203658e14bac806165e68236a52  target/portable/android/runtime/gradle/outputs/aar/negu-release.aar
+cee6781598350a38516991a8a37c88ad304e6bde72e2ee0dd922979fdfd0b67a  target/portable/android/runtime/gradle/outputs/apk/androidTest/debug/negu-debug-androidTest.apk
+29cc86e42a9b813be8f4065862a295aeff8a7e90d81a421c7c916dbe25055c74  target/portable/android/runtime/consumer/app.apk
+078692351c477a042c6910965c0d8b078f946bd78b7c71f043eca75598e26cdb  target/portable/android/runtime/consumer/app.aab
+9e91f0c7f477975cb5d4190e7ce1c84bfeb49d093f043117efe84e4e641a2b40  target/portable/android/compiler/gradle/outputs/aar/negu-release.aar
+c4e65102568f09d0e5f1f9644aab68b0cecd89f7d93180cc2142bc36c0c7acb5  target/portable/android/compiler/gradle/outputs/apk/androidTest/debug/negu-debug-androidTest.apk
+351dea30fe04c325b45dbffc804bea93cf33a77797455c81e7cf0d4a937bd49e  target/portable/android/compiler/consumer/app.apk
+1ddd44aa2469c87d7b50f314cc832f111990cb5e403fbf51f4d81f424bc0ed25  target/portable/android/compiler/consumer/app.aab
+0ca7fe14d200658065d4f7c9e464462540f5b2037eb534bb9ed22defdc6c6864  target/portable/android/splits/empty/arm64-v8a/36/base-master.apk
+894637d156b4692e8c87509c3fa40b140a91552cfb0b17c5687f74fe37473200  target/portable/android/splits/runtime/arm64-v8a/36/base-arm64_v8a.apk
+ac0a57d1b1211c1f6cfb5f78b1af5009f748fb17b4a66ef9c351f8c3140dab3a  target/portable/android/splits/runtime/arm64-v8a/36/base-master_2.apk
+7bc39b81f1bb8da31e25da23c6a1e31507edeaadfc970ceb63db333eb506fc09  target/portable/android/splits/compiler/arm64-v8a/36/base-arm64_v8a.apk
+0fb530fc8244dd96d44297143f31ed242bea60acffc4c5f253f11fe158a89c26  target/portable/android/splits/compiler/arm64-v8a/36/base-master_2.apk

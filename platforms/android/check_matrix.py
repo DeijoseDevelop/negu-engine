@@ -1,4 +1,4 @@
-"""Contrasta la evidencia de emulator.sh all con los APK actuales."""
+"""Contrasta la evidencia de emulator.sh all y lite con los APK actuales."""
 from hashlib import sha256
 from pathlib import Path
 import re
@@ -14,11 +14,20 @@ def require(condition, file):
 
 
 for label in sys.argv[1:] or labels:
-    api, page = labels[label]
-    record = out / f"all-device-{label}.txt"
+    lite = re.fullmatch(r"lite-(1024|1536|1792|2048)-api(24|35|36)-(4096|16384)", label)
+    if lite:
+        ram, api, page = map(int, lite.groups())
+        memory = out / f"memory-{label}.txt"
+        kib = int(memory.read_text().splitlines()[0].split()[1])
+        require((ram - 256) * 1024 < kib <= ram * 1024, memory)
+    else:
+        require(label in labels, label)
+        api, page = labels[label]
+    prefix = "pm2" if lite else "all"
+    record = out / f"{prefix}-device-{label}.txt"
     device = record.read_text().splitlines()
     require(len(device) == 8 and device[1:4] == ["x86_64", str(page), "1"], record)
-    release = {35: "15", 36: "16"}[api]
+    release = {24: "7.0", 35: "15", 36: "16"}[api]
     require(f":{release}/" in device[0], record)
     for index, variant in enumerate(("runtime", "compiler")):
         folder = out / variant
@@ -29,12 +38,31 @@ for label in sys.argv[1:] or labels:
             require(sha256(apk.read_bytes()).hexdigest() == expected, apk)
         tests = folder / f"instrumentation-{label}.txt"
         passed = re.search(r"^OK \((\d+) tests\)$", tests.read_text(), re.MULTILINE)
-        require(passed and int(passed[1]) >= 12, tests)
+        require(passed and int(passed[1]) >= (17 if lite else 12), tests)
         crash = folder / f"crash-{label}.txt"
         require(not re.search("JNI DETECTED ERROR|Fatal signal|Process: dev[.]negu[.]test", crash.read_text()), crash)
         initial = consumer / f"result-{label}.txt"
         result = f"OK {variant} 100/100 42"
         require(result in initial.read_text().splitlines(), initial)
+        if lite:
+            parts = sorted((out / "splits" / variant / "x86_64" / str(api)).glob("*.apk"))
+            expected = sorted(sha256(part.read_bytes()).hexdigest() for part in parts)
+            split = consumer / f"splits-{label}.txt"
+            lines = split.read_text().splitlines()
+            installed = Path(f"{split}.installed").read_text().splitlines()
+            require(len(parts) == 2 and installed == expected, split)
+            require(sorted(line.split()[0] for line in lines[1:3]) == expected, split)
+            require(lines[0].split()[0] == sha256((consumer / "app.aab").read_bytes()).hexdigest(), split)
+            require([line.split("=")[-1] for line in lines if line.startswith("READY ")] == ["42", "0"], split)
+            require(lines.count(result) == 2, split)
+            if api == 24:
+                print(f"API 24, {page} B, {variant}: {passed[1]} pruebas y APK divididos correctos")
+                continue
+            for victim in (1, 2):
+                window = consumer / f"windows-{label}-{victim}.txt"
+                events = window.read_text().splitlines()
+                require(any(re.fullmatch(r"VISIBLE [0-9]+ [0-9]+", s) for s in events), window)
+                require(f"SURVIVED {3-victim} CLOSED {victim}" in events, window)
         cycle = consumer / f"lifecycle-{label}.txt"
         lines = cycle.read_text().splitlines()
         require("COLLECTED" in lines and lines.count("CLOSED") >= 4, cycle)
