@@ -1,6 +1,6 @@
 # Negu para Android · experimental
 
-Elige un AAR Core T1 por aplicación. `runtime` solo ejecuta imágenes verificadas. `compiler` también permite compilar fuente mediante la [ABI C 1.2](../../crates/negu-ffi/include/negu.h). La selección se realiza al construir el paquete. Las dos variantes incluyen ARM64 y x86-64 para API 24 o posterior. La API mínima es una configuración de compilación pendiente de prueba en el dispositivo correspondiente.
+Elige un AAR Core T1 por aplicación. `runtime` solo ejecuta imágenes verificadas. `compiler` también permite compilar fuente mediante la [ABI C 1.3](../../crates/negu-ffi/include/negu.h). La selección se realiza al construir el paquete. Las dos variantes incluyen ARM64 y x86-64 para API 24 o posterior. La API mínima es una configuración de compilación pendiente de prueba en el dispositivo correspondiente.
 
 Sigue la [receta de construcción](../../platforms/portable.md#android-primero). Copia `target/portable/android/<variante>/gradle/outputs/aar/negu-release.aar` a `app/libs/`. Declara `implementation(files("libs/negu-release.aar"))` en el módulo Android. Incluye las imágenes en `src/main/assets/`. El SDK usa Java y Kotlin con destino JVM 17. Para una imagen con resultado numérico síncrono, llama a `Negu.runNumber(bytes)` en un hilo de trabajo.
 
@@ -62,3 +62,84 @@ Los futuros se completan en el hilo de la sesión o, para entradas rechazadas, e
 Los nombres de callbacks y globales están limitados a identificadores ASCII. Los callbacks reciben una lista de argumentos formateados como texto y devuelven un número, una cadena o `null` para `undefined`. El puente transporta texto en UTF-8 con longitud explícita, incluido NUL. No traspasa objetos mutables entre contextos. El callback se conserva hasta destruir el contexto. Las excepciones Kotlin se entregan al futuro tras salir de la VM. Los errores nativos se consultan mediante `NeguException.status` según [negu.h](../../crates/negu-ffi/include/negu.h), por ejemplo 4 para verificación, 7 para presupuesto y 9 para interrupción. Un estado 15 exige abrir otra sesión.
 
 La [actividad de ejemplo](../../platforms/tests/android-app/src/main/java/dev/negu/consumer/MainActivity.kt) solicita GC cuando recibe presión de memoria y cierra al dejar de ser visible. Descarta las respuestas de la generación anterior. Al abrir otra ventana crea un contexto independiente. Solo persiste el resultado de aplicación, nunca una dirección, identificador de sesión ni valor JS. Consulta el [ADR-0126](../../docs/adr/0126-sesiones-android.md) y las [pruebas de instrumentación](src/androidTest/java/dev/negu/SessionTest.kt).
+
+
+## Ruta tipada ABI 1.3
+
+Puedes seguir usando `invoke()`, `readGlobal()` y `NeguCallback`. Para conservar
+tipos y objetos, añade `typedCallbacks` y usa `invokeTyped()`,
+`readGlobalTyped(name)` y `writeGlobalTyped(name, value)`. Elige una variante
+del AAR por aplicación. La ruta tipada funciona con bytecode en las dos.
+
+| Tipo | Operaciones y vida útil |
+| --- | --- |
+| `NeguUndefined`, `NeguNull`, `NeguBoolean`, `NeguNumber`, `NeguString` | Valores independientes. El texto se copia en UTF-8 con longitud explícita. |
+| `NeguSymbol`, `NeguBigInt` | Referencias de sesión con representación textual. Conserva el símbolo para usarlo como clave. |
+| `NeguObject` | `objectNew`, `get`, `set`, `has`, `delete`, `keys`, `prototype`, `setPrototype`, `callMethod`. |
+| `NeguArray`, `NeguFunction` | `arrayNew`, `length`, operaciones por índice y `push`. Las funciones admiten `call` y `construct` si son constructoras. |
+| `NeguArrayBuffer` | `arrayBufferNew`, `size`, `read` y `write` sobre rangos de bytes. |
+| `NeguHostObject` | `hostObject` publica propiedades virtuales de nombres fijos. JS puede leerlas, enumerarlas y escribir las que tengan escritor. |
+
+**Resultados propios.** Llama a `release()` en cada `NeguReference` que dejes de
+usar, incluidos símbolos, BigInt y resultados intermedios. El cierre de la
+sesión retira todas las pendientes. Una referencia liberada devuelve
+`STALE_REFERENCE` aunque se reutilice su ranura. La sesión rechaza referencias
+de otra sesión con `CONTEXT_MISMATCH`.
+
+**Argumentos prestados.** Dentro de un callback tipado puedes usar
+`getNow("clave")`, `setNow("clave", valor)` y `retainNow()` en el hilo
+propietario. Al retornar caducan los argumentos prestados. Los resultados de
+lecturas y promociones son propios. Para liberar uno desde el callback, encola
+`release()` sin esperar. Nunca esperes un futuro de la misma sesión en su
+hilo. Un getter puede ejecutar JS y lanzar una excepción.
+
+```kotlin
+val readId = NeguTypedCallback { args ->
+    (args.single() as NeguObject).getNow("id")
+}
+val session = NeguSession(image, typedCallbacks = mapOf("readId" to readId))
+```
+
+Desde un hilo de trabajo externo a la sesión y a la UI, publica una propiedad
+antes de ejecutar la imagen. Conserva en Kotlin solo el dato que necesita el
+host. En este ejemplo el escritor acepta números.
+
+```kotlin
+var answer = 0.0
+val host = session.hostObject(mapOf(
+    "answer" to NeguHostProperty({ NeguNumber(answer) }, { answer = (it as NeguNumber).value })
+)).get()
+try {
+    session.writeGlobalTyped("host", host).get()
+    session.invokeTyped().get()
+} finally {
+    host.release().get()
+    session.closeAsync().get()
+}
+```
+
+### Ejemplo con interop.nbc
+
+La siguiente sesión corta deja que el cierre libere las referencias aún vivas.
+
+```kotlin
+val session = NeguSession(image, instructionBudget = 50_000_000)
+try {
+    val surface = session.invokeTyped().get(10, TimeUnit.SECONDS) as NeguObject
+    val nested = surface.get("nested").get(10, TimeUnit.SECONDS) as NeguObject
+    nested.set("value", NeguNumber(41.0)).get(10, TimeUnit.SECONDS)
+    val bump = surface.get("bump").get(10, TimeUnit.SECONDS) as NeguFunction
+    check(session.collect().get(10, TimeUnit.SECONDS) >= 0)
+    val answer = bump.call(surface, listOf(NeguNumber(1.0)))
+        .get(10, TimeUnit.SECONDS) as NeguNumber
+    check(answer.value == 42.0)
+} finally {
+    session.closeAsync().get(10, TimeUnit.SECONDS)
+}
+```
+
+`WireValue` y `TypedBinding.dispatch` son internos y se conservan con reglas de
+consumidor R8. Las pruebas de instrumentación cubren sesiones tipadas, valores
+explícitos, préstamos de callback, cancelación, cierre y contadores de
+referencias; la app externa minificada ejercita la misma ruta en release.
+Consulta el [ADR-0128](../../docs/adr/0128-referencias-tipadas-android.md) y el [informe de interoperabilidad](../../docs/planes/informe-interoperabilidad-1.3.md).

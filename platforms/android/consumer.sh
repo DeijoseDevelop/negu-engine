@@ -20,7 +20,7 @@ done
 cp sdk/android/gradle.properties "$work/"
 mkdir -p "$work/libs" "$work/src/main/assets"
 (cd target/portable/fixtures && sha256sum -c ../../../platforms/tests/portable/SHA256SUMS)
-cp target/portable/fixtures/{control,number}.nbc "$work/src/main/assets/"
+cp target/portable/fixtures/{control,number,interop}.nbc "$work/src/main/assets/"
 for variant in runtime compiler; do
     cp "$out/$variant/gradle/outputs/aar/negu-release.aar" "$work/libs/$variant.aar"
 done

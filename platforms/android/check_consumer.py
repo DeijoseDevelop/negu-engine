@@ -52,7 +52,7 @@ for variant in ("runtime", "compiler"):
                 raise SystemExit(f"{path}: bibliotecas inesperadas o duplicadas")
             for lib in libs:
                 inspect(lib, archive.read(lib))
-            for name in ("control.nbc", "number.nbc"):
+            for name in ("control.nbc", "number.nbc", "interop.nbc"):
                 expected[f"{prefix}assets/{name}"] = (fixtures / name).read_bytes()
             for name, data in expected.items():
                 if archive.read(name) != data:

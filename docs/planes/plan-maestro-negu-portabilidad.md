@@ -1,10 +1,12 @@
 # Plan 1 · Negu en Android, iOS, escritorio y otros sistemas
 
-**Propuesta de ejecución · 31 de diciembre de 2026 · Negu `b6929a3acd65590fd5a28c6acd9cafbf8aab70ca`**
+**Propuesta de ejecución · 31 de diciembre de 2026 · Base inicial de Negu `b6929a3acd65590fd5a28c6acd9cafbf8aab70ca`**
 
 [Índice](../README.md)
 
-**Primera entrega útil.** Dos aplicaciones pequeñas, una Kotlin y otra Swift, consumen paquetes de Negu desde fuera del repositorio. Ambas cargan el mismo programa `.nbc`, reciben una función nativa, resuelven una promesa, cancelan una ejecución y vuelven a abrir la sesión sin perder recursos. Esta prueba permite depurar el motor antes de introducir el coste y la complejidad de Elur.
+**Estado · [Interoperabilidad nativa](#interoperabilidad-nativa).** El candidato 1.3 amplía el control de 1.2 verificado en `2553085`. PM1.4–PM1.10 cubren el contrato, los SDK y las pruebas del candidato. La certificación de dispositivos sigue en PM2.4 y PM2.5. [Informe y reproducción](informe-interoperabilidad-1.3.md).
+
+**Objetivo multiplataforma.** Dos aplicaciones pequeñas, una Kotlin y otra Swift, consumen paquetes de Negu desde fuera del repositorio. Ambas cargan el mismo programa `.nbc`, reciben una función nativa, resuelven una promesa, cancelan una ejecución y vuelven a abrir la sesión sin perder recursos. Esta prueba permite depurar el motor antes de introducir el coste y la complejidad de Elur.
 
 La [especificación v4.0](../../Negu%20Engine%20%E2%80%94%20Especificaci%C3%B3n%20T%C3%A9cnica%20de%20Arquitectura%20v4.0.pdf) §§2, 7, 16–17, 20–23 y 25 mantiene escritorio en P0, móvil en P1, otros Unix y WASI en P2 y embebidos en P3. **Daría prioridad de desarrollo a Android y a conseguir el ejecutor de Apple desde el primer día**, conservando las seis combinaciones P0 como control de regresiones. Esto amplía AP3–AP4 del [plan AG–AQ](../plan-maestro-negu-ventaja-por-perfil.md). Las aplicaciones reservadas de AQ permanecen selladas.
 
@@ -13,7 +15,7 @@ La [especificación v4.0](../../Negu%20Engine%20%E2%80%94%20Especificaci%C3%B3n%
 | Superficie | Evidencia en el repositorio | Trabajo pendiente |
 | --- | --- | --- |
 | Núcleo | [Fachada Rust](../../crates/negu-engine/src/lib.rs), `no_std` + `alloc`, compilador separable, T0/T1 y verificador | Ejecutar en cada combinación de arquitectura y SO. Validar pila, asignador, alineación, atómicos y presión de memoria. |
-| Integración nativa | [ABI C 1.2.0](../../crates/negu-ffi/include/negu.h), clientes 1.0/1.1, `staticlib` y `cdylib`, SDK C11/C++17 y [SDK Kotlin/JNI experimental](../../sdk/android/README.md) | Validar el adaptador Swift, los servicios opcionales del host y la ejecución en dispositivos físicos. |
+| Integración nativa | [ABI C 1.3.0](../../crates/negu-ffi/include/negu.h), clientes 1.0/1.1/1.2, `staticlib` y `cdylib`, SDK C11/C++17 y [SDK Kotlin/JNI experimental](../../sdk/android/README.md) | Validar el adaptador Swift, los servicios opcionales del host y la ejecución en dispositivos físicos. |
 | Distribución | [Paquetes P0](../../platforms/README.md), [AAR con Prefab](../../sdk/android/README.md#prefab-y-cmake), [CI](../../.github/workflows/ci.yml), [matriz de publicación](../../.github/workflows/release.yml) | Verificar cada paquete nativamente en la revisión candidata. Añadir XCFramework. Una entrada de CI solo demuestra que hay una receta. |
 | Portabilidad futura | Comprobación `wasm32-unknown-unknown` y [medición de FixedNano en escritorio](../../benchmarks/al-ao.md) | Ejecutar módulos reales WASM/WASI y medir placas físicas por modelo. El tamaño mínimo de un buffer de escritorio excluye, entre otros costes, la pila. |
 
@@ -66,7 +68,7 @@ La [configuración C](../../crates/negu-ffi/src/state.rs) elige `execution_tier`
 | --- | --- | --- |
 | Reloj y aleatoriedad | Exponer el equivalente de `set_clock` y `set_random` de Rust mediante callbacks con datos y finalización. Separar hora civil, reloj monotónico del planificador y entropía segura del host. | Hora simulada en `Date.now()`, cambios de zona probados aparte y dos fuentes independientes por contexto. Una función global JS adicional no configura los intrínsecos. |
 | Perfiles | Mantener el constructor actual. Evaluar un punto de entrada aditivo para Nano y una compilación de desarrollo con herramientas Full. Rechazar combinaciones imposibles con diagnóstico. | El mismo proceso aloja Core y Nano aislados, o declara la limitación. Los clientes anteriores conservan su comportamiento. |
-| Buffers y objetos | Empezar con argumentos primitivos y texto. Diseñar copia de rangos `ArrayBuffer` y acceso controlado a propiedades cuando lo requiera un consumidor medido. | Límites, vista desplazada, buffer separado, getter que lanza, GC durante callback y ausencia de punteros al heap expuestos. |
+| Buffers y objetos | Empezar con argumentos primitivos y texto. Validar acceso a propiedades y copia de rangos de `ArrayBuffer` con el consumidor común de PM1.4–PM1.10. | Límites, vista desplazada, buffer separado, getter que lanza, GC durante callback y ausencia de punteros al heap expuestos. |
 | Módulos y depuración | Mantener el primer paquete como script enlazado de antemano. Evaluar un resolutor C explícito y herramientas de depuración independientes. | Grafo permitido con ciclos, módulo denegado, trazas con mapa y errores que identifican la imagen. |
 
 - [x] **PM1.1.** Ensayar primero la aplicación de control con 1.2. No bloquear el primer paquete por funciones opcionales. Marcar cada capacidad ausente de forma visible.
@@ -77,9 +79,69 @@ La [configuración C](../../crates/negu-ffi/src/state.rs) elige `execution_tier`
 
 **Cierre bajo carga.** Bloquear entradas nuevas, invalidar la generación, interrumpir desde el controlador si hay trabajo, esperar el retorno sin bloquear la UI y cancelar fuentes de eventos. En el hilo dueño, retirar programas, raíces y callbacks, liberar contexto y finalmente referencias compartidas. Un callback nunca destruye el contexto que lo está ejecutando. Recrear ante un estado no reanudable. Probar cierres repetidos y respuestas tardías.
 
+### Interoperabilidad nativa
+
+**Contrato de la ABI C 1.3.0.** [ADR-0127](../adr/0127-interoperabilidad-nativa-abi-1-3.md) conserva la fachada Rust y amplía [negu.h](../../crates/negu-ffi/include/negu.h) para C11 y [C++17](../../sdk/cpp/include/negu.hpp). [ADR-0128](../adr/0128-referencias-tipadas-android.md) especifica cómo usa [Kotlin/JNI](../../sdk/android/README.md) los valores tipados, las referencias de sesión y los préstamos de callbacks. El cliente decide si consulta explícitamente `has` tras leer un proxy.
+
+Las casillas indican el alcance ensayado. La evaluación de JSI se aplaza hasta contar con un consumidor concreto. Reloj, aleatoriedad, perfiles y resolución de módulos conservan decisiones separadas. El acceso sin copia y la separación de buffers no están disponibles. Python y Go conservan la superficie previa.
+
+#### PM1.4 · Especificar el contrato y fijar la referencia
+
+- [x] Redactar un ADR con las alternativas de ampliar C, resolver las operaciones con auxiliares JS o depender de una interfaz C++ externa. Comparar portabilidad, coste de cruce, compatibilidad y gestión del GC. Evaluar un adaptador JSI opcional solo si hay un consumidor concreto, fuera del núcleo y sin condicionar la ABI ni el AAR.
+- [x] Para cada operación definir firma, propietario, vigencia de argumentos y resultados, hilo, posibles asignaciones, reentrada, excepciones y comportamiento ante cierre. Distinguir propiedad ausente, valor `undefined`, `null`, tipo inválido y excepción JS. Verificar que el diagnóstico conserva la causa.
+- [x] Mantener símbolos, firmas y disposición de los tipos 1.0–1.2, incluido `NeguValue` de 64 bits. Añadir funciones y, cuando proceda, estructuras con `struct_size`. Definir cómo detectar versión y capacidades antes de resolver símbolos opcionales. No inferir identidad de contexto ni vigencia a partir de los bits de un valor.
+- [x] Añadir al [corpus PM0](../../platforms/tests/portable/README.md) un programa de ida y vuelta y una referencia ejecutable en JS. Medir la ruta actual con auxiliares frente a la candidata sobre la misma carga. Empezar por lectura de una propiedad anidada en un cliente C11 externo.
+
+#### PM1.5 · Objetos, propiedades y arrays en C11
+
+- [x] Crear objetos, leer, escribir, comprobar existencia, borrar y enumerar claves. Símbolos `negu_object_new`, `negu_object_get`, `negu_object_set`, `negu_object_has`, `negu_object_delete` y `negu_object_keys`. Definir claves con longitud explícita, símbolos, propiedades propias y heredadas, orden y enumerabilidad.
+- [x] Evaluar `negu_object_get_prototype`, `negu_object_set_prototype` e identificadores de propiedad reutilizables. Verificar prototipos nulos, ciclos rechazados y claves que contienen NUL. Medir antes de incorporar una vía rápida.
+- [x] Crear arrays, consultar longitud, leer y escribir índices y añadir elementos. Símbolos `negu_array_new`, `negu_array_length`, `negu_array_get`, `negu_array_set` y `negu_array_push`. Distinguir huecos de elementos cuyo valor sea `undefined`.
+- [x] Usar la semántica de la VM para accesores, proxies, receptor, escrituras rechazadas y excepciones. Comparar con JS en T0 y T1, incluidos un getter que lanza y otro que provoca GC y reentrada. Proteger los temporales desde la primera operación que pueda asignar.
+
+#### PM1.6 · Funciones, identidad y referencias persistentes
+
+- [x] Complementar `negu_register_native` y `negu_call` con funciones como valores, detección de invocables, llamada a métodos y construcción. Evaluar `negu_function_new`, `negu_value_is_callable`, `negu_call_method` y `negu_construct`. Verificar `this`, argumentos, retorno, excepciones y funciones que no admiten construcción.
+- [x] Distinguir valores prestados durante un callback, raíces temporales por ámbito y referencias persistentes. Diseñar `negu_ref_new`, `negu_ref_get` y `negu_ref_free` con identidad de contexto y generación validada, sin exponer direcciones del heap.
+- [x] Retener una función tras retornar a JS, forzar GC, invocarla después y liberarla. Probar contexto incorrecto, hilo incorrecto, identificador retirado, reutilización de ranura, doble liberación y cierre con referencias vivas. Rechazar entradas tardías antes de tocar un contexto destruido.
+
+#### PM1.7 · ArrayBuffer y TypedArray
+
+- [x] Usar `negu_arraybuffer_new`, `negu_arraybuffer_size`, `negu_arraybuffer_read`, `negu_arraybuffer_write` y `negu_typedarray_info`. Empezar con copia acotada y metadatos de tipo, desplazamiento y longitud en bytes y elementos.
+- [x] Verificar vistas parciales y solapadas, extremos vacíos, desbordamiento de desplazamiento más longitud, estado de separación de la vista, cuotas y GC durante callbacks. Comprobar que los bytes externos a la vista permanecen intactos.
+- [x] Medir coste por tamaño y por cruce. Reservar memoria compartida o acceso sin copia para otra decisión que resuelva propiedad, sincronización, invalidación y liberación.
+
+#### PM1.8 · Objetos del host y callbacks avanzados
+
+- [x] Diseñar objetos respaldados por datos nativos opacos, con identidad de tipo, lectura, escritura, enumeración y métodos. Evaluar `negu_host_object_new` y `negu_host_object_get_data`. Impedir que JS obtenga punteros o datos de otro tipo o contexto.
+- [x] Especificar cuándo se transfieren los recursos y en qué hilo se destruyen. Diferenciar la finalización por objeto de la vigente por contexto en `negu_register_native`. Resolver ciclos entre raíces JS y referencias del host.
+- [x] Contar una única liberación por recurso adquirido ante GC, fallo parcial de construcción, excepción, cancelación y cierre. Probar reentrada desde un callback y cierre solicitado mientras sigue activo. Ninguna excepción nativa cruza la frontera C.
+
+#### PM1.9 · SDK C++17 sobre la ABI C
+
+- [x] Ampliar `negu.hpp` con `Object`, `Array`, `String`, `Function`, `ArrayBuffer`, `TypedArray`, `HostObject` y `HostFunction`. Evaluar `PropertyId` junto con PM1.5. Mantener los consumidores actuales de `Engine`, `Context`, `Module` y `Value`.
+- [x] Incorporar `RootScope` y `Persistent` con RAII. Especificar copia, movimiento y destrucción en el hilo propietario. Una copia de `Value` por sí sola no mantiene vivo un objeto. Verificar excepciones durante la adquisición y salida anticipada de ámbitos anidados.
+- [x] Publicar ejemplos C11 y C++17 equivalentes, probar enlace estático y dinámico fuera del árbol y consumir las cabeceras por Prefab junto a JNI. Confirmar que los clientes comparten una sola `libnegu.so` por ABI.
+
+#### PM1.10 · SDK Kotlin tipado y JNI
+
+- [x] Extender `NeguSession` con una ruta tipada compatible con `Negu.runNumber`, `invoke()` y `NeguCallback`. Usar `NeguValue`, `NeguObject`, `NeguArray`, `NeguFunction`, `NeguArrayBuffer` y `NeguHostObject`. Distinguir `undefined`, `null`, booleanos, números y texto. Definir tratamiento explícito de Symbol y BigInt sin conversiones silenciosas.
+- [x] Copiar primitivas y rangos de bytes. Vincular referencias a su sesión y generación. Ejecutar operaciones asíncronas en el hilo propietario y delimitar los préstamos síncronos en callbacks. Evitar esperas sobre la propia cola o el hilo de UI.
+- [x] Comprobar propagación de errores, NUL y emoji, cancelación y cierre con operaciones pendientes. Verificar con CheckJNI, R8 y ambas variantes Core la retirada de identificadores y referencias JNI tras recrear la actividad. Mantener pruebas de clientes Kotlin anteriores.
+
+#### Criterio común de aceptación de la interoperabilidad
+
+El mismo programa `.nbc` entrega al host un objeto con propiedades anidadas, un array, una vista binaria y una función. El host lee y modifica una propiedad, escribe solo el rango permitido, conserva la función, devuelve el objeto y, tras GC, invoca la función con el receptor original. JS comprueba identidad, contenido y resultado. El ensayo debe funcionar sin serializar el objeto a JSON ni generar código JS interpolado.
+
+- [x] Comparar resultados, efectos, errores y liberaciones en C11, C++17 y Kotlin, con `runtime` y `compiler`. Ejecutar los casos negativos de cada bloque y conservar trazas de discrepancias.
+- [x] Enlazar clientes 1.0, 1.1 y 1.2 con la candidata. Verificar que una sonda nueva ante una biblioteca 1.2 detecta las ausencias sin resolver símbolos inexistentes. Comparar símbolos, tamaños y alineaciones y mantener las pruebas de Go y Python.
+- [x] Publicar matriz de capacidades por lenguaje, guía de migración, ejemplos y mediciones de coste por operación, memoria y tamaño. Congelar el alcance de 1.3 mediante ADR antes de anunciar la versión. Documentar cualquier función aplazada.
+
 ## 5. PM2 · Android
 
-**Estado en `ae61262`.** El [consumidor externo con R8](../../platforms/tests/android-app/README.md) utiliza el contrato Core de PM0 y PM1. [ADR-0125](../adr/0125-prefab-android.md) cubre Prefab y los clientes nativos. [ADR-0126](../adr/0126-sesiones-android.md) cubre el ciclo de vida de las sesiones. La [campaña x86-64](../../platforms/portable.md) registra 42 pruebas de instrumentación y seis ensayos de la aplicación minificada. API 24 es el mínimo configurado para coincidir con Elur y sigue pendiente de validación.
+**Candidata 1.3 verificada en emulador.** La [matriz de ADR-0128](../../platforms/portable.md) pasó 72/72 pruebas de instrumentación con CheckJNI y 6/6 ensayos de la app externa minificada. Se ejecutaron las dos variantes en Android 15 (4 y 16 KiB) y 16 (4 KiB) x86-64. La inspección ELF de ARM64 cubre el paquete. Falta ejecutar el contrato en hardware.
+
+**Referencia 1.2 en `ae61262`.** El [consumidor externo con R8](../../platforms/tests/android-app/README.md) utiliza el contrato Core de PM0 y PM1. [ADR-0125](../adr/0125-prefab-android.md) cubre Prefab y los clientes nativos. [ADR-0126](../adr/0126-sesiones-android.md) cubre el ciclo de vida de las sesiones. La [campaña x86-64](../../platforms/portable.md) registra 42 pruebas de instrumentación y seis ensayos de la aplicación minificada. API 24 es el mínimo configurado para coincidir con Elur y sigue pendiente de validación.
 
 - [x] **PM2.1 · Construcción.** Crear `platforms/android/`. Fijar NDK y AGP compatibles con 16 KiB, inicialmente NDK r28 o posterior y AGP 8.5.1 o posterior. Usar el Clang del NDK y el mismo nivel API para CMake y Rust. Mapear `aarch64-linux-android` a `arm64-v8a` y `x86_64-linux-android` a `x86_64`. Compilar `negu-ffi` por target y variante, sin compilar la CLI para el teléfono.
 - [x] **PM2.2 · Distribución.** Empaquetar una única copia de `libnegu.so` por ABI y cabeceras vía Prefab. Enlazar el puente JNI contra esa copia. Verificar símbolos exportados y dependencias con `llvm-readelf`, reglas de consumidor R8, símbolos de depuración separados y carga en una app Gradle limpia. Probar coexistencia con otras bibliotecas Rust del host.
@@ -96,6 +158,17 @@ La [configuración C](../../crates/negu-ffi/src/state.rs) elige `execution_tier`
   - [ ] Ejecutar ambas variantes en ARM64 físico y cubrir el mínimo API 24. Registrar por separado cada dispositivo, nivel de API y tamaño de página.
   - [ ] Instalar APK divididos generados desde AAB y medir el coste incremental por ABI frente a la aplicación vacía.
   - [ ] Analizar memoria retenida y fugas más allá de los contadores del puente durante los 100 ciclos en hardware.
+
+#### Revalidación de Android con la candidata 1.3
+
+Estas tareas amplían PM2.4 y PM2.5. La [matriz 1.3](../../platforms/portable.md) separa la evidencia por APK de los registros históricos de 1.2. Cada resultado nuevo debe identificar el AAR, el APK y las imágenes efectivamente instaladas.
+
+| Orden | Ensayo pendiente | Condición de aceptación |
+| --- | --- | --- |
+| 1. Multiventana y concurrencia | Dos actividades visibles, clientes Kotlin, C11 y C++17 simultáneos, llamadas encoladas, GC, cancelación y cierre en órdenes distintos. | Un contexto sigue respondiendo al retirar el otro. Cada operación termina con resultado o error y ningún callback llega a una ventana nueva por error. |
+| 2. Distribución | APK universales y divididos, API 24, matriz de API 35 y 36, debug y release minificada. Instalar y actualizar ambas variantes por separado. | Una copia del motor por ABI, procedencia verificada, alineación correcta y prueba tipada completa. Medir descarga e instalación frente a la aplicación vacía. |
+| 3. Estabilidad | Repetir los 100 ciclos con referencias persistentes, objetos nativos, callbacks activos y promesas pendientes. Ampliar a sesiones prolongadas, cuotas agotadas y presión de memoria. | Sin bloqueos, errores JNI ni cierres inesperados. Contabilizar hilos, referencias y finalizadores. Investigar crecimiento de memoria Java y nativa tras el cierre. |
+| 4. ARM64 físico | Repetir el contrato y las pruebas de vida útil en un teléfono identificado. Aplicar PM6 para medir arranque, ejecución, cruces, pausas de GC y coste de 1, 2 y 10 contextos. | Informe por dispositivo y variante con versión, tamaño de página, carga, temperatura y muestras. Identificar explícitamente las configuraciones sin cobertura. |
 
 **Salida.** Informe de instrumentación en ARM64 real y emulador, instalación desde AAB, sin errores JNI ni fugas tras 100 aperturas y cierres. Un fallo exclusivo de release o de 16 KiB bloquea esa publicación.
 
@@ -142,7 +215,14 @@ La [configuración C](../../crates/negu-ffi/src/state.rs) elige `execution_tier`
 
 Aplicar el [protocolo de medición](../plan-maestro-negu-ventaja-por-perfil.md#cómo-se-acredita-una-ventaja) con cuotas idénticas dentro de cada comparación. En teléfono registrar además SoC, SO, frecuencia de pantalla, batería, estado térmico e instrumentación. Conservar las muestras fuera de Git. No extrapolar de Linux al móvil.
 
-**Orden de entregas.** PM0 → primer AAR y primer XCFramework → PM1 según las pruebas reales → aplicaciones físicas y cierre P0 → publicación → P2/P3. Preparar PM1 y los ejecutores desde el inicio. El prototipo de Elur puede comenzar tras PM0. Una plataforma sin pruebas conserva su estado experimental sin bloquear a las demás.
+**Orden de entregas con prioridad Android**
+
+1. [x] Conservar PM0 y los clientes ABI 1.0–1.2 como controles de regresión.
+2. [x] Incorporar objetos, arrays, funciones, referencias, buffers y objetos del host en C11 (PM1.4–PM1.8).
+3. [x] Completar los SDK C++17 y Kotlin de PM1.9–PM1.10 y ejecutar el ensayo común con las dos variantes de Core.
+4. [ ] Cerrar PM2 en orden de multiventana, distribución, estabilidad y validación ARM64. Conservar los controles P0 y preparar el ejecutor Apple en paralelo con la planificación de PM3.
+5. [ ] Usar el contrato validado en el adaptador externo de Elur. El prototipo con primitivas puede comenzar sobre 1.2. La integración completa debe verificar además las necesidades específicas de reloj, aleatoriedad y módulos del host.
+6. [ ] Continuar PM3–PM5 y aplicar PM6 a cada candidato. Una plataforma sin evidencia permanece experimental sin bloquear las demás.
 
 Estos lotes son propuestas. Los paquetes, la gestión de capacidades y cualquier cambio de ABI necesitan los ADR correspondientes antes de integrarse. Usar la [plantilla](../adr/0000-plantilla.md), asignar numeración al iniciar cada decisión, documentar alternativas, pruebas y coste, y separar los commits. Mantener el ciclo y los límites de [AGENTS.md](../../AGENTS.md).
 

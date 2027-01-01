@@ -29,7 +29,7 @@ for label in sys.argv[1:] or labels:
             require(sha256(apk.read_bytes()).hexdigest() == expected, apk)
         tests = folder / f"instrumentation-{label}.txt"
         passed = re.search(r"^OK \((\d+) tests\)$", tests.read_text(), re.MULTILINE)
-        require(passed and int(passed[1]) >= 7, tests)
+        require(passed and int(passed[1]) >= 12, tests)
         crash = folder / f"crash-{label}.txt"
         require(not re.search("JNI DETECTED ERROR|Fatal signal|Process: dev[.]negu[.]test", crash.read_text()), crash)
         initial = consumer / f"result-{label}.txt"

@@ -25,7 +25,10 @@ with ZipFile(aar) as archive, TemporaryDirectory() as tmp:
             sys.exit(f"Cabecera incorrecta: {header}")
     archive.getinfo("prefab/modules/negu/include/negu-link.cmake")
     with ZipFile(BytesIO(archive.read("classes.jar"))) as classes:
-        for name in ("Negu", "NeguSession", "SessionApi", "NeguException", "Binding"):
+        for name in ("Negu", "NeguSession", "SessionApi", "NeguException", "Binding",
+                     "WireValue", "TypedBinding", "NeguValue", "NeguObject", "NeguArray",
+                     "NeguFunction", "NeguArrayBuffer", "NeguHostObject", "NeguSymbol",
+                     "NeguBigInt", "NeguTypedCallback", "NeguHostProperty", "NeguReference"):
             classes.getinfo(f"dev/negu/{name}.class")
     if b"dev.negu.Negu" not in archive.read("proguard.txt"):
         sys.exit("Falta la regla de consumidor JNI")
@@ -48,7 +51,13 @@ with ZipFile(aar) as archive, TemporaryDirectory() as tmp:
                   and re.search(r"NEEDED.*\[libnegu\.so\]", info)):
             sys.exit(f"Puente JNI incompleto en {entry}")
         if name == "libnegu_jni.so":
-            required = {"open", "bind", "invoke", "read", "jobs", "collect", "signal", "drop", "liveHandles"}
+            required = {"open", "bind", "invoke", "read", "jobs", "collect", "signal", "drop",
+                        "liveHandles", "invokeValue", "getGlobalValue", "setGlobalValue",
+                        "objectNew", "objectGet", "objectSet", "objectHas", "objectDelete",
+                        "objectKeys", "objectGetPrototype", "objectSetPrototype", "arrayNew",
+                        "arrayLength", "arrayGet", "arraySet", "arrayPush", "callFunction",
+                        "callMethod", "construct", "arrayBufferSize", "arrayBufferRead",
+                        "arrayBufferWrite", "releaseHandle", "bindTyped", "retain", "hostNew", "bufferNew", "referenceSlots"}
             if not {"Java_dev_negu_SessionApi_" + method for method in required} <= names:
                 sys.exit(f"Sesiones JNI incompletas en {entry}")
         print(entry, "OK")

@@ -6,7 +6,12 @@ import android.os.Bundle
 import android.util.Log
 import android.widget.TextView
 import dev.negu.Negu
+import dev.negu.NeguArray
+import dev.negu.NeguArrayBuffer
 import dev.negu.NeguCallback
+import dev.negu.NeguFunction
+import dev.negu.NeguNumber
+import dev.negu.NeguObject
 import dev.negu.NeguSession
 import java.util.concurrent.TimeUnit
 
@@ -55,6 +60,28 @@ class MainActivity : Activity() {
                 check(session.invoke().get(10, TimeUnit.SECONDS) == 42.0)
                 // Dejar una promesa pendiente durante la retirada de la ventana.
                 check(session.pendingJobs().get(10, TimeUnit.SECONDS) > 0)
+                // Ruta tipada ABI 1.3 bajo R8 y minificación.
+                val interop = assets.open("interop.nbc").use { it.readBytes() }
+                val typed = NeguSession(interop, instructionBudget = 50_000_000)
+                try {
+                    val surface = typed.invokeTyped().get(10, TimeUnit.SECONDS) as NeguObject
+                    val nested = surface.get("nested").get(10, TimeUnit.SECONDS) as NeguObject
+                    nested.set("value", NeguNumber(41.0)).get(10, TimeUnit.SECONDS)
+                    val list = surface.get("list").get(10, TimeUnit.SECONDS) as NeguArray
+                    check(list.push(NeguNumber(40.0)).get(10, TimeUnit.SECONDS) == 4)
+                    val buffer = surface.get("buffer").get(10, TimeUnit.SECONDS) as NeguArrayBuffer
+                    val bytes = byteArrayOf(0x11, 0x22, 0x33)
+                    buffer.write(6, bytes).get(10, TimeUnit.SECONDS)
+                    check(buffer.read(6, 3).get(10, TimeUnit.SECONDS).contentEquals(bytes))
+                    val bump = surface.get("bump").get(10, TimeUnit.SECONDS) as NeguFunction
+                    typed.collect().get(10, TimeUnit.SECONDS)
+                    check((bump.call(surface, listOf(NeguNumber(1.0)))
+                        .get(10, TimeUnit.SECONDS) as NeguNumber).value == 42.0)
+                    check((surface.callMethod("selfCheck")
+                        .get(10, TimeUnit.SECONDS) as NeguNumber).value == 1.0)
+                } finally {
+                    typed.closeAsync().get(10, TimeUnit.SECONDS)
+                }
                 check(prefs.edit().putInt("answer", 42).commit())
                 runOnUiThread {
                     if (active !== run) return@runOnUiThread

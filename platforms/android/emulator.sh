@@ -77,7 +77,7 @@ for variant in runtime compiler; do
         device shell am instrument -w dev.negu.test/androidx.test.runner.AndroidJUnitRunner | tee "$result"
         device logcat -b crash -d > "$out/$variant/crash-$label.txt"
         if grep -Eq 'JNI DETECTED ERROR|Fatal signal|Process: dev[.]negu[.]test' "$out/$variant/crash-$label.txt"; then exit 1; fi
-        grep -Eq '^OK \(([7-9]|[1-9][0-9]+) tests\)' "$result"
+        grep -Eq '^OK \((1[2-9]|[2-9][0-9]|[1-9][0-9]{2,}) tests\)' "$result"
     fi
     if [[ $mode != instrumentation ]]; then
         dir="$out/$variant/consumer"

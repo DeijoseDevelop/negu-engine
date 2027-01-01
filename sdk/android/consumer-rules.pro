@@ -2,3 +2,5 @@
 -keep class dev.negu.SessionApi { *; }
 -keep class dev.negu.Binding { java.lang.Object dispatch(byte[][]); }
 -keep class dev.negu.NeguException { <init>(int); }
+-keep class dev.negu.WireValue { *; }
+-keep class dev.negu.TypedBinding { dev.negu.WireValue dispatch(int,dev.negu.WireValue[]); }

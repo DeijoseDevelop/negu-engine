@@ -16,6 +16,77 @@ scripts/limit-load.sh platforms/tests/portable/prepare.sh
 
 Conservar y copiar el directorio `fixtures/` entre ejecutores junto con sus hashes. El script numérico devuelve 42. El control requiere el callback nativo `hostValue`, fuerza GC en reentrada, espera 21 y 42 en la primera sesión y 21 en la segunda, comprueba la microtarea antes y después del drenado, rechaza una imagen truncada y comprueba la invalidación al desinstalar. Un fallo positivo identifica la línea de [control.c](tests/portable/control.c).
 
+## Interoperabilidad ABI C 1.3 · PM1.4–PM1.10
+
+El [informe de interoperabilidad](../docs/planes/informe-interoperabilidad-1.3.md)
+y [ADR-0127](../docs/adr/0127-interoperabilidad-nativa-abi-1-3.md) documentan el
+contrato aditivo sobre 1.2.0. La ABI 1.3 añade objetos, propiedades, arrays,
+funciones, referencias persistentes con generación, `ArrayBuffer`/`TypedArray`,
+objetos y funciones del host, SDK C++17 tipado y ruta Kotlin con `NeguValue`.
+El corpus portable añade `interop.nbc` y `edges.nbc` y los consumidores
+`interop.c`, `cpp_interop.cpp`, `sdk/c/examples/interop.c` y
+`sdk/cpp/examples/interop.cpp`.
+
+```sh
+scripts/limit-load.sh platforms/tests/portable/linux.sh
+scripts/limit-load.sh platforms/tests/portable/desktop.sh runtime
+scripts/limit-load.sh platforms/tests/portable/desktop.sh compiler
+```
+
+El registro de PM0/PM1 y los hashes de los 16 artefactos están en
+[`platforms/tests/portable/README.md`](tests/portable/README.md). La sonda
+dinámica rechazó las bibliotecas reales 1.1 y 1.2 sin resolver símbolos 1.3 y
+aceptó las dos variantes 1.3; los clientes congelados 1.0/1.1/1.2 compilaron y
+pasaron contra la candidata. Las mediciones de coste por operación, memoria y
+tamaño se reproducen con `platforms/tests/portable/interop_bench.c` y
+`interop_bench_stats.py`; los datos crudos quedan en
+`benchmarks/results/pm1-3-interop/`.
+
+## Android con ABI 1.3 · ADR-0128
+
+El [contrato de sesión](../docs/adr/0128-referencias-tipadas-android.md)
+se prueba con los siguientes paquetes de Core. Los APK de instrumentación
+ejecutan la ruta tipada con CheckJNI. El APK universal procede del AAB de la
+aplicación externa con R8 y consume las cabeceras C11 y C++17 mediante Prefab.
+
+| Variante | Paquete | Bytes | SHA-256 |
+| --- | --- | ---: | --- |
+| runtime | AAR | 1 848 145 | `a2fdfeaf0778fa7d3bd47d43b233fba734ebd203658e14bac806165e68236a52` |
+| runtime | APK de prueba | 5 102 332 | `f26fcb797213faf02aeed6f1b866ccc5614c5e6b4d237bbf560ea8507f46573e` |
+| runtime | APK universal | 5 142 480 | `6a1fd531261f34511dee77343e84a53b4d91de621037e513c82b401d212ce714` |
+| compiler | AAR | 2 400 437 | `9e91f0c7f477975cb5d4190e7ce1c84bfeb49d093f043117efe84e4e641a2b40` |
+| compiler | APK de prueba | 6 445 820 | `4bc01dc72fa8886a2be2c912bc3eb553b472d68150f5ae8c5d8d197f873b03b7` |
+| compiler | APK universal | 6 485 968 | `41be3e32d75dcc131ac95e83e5e848247be746a957e43ac8257f79ffcc341ccb` |
+
+### Resultados de instrumentación y aplicación externa del 31 de diciembre de 2026
+
+| Página (B) | Imagen x86-64 | Runtime | Compiler | Ciclo de vida con R8 |
+| ---: | --- | ---: | ---: | ---: |
+| 16384 | `google/sdk_gphone16k_x86_64/emu64xa16k:15/AE3A.240806.041/12890756:user/dev-keys` | 12/12 | 12/12 | 2/2 |
+| 4096 | `google/sdk_gphone64_x86_64/emu64xa:15/AE3A.240806.043/12960925:userdebug/dev-keys` | 12/12 | 12/12 | 2/2 |
+| 4096 | `google/sdk_gphone64_x86_64/emu64xa:16/BE2A.250530.026.F3/13894323:userdebug/dev-keys` | 12/12 | 12/12 | 2/2 |
+
+Pasaron 72 pruebas de instrumentación y seis ensayos de ciclo de vida. Cada
+ensayo confirmó 100/100 aperturas y cierres, recreación por rotación, GC,
+cambio de PID y recuperación del valor 42. El registro de imágenes y APK
+está en `target/portable/android/all-device-*.txt`. Ejecutar
+`python3 platforms/android/check_matrix.py` para comprobarlo y
+`python3 platforms/android/inventory.py` para regenerar `native-files.csv`.
+Las bibliotecas de ARM64 se inspeccionaron sin ejecutarlas en un teléfono.
+
+| Core | ABI | Motor (B) | JNI (B) | Consumidor (B) | Rust del host (B) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| runtime | arm64-v8a | 1708488 | 44560 | 281064 | 305520 |
+| runtime | x86_64 | 2063936 | 40640 | 277776 | 332480 |
+| compiler | arm64-v8a | 2304152 | 44560 | 281064 | 305520 |
+| compiler | x86_64 | 2816560 | 40640 | 277776 | 332480 |
+
+La ejecución usa un trabajador y el 75 % de un núcleo, sin swap. Para el
+emulador se amplió el umbral de presión a 5 GiB y el máximo a 6 GiB.
+Los hashes y recuentos de ADR-0123 a ADR-0126 que siguen son históricos.
+El verificador actual exige al menos 12 pruebas por variante e imagen
+y verifica los hashes de los APK instalados.
+
 ## Android primero
 
 La [guía del SDK](../sdk/android/README.md) explica cómo consumir las cabeceras Prefab y cómo conservar los símbolos de depuración de cada paquete. Desde ADR-0125, la app externa añade un cliente C11, un cliente C++17 y una biblioteca Rust independiente del host. Los hashes de los apartados ADR-0123 y ADR-0124 se conservan como referencias históricas. Para cada construcción consultar su propio `SHA256SUMS`.

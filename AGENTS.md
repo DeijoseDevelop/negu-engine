@@ -26,7 +26,15 @@ este archivo.
 
 ## 2. Estado actual (actualizar al cambiar)
 
-**Portabilidad en curso** (ADR-0123 aceptado). [Control compartido de Core](platforms/portable.md), puente Kotlin/JNI, plantilla SwiftPM y consumidor CMake experimentales. [PM0 y PM1](platforms/tests/portable/README.md) verificados en Linux x86-64 con ABI 1.2 y ambas variantes Core. Android 15 x86-64 pasó la instrumentación en emulador con páginas de 4 y 16 KiB en ambas variantes. La [aplicación externa minificada](platforms/tests/android-app/README.md) pasó las mismas cuatro combinaciones con APK universales desde AAB (ADR-0124 aceptado). ADR-0125 aceptado. El [AAR con Prefab](sdk/android/README.md) incluye las cabeceras C y C++ y comparte libnegu con JNI. ADR-0126 aceptado. Sesiones Kotlin, callbacks, cancelación y ciclo de vida en Android 15 y 16 x86-64, 42 pruebas de instrumentación y seis ensayos de la aplicación minificada. ARM64 físico pendiente.
+**Portabilidad en curso** (ADR-0123 a ADR-0128 aceptados). La
+[ABI C 1.3.0](docs/planes/informe-interoperabilidad-1.3.md) exporta 87
+funciones en Linux x86-64. [PM0 y PM1](platforms/tests/portable/README.md)
+cubren los clientes 1.0–1.2, C11 y C++17 en ambas variantes de Core.
+El [SDK Kotlin/JNI](sdk/android/README.md) y la [app externa con Prefab y R8](platforms/tests/android-app/README.md)
+siguen experimentales. La [matriz x86-64](platforms/portable.md) de Android
+15 (4 y 16 KiB) y 16 (4 KiB) pasó 72/72 pruebas con CheckJNI y 6/6 ensayos
+de ciclo de vida. Pendientes multiventana, paquetes divididos, API 24,
+ARM64 físico y análisis de memoria retenida. SwiftPM sigue experimental.
 
 **AL–AO en curso** (ADR-0119 a ADR-0122 propuestos). La [primera campaña](benchmarks/al-ao.md)
 registra mínimos de escritorio de FixedNano entre 32 y 391 KiB, host Nano

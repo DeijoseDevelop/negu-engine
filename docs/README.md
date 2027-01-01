@@ -6,6 +6,7 @@ proyecto. Las reglas operativas de desarrollo están en `AGENTS.md` (raíz).
 ## Guías
 
 - [Plan de portabilidad](planes/plan-maestro-negu-portabilidad.md)
+- [Informe de interoperabilidad ABI 1.3 · PM1.4–PM1.10](planes/informe-interoperabilidad-1.3.md)
 - [Plan maestro de rendimiento, memoria y arranque por perfil · AG–AQ](plan-maestro-negu-ventaja-por-perfil.md) — propuesta para el siguiente ciclo. Define metas frente a cada competidor, optimizaciones por etapa y una certificación independiente con programas completos.
 - [Plan maestro de rendimiento y madurez · R–AF](plan-maestro-negu-rendimiento-y-madurez.md) — cerrado en [ADR-0113](adr/0113-certificacion-comparativa-por-perfil-y-cierre-plan.md) y [certificacion-perfiles-af.md](../benchmarks/certificacion-perfiles-af.md): diagnóstico del motor, optimizaciones compartidas, conformidad Test262, corpus de 50 bibliotecas, evaluación T2/GC/Fase 8 y certificación por perfil.
 - [Plan maestro de perfiles y T2 · A–Q](plan-maestro-negu-perfiles-t2.md) — auditoría, contratos de producto y validación del piloto nativo (macOS aplazado en Q).
@@ -16,6 +17,10 @@ proyecto. Las reglas operativas de desarrollo están en `AGENTS.md` (raíz).
   RSS) y los casos del estudio de referencias de heap.
 
 ## Decisiones de arquitectura
+
+[ADR-0128 · Préstamos y referencias tipadas en Android](adr/0128-referencias-tipadas-android.md) — aceptado.
+
+[ADR-0127 · Interoperabilidad nativa ABI C 1.3 y SDKs tipados](adr/0127-interoperabilidad-nativa-abi-1-3.md) — aceptado.
 
 [ADR-0126 · Sesiones persistentes y cierre en Android](adr/0126-sesiones-android.md) — aceptado.
 
