@@ -4,7 +4,7 @@
 
 [Índice](../README.md) · [2. Integración con Elur Universal](plan-maestro-negu-elur-universal.md) · [3. Conformidad ECMAScript](plan-maestro-negu-ecmascript.md)
 
-**Estado · [Interoperabilidad nativa](#interoperabilidad-nativa).** El candidato 1.3 amplía el control de 1.2 verificado en `2553085`. PM1.4–PM1.10 cubren el contrato, los SDK y las pruebas del candidato. La certificación de dispositivos sigue en PM2.4 y PM2.5. [Informe y reproducción](informe-interoperabilidad-1.3.md).
+**Estado · [Interoperabilidad nativa](#interoperabilidad-nativa).** El candidato 1.3 amplía el control de 1.2 verificado en `2553085`. PM1.4–PM1.10 cubren el contrato, los SDK y las pruebas del candidato. La certificación de dispositivos sigue en PM2.5 y PM6. [Informe y reproducción](informe-interoperabilidad-1.3.md).
 
 **Objetivo multiplataforma.** Dos aplicaciones pequeñas, una Kotlin y otra Swift, consumen paquetes de Negu desde fuera del repositorio. Ambas cargan el mismo programa `.nbc`, reciben una función nativa, resuelven una promesa, cancelan una ejecución y vuelven a abrir la sesión sin perder recursos. Esta prueba permite depurar el motor antes de introducir el coste y la complejidad de Elur.
 
@@ -157,8 +157,9 @@ El mismo programa `.nbc` entrega al host un objeto con propiedades anidadas, un 
   - [x] Comprobar los contadores de sesiones y referencias globales JNI tras 100 aperturas y cierres. Registrar tamaños de AAR, APK y bibliotecas por ABI.
   - [x] Ejecutar ambas variantes en ARM64 físico (API 36, 4 KiB).
   - [x] Cubrir el mínimo API 24 (Android 7.0 x86-64, 4 KiB). Registrar por separado cada dispositivo, nivel de API y tamaño de página.
-  - [ ] Instalar APK divididos generados desde AAB y medir el coste incremental por ABI frente a la aplicación vacía.
-  - [ ] Analizar memoria retenida y fugas más allá de los contadores del puente durante los 100 ciclos en hardware.
+  - [x] Instalar APK divididos generados desde AAB y medir el [coste incremental por ABI](../../platforms/android/pm6/README.md) frente al control vacío (API 36, bloques de APK y gzip local).
+  - [x] Analizar retención en hardware mediante referencias débiles, finalizadores de objetos del host y memoria nativa durante diez lotes de 100 ciclos por variante. [Resultados](../../platforms/android/pm6/README.md).
+  - [ ] Atribuir asignaciones nativas por pila y ampliar la cobertura de fugas a cargas prolongadas y rutas de error.
 
 #### Revalidación de Android con la candidata 1.3
 
@@ -172,7 +173,7 @@ En ARM64 físico (Android 16, 4 KiB) pasaron 17/17 pruebas por variante,
 los cuatro cierres multiventana y la transición del universal al conjunto
 dividido con conservación del dato. Se midieron bloques de APK frente al
 control vacío. Siguen pendientes el coste total de instalación, la descarga,
-los perfiles de retención y PM6.
+la atribución nativa por pila y el resto de PM6.
 
 Estas tareas amplían PM2.4 y PM2.5. La [matriz 1.3](../../platforms/portable.md) separa la evidencia por APK de los registros históricos de 1.2. Cada resultado nuevo debe identificar el AAR, el APK y las imágenes efectivamente instaladas.
 
@@ -218,6 +219,13 @@ Estas tareas amplían PM2.4 y PM2.5. La [matriz 1.3](../../platforms/portable.md
 | Placa / RTOS | Fijar chip, toolchain, mapa de memoria y watchdog. Ensayar bytecode en flash, verificación prestada, mínimos de buffer y primer OOM. Medir por separado pila máxima, RAM estática, heap, temporales del host, flash y energía. Repetir la prueba de cero asignaciones de [FixedNano](../../crates/negu-engine/tests/fixed_nano_zero_alloc.rs) en el destino. |
 
 ## 9. PM6 · Publicación y criterios de rechazo
+
+El [piloto Android ARM64](../../platforms/android/pm6/README.md) midió la
+carga con verificación, creación, instalación, primera respuesta, lotes C
+y JNI, callbacks, GC y 1/2/10 sesiones. Las muestras se conservan fuera
+de Git. Faltan arranque de aplicación release, energía, mediciones
+emparejadas, descarga e instalación completas y ensayo de reversión.
+La plataforma sigue experimental.
 
 | Momento | Evidencia mínima |
 | --- | --- |

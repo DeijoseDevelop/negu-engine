@@ -68,15 +68,6 @@ probe_windows() {
         fi
     done
 }
-measure_apks() {
-    local paths path
-    paths=$(device shell pm path "$1")
-    [[ -n $paths ]]
-    while read -r path; do
-        [[ $path == package:/data/app/*/*.apk ]]
-        device shell -n stat -c '%s,%b,%B' "${path#package:}"
-    done <<< "$paths" > "$2"
-}
 windows_failed=0
 if [[ ${1:-} == --empty-control ]]; then
     device install --user 0 "$out/splits/empty/arm64-v8a/$api/"*.apk

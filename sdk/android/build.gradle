@@ -5,7 +5,8 @@ plugins {
 def engineMode = providers.gradleProperty('engine').getOrElse('runtime')
 if (!(engineMode in ['runtime', 'compiler'])) throw new GradleException('Variante no válida')
 def output = file("../../target/portable/android/${engineMode}")
-layout.buildDirectory.set(new File(output, 'gradle'))
+def diagnostics = providers.gradleProperty('pm6').isPresent()
+layout.buildDirectory.set(new File(output, diagnostics ? 'pm6/gradle' : 'gradle'))
 android {
     namespace 'dev.negu'
     compileSdk 36
@@ -22,6 +23,10 @@ android {
     }
     buildFeatures { buildConfig true }
     sourceSets.main.jniLibs.srcDirs = [new File(output, 'jni')]
+    if (diagnostics) {
+        sourceSets.androidTest.java.srcDir '../../platforms/android/pm6/java'
+        sourceSets.androidTest.jniLibs.srcDir new File(output, 'pm6/jni')
+    }
     sourceSets.androidTest.assets.srcDirs = [file('../../target/portable/fixtures')]
 }
 dependencies {

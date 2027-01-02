@@ -39,7 +39,9 @@ El [SDK Kotlin/JNI](sdk/android/README.md) y la [app externa con Prefab y R8](pl
 siguen experimentales. La [matriz x86-64](platforms/portable.md) de Android
 7.0 (4 KiB), 15 (4 y 16 KiB) y 16 (4 KiB) pasó 136/136 pruebas con CheckJNI.
 Android 15 y 16 suman 6/6 ensayos de ciclo de vida y 12/12 cierres multiventana.
-Pendiente el análisis completo de memoria retenida. SwiftPM sigue experimental.
+El [piloto ARM64 PM6](platforms/android/pm6/README.md) de ADR-0130 propuesto mide
+1/2/10 sesiones y verifica referencias débiles tras 1000 cierres por variante.
+Pendientes perfiles nativos por pila, energía y certificación. SwiftPM sigue experimental.
 
 **AL–AO en curso** (ADR-0119 a ADR-0122 propuestos). La [primera campaña](benchmarks/al-ao.md)
 registra mínimos de escritorio de FixedNano entre 32 y 391 KiB, host Nano

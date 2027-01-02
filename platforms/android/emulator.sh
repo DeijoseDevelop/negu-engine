@@ -12,6 +12,7 @@ case "$mode" in
     instrumentation) prefix="" ;;
     consumer) prefix="consumer-" ;;
     all) prefix="all-" ;;
+    storage) prefix="pm6-" ;;
     lite) prefix="pm2-" ;;
     *) echo "Modo no válido" >&2; exit 2 ;;
 esac
@@ -24,14 +25,14 @@ fi
 ram=2560
 extra=()
 gpu=swiftshader_indirect
-if [[ $mode == lite ]]; then
+if [[ $mode == lite || $mode == storage ]]; then
     python3 platforms/android/splits.py --check
     ram=1536
     if [[ $api == 24 ]]; then ram=1024; fi
     if [[ $1 == 16384 ]]; then ram=1792; fi
     ram=${NEGU_AVD_RAM:-$ram}
     [[ $ram == 1024 || $ram == 1536 || $ram == 1792 || $ram == 2048 ]] || exit 2
-    label="lite-$ram-api$api-$1"
+    label="$mode-$ram-api$api-$1"
     # Emulator 37.1.11 eleva -memory a 2560 MiB antes de invocar QEMU.
     gpu=host
     extra=(-feature -Vulkan -qemu -m "$ram")
@@ -87,6 +88,41 @@ wait_boot() {
     [[ $(page_size) == "$1" ]]
 }
 wait_boot "$1"
+if [[ $mode == storage ]]; then
+    source platforms/android/lifecycle.sh
+    dir=$(mktemp -d "$out/$label-XXXXXXXX")
+    echo "$dir"
+    device shell getprop ro.build.fingerprint > "$dir/device"
+    for variant in empty runtime compiler; do
+        parts=("$out/splits/$variant/x86_64/$api/"*.apk)
+        package=dev.negu.consumer
+        record="$dir/$variant.txt"
+        sha256sum "${parts[@]}" > "$record"
+        if [[ $variant == empty ]]; then
+            package=dev.negu.empty
+            device install "${parts[0]}"
+            path=$(device shell pm path "$package")
+            installed=$(device exec-out cat "${path#package:}" | sha256sum)
+            [[ $installed == "$(sha256sum < "${parts[0]}")" ]]
+        else
+            device install-multiple "${parts[@]}"
+            verify_installed_splits
+        fi
+        paths=$(device shell pm path "$package")
+        while read -r path; do
+            file="$dir/$variant-${path##*/}"
+            device pull "${path#package:}" "$file" </dev/null >&2
+            sha256sum "$file" | cut -d' ' -f1
+        done <<< "$paths" | sort > "$record.pulled"
+        sha256sum "${parts[@]}" | cut -d' ' -f1 | sort | diff -u "$record.pulled" -
+        device shell sync
+        measure_apks "$package" "$record.blocks"
+        [[ $(wc -l < "$record.blocks") == ${#parts[@]} ]]
+        cat "$record.blocks"
+        device uninstall "$package"
+    done
+    exit 0
+fi
 if [[ $mode == lite && $api != 24 ]]; then
     # WindowManager lee la configuración de ventanas libres al arrancar.
     device shell settings put global enable_freeform_support 1

@@ -106,7 +106,11 @@ verify_installed_splits() {
     [[ $(grep -c '^package:' <<< "$paths") == 2 ]]
     while IFS= read -r path; do
         [[ $path == package:/data/app/*/*.apk ]]
-        hash=$(device exec-out cat "${path#package:}" | sha256sum | cut -d' ' -f1)
+        if [[ $api == 24 ]]; then
+            hash=$(device exec-out cat "${path#package:}" | sha256sum | cut -d' ' -f1)
+        else
+            hash=$(device shell -n sha256sum "${path#package:}" | cut -d' ' -f1)
+        fi
         printf '%s\n' "$hash"
     done <<< "$paths" | sort > "$record.installed"
     sha256sum "${parts[@]}" | cut -d' ' -f1 | sort | diff -u "$record.installed" -
@@ -155,4 +159,14 @@ exercise_splits() {
     grep -Eq '^READY .* previous=0$' "$record.log"
     cat "$record.log" >> "$record"
     device shell am force-stop "$package"
+}
+
+measure_apks() {
+    local paths path
+    paths=$(device shell pm path "$1")
+    [[ -n $paths ]]
+    while read -r path; do
+        [[ $path == package:/data/app/*/*.apk ]]
+        device shell -n stat -c '%s,%b,%B' "${path#package:}"
+    done <<< "$paths" > "$2"
 }
