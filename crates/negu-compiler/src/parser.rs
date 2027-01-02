@@ -374,11 +374,41 @@ impl<'a> Parser<'a> {
     fn parse_stmt(&mut self) -> Result<Stmt, CompileError> {
         let start = self.cur.span;
         self.enter(start)?;
-        let res = self.parse_stmt_inner();
+        // Un retorno puede volver a entrar por el cuerpo de otra función.
+        let res = if matches!(self.cur.kind, TokenKind::Return) {
+            self.parse_return(start)
+        } else {
+            self.parse_stmt_inner()
+        };
         self.leave();
         res
     }
 
+    fn parse_return(&mut self, start: Span) -> Result<Stmt, CompileError> {
+        if self.in_function == 0 {
+            return Err(CompileError::syntax(
+                start,
+                "'return' solo es válido dentro de una función",
+            ));
+        }
+        self.bump()?;
+        let expr = if self.cur.had_newline_before
+            || matches!(
+                self.cur.kind,
+                TokenKind::Semi | TokenKind::RBrace | TokenKind::Eof
+            ) {
+            None
+        } else {
+            Some(self.parse_expr(true)?)
+        };
+        self.eat_semi()?;
+        Ok(Stmt {
+            kind: StmtKind::Return(expr),
+            span: start.merge(self.cur.span),
+        })
+    }
+
+    #[inline(never)]
     fn parse_stmt_inner(&mut self) -> Result<Stmt, CompileError> {
         let start = self.cur.span;
         let kind = match &self.cur.kind {
@@ -464,26 +494,6 @@ impl<'a> Parser<'a> {
                 let expr = self.parse_expr(true)?;
                 self.eat_semi()?;
                 StmtKind::Throw(expr)
-            }
-            TokenKind::Return => {
-                if self.in_function == 0 {
-                    return Err(CompileError::syntax(
-                        start,
-                        "'return' solo es válido dentro de una función",
-                    ));
-                }
-                self.bump()?;
-                let expr = if self.cur.had_newline_before
-                    || matches!(
-                        self.cur.kind,
-                        TokenKind::Semi | TokenKind::RBrace | TokenKind::Eof
-                    ) {
-                    None
-                } else {
-                    Some(self.parse_expr(true)?)
-                };
-                self.eat_semi()?;
-                StmtKind::Return(expr)
             }
             TokenKind::Break => {
                 self.bump()?;
@@ -2359,6 +2369,11 @@ impl<'a> Parser<'a> {
                 self.bump()?;
                 return self.parse_paren_arrow_or_expr(start, false);
             }
+            // No retener los temporales de parse_primary_inner durante el cuerpo.
+            TokenKind::Function => {
+                let f = self.parse_function(false, false, false)?;
+                ExprKind::Function(Box::new(f))
+            }
             TokenKind::LBracket => self.parse_array_literal()?,
             TokenKind::LBrace => self.parse_object_literal()?,
             _ => return self.parse_primary_inner(),
@@ -2723,10 +2738,6 @@ impl<'a> Parser<'a> {
             TokenKind::Static if !self.is_strict => {
                 let (s, _) = self.bump_contextual_ident()?;
                 ExprKind::Ident(s)
-            }
-            TokenKind::Function => {
-                let f = self.parse_function(false, false, false)?;
-                ExprKind::Function(Box::new(f))
             }
             TokenKind::Class => {
                 let c = self.parse_class(false)?;
