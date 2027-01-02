@@ -146,3 +146,93 @@ Se descartó un intento con un hash discrepante de Compiler leído mediante
 el SHA-256 de los APK divididos en Android y tras extraerlos con adb pull.
 Los bloques de 512 B fueron 32 en el control, 128 por base, 5344 y 6816
 en las partes de ABI de Runtime y Compiler.
+
+## Segunda campaña ARM64
+
+[ADR-0131](../../../docs/adr/0131-perfilado-y-arranque-android.md).
+1 de enero de 2027, base `b8d2939c6555e130a841c61edf4dbb92230e0d34`
+más estos ejecutores. Mismo teléfono, herramientas, cuotas del controlador
+y binarios de PM2 que en la primera campaña. Conservar los APK originales
+identificados en [SHA256SUMS](../pm2/SHA256SUMS). Usar Trace Processor
+v58.2 en PATH o indicar el ejecutable en TRACE_PROCESSOR. Desde la raíz,
+sustituir las rutas de análisis por las que imprime cada ejecución.
+
+```sh
+scripts/limit-load.sh platforms/android/pm6/heap.sh
+scripts/limit-load.sh python3 -B platforms/android/pm6/analyze_heap.py target/portable/android/heap-6ALUWrTJ
+scripts/limit-load.sh platforms/android/pm6/release.sh
+scripts/limit-load.sh python3 -B platforms/android/pm6/analyze_release.py target/portable/android/release-cmeg7Cg8
+scripts/limit-load.sh platforms/android/consumer.sh 2
+scripts/limit-load.sh platforms/android/pm6/rollback.sh
+scripts/limit-load.sh platforms/android/pm6/native.sh
+scripts/limit-load.sh platforms/android/pm6/background.sh
+```
+
+### Asignaciones nativas
+
+Se descartó `heap-WIj7UpO7` por desbordamiento con intervalo de 4 KiB.
+En `heap-6ALUWrTJ`, heapprofd con intervalo de 64 KiB, memoria compartida
+de 32 MiB y bloqueo del cliente registró cortes cada 2 s durante 49 s
+por variante, sin errores ni pérdida declarada. Los hashes de APK y
+símbolos se cotejaron con el manifiesto de `pilot-GQSgJLkx`. Se utilizaron
+las bibliotecas sin despojar y llvm-addr2line del NDK. Los CSV de marcos
+conservan el proceso, instante, biblioteca, desplazamiento y saldo.
+
+| Variante | Proceso | Cortes con marcos Negu | Asignado estimado (B) | Saldo final estimado (B) |
+| --- | --- | ---: | ---: | ---: |
+| Runtime | Pilot.memory | 10 | 407 818 752 | 0 |
+| Runtime | SessionTest | 3 | 105 118 656 | 0 |
+| Compiler | Pilot.memory | 11 | 407 360 000 | 0 |
+| Compiler | SessionTest | 2 | 103 962 112 | 0 |
+
+Pasaron las 32 pruebas, incluida la repetición de diez lotes de cien
+cierres por variante y las rutas de imagen inválida, cuotas, cancelación
+e hilo incorrecto. En Pilot.memory el marco más frecuente por bytes fue
+`RawVecInner::finish_grow` (325 046 784 y 324 260 352 B respectivamente).
+El saldo incluye el fin del proceso. El muestreo puede omitir asignaciones
+pequeñas y la prueba no descarta fugas en sesiones de varias horas.
+
+### Arranque y corriente
+
+En `release-cmeg7Cg8` se abrió el APK universal R8 con `am start -W -S`.
+Cada fila exigió COLD, PID distinto del anterior, estado correcto y
+100/100 operaciones con resultado 42. Se separó la primera apertura.
+TotalTime mide la actividad completa. Las series fueron sucesivas,
+Runtime primero, sin perfilador, 60 Hz, USB, batería 89–88 %, 36,8–38,1 °C
+y estado térmico 0. No son pares AB/BA.
+
+| Variante | Primera (ms) | n posterior | Mediana (ms) | IQR | p95 | p99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Runtime | 1063 | 100 | 420,5 | 73 | 598 | 750 |
+| Compiler | 686 | 100 | 386 | 55 | 463 | 492 |
+
+En trazas separadas de 35 s se registraron diez segundos de reposo y
+diez aperturas por variante. Las medianas de corriente de batería fueron
+−231 000 y 215 000 µA en Runtime y −262 000 y 134 000 µA en Compiler
+(reposo y actividad, respectivamente). Véase `summary.csv` para n y
+dispersión. Perfetto indicó `power_rail_empty_packet` en ambas trazas.
+Con carga USB y sin contadores por componente no se atribuyen julios
+al motor. Sigue pendiente una medición con instrumentación de energía.
+
+### Contrato, instalación y recuperación
+
+- `native-BPkKIitP` ejecutó los clientes C11 y C++17 de PM0 en el shell
+  Android con la biblioteca extraída del APK, NDK clang -O2 y hashes
+  comprobados en destino. Pasaron control e interoperabilidad T0/T1.
+  El contrato y la cola llena pasaron en la pila principal de 8 MiB y en
+  un hilo con región de 1 MiB y página de guarda (1 047 744 B declarados).
+  En `native-VGii1KuJ` pedir 1 MiB por atributo dio 1 068 224 B.
+- `rollback-Y51hxobk` verificó los APK divididos de ambas variantes.
+  La actualización de versionCode 1 a 2 conservó 42. StorageStatsManager
+  informó 2 467 328 B de aplicación para Runtime y 3 057 152 B para
+  Compiler, con 4096 B de datos y 0 B de caché en cada UID al consultar.
+  Son instantáneas de la revisión 2. La reinstalación limpia de la 1
+  recuperó los hashes originales y comenzó con 0. Se mantuvieron los AAR
+  e imágenes. No se ensayó un descenso de versión que conserve datos.
+- `background-h4NoXdf3` verificó CLOSED tras abrir inicio, desaparición
+  del proceso mediante am kill y recuperación de 42 con otro PID en ambas
+  variantes. No se alteraron ajustes globales ni se vació logcat.
+
+Los directorios citados están bajo `target/portable/android/` fuera de Git.
+Quedan abiertas la descarga real por tienda, las series emparejadas
+independientes y la certificación del candidato.

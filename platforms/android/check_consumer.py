@@ -9,6 +9,8 @@ from zipfile import ZipFile
 
 root = Path(__file__).resolve().parents[2]
 out = root / "target/portable/android"
+if os.environ.get("NEGU_CONSUMER_REVISION") == "2":
+    out = out / "revision2"
 fixtures = root / "target/portable/fixtures"
 tools = Path(os.environ["ANDROID_HOME"]) / "ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin"
 abis = {"arm64-v8a": "AArch64", "x86_64": "X86-64"}

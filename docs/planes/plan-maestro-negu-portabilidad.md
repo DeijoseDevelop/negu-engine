@@ -4,7 +4,7 @@
 
 [Índice](../README.md) · [2. Integración con Elur Universal](plan-maestro-negu-elur-universal.md) · [3. Conformidad ECMAScript](plan-maestro-negu-ecmascript.md)
 
-**Estado · [Interoperabilidad nativa](#interoperabilidad-nativa).** El candidato 1.3 amplía el control de 1.2 verificado en `2553085`. PM1.4–PM1.10 cubren el contrato, los SDK y las pruebas del candidato. La certificación de dispositivos sigue en PM2.5 y PM6. [Informe y reproducción](informe-interoperabilidad-1.3.md).
+**Estado · [Interoperabilidad nativa](#interoperabilidad-nativa).** El candidato 1.3 amplía el control de 1.2 verificado en `2553085`. PM1.4–PM1.10 cubren el contrato, los SDK y las pruebas del candidato. PM2.5 cubre la matriz Android experimental. La certificación sigue abierta en PM6. [Informe y reproducción](informe-interoperabilidad-1.3.md).
 
 **Objetivo multiplataforma.** Dos aplicaciones pequeñas, una Kotlin y otra Swift, consumen paquetes de Negu desde fuera del repositorio. Ambas cargan el mismo programa `.nbc`, reciben una función nativa, resuelven una promesa, cancelan una ejecución y vuelven a abrir la sesión sin perder recursos. Esta prueba permite depurar el motor antes de introducir el coste y la complejidad de Elur.
 
@@ -151,7 +151,7 @@ El mismo programa `.nbc` entrega al host un objeto con propiedades anidadas, un 
   - [x] Arrancar en frío, girar en ambos sentidos, pasar a segundo plano y reanudar. Cerrar con una promesa pendiente y descartar respuestas de sesiones anteriores.
   - [x] Solicitar GC al recibir presión de memoria simulada. Tras terminar el proceso en segundo plano con ADB, verificar el cambio de PID y recuperar el dato 42 en una sesión nueva.
   - [x] Mantener dos ventanas visibles a la vez y comprobar que cerrar una sesión no interrumpe la otra.
-- [ ] **PM2.5 · Validación final.** [Verificación del paquete](../../platforms/android/check_consumer.py) y [comprobación de la matriz](../../platforms/android/check_matrix.py).
+- [x] **PM2.5 · Validación final.** [Verificación del paquete](../../platforms/android/check_consumer.py) y [comprobación de la matriz](../../platforms/android/check_matrix.py).
   - [x] Inspeccionar los segmentos ELF de todas las bibliotecas ARM64 y x86-64 en ambos AAB y sus APK universales. Verificar cada APK con `zipalign -v -c -P 16 4 app.apk`.
   - [x] Verificar `adb shell getconf PAGE_SIZE` e instalar ambas variantes en emuladores Android 15 (4 y 16 KiB) y Android 16 (4 KiB). Pasaron la instrumentación debug con CheckJNI y la aplicación release minificada.
   - [x] Comprobar los contadores de sesiones y referencias globales JNI tras 100 aperturas y cierres. Registrar tamaños de AAR, APK y bibliotecas por ABI.
@@ -159,7 +159,7 @@ El mismo programa `.nbc` entrega al host un objeto con propiedades anidadas, un 
   - [x] Cubrir el mínimo API 24 (Android 7.0 x86-64, 4 KiB). Registrar por separado cada dispositivo, nivel de API y tamaño de página.
   - [x] Instalar APK divididos generados desde AAB y medir el [coste incremental por ABI](../../platforms/android/pm6/README.md) frente al control vacío (API 36, bloques de APK y gzip local).
   - [x] Analizar retención en hardware mediante referencias débiles, finalizadores de objetos del host y memoria nativa durante diez lotes de 100 ciclos por variante. [Resultados](../../platforms/android/pm6/README.md).
-  - [ ] Atribuir asignaciones nativas por pila y ampliar la cobertura de fugas a cargas prolongadas y rutas de error.
+  - [x] Atribuir asignaciones nativas por pila en [1000 cierres por variante y rutas de error](../../platforms/android/pm6/README.md#segunda-campaña-arm64). El alcance es muestral.
 
 #### Revalidación de Android con la candidata 1.3
 
@@ -172,8 +172,8 @@ multiventana.
 En ARM64 físico (Android 16, 4 KiB) pasaron 17/17 pruebas por variante,
 los cuatro cierres multiventana y la transición del universal al conjunto
 dividido con conservación del dato. Se midieron bloques de APK frente al
-control vacío. Siguen pendientes el coste total de instalación, la descarga,
-la atribución nativa por pila y el resto de PM6.
+control vacío. Se consultó además el almacenamiento por UID en la revisión 2.
+El cierre de la lista de PM2.5 cubre esta matriz experimental.
 
 Estas tareas amplían PM2.4 y PM2.5. La [matriz 1.3](../../platforms/portable.md) separa la evidencia por APK de los registros históricos de 1.2. Cada resultado nuevo debe identificar el AAR, el APK y las imágenes efectivamente instaladas.
 
@@ -223,8 +223,10 @@ Estas tareas amplían PM2.4 y PM2.5. La [matriz 1.3](../../platforms/portable.md
 El [piloto Android ARM64](../../platforms/android/pm6/README.md) midió la
 carga con verificación, creación, instalación, primera respuesta, lotes C
 y JNI, callbacks, GC y 1/2/10 sesiones. Las muestras se conservan fuera
-de Git. Faltan arranque de aplicación release, energía, mediciones
-emparejadas, descarga e instalación completas y ensayo de reversión.
+de Git. La [segunda campaña](../../platforms/android/pm6/README.md#segunda-campaña-arm64)
+añade 200 arranques release, perfiles nativos, contrato con pila acotada,
+actualización y reinstalación limpia. Faltan energía atribuible, mediciones
+emparejadas, descarga por tienda y migración entre versiones del SDK.
 La plataforma sigue experimental.
 
 | Momento | Evidencia mínima |
@@ -241,7 +243,8 @@ Aplicar el [protocolo de medición](../plan-maestro-negu-ventaja-por-perfil.md#c
 1. [x] Conservar PM0 y los clientes ABI 1.0–1.2 como controles de regresión.
 2. [x] Incorporar objetos, arrays, funciones, referencias, buffers y objetos del host en C11 (PM1.4–PM1.8).
 3. [x] Completar los SDK C++17 y Kotlin de PM1.9–PM1.10 y ejecutar el ensayo común con las dos variantes de Core.
-4. [ ] Cerrar PM2 en orden de multiventana, distribución, estabilidad y validación ARM64. Conservar los controles P0 y preparar el ejecutor Apple en paralelo con la planificación de PM3.
+4. [x] Completar la matriz de PM2 de multiventana, distribución, estabilidad y validación ARM64.
+   - [ ] Conservar los controles P0 y preparar el ejecutor Apple en paralelo con la planificación de PM3.
 5. [ ] Usar el contrato validado en el adaptador externo de Elur. El prototipo con primitivas puede comenzar sobre 1.2. La integración completa debe verificar además las necesidades específicas de reloj, aleatoriedad y módulos del host.
 6. [ ] Continuar PM3–PM5 y aplicar PM6 a cada candidato. Una plataforma sin evidencia permanece experimental sin bloquear las demás.
 

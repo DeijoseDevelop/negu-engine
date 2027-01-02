@@ -127,8 +127,7 @@ Debug y la memoria proporcional del proceso (PSS).
 La PSS bajó después del lote 3 en Runtime y del 2 en Compiler.
 Solicitar GC no garantiza su finalización. Los contadores del proceso
 incluyen ART y el arnés. Esta serie no atribuye la retención al motor,
-no cuenta todos los finalizadores ni descarta fugas. Faltan perfiles
-de asignación y la campaña PM6. No se comparan tiempos. El host compiló
+no cuenta todos los finalizadores ni descarta fugas. El [seguimiento PM6](pm6/README.md#segunda-campaña-arm64) añade perfiles de asignación. No se comparan tiempos. El host compiló
 en serie con limit-load.sh y controló la ejecución física por ADB con
 prioridad 15 mientras arrancaba el AVD bajo cuota.
 
@@ -183,8 +182,7 @@ La compilación y cada emulador se ejecutaron en serie con
 `scripts/limit-load.sh`, CPUQuota 75 % de un núcleo, nice 15,
 MemoryHigh 2 GiB, MemoryMax 3 GiB, sin swap y un trabajador.
 La campaña no compara tiempos ni certifica el AVD de 2048 MiB.
-Las imágenes con 16 KiB sólo cubren x86-64. Sigue pendiente la
-actualización entre versiones diferentes.
+Las imágenes con 16 KiB sólo cubren x86-64. La actualización entre versiones del consumidor se ensayó después en ARM64.
 
 
 ### Matriz Lite de la candidata
@@ -212,8 +210,7 @@ El siguiente intento completó las dos variantes con 1792 MiB. No se
 cuentan los intentos interrumpidos como pruebas superadas. Los valores
 predeterminados de Lite corresponden a la RAM de cada fila. El total es
 136/136 en AVD y 34/34 en ARM64, con 16/16 cierres multiventana entre
-ambos entornos. La campaña física no incluye rotación ni muerte en
-segundo plano. No se probó un teléfono con páginas de 16 KiB.
+ambos entornos. En ARM64 se probó después la muerte en segundo plano. La rotación sólo se verificó en AVD. No se probó un teléfono con páginas de 16 KiB.
 
 La evidencia se contrasta desde la raíz con los artefactos locales de esta campaña.
 

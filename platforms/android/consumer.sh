@@ -3,6 +3,21 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 out="$PWD/target/portable/android"
 root="$PWD"
+revision=${1:-1}
+case "$revision" in
+    1) ;;
+    2)
+        original=$out
+        out="$out/revision2"
+        for variant in runtime compiler; do
+            aar="$variant/gradle/outputs/aar"
+            mkdir -p "$out/$aar"
+            cp "$original/$aar/negu-release.aar" "$out/$aar/"
+        done
+        ;;
+    *) exit 2 ;;
+esac
+export NEGU_CONSUMER_REVISION="$revision"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 export CMAKE_BUILD_PARALLEL_LEVEL=1
@@ -25,7 +40,7 @@ for variant in runtime compiler; do
     cp "$out/$variant/gradle/outputs/aar/negu-release.aar" "$work/libs/$variant.aar"
 done
 cd "$work"
-"${GRADLE:-gradle}" --build-cache --no-daemon --max-workers=1 apkFromRuntime apkFromCompiler bundletoolClasspath
+"${GRADLE:-gradle}" --build-cache --no-daemon --max-workers=1 -PconsumerRevision="$revision" apkFromRuntime apkFromCompiler bundletoolClasspath
 for variant in runtime compiler; do
     dir="$out/$variant/consumer"
     mkdir -p "$dir"

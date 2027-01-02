@@ -3,6 +3,7 @@ plugins {
     id 'org.jetbrains.kotlin.android' version '2.2.21'
 }
 
+def revision = providers.gradleProperty("consumerRevision").getOrElse("1").toInteger()
 android {
     namespace 'dev.negu.consumer'
     compileSdk 36
@@ -18,8 +19,8 @@ android {
             }
         }
         targetSdk 36
-        versionCode 1
-        versionName "1.0"
+        versionCode revision
+        versionName "${revision}.0"
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17

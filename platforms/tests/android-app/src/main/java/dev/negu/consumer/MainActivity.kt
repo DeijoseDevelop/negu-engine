@@ -83,6 +83,12 @@ class MainActivity : Activity() {
                     typed.closeAsync().get(10, TimeUnit.SECONDS)
                 }
                 check(prefs.edit().putInt("answer", 42).commit())
+                if (BuildConfig.VERSION_CODE == 2 && android.os.Build.VERSION.SDK_INT >= 26) {
+                    val storage = getSystemService(android.app.usage.StorageStatsManager::class.java)
+                    val stats = storage.queryStatsForUid(android.os.storage.StorageManager.UUID_DEFAULT,
+                        android.os.Process.myUid())
+                    Log.i(TAG, "STORAGE app=${stats.appBytes} data=${stats.dataBytes} cache=${stats.cacheBytes}")
+                }
                 runOnUiThread {
                     if (active !== run) return@runOnUiThread
                     Log.i(TAG, "READY $orientation previous=$previous")

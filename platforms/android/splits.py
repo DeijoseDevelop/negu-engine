@@ -10,6 +10,8 @@ from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "target/portable/android"
+if os.environ.get("NEGU_CONSUMER_REVISION") == "2":
+    OUT = OUT / "revision2"
 SDK = Path(os.environ["ANDROID_HOME"])
 TOOLS = SDK / "build-tools/36.0.0"
 

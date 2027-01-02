@@ -1,0 +1,14 @@
+buffers { size_kb: 32768 fill_policy: DISCARD }
+duration_ms: 49000
+data_sources {
+  config {
+    name: "android.heapprofd"
+    heapprofd_config {
+      process_cmdline: "dev.negu.test"
+      sampling_interval_bytes: 65536
+      shmem_size_bytes: 33554432
+      block_client: true
+      continuous_dump_config { dump_interval_ms: 2000 }
+    }
+  }
+}
